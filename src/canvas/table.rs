@@ -1,6 +1,9 @@
 //! Interactive tables: the block model, grid layout, cell hit-testing and row / column edits.
 
-use bitefoundry_docx::{ParagraphAlign, VMerge};
+use bitefoundry_docx::{
+    resolve_table_footprints, CellBorders, CellFootprint, CellVAlign, ParagraphAlign,
+    TableCellData, TableData, TableRowData, VMerge,
+};
 use cosmic_text::{Edit, FontSystem};
 
 use super::layout::{BlockId, CanvasBlock, CanvasDoc, ParaBlock};
@@ -13,12 +16,18 @@ pub struct TableCellBlock {
     pub id: BlockId,
     pub grid_span: u16,
     pub v_merge: Option<VMerge>,
+    /// Background fill as 6 hex digits.
+    pub shading: Option<String>,
+    pub v_align: Option<CellVAlign>,
+    pub borders: Option<CellBorders>,
     /// The cell's first paragraph, which is the one that is shown and edited.
     pub para: ParaBlock,
 }
 
 pub struct TableRowBlock {
     pub id: BlockId,
+    /// Grid columns the row leaves empty before its first cell.
+    pub grid_before: u16,
     pub cells: Vec<TableCellBlock>,
 }
 
@@ -31,6 +40,10 @@ pub struct TableBlock {
     pub rows: Vec<TableRowBlock>,
     /// Spanned or vertically merged cells: columns cannot be added or deleted.
     pub has_merged_cells: bool,
+    pub borders: Option<CellBorders>,
+    /// Grid position of every cell that is drawn, set by each layout. A cell that continues a
+    /// vertical merge has none: it is part of the cell above.
+    pub footprints: Vec<CellFootprint>,
     pub y_top: i32,
     pub height: i32,
     /// Left edge and width of each grid column, relative to the table's left edge.
@@ -53,17 +66,60 @@ impl TableBlock {
         }
     }
 
+    /// Grid column where cell `col` of `row` starts.
+    fn col_start(&self, row: usize, col: usize) -> usize {
+        let span = |cell: &TableCellBlock| usize::from(cell.grid_span.max(1));
+        self.rows.get(row).map_or(0, |r| {
+            usize::from(r.grid_before) + r.cells.iter().take(col).map(span).sum::<usize>()
+        })
+    }
+
     /// `(x, width)` of cell `col` of `row`, relative to the table's left edge.
     pub fn cell_span(&self, row: usize, col: usize) -> (i32, i32) {
-        let cells = &self.rows[row].cells;
-        let span = |cell: &TableCellBlock| usize::from(cell.grid_span.max(1));
-        let start: usize = cells[..col].iter().map(span).sum();
+        let start = self.col_start(row, col);
+        let span = usize::from(self.rows[row].cells[col].grid_span.max(1));
         let x = self.edge(start);
-        (x, self.edge(start + span(&cells[col])) - x)
+        (x, self.edge(start + span) - x)
+    }
+
+    /// Grid footprint of the cell drawn at cell `col` of `row`: its own, or that of the cell
+    /// above whose vertical merge it continues.
+    pub fn footprint(&self, row: usize, col: usize) -> CellFootprint {
+        let start = self.col_start(row, col);
+        let own = |f: &&CellFootprint| (f.physical_row, f.physical_col) == (row, col);
+        let covers = |f: &&CellFootprint| {
+            f.col_start == start && (f.row_start..f.row_start + f.row_span).contains(&row)
+        };
+        let found = self.footprints.iter().find(own);
+        let found = found.or_else(|| self.footprints.iter().find(covers));
+        found.copied().unwrap_or(CellFootprint {
+            physical_row: row,
+            physical_col: col,
+            col_start: start,
+            col_span: 1,
+            row_start: row,
+            row_span: 1,
+        })
+    }
+
+    /// `(row, col)` of the cell drawn at cell `col` of `row`, which is another cell only for
+    /// one that continues a vertical merge.
+    pub fn master(&self, row: usize, col: usize) -> (usize, usize) {
+        let f = self.footprint(row, col);
+        (f.physical_row, f.physical_col)
+    }
+
+    /// `(x, y, width, height)` of the cell with footprint `f`, relative to the table's top-left.
+    pub fn cell_rect(&self, f: &CellFootprint) -> (i32, i32, i32, i32) {
+        let x = self.edge(f.col_start);
+        let rows = f.row_start..f.row_start + f.row_span;
+        let height = self.row_hs[rows].iter().sum();
+        let width = self.edge(f.col_start + f.col_span) - x;
+        (x, self.row_ys[f.row_start], width, height)
     }
 
     /// Cell under the point `(x, y)` relative to the table's top-left (the nearest one when the
-    /// point is on a border or outside).
+    /// point is on a border or outside). Inside a vertical merge that is its first cell.
     pub fn cell_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
         let row = self
             .row_ys
@@ -74,7 +130,7 @@ impl TableBlock {
             .take_while(|&col| self.cell_span(row, col).0 <= x)
             .last()
             .unwrap_or(0);
-        (cells > 0).then_some((row, col))
+        (cells > 0).then(|| self.master(row, col))
     }
 
     /// Lays the table out `text_w` pixels wide with its top at document height `y_top`.
@@ -96,24 +152,68 @@ impl TableBlock {
         self.col_xs = edges[..n].to_vec();
         self.col_ws = edges.windows(2).map(|e| e[1] - e[0]).collect();
 
+        let cell = |c: &TableCellBlock| TableCellData {
+            path: String::new(),
+            blocks: Vec::new(),
+            grid_span: c.grid_span,
+            v_merge: c.v_merge,
+            shading: None,
+            v_align: None,
+            borders: None,
+        };
+        let row = |r: &TableRowBlock| TableRowData {
+            cells: r.cells.iter().map(cell).collect(),
+            grid_before: r.grid_before,
+        };
+        self.footprints = resolve_table_footprints(&TableData {
+            path: String::new(),
+            rows: self.rows.iter().map(row).collect(),
+            grid_cols_dxa: Vec::new(),
+            style: None,
+            borders: None,
+        });
+
         self.y_top = y_top;
-        self.row_ys.clear();
-        self.row_hs.clear();
-        let mut y = 0;
-        for r in 0..self.rows.len() {
-            let mut row_h = MIN_ROW_H;
-            for c in 0..self.rows[r].cells.len() {
-                let (x, w) = self.cell_span(r, c);
-                let para = &mut self.rows[r].cells[c].para;
-                let text_w = ((w - 2 * CELL_PAD_X) as f32).max(24.0);
-                para.editor
-                    .with_buffer_mut(|buffer| buffer.set_size(Some(text_w), None));
-                para.layout(fonts, x + CELL_PAD_X, y_top + y + CELL_PAD_Y, text_w as i32);
-                row_h = row_h.max(para.height + 2 * CELL_PAD_Y);
+        self.row_hs = vec![MIN_ROW_H; self.rows.len()];
+        // Cells merged down, with the height each needs.
+        let mut tall = Vec::new();
+        for f in self.footprints.clone() {
+            let x = self.edge(f.col_start);
+            let w = self.edge(f.col_start + f.col_span) - x;
+            let para = &mut self.rows[f.physical_row].cells[f.physical_col].para;
+            let text_w = ((w - 2 * CELL_PAD_X) as f32).max(24.0);
+            para.editor
+                .with_buffer_mut(|buffer| buffer.set_size(Some(text_w), None));
+            para.layout(fonts, x + CELL_PAD_X, 0, text_w as i32);
+            let need = para.height + 2 * CELL_PAD_Y;
+            if f.row_span == 1 {
+                self.row_hs[f.row_start] = self.row_hs[f.row_start].max(need);
+            } else {
+                tall.push((f, need));
             }
+        }
+        // The last row of a merge grows until the merged cell fits.
+        for (f, need) in tall {
+            let last = f.row_start + f.row_span - 1;
+            let have: i32 = self.row_hs[f.row_start..=last].iter().sum();
+            self.row_hs[last] += (need - have).max(0);
+        }
+        let mut y = 0;
+        self.row_ys.clear();
+        for row_h in &self.row_hs {
             self.row_ys.push(y);
-            self.row_hs.push(row_h);
             y += row_h;
+        }
+        for f in self.footprints.clone() {
+            let (_, top, _, height) = self.cell_rect(&f);
+            let cell = &mut self.rows[f.physical_row].cells[f.physical_col];
+            let free = height - cell.para.height - 2 * CELL_PAD_Y;
+            let down = match cell.v_align {
+                Some(CellVAlign::Center) => free / 2,
+                Some(CellVAlign::Bottom) => free,
+                _ => 0,
+            };
+            cell.para.y_top = y_top + top + CELL_PAD_Y + down;
         }
         // One more pixel for the bottom border.
         self.height = y + 1;
@@ -142,6 +242,9 @@ impl CanvasDoc {
             id,
             grid_span,
             v_merge: None,
+            shading: None,
+            v_align: None,
+            borders: None,
             para: ParaBlock::new(&mut self.fonts, id, Vec::new(), align, None, text_w),
         }
     }
@@ -156,10 +259,13 @@ impl CanvasDoc {
             rows: (0..rows)
                 .map(|_| TableRowBlock {
                     id: self.fresh_id(),
+                    grid_before: 0,
                     cells: (0..cols).map(|_| self.empty_cell(1)).collect(),
                 })
                 .collect(),
             has_merged_cells: false,
+            borders: None,
+            footprints: Vec::new(),
             y_top: 0,
             height: 0,
             col_xs: Vec::new(),
@@ -184,6 +290,7 @@ impl CanvasDoc {
             .unwrap_or_default();
         let row = TableRowBlock {
             id: self.fresh_id(),
+            grid_before: 0,
             cells: spans.into_iter().map(|s| self.empty_cell(s)).collect(),
         };
         if let Some(table) = self.table_mut(block) {

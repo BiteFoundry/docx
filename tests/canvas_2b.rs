@@ -48,6 +48,7 @@ fn launch(doc: DocxDocument, path: Option<PathBuf>, pending_edits: Vec<DocEdit>)
         caps: sixel(),
         pending_edits,
         hangul_mode: false,
+        dirty: false,
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -169,7 +170,9 @@ fn set_cell(path: &str, text: &str) -> DocEdit {
         align: None,
         spacing: None,
         indent: None,
+        page_break_before: None,
         preserve_base_style: true,
+        edit_hyperlinks: false,
     }
 }
 
@@ -1004,6 +1007,8 @@ fn deleting_several_drawings_of_one_paragraph_shifts_the_later_indexes() {
         indent: None,
         heading_level: None,
         images: vec![image(11, 2)],
+        list: None,
+        page_break_before: false,
     }];
     let views: Vec<BlockView<'_>> = current.iter().map(BlockView::from).collect();
     let delete = |drawing_index: usize| DocEdit::DeleteImage {

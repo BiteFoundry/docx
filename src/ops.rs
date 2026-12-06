@@ -8,9 +8,10 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
-    BodyBlock, CommentItem, DocEdit, DocOutline, DocStats, DocTarget, DocxDocument, EditOptions,
-    EditOutcome, FillOutcome, GetContent, ParagraphIndent, ParagraphSpacing, RevisionItem,
-    StyledRunInput, TableData, VertAlign,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DocDiff, DocEdit,
+    DocOutline, DocStats, DocTarget, DocxDocument, EditOptions, EditOutcome, FillOutcome,
+    GetContent, ListKind, ListSpec, ParagraphAlign, ParagraphIndent, ParagraphSpacing, PropChange,
+    RevisionItem, StyledRunInput, TableData, VertAlign,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
@@ -38,12 +39,23 @@ pub struct EditResult {
     pub outcome: EditOutcome,
 }
 
-/// One paragraph's replacement text and run style, as sent by `docx set`, MCP and HTTP.
+#[derive(Debug, Serialize)]
+pub struct CompareResult {
+    pub output: String,
+    #[serde(flatten)]
+    pub outcome: CompareOutcome,
+}
+
+/// One paragraph's replacement text, run style and paragraph properties, as sent by `docx set`,
+/// MCP and HTTP.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SetParagraphParams {
     /// `/body/p[N]` or `/body/tbl[T]/tr[R]/tc[C]/p[P]`
     pub target: String,
-    pub text: String,
+    /// New text as one styled run. Without it only the paragraph properties and list change, and
+    /// the existing runs stay as they are.
+    #[serde(default)]
+    pub text: Option<String>,
     #[serde(default)]
     pub font: Option<String>,
     #[serde(default)]
@@ -57,6 +69,24 @@ pub struct SetParagraphParams {
     pub italic: bool,
     #[serde(default)]
     pub underline: bool,
+    #[serde(default)]
+    pub strike: bool,
+    /// URL or `#bookmark` the new text links to.
+    #[serde(default)]
+    pub hyperlink: Option<String>,
+    #[serde(default)]
+    pub align: Option<ParagraphAlign>,
+    #[serde(default)]
+    pub page_break_before: Option<bool>,
+    /// `bullet`, `decimal` or `ganada` puts the paragraph in a list; `none` takes it out.
+    #[serde(default)]
+    pub list: Option<String>,
+    /// 0-based nesting level inside `list`.
+    #[serde(default)]
+    pub list_level: Option<u8>,
+    /// Existing list (`num_id` of another list paragraph) to continue instead of starting a new one.
+    #[serde(default)]
+    pub list_num_id: Option<i32>,
     /// Highlight color name, e.g. `yellow`, `green`, `cyan`, `magenta`
     #[serde(default)]
     pub highlight: Option<String>,
@@ -132,6 +162,183 @@ pub fn comments(path: &Path) -> Result<Vec<CommentItem>> {
     Ok(open(path)?.comments().to_vec())
 }
 
+/// `get` as compact Markdown annotated with target paths, tracked changes and comments.
+pub fn get_annotated_markdown(path: &Path, target: Option<&str>) -> Result<String> {
+    let target = DocTarget::parse(target.unwrap_or(DEFAULT_TARGET))?;
+    Ok(open(path)?.to_annotated_markdown(&target)?)
+}
+
+/// Paragraphs and table cells inserted, deleted or modified from `old_path` to `new_path`.
+pub fn diff(old_path: &Path, new_path: &Path) -> Result<DocDiff> {
+    Ok(open(old_path)?.diff(&open(new_path)?))
+}
+
+/// Writes `new_path` to `output` with its differences from `old_path` as tracked changes. The
+/// engine refuses an `output` that is either input.
+pub fn compare(
+    old_path: &Path,
+    new_path: &Path,
+    output: &Path,
+    author: Option<String>,
+    strip_signatures: bool,
+) -> Result<CompareResult> {
+    let opts = EditOptions {
+        author: author.unwrap_or_else(default_author),
+        strip_signatures,
+        ..EditOptions::default()
+    };
+    let outcome = open(old_path)?.compare_save(&open(new_path)?, output, &opts)?;
+    Ok(CompareResult {
+        output: shown(output),
+        outcome,
+    })
+}
+
+/// `clear` removes the property, a value sets it, neither leaves it as it is.
+fn prop_change<T>(value: Option<T>, clear: bool) -> PropChange<T> {
+    match value {
+        _ if clear => PropChange::Clear,
+        Some(v) => PropChange::Set(v),
+        None => PropChange::Keep,
+    }
+}
+
+/// `value`, or an error naming the field this action cannot work without.
+fn need<T>(value: Option<T>, name: &str) -> Result<T> {
+    value.with_context(|| format!("this action needs {name}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionAction {
+    Accept,
+    Reject,
+    AcceptAll,
+    RejectAll,
+}
+
+/// One tracked-change review, as sent by `docx revisions`, MCP and HTTP.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReviewRevisionsParams {
+    pub action: RevisionAction,
+    /// Revision to `accept` or `reject`, as listed by `revisions list`.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document.
+    #[serde(default)]
+    pub strip_signatures: bool,
+}
+
+/// Accepts or rejects one tracked change, or all of them, and saves to `output` (default: in
+/// place).
+pub fn review_revisions(
+    path: &Path,
+    output: Option<&Path>,
+    params: ReviewRevisionsParams,
+) -> Result<EditResult> {
+    let edit = match params.action {
+        RevisionAction::Accept => DocEdit::AcceptRevision {
+            id: need(params.id, "id")?,
+        },
+        RevisionAction::Reject => DocEdit::RejectRevision {
+            id: need(params.id, "id")?,
+        },
+        RevisionAction::AcceptAll => DocEdit::AcceptAllRevisions,
+        RevisionAction::RejectAll => DocEdit::RejectAllRevisions,
+    };
+    save_edit(
+        path,
+        output,
+        vec![edit],
+        params.author,
+        params.strip_signatures,
+        false,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentAction {
+    Add,
+    Reply,
+    Resolve,
+    Delete,
+}
+
+/// One comment edit, as sent by `docx comments`, MCP and HTTP.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommentEditParams {
+    pub action: CommentAction,
+    /// `add`: paragraph the comment starts in.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// `add` / `reply`: comment text.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// `add`: 0-based character where the commented range starts (default: paragraph start).
+    #[serde(default)]
+    pub start_char: Option<usize>,
+    /// `add`: paragraph the commented range ends in (default: `target`).
+    #[serde(default)]
+    pub end_target: Option<String>,
+    /// `add`: character the commented range ends before (default: paragraph end).
+    #[serde(default)]
+    pub end_char: Option<usize>,
+    /// `reply`: comment to reply to.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// `resolve` / `delete`: comment to change.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// `resolve`: `false` reopens the comment (default: `true`).
+    #[serde(default)]
+    pub resolved: Option<bool>,
+    /// Comment author; defaults to [`default_author`].
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document.
+    #[serde(default)]
+    pub strip_signatures: bool,
+}
+
+/// Adds, replies to, resolves or deletes one comment and saves to `output` (default: in place).
+pub fn edit_comments(
+    path: &Path,
+    output: Option<&Path>,
+    params: CommentEditParams,
+) -> Result<EditResult> {
+    let edit = match params.action {
+        CommentAction::Add => DocEdit::AddComment {
+            start_path: need(after_path(params.target.as_deref())?, "target")?,
+            start_char: params.start_char,
+            end_path: after_path(params.end_target.as_deref())?,
+            end_char: params.end_char,
+            text: need(params.text, "text")?,
+        },
+        CommentAction::Reply => DocEdit::ReplyComment {
+            parent_id: need(params.parent_id, "parent_id")?,
+            text: need(params.text, "text")?,
+        },
+        CommentAction::Resolve => DocEdit::ResolveComment {
+            id: need(params.id, "id")?,
+            resolved: params.resolved.unwrap_or(true),
+        },
+        CommentAction::Delete => DocEdit::DeleteComment {
+            id: need(params.id, "id")?,
+        },
+    };
+    save_edit(
+        path,
+        output,
+        vec![edit],
+        params.author,
+        params.strip_signatures,
+        false,
+    )
+}
+
 /// Replaces `{{key}}` placeholders and writes the result to `output`. The engine refuses an
 /// `output` that is the template itself and writes nothing when any token cannot be filled.
 pub fn fill(path: &Path, output: &Path, vars: &BTreeMap<String, String>) -> Result<FillResult> {
@@ -153,9 +360,10 @@ pub fn create_new(output: &Path) -> Result<NewResult> {
     })
 }
 
-/// Replaces one paragraph's text with a single styled run and saves to `output` (default: in
-/// place). Paragraphs that already carry tracked changes, and every paragraph with
-/// `track_changes`, record the edit as a tracked change.
+/// Replaces one paragraph's text with a single styled run, or with no `text` changes only its
+/// paragraph properties and list membership, and saves to `output` (default: in place).
+/// Paragraphs that already carry tracked changes, and every paragraph with `track_changes`,
+/// record the edit as a tracked change.
 pub fn set_paragraph(
     path: &Path,
     output: Option<&Path>,
@@ -192,52 +400,148 @@ pub fn set_paragraph(
         left_twips: Some(v as i32),
         ..ParagraphIndent::default()
     });
-    let edit = DocEdit::SetParagraph {
-        path: target.to_path_string(),
-        runs: vec![StyledRunInput {
-            text: params.text,
-            bold: params.bold,
-            italic: params.italic,
-            underline: params.underline,
-            strike: false,
-            font: params.font,
-            font_size_half_pt,
-            color: params.color,
-            highlight: params.highlight,
-            vert_align: params.vert_align,
-        }],
-        align: None,
-        spacing,
-        indent,
-        preserve_base_style: false,
+    let path_string = target.to_path_string();
+    let (align, page_break_before) = (params.align, params.page_break_before);
+    let styles_run = params.bold
+        || params.italic
+        || params.underline
+        || params.strike
+        || font_size_half_pt.is_some()
+        || params.vert_align.is_some()
+        || [
+            &params.font,
+            &params.color,
+            &params.highlight,
+            &params.hyperlink,
+        ]
+        .iter()
+        .any(|v| v.is_some());
+    let mut edits = Vec::new();
+    match params.text {
+        Some(text) => edits.push(DocEdit::SetParagraph {
+            path: path_string.clone(),
+            edit_hyperlinks: params.hyperlink.is_some(),
+            runs: vec![StyledRunInput {
+                text,
+                bold: params.bold,
+                italic: params.italic,
+                underline: params.underline,
+                strike: params.strike,
+                font: params.font,
+                font_size_half_pt,
+                color: params.color,
+                highlight: params.highlight,
+                vert_align: params.vert_align,
+                hyperlink: params.hyperlink,
+            }],
+            align,
+            spacing,
+            indent,
+            page_break_before,
+            preserve_base_style: false,
+        }),
+        None if styles_run => bail!("font, color and other text formatting need text"),
+        None if align.is_some()
+            || spacing.is_some()
+            || indent.is_some()
+            || page_break_before.is_some() =>
+        {
+            edits.push(DocEdit::SetParagraphProps {
+                path: path_string.clone(),
+                align,
+                spacing,
+                indent,
+                page_break_before,
+            })
+        }
+        None => {}
+    }
+    let list = match params.list.as_deref() {
+        Some("none") => Some(None),
+        Some(kind) => Some(Some(ListSpec {
+            kind: serde_json::from_value::<ListKind>(kind.into())
+                .context("list must be bullet, decimal, ganada or none")?,
+            level: params.list_level.unwrap_or(0),
+            num_id: params.list_num_id,
+        })),
+        None if params.list_level.is_some() || params.list_num_id.is_some() => {
+            bail!("list_level and list_num_id need list")
+        }
+        None => None,
     };
+    if let Some(list) = list {
+        edits.push(DocEdit::SetParagraphList {
+            path: path_string,
+            list,
+        });
+    }
+    if edits.is_empty() {
+        bail!("nothing to set: pass text, a paragraph property or list");
+    }
     save_edit(
         path,
         output,
-        edit,
+        edits,
         params.author,
         params.strip_signatures,
         params.track_changes,
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TableEditAction {
+    #[default]
     InsertTable,
     AddRow,
     DeleteRow,
     AddCol,
     DeleteCol,
+    StyleCell,
+    Merge,
+    Split,
 }
 
 /// One table edit, as sent by `docx table`, MCP and HTTP. Row and column numbers are 1-based.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct TableEditParams {
     pub action: TableEditAction,
-    /// `/body/tbl[T]` to change; every action except `insert_table` needs it.
+    /// `/body/tbl[T]` to change; every action except `insert_table` needs it (`style_cell`
+    /// takes the cell here when `cell_path` is not given).
     #[serde(default)]
     pub target: Option<String>,
+    /// `style_cell`: `/body/tbl[T]/tr[R]/tc[C]` to style.
+    #[serde(default)]
+    pub cell_path: Option<String>,
+    /// `style_cell`: fill color as `RRGGBB`.
+    #[serde(default)]
+    pub shading: Option<String>,
+    #[serde(default)]
+    pub clear_shading: bool,
+    #[serde(default)]
+    pub v_align: Option<CellVAlign>,
+    #[serde(default)]
+    pub clear_v_align: bool,
+    /// `style_cell`: color (`RRGGBB` or `auto`) of the cell's four borders.
+    #[serde(default)]
+    pub border_color: Option<String>,
+    /// `style_cell`: style of the cell's four borders, e.g. `single`, `double`, `dashed`, `none`.
+    #[serde(default)]
+    pub border_style: Option<String>,
+    /// `merge`: first and last row and column of the region to merge.
+    #[serde(default)]
+    pub start_row: Option<usize>,
+    #[serde(default)]
+    pub start_col: Option<usize>,
+    #[serde(default)]
+    pub end_row: Option<usize>,
+    #[serde(default)]
+    pub end_col: Option<usize>,
+    /// `split`: a row and column inside the merged cell to split.
+    #[serde(default)]
+    pub row: Option<usize>,
+    #[serde(default)]
+    pub col: Option<usize>,
     /// `insert_table`: block to insert after; the table goes to the start of the body without it.
     #[serde(default)]
     pub after: Option<String>,
@@ -290,7 +594,7 @@ fn after_path(after: Option<&str>) -> Result<Option<String>> {
 fn save_edit(
     path: &Path,
     output: Option<&Path>,
-    edit: DocEdit,
+    edits: Vec<DocEdit>,
     author: Option<String>,
     strip_signatures: bool,
     track_all_changes: bool,
@@ -302,15 +606,15 @@ fn save_edit(
         track_all_changes,
     };
     let output = output.unwrap_or(path);
-    let outcome = open(path)?.apply_edits_save(output, &[edit], &opts)?;
+    let outcome = open(path)?.apply_edits_save(output, &edits, &opts)?;
     Ok(EditResult {
         output: shown(output),
         outcome,
     })
 }
 
-/// Inserts a table, or adds / deletes one row or column of an existing table, and saves to
-/// `output` (default: in place).
+/// Inserts a table, adds / deletes one row or column, styles one cell, or merges / splits cells
+/// of an existing table, and saves to `output` (default: in place).
 pub fn table_edit(
     path: &Path,
     output: Option<&Path>,
@@ -358,11 +662,48 @@ pub fn table_edit(
             table_path: table_path()?,
             col: count(position, "the column number")?,
         },
+        TableEditAction::StyleCell => {
+            let cell = params.cell_path.as_deref().or(params.target.as_deref());
+            let edge =
+                (params.border_color.is_some() || params.border_style.is_some()).then(|| {
+                    BorderSpec {
+                        style: params.border_style.unwrap_or_else(|| "single".to_string()),
+                        size_eighths_pt: Some(4),
+                        color: params.border_color,
+                    }
+                });
+            DocEdit::TableStyleCell {
+                cell_path: need(after_path(cell)?, "cell_path")?,
+                shading: prop_change(params.shading, params.clear_shading),
+                v_align: prop_change(params.v_align, params.clear_v_align),
+                borders: edge.map(|edge| {
+                    Box::new(CellBorders {
+                        top: Some(edge.clone()),
+                        bottom: Some(edge.clone()),
+                        left: Some(edge.clone()),
+                        right: Some(edge),
+                        ..CellBorders::default()
+                    })
+                }),
+            }
+        }
+        TableEditAction::Merge => DocEdit::TableMergeCells {
+            table_path: table_path()?,
+            start_row: need(params.start_row, "start_row")?,
+            start_col: need(params.start_col, "start_col")?,
+            end_row: need(params.end_row, "end_row")?,
+            end_col: need(params.end_col, "end_col")?,
+        },
+        TableEditAction::Split => DocEdit::TableSplitCell {
+            table_path: table_path()?,
+            row: need(params.row, "row")?,
+            col: need(params.col, "col")?,
+        },
     };
     save_edit(
         path,
         output,
-        edit,
+        vec![edit],
         params.author,
         params.strip_signatures,
         false,
@@ -400,7 +741,7 @@ pub fn insert_image(
     save_edit(
         path,
         output,
-        edit,
+        vec![edit],
         params.author,
         params.strip_signatures,
         false,

@@ -119,12 +119,13 @@ fn tool_failed(reply: &Value) -> bool {
     reply["error"].is_object() || reply["result"]["isError"] == true
 }
 
-const READ_TOOLS: [&str; 5] = [
+const READ_TOOLS: [&str; 6] = [
     "docx_outline",
     "docx_get",
     "docx_revisions_list",
     "docx_comments_list",
     "docx_stats",
+    "docx_diff",
 ];
 
 // ---------------------------------------------------------------- CLI parsing
@@ -307,13 +308,20 @@ fn cli_parses_bare_launch_editor_flags_new_and_set() {
             ..
         }) => {
             assert_eq!(file, Path::new("file.docx"));
-            assert_eq!((target.as_str(), text.as_str()), ("/body/p[1]", "hi"));
+            assert_eq!(
+                (target.as_str(), text.as_deref()),
+                ("/body/p[1]", Some("hi"))
+            );
             assert_eq!(font.as_deref(), Some("Batang"));
             assert_eq!(size, Some(14.0));
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(parse(&["set", "file.docx", "/body/p[1]"]).is_err());
+    // Since v0.3.0 `--text` is optional, so a `set` that changes nothing fails when it runs.
+    let nothing = docx(&["set", "file.docx", "/body/p[1]", "--json"]);
+    assert_eq!(nothing.status.code(), Some(1));
+    let nothing = stdout_json(&nothing).to_string();
+    assert!(nothing.contains("nothing to set"), "{nothing}");
 
     // `new --no-open` and `new --json` create a file, so they need its path.
     let no_path = docx(&["new", "--json"]);
@@ -582,18 +590,21 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_ten_tools_and_read_only_hides_and_refuses_writes() {
+async fn mcp_exposes_fourteen_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names[..5], READ_TOOLS);
+    assert_eq!(names[..6], READ_TOOLS);
     assert_eq!(
-        names[5..],
+        names[6..],
         [
             "docx_fill",
             "docx_new",
             "docx_set_paragraph",
             "docx_table_edit",
-            "docx_image_insert"
+            "docx_image_insert",
+            "docx_compare",
+            "docx_revisions_review",
+            "docx_comments_edit"
         ]
     );
     for tool in handler.tools() {
@@ -607,7 +618,7 @@ async fn mcp_exposes_ten_tools_and_read_only_hides_and_refuses_writes() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 10);
+    assert_eq!(tool_names(&rw).len(), 14);
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
             .await
@@ -649,6 +660,18 @@ async fn mcp_exposes_ten_tools_and_read_only_hides_and_refuses_writes() {
             "docx_image_insert",
             json!({ "path": doc, "image_path": png }),
         ),
+        (
+            "docx_compare",
+            json!({ "old_path": doc, "new_path": doc, "output_path": out }),
+        ),
+        (
+            "docx_revisions_review",
+            json!({ "path": doc, "action": "accept_all" }),
+        ),
+        (
+            "docx_comments_edit",
+            json!({ "path": doc, "action": "add", "target": "/body/p[1]", "text": "x" }),
+        ),
     ] {
         let blocked = mcp_call(&handler, true, tool, args).await;
         assert!(tool_failed(&blocked), "{tool}: {blocked}");
@@ -662,7 +685,11 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
     let handler = DocxMcp::new(PathScope::new(Some(root.path())).unwrap());
 
     for tool in READ_TOOLS {
-        let escaped = mcp_call(&handler, false, tool, json!({ "path": "../x.docx" })).await;
+        let args = match tool {
+            "docx_diff" => json!({ "old_path": "../x.docx", "new_path": "y.docx" }),
+            _ => json!({ "path": "../x.docx" }),
+        };
+        let escaped = mcp_call(&handler, false, tool, args).await;
         assert!(tool_failed(&escaped), "{tool}");
         assert!(escaped.to_string().contains("outside --root"), "{escaped}");
     }
@@ -852,7 +879,7 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 10);
+    assert_eq!(tool_names(&body).len(), 14);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),
@@ -1326,7 +1353,7 @@ async fn cli_mcp_and_http_set_formatting_and_reject_out_of_range_values_without_
 fn set_params(target: &str, text: &str) -> ops::SetParagraphParams {
     ops::SetParagraphParams {
         target: target.to_string(),
-        text: text.to_string(),
+        text: Some(text.to_string()),
         ..ops::SetParagraphParams::default()
     }
 }

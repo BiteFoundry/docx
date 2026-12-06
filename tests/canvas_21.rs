@@ -27,6 +27,7 @@ fn launch(hangul_mode: bool) -> CanvasApp {
         },
         pending_edits: Vec::new(),
         hangul_mode,
+        dirty: false,
     };
     CanvasApp::new(DocxDocument::create_blank().unwrap(), launch, (110, 32))
 }

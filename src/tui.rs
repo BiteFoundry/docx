@@ -520,6 +520,7 @@ pub fn run_interactive(
                 caps,
                 pending_edits,
                 hangul_mode,
+                dirty,
             };
             match canvas::run_canvas(doc, launch)? {
                 CanvasExit::Quit => return Ok(()),

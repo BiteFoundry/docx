@@ -2,11 +2,14 @@
 //! handles and caret. Never `cosmic-text` buffers, and pixels only by shared reference.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
-use bitefoundry_docx::{ParagraphAlign, ParagraphIndent, ParagraphSpacing, StyledRunInput, VMerge};
+use bitefoundry_docx::{
+    ListSpec, ParagraphAlign, ParagraphIndent, ParagraphSpacing, StyledRunInput, VMerge,
+};
 
 use super::image::ImageItem;
-use super::layout::BlockId;
+use super::layout::{BlockId, SavedBaseline};
 
 pub const UNDO_LIMIT: usize = 200;
 
@@ -22,6 +25,8 @@ pub enum UndoBlockData {
         heading_level: Option<u8>,
         /// Cloning an image copies its handle, not its bytes or pixels.
         images: Vec<ImageItem>,
+        list: Option<ListSpec>,
+        page_break_before: bool,
     },
     Table {
         id: BlockId,
@@ -52,6 +57,12 @@ pub struct UndoSnapshot {
     pub blocks: Vec<UndoBlockData>,
     /// Active caret as `(paragraph or table cell, byte offset in its text)`.
     pub caret: (BlockId, usize),
+    /// In-memory working `.docx` package bytes for semantic edits (shared via `Arc`).
+    pub working_doc_bytes: Option<Arc<Vec<u8>>>,
+    /// Monotonic epoch incremented on every semantic edit applied to the working `.docx`.
+    pub working_epoch: u64,
+    /// Saved baseline matching `working_epoch`, so undo/redo across structural merges stays exact.
+    pub baseline: Option<Arc<SavedBaseline>>,
 }
 
 #[derive(Debug, Default)]
