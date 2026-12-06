@@ -157,7 +157,8 @@ fn saved_abc(dir: &Path) -> (CanvasApp, PathBuf) {
 /// Removes paragraph A (empties it, then forward-deletes its end) and types `x` into B.
 fn delete_a_edit_b(app: &mut CanvasApp) {
     press(app, KeyCode::Home, CTRL);
-    press(app, KeyCode::Char('a'), CTRL);
+    // `Ctrl+A` selects the whole body since v0.2.2; `Shift+End` selects paragraph A alone.
+    press(app, KeyCode::End, KeyModifiers::SHIFT);
     press(app, KeyCode::Backspace, NONE);
     press(app, KeyCode::Delete, NONE);
     type_str(app, "x");
@@ -328,7 +329,9 @@ fn formatting_only_edit_is_saved_as_set_paragraph() {
     let mut app = contract();
     let before = texts(&app);
     assert!(!before[0].is_empty());
-    press(&mut app, KeyCode::Char('a'), CTRL);
+    // `Ctrl+A` selects the whole body since v0.2.2; this selects the first paragraph alone.
+    press(&mut app, KeyCode::Home, CTRL);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
     press(&mut app, KeyCode::Char('b'), CTRL);
     assert_eq!(texts(&app), before);
     let edits = diff_to_edits(&app.baseline, &app.doc);

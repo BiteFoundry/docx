@@ -38,6 +38,8 @@ pub const HIGHLIGHTS: [(&str, [u8; 4]); 7] = [
     ("red", [0xFE, 0xCA, 0xCA, 0xFF]),
     ("lightGray", [0xE2, 0xE8, 0xF0, 0xFF]),
 ];
+/// Glyph tag bit of bold text, which the painter thickens when the font has no bold face.
+pub const META_BOLD: usize = 1 << 9;
 
 /// Twips to pixels at 96 dpi (1440 twips = 96 px).
 pub fn twips_to_px(twips: i32) -> i32 {
@@ -192,7 +194,7 @@ fn run_attrs<'a>(
     spacing: Option<&ParagraphSpacing>,
 ) -> Attrs<'a> {
     // Glyph tag read back when painting: bits 0-1 are 1 for superscript and 2 for subscript,
-    // the rest is the 1-based index into `HIGHLIGHTS`.
+    // bits 2-6 the 1-based index into `HIGHLIGHTS`, and `META_BOLD` marks bold text.
     let highlight = run.highlight.as_deref().filter(|name| *name != "none");
     let highlight = highlight.map_or(0, |name| {
         1 + HIGHLIGHTS.iter().position(|h| h.0 == name).unwrap_or(0)
@@ -202,15 +204,12 @@ fn run_attrs<'a>(
         Some(VertAlign::Subscript) => 2,
         _ => 0,
     };
+    let bold = run.bold || heading.is_some();
     let mut attrs = Attrs::new()
         .family(Family::Name(run.font.as_deref().unwrap_or(DEFAULT_FONT)))
         .metrics(run_metrics(run, heading, spacing))
-        .metadata(highlight << 2 | vert)
-        .weight(if run.bold || heading.is_some() {
-            Weight::BOLD
-        } else {
-            Weight::NORMAL
-        })
+        .metadata(highlight << 2 | vert | if bold { META_BOLD } else { 0 })
+        .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
         .style(if run.italic {
             Style::Italic
         } else {
@@ -1467,6 +1466,14 @@ impl CanvasDoc {
         self.edit_para(at, |p| {
             p.delete(start, end);
             start
+        });
+    }
+
+    /// Sets the alignment of the paragraph at `at` and lays it out again.
+    pub fn set_align(&mut self, at: Focus, align: ParagraphAlign) {
+        self.edit_para(at, |p| {
+            p.align = align;
+            p.caret()
         });
     }
 
