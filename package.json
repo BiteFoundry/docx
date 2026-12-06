@@ -1,0 +1,46 @@
+{
+  "name": "@bitefoundry/docx",
+  "version": "0.1.0",
+  "mcpName": "io.github.BiteFoundry/docx",
+  "description": "ISO/IEC 29500 (.docx/.docm) terminal document workspace & AI agent toolkit — tracked changes, comments and split-run template fill via CLI, TUI, HTTP API & MCP",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/docx.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "docx": "bin/docx.js"
+  },
+  "files": [
+    "bin/docx.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "docx",
+    "docm",
+    "document",
+    "ooxml",
+    "iso-29500",
+    "tracked-changes",
+    "comments",
+    "template",
+    "cli",
+    "tui",
+    "mcp"
+  ],
+  "scripts": {
+    "sync-version": "node scripts/sync-version.mjs"
+  },
+  "optionalDependencies": {
+    "@bitefoundry/docx-win32-x64": "0.1.0",
+    "@bitefoundry/docx-win32-arm64": "0.1.0",
+    "@bitefoundry/docx-darwin-x64": "0.1.0",
+    "@bitefoundry/docx-darwin-arm64": "0.1.0",
+    "@bitefoundry/docx-linux-x64": "0.1.0",
+    "@bitefoundry/docx-linux-arm64": "0.1.0"
+  }
+}

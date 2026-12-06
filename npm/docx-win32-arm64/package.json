@@ -1,0 +1,20 @@
+{
+  "name": "@bitefoundry/docx-win32-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt docx binary for Windows arm64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/docx.git",
+    "directory": "npm/docx-win32-arm64"
+  },
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ]
+}
