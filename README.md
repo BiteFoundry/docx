@@ -59,6 +59,7 @@ document with inline insertions, deletions and comment markers in the middle.
 | `o` / `c` | Toggle the Outline / Comments drawer |
 | `↑ ↓` + `Enter` (drawer open) | Jump to the heading or commented paragraph |
 | `/` | Search (`Enter` jumps, `Esc` clears); `n` / `N` next / previous |
+| `p` | Real-font A4 page preview (Sixel / Kitty / iTerm2 / Halfblock); `f` or `←` / `→` switches Sans / Serif / Mono, `+` / `-` / `0` zooms |
 | `?` | Help |
 | `q` / `Esc` | Quit |
 
