@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use bitefoundry_docx::{DocEdit, DocxDocument, EditOptions, StyledRunInput, VertAlign};
+use bitefoundry_docx::{
+    DocEdit, DocxDocument, EditOptions, ParagraphAlign, StyledRunInput, VertAlign,
+};
 use bitefoundry_media::{
     flush_kitty_cleanup_if_used, kitty_cleanup_sequence, ActivePixelGraphic, PixelLayerTracker,
     TerminalGraphicsCaps, TerminalImageProtocol,
@@ -69,23 +71,29 @@ const HIGHLIGHT_CYCLE: [&str; 4] = ["yellow", "green", "cyan", "magenta"];
 /// Line spacings cycled by `Alt+L`, in 240ths of a line: 1.0x, 1.15x, 1.5x, 2.0x.
 const LINE_SPACINGS: [u32; 4] = [240, 276, 360, 480];
 
-const KEYMAP: [&str; 26] = [
+const KEYMAP: [&str; 32] = [
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
     "Ctrl+Z / Y    undo / redo",
     "Ctrl+B I U    bold italic underline",
-    "F3 / F4       smaller / larger",
+    "Ctrl+Shift+X  strikethrough",
+    "Ctrl+L E R J  align / justify",
+    "Ctrl+] / [    larger / smaller",
+    "Ctrl+= / +    subscript / superscript",
+    "Ctrl+Space    clear formatting",
     "F5            font picker",
     "Alt+K         text colour",
     "Alt+H         highlight",
-    "Alt+. / ,     superscript / subscript",
     "Alt+[ / ]     indent less / more",
     "Alt+L         line spacing",
     "Alt+T         table: insert, rows, columns",
     "Tab / S-Tab   next / previous table cell",
     "Alt+I         insert image",
     "Ctrl+C X V    copy cut paste",
-    "Ctrl+A        select paragraph",
+    "Ctrl+A        select all",
+    "Ctrl+←/→      word left / right",
+    "Shift+arrows  select (Ctrl: by word)",
+    "Ctrl+Bksp/Del delete word",
     "Ctrl+F / H    find / replace",
     "Ctrl+Shift+G  statistics (Alt+W)",
     "Ctrl+Shift+E  track changes",
@@ -167,6 +175,9 @@ pub struct CanvasApp {
     pub cell: (usize, usize),
     /// Index of the selected image in the active paragraph.
     pub image: Option<usize>,
+    /// `(block, byte offset)` where a selection of body text started, once it is extended with
+    /// Shift, a drag or `Ctrl+A`; the selection runs from there to the caret.
+    pub doc_anchor: Option<(usize, usize)>,
     /// Style that the next typed character gets.
     pub style: StyledRunInput,
     undo: UndoStack,
@@ -218,6 +229,7 @@ impl CanvasApp {
             active,
             cell: (0, 0),
             image: None,
+            doc_anchor: None,
             style: StyledRunInput::default(),
             undo: UndoStack::default(),
             typing: false,
@@ -354,6 +366,7 @@ impl CanvasApp {
     }
 
     fn restore(&mut self, snapshot: &UndoSnapshot) {
+        self.doc_anchor = None;
         self.doc.restore(&snapshot.blocks, &self.baseline);
         let to = self.doc.focus_of(snapshot.caret.0);
         self.place(to.unwrap_or(Focus::Paragraph(0)));
@@ -381,11 +394,160 @@ impl CanvasApp {
         }
     }
 
+    // ---- selection across paragraphs --------------------------------------------------------
+
+    /// Both ends of a selection that spans more than one body paragraph, in document order.
+    fn multi_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (anchor, head) = (self.doc_anchor?, (self.active, self.caret()));
+        (anchor.0 != head.0).then(|| (anchor.min(head), anchor.max(head)))
+    }
+
+    /// The selected text as `(paragraph, start, end)` in document order; empty without a
+    /// selection.
+    fn selected_slices(&self) -> Vec<(Focus, usize, usize)> {
+        let Some((lo, hi)) = self.multi_range() else {
+            let one = self.para().and_then(ParaBlock::selection);
+            return one.map(|(s, e)| (self.focus(), s, e)).into_iter().collect();
+        };
+        let slice = |idx: usize| {
+            let len = self.doc.para(idx)?.text().len();
+            let start = if idx == lo.0 { lo.1 } else { 0 };
+            Some((
+                Focus::Paragraph(idx),
+                start,
+                if idx == hi.0 { hi.1 } else { len },
+            ))
+        };
+        (lo.0..=hi.0).filter_map(slice).collect()
+    }
+
+    fn has_selection(&self) -> bool {
+        self.multi_range().is_some() || self.para().and_then(ParaBlock::selection).is_some()
+    }
+
+    /// Where the selection of the active paragraph started; the caret when nothing is selected.
+    fn anchor_here(&self) -> (usize, usize) {
+        let caret = self.caret();
+        let (start, end) = self
+            .para()
+            .and_then(ParaBlock::selection)
+            .unwrap_or((caret, caret));
+        (self.active, if caret == start { end } else { start })
+    }
+
+    /// Selects, in every body paragraph, its part between `doc_anchor` and the caret.
+    fn sync_multi_selection(&mut self) {
+        let Some(anchor) = self.doc_anchor else {
+            return;
+        };
+        let head = (self.active, self.caret());
+        let (lo, hi) = (anchor.min(head), anchor.max(head));
+        for idx in 0..self.doc.blocks.len() {
+            let Some(p) = self.doc.para_mut(idx) else {
+                continue;
+            };
+            if idx < lo.0 || idx > hi.0 {
+                p.editor.set_selection(Selection::None);
+                continue;
+            }
+            let start = if idx == lo.0 { lo.1 } else { 0 };
+            let end = if idx == hi.0 { hi.1 } else { p.text().len() };
+            // The caret of the active paragraph stays at the moving end.
+            if head == lo {
+                p.select(end, start);
+            } else {
+                p.select(start, end);
+            }
+        }
+    }
+
+    /// Drops a selection that spans paragraphs.
+    fn clear_multi(&mut self) {
+        if self.doc_anchor.take().is_some() {
+            for idx in 0..self.doc.blocks.len() {
+                if let Some(p) = self.doc.para_mut(idx) {
+                    p.editor.set_selection(Selection::None);
+                }
+            }
+        }
+    }
+
+    /// Puts the caret back at `caret` and the selection back on, after an edit re-laid the
+    /// selected paragraphs out.
+    fn reselect(&mut self, caret: usize, selection: Option<(usize, usize)>) {
+        let multi = self.doc_anchor.is_some();
+        if let Some(p) = self.para_mut() {
+            match selection.filter(|_| !multi) {
+                Some((start, end)) => p.select(start, end),
+                None => p.set_caret(caret),
+            }
+        }
+        self.sync_multi_selection();
+    }
+
+    /// The first or the last body paragraph.
+    fn body_edge(&self, last: bool) -> Option<usize> {
+        let mut body = (0..self.doc.blocks.len()).filter(|&idx| self.doc.para(idx).is_some());
+        if last {
+            body.next_back()
+        } else {
+            body.next()
+        }
+    }
+
+    /// Extends the selection of body text from where it started to `offset` in paragraph `block`.
+    fn extend_to(&mut self, block: usize, offset: usize) {
+        self.end_composition();
+        if self.doc.para(self.active).is_none() || self.doc.para(block).is_none() {
+            return;
+        }
+        let anchor = self.anchor_here();
+        self.doc_anchor.get_or_insert(anchor);
+        self.place(Focus::Paragraph(block));
+        if let Some(p) = self.para_mut() {
+            p.set_caret(offset);
+        }
+        self.sync_multi_selection();
+        self.after_move();
+    }
+
     // ---- editing ----------------------------------------------------------------------------
 
+    /// Deletes the selected text. Across paragraphs the paragraphs in between go, and the first
+    /// and the last join when both are plain; one with tracked changes only loses its text.
     fn delete_selection(&mut self) {
-        if let Some((start, end)) = self.para().and_then(ParaBlock::selection) {
-            self.doc.delete(self.focus(), start, end);
+        let (range, one) = (
+            self.multi_range(),
+            self.para().and_then(ParaBlock::selection),
+        );
+        self.clear_multi();
+        let Some((lo, hi)) = range else {
+            if let Some((start, end)) = one {
+                self.doc.delete(self.focus(), start, end);
+            }
+            return;
+        };
+        self.doc.delete(Focus::Paragraph(hi.0), 0, hi.1);
+        let mut last = hi.0;
+        for idx in (lo.0 + 1..hi.0).rev() {
+            match self
+                .doc
+                .para(idx)
+                .map(|p| (p.has_revisions, p.text().len()))
+            {
+                Some((false, _)) => {
+                    self.doc.blocks.remove(idx);
+                    last -= 1;
+                }
+                Some((true, len)) => self.doc.delete(Focus::Paragraph(idx), 0, len),
+                None => {}
+            }
+        }
+        self.place(Focus::Paragraph(lo.0));
+        let len = self.para().map_or(0, |p| p.text().len());
+        self.doc.delete(Focus::Paragraph(lo.0), lo.1, len);
+        if last == lo.0 + 1 {
+            self.doc.merge_with_prev(last);
         }
     }
 
@@ -453,7 +615,7 @@ impl CanvasApp {
         self.end_composition();
         self.begin_edit(false);
         let at = self.caret();
-        if self.para().and_then(ParaBlock::selection).is_some() {
+        if self.has_selection() {
             self.delete_selection();
         } else if at > 0 {
             let text = self.para().map(ParaBlock::text).unwrap_or_default();
@@ -473,7 +635,7 @@ impl CanvasApp {
         self.begin_edit(false);
         let at = self.caret();
         let text = self.para().map(ParaBlock::text).unwrap_or_default();
-        if self.para().and_then(ParaBlock::selection).is_some() {
+        if self.has_selection() {
             self.delete_selection();
         } else if let Some(ch) = text[at..].chars().next() {
             self.doc.delete(self.focus(), at, at + ch.len_utf8());
@@ -482,14 +644,73 @@ impl CanvasApp {
         }
     }
 
-    /// Changes the typing style and, when text is selected, that text.
+    /// `Ctrl+Backspace` and `Ctrl+Delete`: deletes the selection, or else from the caret to the
+    /// word boundary that `motion` reaches.
+    fn delete_word(&mut self, motion: Motion) {
+        if !self.has_selection() {
+            self.motion(motion, true);
+        }
+        self.backspace();
+    }
+
+    /// Changes the typing style and, when text is selected, that text; the selection stays.
     fn apply_style(&mut self, change: impl Fn(&mut StyledRunInput)) {
         self.end_composition();
         change(&mut self.style);
-        if let Some((start, end)) = self.para().and_then(ParaBlock::selection) {
-            self.begin_edit(false);
-            self.doc.restyle(self.focus(), start, end, change);
+        let slices = self.selected_slices();
+        if slices.is_empty() {
+            return;
         }
+        let caret = self.caret();
+        self.begin_edit(false);
+        for (at, start, end) in slices {
+            self.doc.restyle(at, start, end, &change);
+        }
+        if self.doc_anchor.is_some() {
+            self.reselect(caret, None);
+        }
+    }
+
+    /// Turns a style flag off when all of the selected text has it and on otherwise, as Word
+    /// does; without a selection it flips the typing style.
+    fn toggle_style(
+        &mut self,
+        has: impl Fn(&StyledRunInput) -> bool,
+        set: impl Fn(&mut StyledRunInput, bool),
+    ) {
+        let mut selected = Vec::new();
+        for (at, start, end) in self.selected_slices() {
+            let mut from = 0;
+            for run in self.doc.para_at(at).map_or(&[][..], |p| &p.runs) {
+                let to = from + run.text.len();
+                if from < end && to > start {
+                    selected.push(has(run));
+                }
+                from = to;
+            }
+        }
+        let on = if selected.is_empty() {
+            !has(&self.style)
+        } else {
+            !selected.iter().all(|&has| has)
+        };
+        self.apply_style(|run| set(run, on));
+    }
+
+    /// Aligns every paragraph the selection touches, or else the active paragraph or cell.
+    fn set_align(&mut self, align: ParagraphAlign) {
+        self.end_composition();
+        let (caret, selection) = (self.caret(), self.para().and_then(ParaBlock::selection));
+        let mut targets: Vec<Focus> = self.selected_slices().iter().map(|s| s.0).collect();
+        if targets.is_empty() {
+            targets.push(self.focus());
+        }
+        self.begin_edit(false);
+        for at in targets {
+            self.doc.set_align(at, align);
+        }
+        self.reselect(caret, selection);
+        self.scroll_to_caret();
     }
 
     fn resize_font(&mut self, delta_half_pt: i16) {
@@ -517,8 +738,10 @@ impl CanvasApp {
     }
 
     fn toggle_vert_align(&mut self, align: VertAlign) {
-        let next = (self.style.vert_align != Some(align)).then_some(align);
-        self.apply_style(|run| run.vert_align = next);
+        self.toggle_style(
+            |run| run.vert_align == Some(align),
+            |run, on| run.vert_align = on.then_some(align),
+        );
     }
 
     /// Changes the spacing or indent of the active body paragraph as one undo step.
@@ -640,6 +863,7 @@ impl CanvasApp {
     /// Moves the focus to `to`, dropping any selection left in the paragraph it leaves.
     fn set_focus(&mut self, to: Focus) {
         self.end_composition();
+        self.clear_multi();
         if to != self.focus() {
             if let Some(p) = self.para_mut() {
                 p.editor.set_selection(Selection::None);
@@ -720,6 +944,9 @@ impl CanvasApp {
         self.end_composition();
         self.typing = false;
         self.image = None;
+        if !extend {
+            self.clear_multi();
+        }
         let Some(p) = self.para_mut() else { return };
         match (extend, p.editor.selection()) {
             (true, Selection::None) => {
@@ -736,24 +963,38 @@ impl CanvasApp {
         // At the edge of a paragraph the caret carries on into the neighbouring one.
         let step = match motion {
             Motion::Up if stayed_on_line => -1,
-            Motion::Left if before == 0 => -1,
+            Motion::Left | Motion::PreviousWord if before == 0 => -1,
             Motion::Down if stayed_on_line => 1,
-            Motion::Right if before == len => 1,
+            Motion::Right | Motion::NextWord if before == len => 1,
             _ => 0,
         };
-        if step != 0 && !extend {
-            let vertical = matches!(motion, Motion::Up | Motion::Down);
-            if let Some(next) = self.neighbor(step, vertical) {
+        let next = if step == 0 {
+            None
+        } else if extend {
+            // A selection grows across body paragraphs only, passing over tables.
+            let body = self.doc.para(self.active).is_some();
+            let next = self.doc.adjacent_para(self.active, step).filter(|_| body);
+            next.map(Focus::Paragraph)
+        } else {
+            self.neighbor(step, matches!(motion, Motion::Up | Motion::Down))
+        };
+        if let Some(next) = next {
+            if extend {
+                let anchor = self.anchor_here();
+                self.doc_anchor.get_or_insert(anchor);
+                self.place(next);
+            } else {
                 self.set_focus(next);
-                let height = self.para().map_or(1, ParaBlock::text_height);
-                match motion {
-                    Motion::Up => self.act(Action::Click { x, y: height - 1 }),
-                    Motion::Down => self.act(Action::Click { x, y: 0 }),
-                    Motion::Left => self.act(Action::Motion(Motion::BufferEnd)),
-                    _ => self.act(Action::Motion(Motion::BufferStart)),
-                }
+            }
+            let height = self.para().map_or(1, ParaBlock::text_height);
+            match motion {
+                Motion::Up => self.act(Action::Click { x, y: height - 1 }),
+                Motion::Down => self.act(Action::Click { x, y: 0 }),
+                Motion::Left | Motion::PreviousWord => self.act(Action::Motion(Motion::BufferEnd)),
+                _ => self.act(Action::Motion(Motion::BufferStart)),
             }
         }
+        self.sync_multi_selection();
         self.after_move();
     }
 
@@ -770,15 +1011,26 @@ impl CanvasApp {
         if self.image.is_some() {
             return;
         }
+        // A drag out of a body paragraph carries the selection into the paragraph under it.
+        let over = self.doc.block_at_y(y).filter(|&idx| {
+            let body = self.doc.para(self.active).is_some() && self.doc.para(idx).is_some();
+            !press && body && (idx != self.active || self.doc_anchor.is_some())
+        });
+        if let Some(idx) = over {
+            let anchor = self.anchor_here();
+            self.doc_anchor.get_or_insert(anchor);
+            self.place(Focus::Paragraph(idx));
+        }
         let Some((left, top)) = self.para().map(|p| (p.x_left, p.y_top)) else {
             return;
         };
         let (x, y) = (x - left, y - top);
         self.act(match (press, double) {
             (true, true) => Action::DoubleClick { x, y },
-            (true, false) => Action::Click { x, y },
-            (false, _) => Action::Drag { x, y },
+            (false, _) if over.is_none() => Action::Drag { x, y },
+            _ => Action::Click { x, y },
         });
+        self.sync_multi_selection();
         self.sync_style();
     }
 
@@ -1299,7 +1551,12 @@ impl CanvasApp {
     }
 
     fn copy(&mut self) {
-        if let Some(text) = self.para().and_then(|p| p.editor.copy_selection()) {
+        let slices = self.selected_slices();
+        let texts = slices.iter().filter_map(|&(at, start, end)| {
+            Some(self.doc.para_at(at)?.text()[start..end].to_string())
+        });
+        let text = texts.collect::<Vec<_>>().join("\n");
+        if !slices.is_empty() {
             self.status = format!("Copied {} characters", text.chars().count());
             self.clipboard.clone_from(&text);
             self.osc52 = Some(text);
@@ -1354,6 +1611,7 @@ impl CanvasApp {
             KeyCode::Char('c' | 'C') if alt => self.toggle_panel(Panel::Comments),
             KeyCode::Char('k' | 'K') if alt => self.cycle_color(),
             KeyCode::Char('h' | 'H') if alt => self.cycle_highlight(),
+            KeyCode::Char('s' | 'S') if alt => self.ctrl_key('x', true),
             KeyCode::Char('.') if alt => self.toggle_vert_align(VertAlign::Superscript),
             KeyCode::Char(',') if alt => self.toggle_vert_align(VertAlign::Subscript),
             KeyCode::Char(']') if alt => self.indent_by(360),
@@ -1386,6 +1644,7 @@ impl CanvasApp {
                 } else if let Some(p) = self.para_mut() {
                     p.editor.set_selection(Selection::None);
                 }
+                self.clear_multi();
                 self.image = None;
             }
             KeyCode::Enter => {
@@ -1394,18 +1653,32 @@ impl CanvasApp {
                 self.split_at_caret();
                 self.scroll_to_caret();
             }
+            // Some terminals report `Ctrl+I` as `Ctrl+Tab`.
+            KeyCode::Tab if ctrl => self.ctrl_key('i', shift),
             KeyCode::Tab | KeyCode::BackTab if matches!(self.focus(), Focus::Cell { .. }) => {
                 self.cell_tab(key.code == KeyCode::Tab && !shift);
             }
             KeyCode::Tab => self.type_text("\t"),
+            KeyCode::Backspace if ctrl => self.delete_word(Motion::PreviousWord),
+            KeyCode::Delete if ctrl => self.delete_word(Motion::NextWord),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete_forward(),
+            KeyCode::Left if ctrl => self.motion(Motion::PreviousWord, shift),
+            KeyCode::Right if ctrl => self.motion(Motion::NextWord, shift),
             KeyCode::Left => self.motion(Motion::Left, shift),
             KeyCode::Right => self.motion(Motion::Right, shift),
             KeyCode::Up => self.motion(Motion::Up, shift),
             KeyCode::Down => self.motion(Motion::Down, shift),
+            KeyCode::Home | KeyCode::End if ctrl && shift => {
+                let end = key.code == KeyCode::End;
+                if let Some(block) = self.body_edge(end) {
+                    self.extend_to(block, if end { usize::MAX } else { 0 });
+                }
+            }
             KeyCode::Home if ctrl => {
-                self.jump_to(self.doc.adjacent_para(usize::MAX, 1).unwrap_or(0))
+                if let Some(first) = self.body_edge(false) {
+                    self.jump_to(first);
+                }
             }
             KeyCode::End if ctrl => {
                 if let Some(last) = self.doc.adjacent_para(self.doc.blocks.len(), -1) {
@@ -1455,24 +1728,29 @@ impl CanvasApp {
             }
             ('g', true) => self.toggle_panel(Panel::Stats),
             ('e', true) => self.toggle_track_changes(),
+            ('l', _) => self.set_align(ParagraphAlign::Left),
+            ('e', false) => self.set_align(ParagraphAlign::Center),
+            ('r', _) => self.set_align(ParagraphAlign::Right),
+            ('j', _) => self.set_align(ParagraphAlign::Justify),
             // With Shift held some terminals send the shifted symbol.
-            ('.' | '>', true) => self.toggle_vert_align(VertAlign::Superscript),
-            (',' | '<', true) => self.toggle_vert_align(VertAlign::Subscript),
-            ('b', _) => {
-                let bold = !self.style.bold;
-                self.apply_style(|run| run.bold = bold);
-            }
-            ('i', _) => {
-                let italic = !self.style.italic;
-                self.apply_style(|run| run.italic = italic);
-            }
-            ('u', _) => {
-                let underline = !self.style.underline;
-                self.apply_style(|run| run.underline = underline);
-            }
+            (']', _) | ('.' | '>', true) => self.resize_font(2),
+            ('[', _) | (',' | '<', true) => self.resize_font(-2),
+            ('=', false) => self.toggle_vert_align(VertAlign::Subscript),
+            ('=' | '+', _) => self.toggle_vert_align(VertAlign::Superscript),
+            (' ', _) => self.apply_style(|run| {
+                let text = std::mem::take(&mut run.text);
+                *run = StyledRunInput {
+                    text,
+                    ..StyledRunInput::default()
+                };
+            }),
+            ('b', _) => self.toggle_style(|run| run.bold, |run, on| run.bold = on),
+            ('i', _) => self.toggle_style(|run| run.italic, |run, on| run.italic = on),
+            ('u', _) => self.toggle_style(|run| run.underline, |run, on| run.underline = on),
+            ('x', true) => self.toggle_style(|run| run.strike, |run, on| run.strike = on),
             ('c', true) => self.cycle_color(),
             ('c', false) => self.copy(),
-            ('x', _) => {
+            ('x', false) => {
                 self.end_composition();
                 self.copy();
                 self.begin_edit(false);
@@ -1484,8 +1762,17 @@ impl CanvasApp {
             }
             ('a', _) => {
                 self.end_composition();
-                if let Some(p) = self.para_mut() {
-                    p.select(0, p.text().len());
+                match (self.body_edge(false), self.body_edge(true)) {
+                    (Some(first), Some(last)) if self.doc.para(self.active).is_some() => {
+                        self.clear_multi();
+                        self.doc_anchor = Some((first, 0));
+                        self.extend_to(last, usize::MAX);
+                    }
+                    _ => {
+                        if let Some(p) = self.para_mut() {
+                            p.select(0, p.text().len());
+                        }
+                    }
                 }
             }
             ('z', false) => self.undo(),
@@ -1506,10 +1793,24 @@ impl CanvasApp {
                 let column = usize::from(mouse.column);
                 if mouse.row == 0 {
                     let toolbar = self.toolbar_text();
-                    if label_span(&toolbar, "F2 ").contains(&column) {
-                        self.toggle_hangul();
-                    } else if label_span(&toolbar, "TRK").contains(&column) {
-                        self.toggle_track_changes();
+                    // `BIUS`, a separator, then the alignment badge.
+                    match column.checked_sub(self.toolbar_head().width()) {
+                        Some(flag @ 0..=2) => self.ctrl_key(['b', 'i', 'u'][flag], false),
+                        Some(3) => self.ctrl_key('x', true),
+                        Some(7) => {
+                            let next = match self.para().map(|p| p.align) {
+                                Some(ParagraphAlign::Left) => ParagraphAlign::Center,
+                                Some(ParagraphAlign::Center) => ParagraphAlign::Right,
+                                Some(ParagraphAlign::Right) => ParagraphAlign::Justify,
+                                _ => ParagraphAlign::Left,
+                            };
+                            self.set_align(next);
+                        }
+                        _ if label_span(&toolbar, "F2 ").contains(&column) => self.toggle_hangul(),
+                        _ if label_span(&toolbar, "TRK").contains(&column) => {
+                            self.toggle_track_changes();
+                        }
+                        _ => {}
                     }
                     return;
                 }
@@ -1545,20 +1846,35 @@ impl CanvasApp {
 
     // ---- frame --------------------------------------------------------------------------------
 
-    pub fn toolbar_text(&self) -> String {
+    /// The toolbar up to the `BIUS` flags, which are clicked by their column.
+    fn toolbar_head(&self) -> String {
         let name = self.path.as_ref().and_then(|p| p.file_name()).map_or_else(
             || "Untitled".to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        let flag = |on: bool, ch: char| if on { ch } else { '·' };
         format!(
-            " {name}{} │ {} {}pt │ {}{}{} │ #{} │ F2 {} │ {} │ F6:Text │ F1 Help",
+            " {name}{} │ {} {}pt │ ",
             if self.dirty() { "*" } else { "" },
             self.style.font.as_deref().unwrap_or(layout::DEFAULT_FONT),
             f32::from(self.style.font_size_half_pt.unwrap_or(DEFAULT_HALF_PT)) / 2.0,
+        )
+    }
+
+    pub fn toolbar_text(&self) -> String {
+        let flag = |on: bool, ch: char| if on { ch } else { '·' };
+        format!(
+            "{}{}{}{}{} │ {} │ #{} │ F2 {} │ {} │ F6:Text │ F1 Help",
+            self.toolbar_head(),
             flag(self.style.bold, 'B'),
             flag(self.style.italic, 'I'),
             flag(self.style.underline, 'U'),
+            flag(self.style.strike, 'S'),
+            match self.para().map(|p| p.align) {
+                Some(ParagraphAlign::Center) => 'C',
+                Some(ParagraphAlign::Right) => 'R',
+                Some(ParagraphAlign::Justify) => 'J',
+                _ => 'L',
+            },
             self.style.color.as_deref().unwrap_or(PALETTE[0]),
             if self.hangul_mode { "한" } else { "EN" },
             if self.track_all_changes {

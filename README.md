@@ -26,13 +26,20 @@ while the document is open.
 | :--- | :--- |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / save as |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
-| `Ctrl+B` `Ctrl+I` `Ctrl+U` | Bold, italic, underline |
-| `F3` / `F4` | Smaller / larger text |
+| `Ctrl+B` `Ctrl+I` `Ctrl+U` | Bold, italic, underline: off when all of the selection has it, else on |
+| `Ctrl+Shift+X` / `Alt+S` | Strikethrough |
+| `Ctrl+L` `Ctrl+E` `Ctrl+R` `Ctrl+J` | Align left, centre, right, justify: the paragraph, the table cell or every selected paragraph |
+| `Ctrl+]` / `Ctrl+[`, `Ctrl+Shift+>` / `<`, `F4` / `F3` | Larger / smaller text |
+| `Ctrl+=` / `Ctrl+Shift+=` (`Ctrl++`) | Subscript / superscript |
+| `Ctrl+Space` | Clear the formatting of the selection |
 | `F5` | Font picker listing the fonts installed on this machine |
 | `Alt+K` | Text colour |
 | `Alt+T` | Tables: insert a table, add or delete rows and columns |
 | `Alt+I` | Insert an inline image |
-| `Ctrl+C` `Ctrl+X` `Ctrl+V`, `Ctrl+A` | Copy, cut, paste; select the paragraph |
+| `Ctrl+C` `Ctrl+X` `Ctrl+V`, `Ctrl+A` | Copy, cut, paste; select the whole body (in a table, the cell) |
+| `Shift+arrows`, `Ctrl+Shift+Home` / `End`, mouse drag | Select, across paragraphs too |
+| `Ctrl+←` / `Ctrl+→`, `Ctrl+Shift+←` / `→` | Move / select by word |
+| `Ctrl+Backspace` / `Ctrl+Delete` | Delete the word before / after the caret |
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |
 | `Alt+H` | Highlight: yellow, green, cyan, magenta, off |
 | `Alt+.` / `Alt+,` | Superscript / subscript |

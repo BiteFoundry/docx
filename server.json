@@ -3,7 +3,7 @@
   "name": "io.github.BiteFoundry/docx",
   "title": "docx Document Workspace (TUI, CLI & MCP)",
   "description": "Read .docx/.docm tracked changes and comments, fill split-run templates; MCP server, CLI and TUI in Rust.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "repository": {
     "url": "https://github.com/BiteFoundry/docx",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "@bitefoundry/docx",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "transport": {
         "type": "stdio"
       },

@@ -13,7 +13,9 @@ use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use unicode_width::UnicodeWidthChar;
 
 use super::image::{blit, ImageItem};
-use super::layout::{CanvasBlock, CanvasDoc, Focus, ParaBlock, DEFAULT_FONT, HIGHLIGHTS, INK};
+use super::layout::{
+    CanvasBlock, CanvasDoc, Focus, ParaBlock, DEFAULT_FONT, HIGHLIGHTS, INK, META_BOLD,
+};
 use super::table::TableBlock;
 
 pub const DESK_BG: [u8; 4] = [0xE2, 0xE8, 0xF0, 0xFF];
@@ -199,23 +201,29 @@ impl Painter<'_> {
         let (w, h) = self.size;
         let (ox, oy) = self.vt.doc_to_canvas(p.x_left, p.y_top);
         let rgba = &mut *self.rgba;
-        // Glyph boxes `(x0, x1, y0, y1, dy)` of super- and subscript, whose pixels move by `dy`.
-        let mut shifted: Vec<(i32, i32, i32, i32, i32)> = Vec::new();
+        let db = self.fonts.db();
+        // Glyph boxes `(x0, x1, y0, y1, dy, faux_bold)`: the pixels of super- and subscript move
+        // by `dy`, and bold text in a font without a bold face is drawn twice, a pixel apart.
+        let mut shifted: Vec<(i32, i32, i32, i32, i32, bool)> = Vec::new();
         p.editor.with_buffer(|buffer| {
             for run in buffer.layout_runs() {
                 let (top, line_h) = (run.line_top as i32, run.line_height as i32);
                 for glyph in run.glyphs {
                     let (x, gw) = (glyph.x as i32, glyph.w.ceil() as i32 + 1);
-                    let highlight = (glyph.metadata >> 2).checked_sub(1);
+                    let highlight = (glyph.metadata >> 2 & 0x1F).checked_sub(1);
                     if let Some((_, color)) = highlight.and_then(|i| HIGHLIGHTS.get(i)) {
                         fill_rect(rgba, w, h, (ox + x, oy + top, gw, line_h), *color);
                     }
                     let dy = match glyph.metadata & 3 {
                         1 => -(run.line_height * 0.22),
                         2 => run.line_height * 0.16,
-                        _ => continue,
+                        _ => 0.0,
                     };
-                    shifted.push((x, x + gw, top, top + line_h, dy as i32));
+                    let faux_bold = glyph.metadata & META_BOLD != 0
+                        && db.face(glyph.font_id).is_some_and(|f| f.weight.0 < 600);
+                    if dy != 0.0 || faux_bold {
+                        shifted.push((x, x + gw, top, top + line_h, dy as i32, faux_bold));
+                    }
                 }
             }
         });
@@ -228,16 +236,21 @@ impl Painter<'_> {
             SELECT_FG,
             |rx, ry, rw, rh, color| {
                 // Glyphs arrive one pixel at a time; everything else is a larger rectangle.
-                let inside = |s: &&(i32, i32, i32, i32, i32)| {
+                let inside = |s: &&(i32, i32, i32, i32, i32, bool)| {
                     (s.0..s.1).contains(&rx) && (s.2..s.3).contains(&ry)
                 };
                 let glyph = (rw, rh) == (1, 1);
-                let ry = ry
-                    + shifted
-                        .iter()
-                        .find(inside)
-                        .filter(|_| glyph)
-                        .map_or(0, |s| s.4);
+                let (dy, faux_bold) = shifted
+                    .iter()
+                    .find(inside)
+                    .filter(|_| glyph)
+                    .map_or((0, false), |s| (s.4, s.5));
+                let ry = ry + dy;
+                if faux_bold {
+                    let (r, g, b, a) = color.as_rgba_tuple();
+                    let soft = Color::rgba(r, g, b, (u16::from(a) * 3 / 4) as u8);
+                    blend_rect(rgba, w, h, (ox + rx + 1, oy + ry, 1, 1), soft);
+                }
                 // The editor reports its caret as a 1px-wide rectangle of line height.
                 let is_caret = rw == 1 && rh > 1 && color == CURSOR_COLOR;
                 if is_caret && !caret {

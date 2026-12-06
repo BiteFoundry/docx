@@ -277,9 +277,10 @@ fn highlight_vert_align_indent_and_line_spacing_lay_out_paint_diff_and_undo() {
     assert_eq!(first(&app).vert_align, Some(VertAlign::Subscript));
     let subscript = paint(&mut app);
     assert!(plain != superscript && superscript != subscript && plain != subscript);
-    press(&mut app, KeyCode::Char('<'), CTRL | SHIFT);
+    // v0.2.2: `Ctrl+Shift+<` / `>` resize as in Word; `Ctrl+=` / `Ctrl+Shift+=` are sub / super.
+    press(&mut app, KeyCode::Char('='), CTRL);
     assert_eq!(first(&app).vert_align, None);
-    press(&mut app, KeyCode::Char('>'), CTRL | SHIFT);
+    press(&mut app, KeyCode::Char('='), CTRL | SHIFT);
     assert_eq!(first(&app).vert_align, Some(VertAlign::Superscript));
 
     // Without the selection over it the highlight shows behind the glyphs.
