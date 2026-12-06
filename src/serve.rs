@@ -1,5 +1,7 @@
-//! Hardened loopback HTTP API (`/api/outline`, `/api/stats`, `/api/get`, `/api/revisions`, `/api/comments`,
-//! `/api/fill`, `/api/new`, `/api/set`, `/api/table`, `/api/image`) plus Streamable HTTP `/mcp`.
+//! Hardened loopback HTTP API (`/api/outline`, `/api/stats`, `/api/get`, `/api/diff`,
+//! `/api/revisions`, `/api/comments`, `/api/fill`, `/api/new`, `/api/set`, `/api/table`,
+//! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`) plus Streamable
+//! HTTP `/mcp`.
 
 use std::{
     collections::BTreeMap,
@@ -10,10 +12,12 @@ use std::{
 use anyhow::Result;
 use axum::{
     extract::{rejection::JsonRejection, Query, State},
+    http::header::CONTENT_TYPE,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use bitefoundry_docx::{CommentItem, DocOutline, DocStats, DocxError, GetContent, RevisionItem};
+use bitefoundry_docx::{CommentItem, DocDiff, DocOutline, DocStats, DocxError, RevisionItem};
 use bitefoundry_serve::{
     bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
 };
@@ -22,8 +26,9 @@ use serde::Deserialize;
 use crate::{
     mcp::{DocxMcp, SERVER_NAME},
     ops::{
-        self, EditResult, FillResult, InsertImageParams, NewResult, OutsideRoot, PathScope,
-        SetParagraphParams, TableEditParams,
+        self, CommentEditParams, CompareResult, EditResult, FillResult, InsertImageParams,
+        NewResult, OutsideRoot, PathScope, ReviewRevisionsParams, SetParagraphParams,
+        TableEditParams,
     },
 };
 
@@ -42,6 +47,39 @@ struct PathQuery {
 struct GetQuery {
     path: String,
     target: Option<String>,
+    format: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DiffQuery {
+    old: String,
+    new: String,
+}
+
+#[derive(Deserialize)]
+struct CompareBody {
+    old_path: String,
+    new_path: String,
+    output_path: String,
+    author: Option<String>,
+    #[serde(default)]
+    strip_signatures: bool,
+}
+
+#[derive(Deserialize)]
+struct ReviewBody {
+    path: String,
+    output_path: Option<String>,
+    #[serde(flatten)]
+    params: ReviewRevisionsParams,
+}
+
+#[derive(Deserialize)]
+struct CommentBody {
+    path: String,
+    output_path: Option<String>,
+    #[serde(flatten)]
+    params: CommentEditParams,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +160,7 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/outline", get(http_outline))
         .route("/api/stats", get(http_stats))
         .route("/api/get", get(http_get))
+        .route("/api/diff", get(http_diff))
         .route("/api/revisions", get(http_revisions))
         .route("/api/comments", get(http_comments))
         .route("/api/fill", post(http_fill))
@@ -129,6 +168,9 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/set", post(http_set))
         .route("/api/table", post(http_table))
         .route("/api/image", post(http_image))
+        .route("/api/compare", post(http_compare))
+        .route("/api/revisions/review", post(http_review))
+        .route("/api/comments/edit", post(http_comment))
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -155,11 +197,28 @@ async fn http_stats(
 async fn http_get(
     State(state): State<AppState>,
     Query(q): Query<GetQuery>,
-) -> Result<Json<GetContent>, ApiError> {
+) -> Result<Response, ApiError> {
     let path = document(&state, &q.path)?;
-    Ok(Json(
-        ops::get(&path, q.target.as_deref()).map_err(op_error)?,
-    ))
+    let target = q.target.as_deref();
+    match q.format.as_deref() {
+        None | Some("json") => Ok(Json(ops::get(&path, target).map_err(op_error)?).into_response()),
+        Some("annotated_md") => {
+            let markdown = ops::get_annotated_markdown(&path, target).map_err(op_error)?;
+            Ok(([(CONTENT_TYPE, "text/markdown; charset=utf-8")], markdown).into_response())
+        }
+        Some(other) => Err(ApiError::bad_request(format!(
+            "format {other:?} is not json or annotated_md"
+        ))),
+    }
+}
+
+async fn http_diff(
+    State(state): State<AppState>,
+    Query(q): Query<DiffQuery>,
+) -> Result<Json<DocDiff>, ApiError> {
+    let old = document(&state, &q.old)?;
+    let new = document(&state, &q.new)?;
+    Ok(Json(ops::diff(&old, &new).map_err(op_error)?))
 }
 
 async fn http_revisions(
@@ -251,6 +310,52 @@ async fn http_image(
     let output = output(&state, body.output_path.as_deref())?;
     Ok(Json(
         ops::insert_image(&path, &image, output.as_deref(), body.params).map_err(op_error)?,
+    ))
+}
+
+async fn http_compare(
+    State(state): State<AppState>,
+    body: Result<Json<CompareBody>, JsonRejection>,
+) -> Result<Json<CompareResult>, ApiError> {
+    if state.read_only {
+        return Err(ApiError::forbidden("server is running with --read-only"));
+    }
+    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let old = document(&state, &body.old_path)?;
+    let new = document(&state, &body.new_path)?;
+    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    Ok(Json(
+        ops::compare(&old, &new, &output, body.author, body.strip_signatures).map_err(op_error)?,
+    ))
+}
+
+async fn http_review(
+    State(state): State<AppState>,
+    body: Result<Json<ReviewBody>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    if state.read_only {
+        return Err(ApiError::forbidden("server is running with --read-only"));
+    }
+    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let path = document(&state, &body.path)?;
+    let output = output(&state, body.output_path.as_deref())?;
+    Ok(Json(
+        ops::review_revisions(&path, output.as_deref(), body.params).map_err(op_error)?,
+    ))
+}
+
+async fn http_comment(
+    State(state): State<AppState>,
+    body: Result<Json<CommentBody>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    if state.read_only {
+        return Err(ApiError::forbidden("server is running with --read-only"));
+    }
+    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let path = document(&state, &body.path)?;
+    let output = output(&state, body.output_path.as_deref())?;
+    Ok(Json(
+        ops::edit_comments(&path, output.as_deref(), body.params).map_err(op_error)?,
     ))
 }
 

@@ -1,12 +1,14 @@
 //! Command-line interface: argument parsing and the text / `--json` printers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use bitefoundry_docx::{EditOutcome, FillOutcome, RevisionKind, VertAlign};
+use bitefoundry_docx::{
+    CellVAlign, DiffKind, EditOutcome, FillOutcome, ParagraphAlign, RevisionKind, VertAlign,
+};
 use bitefoundry_runtime::sanitize_terminal_inline;
-use clap::{Parser, Subcommand, ValueEnum};
-use serde::Serialize;
+use clap::{Args, Parser, Subcommand};
+use serde::{de::DeserializeOwned, Serialize};
 
 use crate::{mcp, ops, serve, tui};
 
@@ -37,10 +39,46 @@ fn parse_vert_align(raw: &str) -> Result<VertAlign> {
     serde_json::from_value(raw.into()).context("expected baseline, superscript or subscript")
 }
 
-/// The only action of `revisions` and `comments` in v0.1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ListAction {
+/// A lowercase choice such as `center`, parsed the way MCP and HTTP parse it.
+fn parse_choice<T: DeserializeOwned>(raw: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_value(raw.into())
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RevisionsAction {
+    /// List tracked changes
     List,
+    /// Accept one tracked change by the id shown by "list"
+    Accept { id: String },
+    /// Reject one tracked change by the id shown by "list"
+    Reject { id: String },
+    /// Accept every tracked change
+    AcceptAll,
+    /// Reject every tracked change
+    RejectAll,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CommentsAction {
+    /// List comments
+    List,
+    /// Comment on a paragraph, or on part of it with --start-char / --end-char
+    Add(CommentAddArgs),
+    /// Reply to a comment
+    Reply {
+        parent_id: String,
+        #[arg(long)]
+        text: String,
+    },
+    /// Mark a comment resolved
+    Resolve {
+        id: String,
+        /// Mark it unresolved again
+        #[arg(long)]
+        reopen: bool,
+    },
+    /// Delete a comment and its replies
+    Delete { id: String },
 }
 
 /// `--cells '["A","B"]'`: the text of a new row's cells.
@@ -84,6 +122,134 @@ pub enum TableAction {
     },
     /// Delete column C (1-based)
     DelCol { col: usize },
+    /// Shade, align or border one cell such as "/body/tbl[1]/tr[1]/tc[2]"
+    StyleCell(StyleCellArgs),
+    /// Merge the cells from (start-row, start-col) to (end-row, end-col), 1-based
+    Merge(MergeArgs),
+    /// Split the merged cell that covers (row, col) back into single cells
+    Split {
+        #[arg(long)]
+        row: usize,
+        #[arg(long)]
+        col: usize,
+    },
+}
+
+// The v0.3.0 arguments live in their own `Args` structs: clap builds every argument written
+// inline in an enum inside one function, and in a debug build that function's stack frame grew
+// past the 1 MB main-thread stack of Windows.
+#[derive(Debug, Args)]
+pub struct CommentAddArgs {
+    /// Paragraph to comment on, e.g. "/body/p[2]"
+    pub target: String,
+    #[arg(long)]
+    pub text: String,
+    /// 0-based character where the commented range starts (default: paragraph start)
+    #[arg(long)]
+    pub start_char: Option<usize>,
+    /// Paragraph where the commented range ends (default: the same paragraph)
+    #[arg(long)]
+    pub end_target: Option<String>,
+    /// Character the commented range ends before (default: paragraph end)
+    #[arg(long)]
+    pub end_char: Option<usize>,
+}
+
+/// Where and as whom `revisions` and `comments` save their edits.
+#[derive(Debug, Args)]
+pub struct SaveArgs {
+    /// Author name recorded on the edit (default: OS user name)
+    #[arg(long, global = true)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document
+    #[arg(long, global = true)]
+    pub strip_signatures: bool,
+    /// Output document (default: save in place)
+    #[arg(short, long, global = true)]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct StyleCellArgs {
+    pub cell_path: String,
+    /// Fill color as RRGGBB
+    #[arg(long)]
+    pub shading: Option<String>,
+    #[arg(long, conflicts_with = "shading")]
+    pub clear_shading: bool,
+    /// top, center or bottom
+    #[arg(long, value_parser = parse_choice::<CellVAlign>)]
+    pub valign: Option<CellVAlign>,
+    #[arg(long, conflicts_with = "valign")]
+    pub clear_valign: bool,
+    /// Color of the four borders as RRGGBB or "auto"
+    #[arg(long)]
+    pub border_color: Option<String>,
+    /// Style of the four borders: single, double, dashed, dotted, none, ...
+    #[arg(long)]
+    pub border_style: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct MergeArgs {
+    #[arg(long)]
+    pub start_row: usize,
+    #[arg(long)]
+    pub start_col: usize,
+    #[arg(long)]
+    pub end_row: usize,
+    #[arg(long)]
+    pub end_col: usize,
+}
+
+/// `docx set` paragraph properties and list membership.
+#[derive(Debug, Args)]
+pub struct ParagraphArgs {
+    /// left, center, right or justify
+    #[arg(long, value_parser = parse_choice::<ParagraphAlign>)]
+    pub align: Option<ParagraphAlign>,
+    /// Start the paragraph on a new page ("--page-break-before false" removes the break)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub page_break_before: Option<bool>,
+    /// bullet, decimal or ganada to make it a list item; none to take it out of its list
+    #[arg(long)]
+    pub list: Option<String>,
+    /// 0-based nesting level inside --list
+    #[arg(long)]
+    pub list_level: Option<u8>,
+    /// Continue the list with this number id instead of starting a new one
+    #[arg(long)]
+    pub list_num_id: Option<i32>,
+    #[arg(long)]
+    pub strike: bool,
+    /// Make the new text a link to this URL or #bookmark
+    #[arg(long)]
+    pub hyperlink: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    pub old: PathBuf,
+    pub new: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CompareArgs {
+    pub old: PathBuf,
+    pub new: PathBuf,
+    /// Redline document to write (must differ from both inputs)
+    #[arg(short, long)]
+    pub output: PathBuf,
+    /// Author name recorded on the tracked changes (default: OS user name)
+    #[arg(long)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing a signed document
+    #[arg(long)]
+    pub strip_signatures: bool,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -137,14 +303,15 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Replace one paragraph's text and style: "/body/p[2]", "/body/tbl[1]/tr[1]/tc[2]/p[1]"
+    /// Replace one paragraph's text and style, or without --text change only its alignment,
+    /// spacing, indent and list: "/body/p[2]", "/body/tbl[1]/tr[1]/tc[2]/p[1]"
     Set {
         file: PathBuf,
-        /// Paragraph to replace
+        /// Paragraph to change
         target: String,
-        /// New paragraph text
+        /// New paragraph text; without it the existing text and its formatting are kept
         #[arg(long)]
-        text: String,
+        text: Option<String>,
         /// Font family name, e.g. "Batang"
         #[arg(long)]
         font: Option<String>,
@@ -160,6 +327,8 @@ pub enum Command {
         italic: bool,
         #[arg(long)]
         underline: bool,
+        #[command(flatten)]
+        paragraph: ParagraphArgs,
         /// Highlight color name: yellow, green, cyan, magenta, ...
         #[arg(long)]
         highlight: Option<String>,
@@ -193,11 +362,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Insert a table ("insert"), or change the table at <TABLE_PATH> such as "/body/tbl[1]"
-    /// ("add-row", "del-row", "add-col", "del-col")
+    /// Insert a table ("insert"), style one cell ("style-cell"), or change the table at
+    /// <TABLE_PATH> such as "/body/tbl[1]" ("add-row", "del-row", "add-col", "del-col", "merge",
+    /// "split")
     Table {
         file: PathBuf,
-        /// Table to change; not used by "insert"
+        /// Table to change; not used by "insert" and "style-cell"
         table_path: Option<String>,
         #[command(subcommand)]
         action: TableAction,
@@ -253,19 +423,33 @@ pub enum Command {
         /// Print paragraphs, runs, tables and redlines as JSON
         #[arg(long)]
         json: bool,
+        /// Print Markdown annotated with target paths, tracked changes and comments
+        #[arg(long, alias = "md", conflicts_with_all = ["json", "text"])]
+        annotated_md: bool,
     },
-    /// List tracked changes (insertions and deletions)
+    /// List the paragraphs and table cells that differ between two documents
+    Diff(DiffArgs),
+    /// Save <NEW> with its differences from <OLD> as tracked changes
+    Compare(CompareArgs),
+    /// List tracked changes ("list"), or accept / reject them ("accept", "reject", "accept-all",
+    /// "reject-all")
     Revisions {
         file: PathBuf,
-        action: ListAction,
-        #[arg(long)]
+        #[command(subcommand)]
+        action: RevisionsAction,
+        #[command(flatten)]
+        save: SaveArgs,
+        #[arg(long, global = true)]
         json: bool,
     },
-    /// List comments with their anchor paths
+    /// List comments with their anchor paths ("list"), or "add", "reply", "resolve", "delete"
     Comments {
         file: PathBuf,
-        action: ListAction,
-        #[arg(long)]
+        #[command(subcommand)]
+        action: CommentsAction,
+        #[command(flatten)]
+        save: SaveArgs,
+        #[arg(long, global = true)]
         json: bool,
     },
     /// Replace {{key}} placeholders from a JSON file and save a new document
@@ -283,21 +467,23 @@ pub enum Command {
     /// Run the MCP server on stdio
     Mcp {
         /// Hide and refuse the write tools (docx_fill, docx_new, docx_set_paragraph,
-        /// docx_table_edit, docx_image_insert)
+        /// docx_table_edit, docx_image_insert, docx_compare, docx_revisions_review,
+        /// docx_comments_edit)
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
         #[arg(long)]
         root: Option<PathBuf>,
     },
-    /// Run the HTTP API (/api/outline, /api/stats, /api/get, /api/revisions, /api/comments, /api/fill,
-    /// /api/new, /api/set, /api/table, /api/image, /mcp)
+    /// Run the HTTP API (/api/outline, /api/stats, /api/get, /api/diff, /api/revisions,
+    /// /api/comments, /api/fill, /api/new, /api/set, /api/table, /api/image, /api/compare,
+    /// /api/revisions/review, /api/comments/edit, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 0)]
         port: u16,
-        /// Refuse /api/fill, /api/new, /api/set, /api/table, /api/image and the write tools
+        /// Refuse every POST /api route and the write tools
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
@@ -315,6 +501,8 @@ impl Cli {
                 Command::Outline { json: true, .. }
                     | Command::Stats { json: true, .. }
                     | Command::Get { json: true, .. }
+                    | Command::Diff(DiffArgs { json: true, .. })
+                    | Command::Compare(CompareArgs { json: true, .. })
                     | Command::Revisions { json: true, .. }
                     | Command::Comments { json: true, .. }
                     | Command::Fill { json: true, .. }
@@ -373,6 +561,16 @@ pub async fn run(cli: Cli) -> Result<()> {
             bold,
             italic,
             underline,
+            paragraph:
+                ParagraphArgs {
+                    align,
+                    page_break_before,
+                    list,
+                    list_level,
+                    list_num_id,
+                    strike,
+                    hyperlink,
+                },
             highlight,
             vert_align,
             space_before_pt,
@@ -394,6 +592,13 @@ pub async fn run(cli: Cli) -> Result<()> {
                 bold,
                 italic,
                 underline,
+                strike,
+                hyperlink,
+                align,
+                page_break_before,
+                list,
+                list_level,
+                list_num_id,
                 highlight,
                 vert_align,
                 space_before_pt,
@@ -422,28 +627,67 @@ pub async fn run(cli: Cli) -> Result<()> {
             json,
         } => {
             use ops::TableEditAction as A;
-            let (action, after, rows, cols, at, cells) = match action {
-                TableAction::Insert { after, rows, cols } => {
-                    if let Some(extra) = table_path {
-                        bail!("`docx table <file> insert` takes no table path (got {extra})");
-                    }
-                    (A::InsertTable, after, Some(rows), Some(cols), None, vec![])
-                }
-                TableAction::AddRow { at, cells } => (A::AddRow, None, None, None, at, cells.0),
-                TableAction::DelRow { row } => (A::DeleteRow, None, None, None, Some(row), vec![]),
-                TableAction::AddCol { at } => (A::AddCol, None, None, None, at, vec![]),
-                TableAction::DelCol { col } => (A::DeleteCol, None, None, None, Some(col), vec![]),
-            };
-            let params = ops::TableEditParams {
-                action,
+            let base = ops::TableEditParams {
                 target: table_path,
-                after,
-                rows,
-                cols,
-                at,
-                cells,
                 author,
                 strip_signatures,
+                ..ops::TableEditParams::default()
+            };
+            let on = |action| ops::TableEditParams {
+                action,
+                ..base.clone()
+            };
+            let params = match action {
+                TableAction::Insert { after, rows, cols } => {
+                    if let Some(extra) = &base.target {
+                        bail!("`docx table <file> insert` takes no table path (got {extra})");
+                    }
+                    ops::TableEditParams {
+                        after,
+                        rows: Some(rows),
+                        cols: Some(cols),
+                        ..on(A::InsertTable)
+                    }
+                }
+                TableAction::AddRow { at, cells } => ops::TableEditParams {
+                    at,
+                    cells: cells.0,
+                    ..on(A::AddRow)
+                },
+                TableAction::DelRow { row } => ops::TableEditParams {
+                    at: Some(row),
+                    ..on(A::DeleteRow)
+                },
+                TableAction::AddCol { at } => ops::TableEditParams {
+                    at,
+                    ..on(A::AddCol)
+                },
+                TableAction::DelCol { col } => ops::TableEditParams {
+                    at: Some(col),
+                    ..on(A::DeleteCol)
+                },
+                TableAction::StyleCell(cell) => ops::TableEditParams {
+                    cell_path: Some(cell.cell_path),
+                    shading: cell.shading,
+                    clear_shading: cell.clear_shading,
+                    v_align: cell.valign,
+                    clear_v_align: cell.clear_valign,
+                    border_color: cell.border_color,
+                    border_style: cell.border_style,
+                    ..on(A::StyleCell)
+                },
+                TableAction::Merge(m) => ops::TableEditParams {
+                    start_row: Some(m.start_row),
+                    start_col: Some(m.start_col),
+                    end_row: Some(m.end_row),
+                    end_col: Some(m.end_col),
+                    ..on(A::Merge)
+                },
+                TableAction::Split { row, col } => ops::TableEditParams {
+                    row: Some(row),
+                    col: Some(col),
+                    ..on(A::Split)
+                },
             };
             print_updated(&ops::table_edit(&file, output.as_deref(), params)?, json)
         }
@@ -513,8 +757,16 @@ pub async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Get {
-            file, path, json, ..
+            file,
+            path,
+            json,
+            annotated_md,
+            ..
         } => {
+            if annotated_md {
+                println!("{}", ops::get_annotated_markdown(&file, Some(&path))?);
+                return Ok(());
+            }
             let content = ops::get(&file, Some(&path))?;
             if json {
                 return print_json(&content);
@@ -524,42 +776,128 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Revisions { file, json, .. } => {
-            let revisions = ops::revisions(&file)?;
+        Command::Diff(DiffArgs { old, new, json }) => {
+            let diff = ops::diff(&old, &new)?;
             if json {
-                return print_json(&revisions);
+                return print_json(&diff);
             }
-            for r in &revisions {
-                let (sign, text) = match r.kind {
-                    RevisionKind::Insert => ("+", clean(&r.text)),
-                    RevisionKind::Delete => ("-", clean(&r.text)),
-                    RevisionKind::ParagraphMarkDelete => ("-", "¶".to_string()),
-                };
+            for e in &diff.entries {
+                let path = e.new_path.as_ref().or(e.old_path.as_ref());
+                let path = path.map_or("-", String::as_str);
+                let (old, new) = (opt(&e.old_text), opt(&e.new_text));
+                match e.kind {
+                    DiffKind::Deleted => println!("- {path}: {old}"),
+                    DiffKind::Inserted => println!("+ {path}: {new}"),
+                    DiffKind::Modified => println!("~ {path}: {old} → {new}"),
+                }
+            }
+            Ok(())
+        }
+        Command::Compare(CompareArgs {
+            old,
+            new,
+            output,
+            author,
+            strip_signatures,
+            json,
+        }) => {
+            let result = ops::compare(&old, &new, &output, author, strip_signatures)?;
+            if json {
+                return print_json(&result);
+            }
+            let o = &result.outcome;
+            println!(
+                "compared: {} insertion(s), {} deletion(s), {} modified paragraph(s)  (saved {})",
+                o.insertions,
+                o.deletions,
+                o.modified_paragraphs,
+                clean(&result.output)
+            );
+            if !o.skipped_table_paths.is_empty() {
                 println!(
-                    "#{}\t{sign}\t{}\t{}\t{}\t{text}",
-                    clean(&r.id),
-                    opt(&r.author),
-                    opt(&r.date),
-                    r.path
+                    "changed tables saved without tracked changes: {}",
+                    o.skipped_table_paths.join(", ")
                 );
             }
             Ok(())
         }
-        Command::Comments { file, json, .. } => {
-            let comments = ops::comments(&file)?;
-            if json {
-                return print_json(&comments);
-            }
-            for c in &comments {
-                println!(
-                    "#{}\t{}\t{}\t{}",
-                    clean(&c.id),
-                    opt(&c.author),
-                    c.anchor_path.as_deref().unwrap_or("-"),
-                    clean(&c.text)
-                );
-            }
-            Ok(())
+        Command::Revisions {
+            file,
+            action,
+            save,
+            json,
+        } => {
+            use ops::RevisionAction as A;
+            let (action, id) = match action {
+                RevisionsAction::List => return print_revisions(&file, json),
+                RevisionsAction::Accept { id } => (A::Accept, Some(id)),
+                RevisionsAction::Reject { id } => (A::Reject, Some(id)),
+                RevisionsAction::AcceptAll => (A::AcceptAll, None),
+                RevisionsAction::RejectAll => (A::RejectAll, None),
+            };
+            let params = ops::ReviewRevisionsParams {
+                action,
+                id,
+                author: save.author,
+                strip_signatures: save.strip_signatures,
+            };
+            print_updated(
+                &ops::review_revisions(&file, save.output.as_deref(), params)?,
+                json,
+            )
+        }
+        Command::Comments {
+            file,
+            action,
+            save,
+            json,
+        } => {
+            use ops::CommentAction as A;
+            let base = ops::CommentEditParams {
+                action: A::Delete,
+                target: None,
+                text: None,
+                start_char: None,
+                end_target: None,
+                end_char: None,
+                parent_id: None,
+                id: None,
+                resolved: None,
+                author: save.author,
+                strip_signatures: save.strip_signatures,
+            };
+            let params = match action {
+                CommentsAction::List => return print_comments(&file, json),
+                CommentsAction::Add(add) => ops::CommentEditParams {
+                    action: A::Add,
+                    target: Some(add.target),
+                    text: Some(add.text),
+                    start_char: add.start_char,
+                    end_target: add.end_target,
+                    end_char: add.end_char,
+                    ..base
+                },
+                CommentsAction::Reply { parent_id, text } => ops::CommentEditParams {
+                    action: A::Reply,
+                    parent_id: Some(parent_id),
+                    text: Some(text),
+                    ..base
+                },
+                CommentsAction::Resolve { id, reopen } => ops::CommentEditParams {
+                    action: A::Resolve,
+                    id: Some(id),
+                    resolved: Some(!reopen),
+                    ..base
+                },
+                CommentsAction::Delete { id } => ops::CommentEditParams {
+                    id: Some(id),
+                    ..base
+                },
+            };
+            print_updated(
+                &ops::edit_comments(&file, save.output.as_deref(), params)?,
+                json,
+            )
         }
         Command::Fill {
             template,
@@ -583,6 +921,46 @@ pub async fn run(cli: Cli) -> Result<()> {
             root,
         } => serve::run(host, port, read_only, root.as_deref()).await,
     }
+}
+
+fn print_revisions(file: &Path, json: bool) -> Result<()> {
+    let revisions = ops::revisions(file)?;
+    if json {
+        return print_json(&revisions);
+    }
+    for r in &revisions {
+        let (sign, text) = match r.kind {
+            RevisionKind::Insert => ("+", clean(&r.text)),
+            RevisionKind::Delete => ("-", clean(&r.text)),
+            RevisionKind::ParagraphMarkDelete => ("-", "¶".to_string()),
+            RevisionKind::ParagraphMarkInsert => ("+", "¶".to_string()),
+        };
+        println!(
+            "#{}\t{sign}\t{}\t{}\t{}\t{text}",
+            clean(&r.id),
+            opt(&r.author),
+            opt(&r.date),
+            r.path
+        );
+    }
+    Ok(())
+}
+
+fn print_comments(file: &Path, json: bool) -> Result<()> {
+    let comments = ops::comments(file)?;
+    if json {
+        return print_json(&comments);
+    }
+    for c in &comments {
+        println!(
+            "#{}\t{}\t{}\t{}",
+            clean(&c.id),
+            opt(&c.author),
+            c.anchor_path.as_deref().unwrap_or("-"),
+            clean(&c.text)
+        );
+    }
+    Ok(())
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
@@ -624,6 +1002,12 @@ fn print_edit_notes(outcome: &EditOutcome) {
     }
     if outcome.signature_stripped {
         println!("digital signature removed");
+    }
+    if outcome.skipped_revisions > 0 {
+        println!(
+            "tracked changes of an unsupported kind left as they are: {}",
+            outcome.skipped_revisions
+        );
     }
 }
 

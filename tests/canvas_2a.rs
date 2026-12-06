@@ -43,6 +43,7 @@ fn launch(doc: DocxDocument, path: Option<PathBuf>, caps: TerminalGraphicsCaps) 
         caps,
         pending_edits: Vec::new(),
         hangul_mode: false,
+        dirty: false,
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -107,6 +108,8 @@ fn para(id: u64, text: &str) -> UndoBlockData {
         indent: None,
         heading_level: None,
         images: Vec::new(),
+        list: None,
+        page_break_before: false,
     }
 }
 
@@ -172,6 +175,9 @@ fn diff_delete_a_then_edit_b_targets_original_b_and_undo_is_clean() {
     undo.record(UndoSnapshot {
         blocks: original.clone(),
         caret: (BlockId(1), 0),
+        working_doc_bytes: None,
+        working_epoch: 0,
+        baseline: None,
     });
     let edited = vec![para(2, "B edited"), para(3, "C")];
 
@@ -187,7 +193,9 @@ fn diff_delete_a_then_edit_b_targets_original_b_and_undo_is_clean() {
                 align: None,
                 spacing: None,
                 indent: None,
+                page_break_before: None,
                 preserve_base_style: true,
+                edit_hyperlinks: false,
             },
         ]
     );
@@ -196,6 +204,9 @@ fn diff_delete_a_then_edit_b_targets_original_b_and_undo_is_clean() {
         .undo(UndoSnapshot {
             blocks: edited,
             caret: (BlockId(2), 0),
+            working_doc_bytes: None,
+            working_epoch: 0,
+            baseline: None,
         })
         .unwrap();
     assert_eq!(restored.blocks, original);
@@ -241,6 +252,9 @@ fn undo_history_is_bounded() {
         undo.record(UndoSnapshot {
             blocks: vec![para(1, &i.to_string())],
             caret: (BlockId(1), 0),
+            working_doc_bytes: None,
+            working_epoch: 0,
+            baseline: None,
         });
     }
     assert_eq!(undo.len(), UNDO_LIMIT);
@@ -628,6 +642,7 @@ fn f6_hands_unsaved_edits_to_the_text_viewer_and_back() {
         caps: caps(TerminalImageProtocol::Sixel, 20),
         pending_edits: pending_edits.clone(),
         hangul_mode: false,
+        dirty,
     };
     let back = CanvasApp::new(doc, launch, (110, 32));
     assert_eq!(texts(&back), edited);

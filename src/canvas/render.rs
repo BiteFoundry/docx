@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
+use bitefoundry_docx::{BorderSpec, CellBorders};
 use bitefoundry_media::{
     compute_sixel_safe_pixel_height, decode_and_render_for_protocol, encode_sixel_rgba, FitBox,
     TerminalGraphicsCaps,
@@ -14,7 +15,8 @@ use unicode_width::UnicodeWidthChar;
 
 use super::image::{blit, ImageItem};
 use super::layout::{
-    CanvasBlock, CanvasDoc, Focus, ParaBlock, DEFAULT_FONT, HIGHLIGHTS, INK, META_BOLD,
+    parse_hex_color, CanvasBlock, CanvasDoc, Focus, MarkupView, ParaBlock, DEFAULT_FONT,
+    HIGHLIGHTS, INK, META_BOLD, PAGE_BREAK_H,
 };
 use super::table::TableBlock;
 
@@ -185,6 +187,21 @@ fn stroke_rect(
     fill_rect(rgba, w, h, (x + rw - t, y, t, rh), color);
 }
 
+/// Thickness in pixels and colour of a border edge; `None` for an edge set to no border. An
+/// edge the file says nothing about is a thin grey line.
+fn border_stroke(spec: Option<&BorderSpec>) -> Option<(i32, [u8; 4])> {
+    let Some(spec) = spec else {
+        return Some((1, BORDER_BG));
+    };
+    if matches!(spec.style.as_str(), "none" | "nil") {
+        return None;
+    }
+    // Eighths of a point to pixels at 96 dpi.
+    let px = (spec.size_eighths_pt.unwrap_or(4) as f32 / 6.0).round() as i32;
+    let color = spec.color.as_deref().and_then(parse_hex_color);
+    Some((px.clamp(1, 3), color.map_or(BORDER_BG, |c| c.as_rgba())))
+}
+
 /// The canvas being painted and what it is painted with.
 struct Painter<'a> {
     rgba: &'a mut [u8],
@@ -205,7 +222,9 @@ impl Painter<'_> {
         // Glyph boxes `(x0, x1, y0, y1, dy, faux_bold)`: the pixels of super- and subscript move
         // by `dy`, and bold text in a font without a bold face is drawn twice, a pixel apart.
         let mut shifted: Vec<(i32, i32, i32, i32, i32, bool)> = Vec::new();
-        p.editor.with_buffer(|buffer| {
+        // With all markup on, the tracked changes are drawn in place of the editor's text.
+        let caret_at = p.shown_markup().map(|_| p.caret_rect());
+        let mut glyph_boxes = |buffer: &Buffer| {
             for run in buffer.layout_runs() {
                 let (top, line_h) = (run.line_top as i32, run.line_height as i32);
                 for glyph in run.glyphs {
@@ -226,40 +245,47 @@ impl Painter<'_> {
                     }
                 }
             }
-        });
-        p.editor.draw(
-            self.fonts,
-            self.swash,
-            INK,
-            CURSOR_COLOR,
-            SELECT_BG,
-            SELECT_FG,
-            |rx, ry, rw, rh, color| {
-                // Glyphs arrive one pixel at a time; everything else is a larger rectangle.
-                let inside = |s: &&(i32, i32, i32, i32, i32, bool)| {
-                    (s.0..s.1).contains(&rx) && (s.2..s.3).contains(&ry)
-                };
-                let glyph = (rw, rh) == (1, 1);
-                let (dy, faux_bold) = shifted
-                    .iter()
-                    .find(inside)
-                    .filter(|_| glyph)
-                    .map_or((0, false), |s| (s.4, s.5));
-                let ry = ry + dy;
-                if faux_bold {
-                    let (r, g, b, a) = color.as_rgba_tuple();
-                    let soft = Color::rgba(r, g, b, (u16::from(a) * 3 / 4) as u8);
-                    blend_rect(rgba, w, h, (ox + rx + 1, oy + ry, 1, 1), soft);
-                }
-                // The editor reports its caret as a 1px-wide rectangle of line height.
-                let is_caret = rw == 1 && rh > 1 && color == CURSOR_COLOR;
-                if is_caret && !caret {
-                    return;
-                }
-                let rw = if is_caret { 2 } else { rw as i32 };
-                blend_rect(rgba, w, h, (ox + rx, oy + ry, rw, rh as i32), color);
-            },
-        );
+        };
+        match (caret_at, &p.markup) {
+            (Some(_), Some(markup)) => glyph_boxes(&markup.buffer),
+            _ => p.editor.with_buffer(glyph_boxes),
+        }
+        let mut put = |rx: i32, ry: i32, rw: u32, rh: u32, color: Color| {
+            // Glyphs arrive one pixel at a time; everything else is a larger rectangle.
+            let inside = |s: &&(i32, i32, i32, i32, i32, bool)| {
+                (s.0..s.1).contains(&rx) && (s.2..s.3).contains(&ry)
+            };
+            let glyph = (rw, rh) == (1, 1);
+            let (dy, faux_bold) = shifted
+                .iter()
+                .find(inside)
+                .filter(|_| glyph)
+                .map_or((0, false), |s| (s.4, s.5));
+            let ry = ry + dy;
+            if faux_bold {
+                let (r, g, b, a) = color.as_rgba_tuple();
+                let soft = Color::rgba(r, g, b, (u16::from(a) * 3 / 4) as u8);
+                blend_rect(rgba, w, h, (ox + rx + 1, oy + ry, 1, 1), soft);
+            }
+            // The editor reports its caret as a 1px-wide rectangle of line height.
+            let is_caret = rw == 1 && rh > 1 && color == CURSOR_COLOR;
+            if is_caret && !caret {
+                return;
+            }
+            let rw = if is_caret { 2 } else { rw as i32 };
+            blend_rect(rgba, w, h, (ox + rx, oy + ry, rw, rh as i32), color);
+        };
+        match (caret_at, &mut p.markup) {
+            (Some((x, y, line_h)), Some(markup)) => {
+                markup.buffer.draw(self.fonts, self.swash, INK, &mut put);
+                put(x, y, 1, line_h as u32, CURSOR_COLOR);
+            }
+            _ => {
+                let (fonts, swash) = (&mut *self.fonts, &mut *self.swash);
+                p.editor
+                    .draw(fonts, swash, INK, CURSOR_COLOR, SELECT_BG, SELECT_FG, put);
+            }
+        }
         for (idx, image) in p.images.iter().enumerate() {
             let (ix, iy, iw, ih) = image.rect;
             let rect = (ox + ix, oy + iy, iw, ih);
@@ -272,6 +298,37 @@ impl Painter<'_> {
                 stroke_rect(self.rgba, self.size, outline, 2, FOCUS_BORDER);
             }
         }
+    }
+
+    /// Draws one line of `text` with its top at `y`. `anchor` says which point of the line is
+    /// at `x`: `0.0` its left end, `0.5` its centre, `1.0` its right end.
+    fn label(&mut self, text: &str, metrics: Metrics, (x, y): (i32, i32), anchor: f32) {
+        let (w, h) = self.size;
+        let mut label = Buffer::new(self.fonts, metrics);
+        let attrs = Attrs::new().family(Family::Name(DEFAULT_FONT)).color(INK);
+        label.set_text(text, &attrs, Shaping::Advanced, None);
+        label.shape_until_scroll(self.fonts, false);
+        let width = label.layout_runs().next().map_or(0.0, |run| run.line_w);
+        let x = x - (width * anchor) as i32;
+        let rgba = &mut *self.rgba;
+        label.draw(self.fonts, self.swash, INK, |rx, ry, rw, rh, color| {
+            blend_rect(rgba, w, h, (x + rx, y + ry, rw as i32, rh as i32), color);
+        });
+    }
+
+    /// The dashed line and label of a page break, in the strip that starts at canvas row `y`.
+    fn page_break(&mut self, y: i32) {
+        let (w, h) = self.size;
+        let (left, right) = (self.vt.paper_x, self.vt.paper_x + self.vt.paper_w);
+        let centre = (left + right) / 2;
+        for x in (left + 8..right - 12).step_by(8) {
+            // The label sits in a gap in the middle of the line.
+            if (x - centre).abs() > 48 {
+                let dash = (x, y + PAGE_BREAK_H / 2, 5, 1);
+                fill_rect(self.rgba, w, h, dash, BORDER_BG);
+            }
+        }
+        self.label("Page Break", Metrics::new(11.0, 14.0), (centre, y + 4), 0.5);
     }
 
     /// A labelled box in place of an image that cannot be shown.
@@ -291,29 +348,61 @@ impl Painter<'_> {
         });
     }
 
-    /// Draws the grid, the header tint and every cell of `t`; `active` is the focused cell.
+    /// Draws every cell of `t` with its fill, borders and text; `active` is the focused cell.
+    /// A merged cell is drawn once, over all the rows and columns it spans.
     fn table(&mut self, t: &mut TableBlock, active: Option<(usize, usize)>, show_caret: bool) {
+        type Edge = fn(&CellBorders) -> &Option<BorderSpec>;
         let (w, h) = self.size;
         let (ox, oy) = self.vt.doc_to_canvas(0, t.y_top);
-        let cell_rect = |t: &TableBlock, row: usize, col: usize| {
-            let (x, cw) = t.cell_span(row, col);
-            // One pixel wider and taller, so neighbouring cells share their border line.
-            (ox + x, oy + t.row_ys[row], cw + 1, t.row_hs[row] + 1)
-        };
-        for r in 0..t.rows.len() {
-            for c in 0..t.rows[r].cells.len() {
-                let rect = cell_rect(t, r, c);
-                if r == 0 {
-                    fill_rect(self.rgba, w, h, rect, HEADER_BG);
-                }
-                stroke_rect(self.rgba, self.size, rect, 1, BORDER_BG);
-                let caret = show_caret && active == Some((r, c));
-                self.para(&mut t.rows[r].cells[c].para, caret, None);
-            }
-        }
+        let (rows, cols) = (t.rows.len(), t.col_ids.len());
         let focused = active.filter(|&(r, c)| t.rows.get(r).is_some_and(|row| c < row.cells.len()));
-        if let Some((r, c)) = focused {
-            stroke_rect(self.rgba, self.size, cell_rect(t, r, c), 2, FOCUS_BORDER);
+        let focused = focused.map(|(r, c)| t.master(r, c));
+        let mut focus_rect = None;
+        for f in t.footprints.clone() {
+            let (x, y, cw, ch) = t.cell_rect(&f);
+            // One pixel wider and taller, so neighbouring cells share their border line.
+            let (x, y, cw, ch) = (ox + x, oy + y, cw + 1, ch + 1);
+            let at = (f.physical_row, f.physical_col);
+            let cell = &t.rows[at.0].cells[at.1];
+            let shading = cell.shading.as_deref().and_then(parse_hex_color);
+            let fill = shading.map(|c| c.as_rgba());
+            if let Some(fill) = fill.or((at.0 == 0).then_some(HEADER_BG)) {
+                fill_rect(self.rgba, w, h, (x, y, cw, ch), fill);
+            }
+            // The cell's own border, else the table's: its outer one on the table's edge and
+            // its inside one between cells.
+            let stroke = |own: Edge, inside: Edge, outer: bool| {
+                let of_cell = cell.borders.as_ref().and_then(|b| own(b).as_ref());
+                let of_table = t.borders.as_ref();
+                let of_table =
+                    of_table.and_then(|b| if outer { own(b) } else { inside(b) }.as_ref());
+                border_stroke(of_cell.or(of_table))
+            };
+            let (bottom, right) = (f.row_start + f.row_span, f.col_start + f.col_span);
+            let edges = [
+                stroke(|b| &b.top, |b| &b.inside_h, f.row_start == 0),
+                stroke(|b| &b.bottom, |b| &b.inside_h, bottom == rows),
+                stroke(|b| &b.left, |b| &b.inside_v, f.col_start == 0),
+                stroke(|b| &b.right, |b| &b.inside_v, right == cols),
+            ];
+            for (side, edge) in edges.into_iter().enumerate() {
+                let Some((px, color)) = edge else { continue };
+                let line = match side {
+                    0 => (x, y, cw, px),
+                    1 => (x, y + ch - px, cw, px),
+                    2 => (x, y, px, ch),
+                    _ => (x + cw - px, y, px, ch),
+                };
+                fill_rect(self.rgba, w, h, line, color);
+            }
+            if focused == Some(at) {
+                focus_rect = Some((x, y, cw, ch));
+            }
+            let caret = show_caret && focused == Some(at);
+            self.para(&mut t.rows[at.0].cells[at.1].para, caret, None);
+        }
+        if let Some(rect) = focus_rect {
+            stroke_rect(self.rgba, self.size, rect, 2, FOCUS_BORDER);
         }
     }
 }
@@ -354,7 +443,12 @@ pub fn paint_canvas(
     );
     fill_rect(rgba, w, h, paper, PAPER_BG);
 
-    let CanvasDoc { fonts, blocks, .. } = doc;
+    let CanvasDoc {
+        fonts,
+        blocks,
+        markup,
+        ..
+    } = doc;
     let mut painter = Painter {
         rgba,
         size: (w, h),
@@ -364,12 +458,20 @@ pub fn paint_canvas(
     };
     for (idx, block) in blocks.iter_mut().enumerate() {
         let (ox, oy) = vt.doc_to_canvas(0, block.y_top());
-        if oy + block.height() < 0 || oy >= h {
+        if oy + block.height() < 0 || oy - PAGE_BREAK_H >= h {
             continue;
         }
         match block {
             CanvasBlock::Paragraph(p) => {
-                if p.has_revisions {
+                if p.page_break_before {
+                    painter.page_break(oy - PAGE_BREAK_H);
+                }
+                if let Some(list) = &p.list {
+                    // The marker ends a little left of the first line of the text.
+                    let metrics = p.editor.with_buffer(Buffer::metrics);
+                    painter.label(&list.marker, metrics, (ox + p.x_left - 6, oy), 1.0);
+                }
+                if p.has_revisions && *markup != MarkupView::NoMarkup {
                     fill_rect(painter.rgba, w, h, (ox - 12, oy, 3, p.height), REVISION_BAR);
                 }
                 if !p.comment_ids.is_empty() {

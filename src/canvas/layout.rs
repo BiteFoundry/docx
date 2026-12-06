@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 
+use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
-    BodyBlock, DocEdit, DocStats, DocTarget, DocxDocument, InlineSegment, ParagraphAlign,
-    ParagraphData, ParagraphIndent, ParagraphSpacing, StyledRunInput, TableData, TableRowData,
-    VertAlign,
+    BodyBlock, CellBorders, CellVAlign, DocEdit, DocStats, DocTarget, DocxDocument, InlineSegment,
+    ListKind, ListMarker, ListSpec, ParagraphAlign, ParagraphData, ParagraphIndent,
+    ParagraphSpacing, StyledRunInput, TableData, TableRowData, VertAlign,
 };
 use cosmic_text::{
     Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family,
@@ -28,8 +29,14 @@ pub const DEFAULT_HALF_PT: u16 = 22;
 pub const BLOCK_GAP: i32 = 8;
 pub const INK: Color = Color::rgb(0x1E, 0x29, 0x3B);
 pub const PREEDIT_COLOR: Color = Color::rgb(0x1D, 0x4E, 0xD8);
+/// Colour of hyperlink text that has no colour of its own.
+pub const LINK_COLOR: Color = Color::rgb(0x1D, 0x4E, 0xD8);
+/// Hanging indent of one list level in pixels; the marker is drawn in it.
+pub const LIST_INDENT: i32 = 24;
+/// Height of the strip a page break takes above its paragraph.
+pub const PAGE_BREAK_H: i32 = 22;
 /// `w:highlight` names and the pastel each is painted with; an unknown name gets the first.
-pub const HIGHLIGHTS: [(&str, [u8; 4]); 7] = [
+pub const HIGHLIGHTS: [(&str, [u8; 4]); 16] = [
     ("yellow", [0xFE, 0xF0, 0x8A, 0xFF]),
     ("green", [0xBB, 0xF7, 0xD0, 0xFF]),
     ("cyan", [0xA5, 0xF3, 0xFC, 0xFF]),
@@ -37,7 +44,31 @@ pub const HIGHLIGHTS: [(&str, [u8; 4]); 7] = [
     ("blue", [0xBF, 0xDB, 0xFE, 0xFF]),
     ("red", [0xFE, 0xCA, 0xCA, 0xFF]),
     ("lightGray", [0xE2, 0xE8, 0xF0, 0xFF]),
+    ("darkBlue", [0x00, 0x00, 0x80, 0xFF]),
+    ("darkCyan", [0x00, 0x80, 0x80, 0xFF]),
+    ("darkGreen", [0x00, 0x80, 0x00, 0xFF]),
+    ("darkMagenta", [0x80, 0x00, 0x80, 0xFF]),
+    ("darkRed", [0x80, 0x00, 0x00, 0xFF]),
+    ("darkYellow", [0x80, 0x80, 0x00, 0xFF]),
+    ("darkGray", [0x80, 0x80, 0x80, 0xFF]),
+    ("black", [0x00, 0x00, 0x00, 0xFF]),
+    ("white", [0xFF, 0xFF, 0xFF, 0xFF]),
 ];
+/// Text colour of a tracked insertion and of a tracked deletion in [`MarkupView::All`].
+pub const INSERTED_COLOR: Color = Color::rgb(0x1D, 0x4E, 0xD8);
+pub const DELETED_COLOR: Color = Color::rgb(0xB9, 0x1C, 0x1C);
+
+/// How tracked changes are shown, cycled by `Alt+M`. It never changes what is edited or saved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MarkupView {
+    /// A red bar beside each paragraph that has tracked changes.
+    #[default]
+    Simple,
+    /// The bar, with insertions underlined in blue and deletions struck through in crimson.
+    All,
+    /// The text as if every change was accepted, without any mark.
+    NoMarkup,
+}
 /// Glyph tag bit of bold text, which the painter thickens when the font has no bold face.
 pub const META_BOLD: usize = 1 << 9;
 
@@ -56,6 +87,7 @@ fn same_style(a: &StyledRunInput, b: &StyledRunInput) -> bool {
         && a.color == b.color
         && a.highlight == b.highlight
         && a.vert_align == b.vert_align
+        && a.hyperlink == b.hyperlink
 }
 
 /// Drops empty runs and merges neighbours that share a style.
@@ -100,6 +132,11 @@ fn split_runs_at(runs: &mut Vec<StyledRunInput>, offset: usize) -> usize {
 /// Visible, editable runs of a paragraph. Deleted (`<w:del>`) text is never loaded, so an edit
 /// cannot bring it back.
 pub fn runs_from_paragraph(p: &ParagraphData) -> Vec<StyledRunInput> {
+    runs_from_segments(&p.segments)
+}
+
+/// The editable runs of `segments`: everything but deleted text, page breaks and images.
+pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
     let mut runs: Vec<StyledRunInput> = Vec::new();
     let push_char = |runs: &mut Vec<StyledRunInput>, ch: char| match runs.last_mut() {
         Some(last) => last.text.push(ch),
@@ -108,7 +145,7 @@ pub fn runs_from_paragraph(p: &ParagraphData) -> Vec<StyledRunInput> {
             ..StyledRunInput::default()
         }),
     };
-    for seg in &p.segments {
+    for seg in segments {
         match seg {
             InlineSegment::Text {
                 text,
@@ -121,6 +158,7 @@ pub fn runs_from_paragraph(p: &ParagraphData) -> Vec<StyledRunInput> {
                 color,
                 highlight,
                 vert_align,
+                hyperlink,
             } => runs.push(StyledRunInput {
                 text: text.clone(),
                 bold: *bold,
@@ -132,6 +170,7 @@ pub fn runs_from_paragraph(p: &ParagraphData) -> Vec<StyledRunInput> {
                 color: color.clone(),
                 highlight: highlight.clone(),
                 vert_align: *vert_align,
+                hyperlink: hyperlink.clone(),
             }),
             InlineSegment::Inserted { text, .. } => runs.push(StyledRunInput {
                 text: text.clone(),
@@ -139,7 +178,9 @@ pub fn runs_from_paragraph(p: &ParagraphData) -> Vec<StyledRunInput> {
             }),
             InlineSegment::Tab => push_char(&mut runs, '\t'),
             InlineSegment::LineBreak => push_char(&mut runs, '\n'),
-            InlineSegment::Deleted { .. } | InlineSegment::Image { .. } => {}
+            InlineSegment::PageBreak
+            | InlineSegment::Deleted { .. }
+            | InlineSegment::Image { .. } => {}
         }
     }
     normalize_runs(&mut runs);
@@ -177,7 +218,7 @@ fn run_metrics(
     Metrics::new(if small { px * 0.72 } else { px }, line_height)
 }
 
-fn parse_hex_color(hex: &str) -> Option<Color> {
+pub(super) fn parse_hex_color(hex: &str) -> Option<Color> {
     let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()?;
     (hex.trim_start_matches('#').len() == 6).then(|| {
         Color::rgb(
@@ -215,14 +256,15 @@ fn run_attrs<'a>(
         } else {
             Style::Normal
         })
-        .color(
-            run.color
-                .as_deref()
-                .and_then(parse_hex_color)
-                .unwrap_or(INK),
-        );
+        .color(run.color.as_deref().and_then(parse_hex_color).unwrap_or(
+            if run.hyperlink.is_some() {
+                LINK_COLOR
+            } else {
+                INK
+            },
+        ));
     attrs.text_decoration = TextDecoration {
-        underline: if run.underline {
+        underline: if run.underline || run.hyperlink.is_some() {
             UnderlineStyle::Single
         } else {
             UnderlineStyle::None
@@ -231,6 +273,15 @@ fn run_attrs<'a>(
         ..TextDecoration::new()
     };
     attrs
+}
+
+fn cosmic_align(align: ParagraphAlign) -> Align {
+    match align {
+        ParagraphAlign::Left => Align::Left,
+        ParagraphAlign::Center => Align::Center,
+        ParagraphAlign::Right => Align::Right,
+        ParagraphAlign::Justify => Align::Justified,
+    }
 }
 
 fn cursor_at(text: &str, offset: usize) -> Cursor {
@@ -248,6 +299,18 @@ fn offset_of(text: &str, cursor: Cursor) -> usize {
     (line_start + cursor.index).min(text.len())
 }
 
+/// Rectangle of `cursor` in `buffer` as `(x, y, height)`.
+fn cursor_rect(buffer: &Buffer, cursor: Cursor) -> (i32, i32, i32) {
+    buffer
+        .layout_runs()
+        .filter(|run| run.line_i == cursor.line)
+        .find_map(|run| {
+            run.cursor_position(&cursor)
+                .map(|x| (x as i32, run.line_top as i32, run.line_height as i32))
+        })
+        .unwrap_or((0, 0, buffer.metrics().line_height as i32))
+}
+
 fn buffer_height(buffer: &Buffer) -> i32 {
     buffer
         .layout_runs()
@@ -256,6 +319,109 @@ fn buffer_height(buffer: &Buffer) -> i32 {
             run.line_top + run.line_height
         })
         .ceil() as i32
+}
+
+/// List membership of a paragraph. `num_id` is the file's `w:numId`, or a negative id shared by
+/// the items of a list that is not saved yet. `marker` is set again by every layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasList {
+    pub kind: ListKind,
+    pub level: u8,
+    pub num_id: Option<i32>,
+    pub marker: String,
+}
+
+impl CanvasList {
+    pub fn spec(&self) -> ListSpec {
+        ListSpec {
+            kind: self.kind,
+            level: self.level,
+            num_id: self.num_id,
+        }
+    }
+}
+
+impl From<&ListSpec> for CanvasList {
+    fn from(spec: &ListSpec) -> Self {
+        Self {
+            kind: spec.kind,
+            level: spec.level,
+            num_id: spec.num_id,
+            marker: String::new(),
+        }
+    }
+}
+
+impl From<&ListMarker> for CanvasList {
+    fn from(lm: &ListMarker) -> Self {
+        let kind = if !lm.ordered {
+            ListKind::Bullet
+        } else if lm.marker.chars().any(|ch| ('가'..='하').contains(&ch)) {
+            ListKind::Ganada
+        } else {
+            ListKind::Decimal
+        };
+        Self {
+            kind,
+            level: lm.ilvl,
+            num_id: Some(lm.num_id),
+            marker: lm.marker.clone(),
+        }
+    }
+}
+
+/// Marker of a list item at level `at`, given the item counts of its list up to that level. It
+/// is the marker the saved list gets: `1.1.` below `1.`, and `1)` below `가.`.
+fn list_marker(kind: ListKind, at: usize, counts: &[i32; 9]) -> String {
+    match kind {
+        ListKind::Bullet => ["•", "◦", "▪"][at % 3].to_string(),
+        ListKind::Decimal => (0..=at).map(|k| format!("{}.", counts[k].max(1))).collect(),
+        ListKind::Ganada if at.is_multiple_of(2) => {
+            format!("{}.", format_counter("ganada", counts[at]))
+        }
+        ListKind::Ganada => format!("{})", counts[at]),
+    }
+}
+
+type CellStyle = (Option<String>, Option<CellVAlign>, Option<CellBorders>);
+
+/// What the file holds that the baseline and the undo data have no field for, by the id of the
+/// paragraph, table, row or cell.
+#[derive(Default)]
+struct SavedProps {
+    /// List, page break and bookmark names of each paragraph.
+    paras: HashMap<BlockId, (Option<ListSpec>, bool, Vec<String>)>,
+    /// Segments of each paragraph that has tracked changes.
+    revisions: HashMap<BlockId, Vec<InlineSegment>>,
+    /// Shading, vertical alignment and borders of each cell.
+    cells: HashMap<BlockId, CellStyle>,
+    /// `gridBefore` of each row.
+    rows: HashMap<BlockId, u16>,
+    /// Borders of each table.
+    tables: HashMap<BlockId, Option<CellBorders>>,
+}
+
+/// A paragraph laid out with its tracked deletions in it, for [`MarkupView::All`]. It is only
+/// drawn: `text` never reaches the runs that are edited and saved.
+pub struct MarkupLayout {
+    pub buffer: Buffer,
+    text: String,
+    /// Start and length in `text` of each deletion, in order.
+    deleted: Vec<(usize, usize)>,
+}
+
+impl MarkupLayout {
+    /// Where offset `at` of the editable text is in `text`.
+    fn shown_offset(&self, at: usize) -> usize {
+        let pass = |at, &(start, len): &(usize, usize)| if start <= at { at + len } else { at };
+        self.deleted.iter().fold(at, pass)
+    }
+
+    /// The offset in the editable text of offset `shown` of `text`; inside a deletion, its start.
+    fn edited_offset(&self, shown: usize) -> usize {
+        let hidden = |&(start, len): &(usize, usize)| shown.saturating_sub(start).min(len);
+        shown - self.deleted.iter().map(hidden).sum::<usize>()
+    }
 }
 
 /// One editable paragraph: `runs` is the data that gets saved, `editor` is its laid-out cache.
@@ -267,7 +433,16 @@ pub struct ParaBlock {
     pub spacing: Option<ParagraphSpacing>,
     pub indent: Option<ParagraphIndent>,
     pub has_revisions: bool,
+    /// What the file holds for a paragraph with tracked changes, deleted text included.
+    pub revision_segments: Vec<InlineSegment>,
+    /// The tracked changes laid out for display, while [`MarkupView::All`] is on and `runs` is
+    /// still what the file holds.
+    pub(super) markup: Option<MarkupLayout>,
     pub comment_ids: Vec<String>,
+    pub list: Option<CanvasList>,
+    /// Names of the bookmarks that start in the paragraph, which `#name` links jump to.
+    pub bookmarks: Vec<String>,
+    pub page_break_before: bool,
     pub runs: Vec<StyledRunInput>,
     pub editor: Editor<'static>,
     /// Style used while the paragraph has no text.
@@ -303,7 +478,12 @@ impl ParaBlock {
             spacing: None,
             indent: None,
             has_revisions: false,
+            revision_segments: Vec::new(),
+            markup: None,
             comment_ids: Vec::new(),
+            list: None,
+            bookmarks: Vec::new(),
+            page_break_before: false,
             runs,
             editor: Editor::new(buffer),
             empty_style,
@@ -323,15 +503,108 @@ impl ParaBlock {
 
     /// Height of the laid-out text alone, without the images below it.
     pub fn text_height(&self) -> i32 {
-        self.editor.with_buffer(buffer_height)
+        match self.shown_markup() {
+            Some(markup) => buffer_height(&markup.buffer),
+            None => self.editor.with_buffer(buffer_height),
+        }
+    }
+
+    /// The tracked-change layout when it is what is drawn; a selection is drawn by the editor.
+    pub(super) fn shown_markup(&self) -> Option<&MarkupLayout> {
+        self.markup.as_ref().filter(|_| self.selection().is_none())
+    }
+
+    /// Lays the tracked changes out for [`MarkupView::All`], making room for the deleted text.
+    fn project(&mut self, fonts: &mut FontSystem) {
+        let segments = &self.revision_segments;
+        if segments.is_empty() || self.runs != runs_from_segments(segments) {
+            return;
+        }
+        // Each run with `Some(true)` for a deletion and `Some(false)` for an insertion.
+        let mut shown: Vec<(StyledRunInput, Option<bool>)> = Vec::new();
+        for seg in segments {
+            let (text, deleted) = match seg {
+                InlineSegment::Inserted { text, .. } => (text, false),
+                InlineSegment::Deleted { text, .. } => (text, true),
+                other => {
+                    let runs = runs_from_segments(std::slice::from_ref(other));
+                    shown.extend(runs.into_iter().map(|run| (run, None)));
+                    continue;
+                }
+            };
+            let run = StyledRunInput {
+                text: text.clone(),
+                ..StyledRunInput::default()
+            };
+            shown.push((run, Some(deleted)));
+        }
+        let (heading, spacing) = (self.heading_level, self.spacing.as_ref());
+        let base = self.runs.first().unwrap_or(&self.empty_style);
+        let (mut text, mut deleted) = (String::new(), Vec::new());
+        let mut spans = Vec::with_capacity(shown.len());
+        for (run, mark) in &shown {
+            let mut attrs = run_attrs(run, heading, spacing);
+            match mark {
+                Some(true) => {
+                    attrs = attrs.color(DELETED_COLOR);
+                    attrs.text_decoration.strikethrough = true;
+                    deleted.push((text.len(), run.text.len()));
+                }
+                Some(false) => {
+                    attrs = attrs.color(INSERTED_COLOR);
+                    attrs.text_decoration.underline = UnderlineStyle::Single;
+                }
+                None => {}
+            }
+            text.push_str(&run.text);
+            spans.push((run.text.as_str(), attrs));
+        }
+        let mut buffer = Buffer::new(fonts, run_metrics(base, heading, spacing));
+        buffer.set_size(self.editor.with_buffer(Buffer::size).0, None);
+        let (base, align) = (run_attrs(base, heading, spacing), cosmic_align(self.align));
+        buffer.set_rich_text(spans, &base, Shaping::Advanced, Some(align));
+        buffer.shape_until_scroll(fonts, false);
+        let extra = (buffer_height(&buffer) - self.text_height()).max(0);
+        self.height += extra;
+        for image in &mut self.images {
+            image.rect.1 += extra;
+        }
+        self.markup = Some(MarkupLayout {
+            buffer,
+            text,
+            deleted,
+        });
+    }
+
+    /// The point of the editor's own layout that shows the text drawn at `(x, y)`.
+    fn editor_point(&self, x: i32, y: i32) -> (i32, i32) {
+        let hit = self.shown_markup().and_then(|markup| {
+            let cursor = markup.buffer.hit(x as f32, y as f32)?;
+            Some(markup.edited_offset(offset_of(&markup.text, cursor)))
+        });
+        let Some(at) = hit else { return (x, y) };
+        let cursor = cursor_at(&self.text(), at);
+        let (x, y, h) = self.editor.with_buffer(|b| cursor_rect(b, cursor));
+        (x, y + h / 2)
+    }
+
+    /// Runs of the text in `start..end`.
+    pub fn runs_in(&self, start: usize, end: usize) -> Vec<StyledRunInput> {
+        let mut runs = self.runs.clone();
+        let to = split_runs_at(&mut runs, end);
+        runs.truncate(to);
+        let from = split_runs_at(&mut runs, start);
+        runs.split_off(from)
     }
 
     /// Shapes the text and places the paragraph, with its images, at `(x_left, y_top)`. The
-    /// indents narrow the text, but never below 80 pixels.
+    /// indents and the list level narrow the text, but never below 80 pixels.
     pub(super) fn layout(&mut self, fonts: &mut FontSystem, x_left: i32, y_top: i32, text_w: i32) {
         let indent = self.indent.as_ref();
         let px = |twips: Option<i32>| twips.map_or(0, twips_to_px).max(0);
-        let left = px(indent.and_then(|i| i.left_twips)).min((text_w - 80).max(0));
+        let list = self.list.as_ref();
+        let list = list.map_or(0, |l| (i32::from(l.level) + 1) * LIST_INDENT);
+        let left = (px(indent.and_then(|i| i.left_twips)) + list).min((text_w - 80).max(0));
         let right = px(indent.and_then(|i| i.right_twips)).min((text_w - 80 - left).max(0));
         let width = (text_w - left - right) as f32;
         self.editor
@@ -385,19 +658,25 @@ impl ParaBlock {
             .map_or_else(|| self.empty_style.clone(), style_of)
     }
 
+    /// Byte range of the run that holds the character before `offset`.
+    pub fn run_span(&self, offset: usize) -> Option<(usize, usize)> {
+        let mut start = 0;
+        self.runs.iter().find_map(|run| {
+            let span = (start, start + run.text.len());
+            start = span.1;
+            (offset <= span.1).then_some(span)
+        })
+    }
+
     /// Caret rectangle inside the paragraph as `(x, y, height)`.
     pub fn caret_rect(&self) -> (i32, i32, i32) {
+        if let Some(markup) = self.shown_markup() {
+            let at = markup.shown_offset(self.caret());
+            return cursor_rect(&markup.buffer, cursor_at(&markup.text, at));
+        }
         let cursor = self.editor.cursor();
-        self.editor.with_buffer(|buffer| {
-            buffer
-                .layout_runs()
-                .filter(|run| run.line_i == cursor.line)
-                .find_map(|run| {
-                    run.cursor_position(&cursor)
-                        .map(|x| (x as i32, run.line_top as i32, run.line_height as i32))
-                })
-                .unwrap_or((0, 0, buffer.metrics().line_height as i32))
-        })
+        self.editor
+            .with_buffer(|buffer| cursor_rect(buffer, cursor))
     }
 
     fn insert(&mut self, offset: usize, text: &str, style: &StyledRunInput) {
@@ -458,12 +737,7 @@ impl ParaBlock {
         if spans.is_empty() {
             spans.push(("", base_attrs.clone()));
         }
-        let align = match self.align {
-            ParagraphAlign::Left => Align::Left,
-            ParagraphAlign::Center => Align::Center,
-            ParagraphAlign::Right => Align::Right,
-            ParagraphAlign::Justify => Align::Justified,
-        };
+        let align = cosmic_align(self.align);
         let metrics = run_metrics(base, heading, spacing);
         let newlines = |r: &StyledRunInput| r.text.matches('\n').count();
         let line_count = self.runs.iter().map(newlines).sum::<usize>() + 1;
@@ -638,6 +912,10 @@ pub enum BlockView<'a> {
         indent: &'a Option<ParagraphIndent>,
         heading_level: Option<u8>,
         images: &'a [ImageItem],
+        /// The list to save, when it is not the one in the file (`Some(None)` takes it off).
+        list: Option<Option<ListSpec>>,
+        /// The page break to save, when it is not the one in the file.
+        page_break_before: Option<bool>,
     },
     Table {
         id: BlockId,
@@ -665,6 +943,8 @@ impl<'a> From<&'a UndoBlockData> for BlockView<'a> {
                 indent,
                 heading_level,
                 images,
+                list,
+                page_break_before,
             } => Self::Paragraph {
                 id: *id,
                 runs,
@@ -673,6 +953,9 @@ impl<'a> From<&'a UndoBlockData> for BlockView<'a> {
                 indent,
                 heading_level: *heading_level,
                 images,
+                // With no file to compare with, whatever is set is new.
+                list: list.clone().map(Some),
+                page_break_before: page_break_before.then_some(true),
             },
             UndoBlockData::Table {
                 id, col_ids, rows, ..
@@ -739,7 +1022,9 @@ fn diff_cells(
                     align: (old_align != cell.align).then_some(cell.align),
                     spacing: None,
                     indent: None,
+                    page_break_before: None,
                     preserve_base_style: true,
+                    edit_hyperlinks: false,
                 });
             }
         }
@@ -850,6 +1135,8 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                     spacing,
                     indent,
                     images,
+                    list,
+                    page_break_before,
                     ..
                 },
                 Some(old),
@@ -870,15 +1157,28 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                     (old.spacing != **spacing).then(|| (*spacing).clone().unwrap_or_default());
                 let indent =
                     (old.indent != **indent).then(|| (*indent).clone().unwrap_or_default());
-                if old.runs != *runs || old.align != *align || spacing.is_some() || indent.is_some()
+                let has_link = |runs: &[StyledRunInput]| runs.iter().any(|r| r.hyperlink.is_some());
+                if old.runs != *runs
+                    || old.align != *align
+                    || spacing.is_some()
+                    || indent.is_some()
+                    || page_break_before.is_some()
                 {
                     edits.push(DocEdit::SetParagraph {
-                        path,
+                        path: path.clone(),
                         runs: runs.to_vec(),
                         align: (old.align != *align).then_some(*align),
                         spacing,
                         indent,
+                        page_break_before: *page_break_before,
                         preserve_base_style: true,
+                        edit_hyperlinks: has_link(&old.runs) || has_link(runs),
+                    });
+                }
+                if let Some(list) = list {
+                    edits.push(DocEdit::SetParagraphList {
+                        path,
+                        list: list.clone(),
                     });
                 }
             }
@@ -921,11 +1221,14 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                 indent,
                 heading_level,
                 images,
+                list,
+                page_break_before,
             } => {
                 live.insert(cursor, (*id, false));
                 let align = (*align != ParagraphAlign::Left).then_some(*align);
                 // A new paragraph with an image is created by the image insert, then filled.
                 let image = images.first();
+                let links = runs.iter().any(|r| r.hyperlink.is_some());
                 let mut fill = !runs.is_empty() || align.is_some();
                 match image.and_then(|i| i.insert_edit(after_path.clone())) {
                     Some(edit) => edits.push(edit),
@@ -939,15 +1242,25 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                         fill = false;
                     }
                 }
-                // The insert carries no spacing or indent, so those follow in an edit of their own.
-                if fill || spacing.is_some() || indent.is_some() {
+                // The insert carries no spacing, indent, page break, link or list, so those
+                // follow in edits of their own.
+                let breaks = page_break_before.is_some();
+                if fill || spacing.is_some() || indent.is_some() || breaks || links {
                     edits.push(DocEdit::SetParagraph {
                         path: live_path(&live, cursor),
                         runs: runs.to_vec(),
                         align: align.filter(|_| fill),
                         spacing: (*spacing).clone(),
                         indent: (*indent).clone(),
+                        page_break_before: *page_break_before,
                         preserve_base_style: true,
+                        edit_hyperlinks: links,
+                    });
+                }
+                if let Some(list @ Some(_)) = list {
+                    edits.push(DocEdit::SetParagraphList {
+                        path: live_path(&live, cursor),
+                        list: list.clone(),
                     });
                 }
             }
@@ -971,15 +1284,25 @@ pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> 
         .blocks
         .iter()
         .map(|block| match block {
-            CanvasBlock::Paragraph(p) => BlockView::Paragraph {
-                id: p.id,
-                runs: &p.runs,
-                align: p.align,
-                spacing: &p.spacing,
-                indent: &p.indent,
-                heading_level: p.heading_level,
-                images: &p.images,
-            },
+            CanvasBlock::Paragraph(p) => {
+                let list = p.list.as_ref().map(CanvasList::spec);
+                let (old_list, old_break) = match doc.saved.paras.get(&p.id) {
+                    Some((list, page_break, _)) => (list.clone(), *page_break),
+                    None => (None, false),
+                };
+                BlockView::Paragraph {
+                    id: p.id,
+                    runs: &p.runs,
+                    align: p.align,
+                    spacing: &p.spacing,
+                    indent: &p.indent,
+                    heading_level: p.heading_level,
+                    images: &p.images,
+                    list: (list != old_list).then_some(list),
+                    page_break_before: (p.page_break_before != old_break)
+                        .then_some(p.page_break_before),
+                }
+            }
             CanvasBlock::Table(t) => BlockView::Table {
                 id: t.id,
                 cols: &t.col_ids,
@@ -1033,7 +1356,10 @@ pub struct CanvasDoc {
     pub text_w: f32,
     /// Total laid-out height in pixels.
     pub height: i32,
+    /// How tracked changes are drawn; [`Self::set_markup`] changes it.
+    pub markup: MarkupView,
     next_id: u64,
+    saved: SavedProps,
 }
 
 impl CanvasDoc {
@@ -1044,7 +1370,9 @@ impl CanvasDoc {
             blocks: Vec::new(),
             text_w,
             height: 0,
+            markup: MarkupView::default(),
             next_id: 1,
+            saved: SavedProps::default(),
         };
         let baseline = doc.load(docx, Vec::new());
         (doc, baseline)
@@ -1078,7 +1406,13 @@ impl CanvasDoc {
                         block.rebuild(&mut self.fonts);
                     }
                     block.has_revisions = p.has_revisions;
+                    if p.has_revisions {
+                        block.revision_segments.clone_from(&p.segments);
+                    }
                     block.comment_ids.clone_from(&p.comment_ids);
+                    block.list = p.list.as_ref().map(CanvasList::from);
+                    block.bookmarks.clone_from(&p.bookmark_names);
+                    block.page_break_before = p.page_break_before;
                     let kept = match old.get(i) {
                         Some(CanvasBlock::Paragraph(o)) => o.images.as_slice(),
                         _ => &[],
@@ -1150,8 +1484,39 @@ impl CanvasDoc {
                 }
             }
         }
+        self.sync_saved(docx, &baseline);
         self.layout();
         baseline
+    }
+
+    /// Reads from `docx` what `baseline`, the ids of its blocks, has no field for. Called
+    /// whenever the file the canvas compares with changes.
+    pub fn sync_saved(&mut self, docx: &DocxDocument, baseline: &SavedBaseline) {
+        let mut saved = SavedProps::default();
+        for (block, body) in baseline.blocks.iter().zip(docx.blocks()) {
+            match (body, &block.table) {
+                (BodyBlock::Paragraph(p), _) => {
+                    let list = p.list.as_ref().map(|lm| CanvasList::from(lm).spec());
+                    let props = (list, p.page_break_before, p.bookmark_names.clone());
+                    saved.paras.insert(block.id, props);
+                    if p.has_revisions {
+                        saved.revisions.insert(block.id, p.segments.clone());
+                    }
+                }
+                (BodyBlock::Table(t), Some(ids)) => {
+                    saved.tables.insert(block.id, t.borders.clone());
+                    for (row_ids, row) in ids.rows.iter().zip(&t.rows) {
+                        saved.rows.insert(row_ids.id, row.grid_before);
+                        for (cell_ids, cell) in row_ids.cells.iter().zip(&row.cells) {
+                            let style = (cell.shading.clone(), cell.v_align, cell.borders.clone());
+                            saved.cells.insert(cell_ids.id, style);
+                        }
+                    }
+                }
+                (BodyBlock::Table(_), None) => {}
+            }
+        }
+        self.saved = saved;
     }
 
     /// Builds the table block for `data`. Each cell shows and edits its first paragraph; what
@@ -1164,7 +1529,7 @@ impl CanvasDoc {
     ) -> (TableBlock, BaselineTable) {
         let span = |row: &TableRowData| -> usize {
             let spans = row.cells.iter().map(|c| usize::from(c.grid_span.max(1)));
-            spans.sum()
+            usize::from(row.grid_before) + spans.sum::<usize>()
         };
         let widest = data.rows.iter().map(span).max().unwrap_or(0);
         let cols = widest.max(data.grid_cols_dxa.len());
@@ -1208,6 +1573,9 @@ impl CanvasDoc {
                     id: cell_id,
                     grid_span: cell.grid_span,
                     v_merge: cell.v_merge,
+                    shading: cell.shading.clone(),
+                    v_align: cell.v_align,
+                    borders: cell.borders.clone(),
                     para: ParaBlock::new(&mut self.fonts, cell_id, runs, align, None, text_w),
                 });
             }
@@ -1215,7 +1583,11 @@ impl CanvasDoc {
                 id: row_id,
                 cells: saved_cells,
             });
-            rows.push(TableRowBlock { id: row_id, cells });
+            rows.push(TableRowBlock {
+                id: row_id,
+                grid_before: row.grid_before,
+                cells,
+            });
         }
         let merged = |row: &TableRowBlock| {
             row.cells.len() != cols
@@ -1231,6 +1603,8 @@ impl CanvasDoc {
             col_ids,
             has_merged_cells: rows.iter().any(merged),
             rows,
+            borders: data.borders.clone(),
+            footprints: Vec::new(),
             y_top: 0,
             height: 0,
             col_xs: Vec::new(),
@@ -1266,17 +1640,37 @@ impl CanvasDoc {
         id
     }
 
-    /// Assigns each block its vertical position.
+    /// Numbers the list items and assigns each block its vertical position.
     pub fn layout(&mut self) {
+        // Item counts per level of each list; a deeper level starts again under a new parent.
+        let mut counts: HashMap<(Option<i32>, ListKind), [i32; 9]> = HashMap::new();
+        for block in &mut self.blocks {
+            if let CanvasBlock::Paragraph(ParaBlock {
+                list: Some(list), ..
+            }) = block
+            {
+                let at = usize::from(list.level.min(8));
+                let counts = counts.entry((list.num_id, list.kind)).or_default();
+                counts[at] += 1;
+                counts[at + 1..].fill(0);
+                list.marker = list_marker(list.kind, at, counts);
+            }
+        }
         let (mut y, text_w) = (0, self.text_w);
         for block in &mut self.blocks {
             match block {
                 CanvasBlock::Paragraph(p) => {
                     let spacing = p.spacing.as_ref();
                     let px = |twips: Option<u32>| twips.map_or(0, |t| twips_to_px(t as i32));
-                    let before = px(spacing.and_then(|s| s.before_twips));
+                    // A page break takes a strip right above the text.
+                    let strip = if p.page_break_before { PAGE_BREAK_H } else { 0 };
+                    let before = px(spacing.and_then(|s| s.before_twips)) + strip;
                     let after = px(spacing.and_then(|s| s.after_twips));
+                    p.markup = None;
                     p.layout(&mut self.fonts, 0, y + before, text_w as i32);
+                    if self.markup == MarkupView::All {
+                        p.project(&mut self.fonts);
+                    }
                     y += before + after;
                 }
                 CanvasBlock::Table(t) => t.layout(&mut self.fonts, text_w, y),
@@ -1284,6 +1678,11 @@ impl CanvasDoc {
             y += block.height() + BLOCK_GAP;
         }
         self.height = (y - BLOCK_GAP).max(0);
+    }
+
+    pub fn set_markup(&mut self, markup: MarkupView) {
+        self.markup = markup;
+        self.layout();
     }
 
     pub fn set_width(&mut self, text_w: f32) {
@@ -1377,6 +1776,22 @@ impl CanvasDoc {
         });
     }
 
+    /// The `num_id` for body paragraphs `first..=last` becoming a `kind` list: that of a `kind`
+    /// list right above or below, which they then continue, else a new negative id.
+    pub fn list_group(&self, first: usize, last: usize, kind: ListKind) -> i32 {
+        let near = |idx: Option<usize>| {
+            let list = self.para(idx?)?.list.as_ref()?;
+            list.num_id.filter(|_| list.kind == kind)
+        };
+        let ids = self.blocks.iter().filter_map(|b| match b {
+            CanvasBlock::Paragraph(p) => p.list.as_ref()?.num_id,
+            CanvasBlock::Table(_) => None,
+        });
+        near(first.checked_sub(1))
+            .or_else(|| near(Some(last + 1)))
+            .unwrap_or_else(|| ids.fold(0, i32::min) - 1)
+    }
+
     pub fn index_of(&self, id: BlockId) -> Option<usize> {
         self.blocks.iter().position(|b| b.id() == id)
     }
@@ -1450,6 +1865,22 @@ impl CanvasDoc {
     /// Runs a caret or selection `action` (in paragraph coordinates) on the paragraph at `at`.
     pub fn act(&mut self, at: Focus, action: Action) {
         if let Some(p) = para_in(&mut self.blocks, at) {
+            // A point of the tracked-change layout is one of the text that the editor holds.
+            let action = match action {
+                Action::Click { x, y } => {
+                    let (x, y) = p.editor_point(x, y);
+                    Action::Click { x, y }
+                }
+                Action::DoubleClick { x, y } => {
+                    let (x, y) = p.editor_point(x, y);
+                    Action::DoubleClick { x, y }
+                }
+                Action::Drag { x, y } => {
+                    let (x, y) = p.editor_point(x, y);
+                    Action::Drag { x, y }
+                }
+                other => other,
+            };
             p.editor.action(&mut self.fonts, action);
             p.editor.shape_as_needed(&mut self.fonts, false);
         }
@@ -1524,6 +1955,8 @@ impl CanvasDoc {
         // Enter at the end of a heading starts body text, as in Word.
         let heading = if at_end { None } else { p.heading_level };
         let mut new = ParaBlock::new(&mut self.fonts, id, tail, p.align, heading, text_w);
+        // Enter in a list item starts the next item.
+        new.list.clone_from(&p.list);
         if new.runs.is_empty() {
             new.empty_style = style;
             new.rebuild(&mut self.fonts);
@@ -1608,6 +2041,8 @@ impl CanvasDoc {
                     indent: p.indent.clone(),
                     heading_level: p.heading_level,
                     images: p.images.clone(),
+                    list: p.list.as_ref().map(CanvasList::spec),
+                    page_break_before: p.page_break_before,
                 },
                 CanvasBlock::Table(t) => UndoBlockData::Table {
                     id: t.id,
@@ -1693,15 +2128,21 @@ impl CanvasDoc {
                             let existing = cells.remove(&cell.id).map(|c| c.para);
                             let para =
                                 self.restored_para(existing, cell.id, &cell.runs, cell.align, None);
+                            let style = self.saved.cells.get(&cell.id).cloned();
+                            let (shading, v_align, borders) = style.unwrap_or_default();
                             row_cells.push(TableCellBlock {
                                 id: cell.id,
                                 grid_span: cell.grid_span,
                                 v_merge: cell.v_merge,
+                                shading,
+                                v_align,
+                                borders,
                                 para,
                             });
                         }
                         restored.push(TableRowBlock {
                             id: row.id,
+                            grid_before: self.saved.rows.get(&row.id).copied().unwrap_or(0),
                             cells: row_cells,
                         });
                     }
@@ -1713,6 +2154,8 @@ impl CanvasDoc {
                         col_ids: col_ids.clone(),
                         rows: restored,
                         has_merged_cells: *has_merged_cells,
+                        borders: self.saved.tables.get(id).cloned().flatten(),
+                        footprints: Vec::new(),
                         y_top: 0,
                         height: 0,
                         col_xs: Vec::new(),
@@ -1729,20 +2172,29 @@ impl CanvasDoc {
                     indent,
                     heading_level,
                     images,
+                    list,
+                    page_break_before,
                 } => {
                     let existing = match old.remove(id) {
                         Some(CanvasBlock::Paragraph(p)) => Some(p),
                         _ => None,
                     };
-                    let rebuilt = existing.is_none();
                     let mut block = self.restored_para(existing, *id, runs, *align, *heading_level);
-                    if let Some(saved) = baseline.blocks.iter().find(|b| rebuilt && b.id == *id) {
+                    // Undoing a review or comment step also puts the file's own marks back.
+                    if let Some(saved) = baseline.blocks.iter().find(|b| b.id == *id) {
                         block.orig_path = Some(saved.path.clone());
                         if let Some(para) = &saved.para {
                             block.has_revisions = para.has_revisions;
                             block.comment_ids.clone_from(&para.comment_ids);
                         }
+                        let segments = self.saved.revisions.get(id).cloned();
+                        block.revision_segments = segments.unwrap_or_default();
+                        if let Some((_, _, bookmarks)) = self.saved.paras.get(id) {
+                            block.bookmarks.clone_from(bookmarks);
+                        }
                     }
+                    block.list = list.as_ref().map(CanvasList::from);
+                    block.page_break_before = *page_break_before;
                     if block.spacing != *spacing || block.indent != *indent {
                         block.spacing.clone_from(spacing);
                         block.indent.clone_from(indent);
@@ -1811,17 +2263,25 @@ impl CanvasDoc {
                     align,
                     spacing,
                     indent,
+                    page_break_before,
                     ..
                 } => {
                     if let Some(at) = self.focus_of_path(path) {
                         self.edit_para(at, |p| {
                             p.runs.clone_from(runs);
+                            p.page_break_before = page_break_before.unwrap_or(p.page_break_before);
                             p.align = align.unwrap_or(p.align);
                             p.spacing = spacing.clone().or(p.spacing.take());
                             p.indent = indent.clone().or(p.indent.take());
                             p.settle();
                             0
                         });
+                    }
+                }
+                DocEdit::SetParagraphList { path, list } => {
+                    let para = self.index_of_path(path).and_then(|idx| self.para_mut(idx));
+                    if let Some(p) = para {
+                        p.list = list.as_ref().map(CanvasList::from);
                     }
                 }
                 DocEdit::InsertParagraphAfter {
@@ -1904,6 +2364,7 @@ impl CanvasDoc {
                         }
                     }
                 }
+                _ => {}
             }
         }
         self.layout();

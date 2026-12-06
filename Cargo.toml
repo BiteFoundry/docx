@@ -1,6 +1,6 @@
 [package]
 name = "docx-cli"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 description = "ISO/IEC 29500 (.docx/.docm) terminal document workspace & AI agent toolkit — tracked changes, comments, split-run fill, CLI, TUI, HTTP API & MCP"
 license = "MIT"
@@ -27,8 +27,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+arboard = { version = "3.6", default-features = false }
 axum = "0.8"
-bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.4.0", features = ["serde", "tui"] }
+bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.5.0", features = ["serde", "tui"] }
 bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
 bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false }
 bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false, features = ["cli"] }

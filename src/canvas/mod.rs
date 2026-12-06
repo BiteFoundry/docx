@@ -1,5 +1,6 @@
 //! WYSIWYG Sixel / Kitty / iTerm2 pixel canvas document editor (Milestone 2A + 2B).
 
+pub mod clipboard;
 pub mod hangul;
 pub mod image;
 pub mod layout;
@@ -10,11 +11,13 @@ pub mod undo;
 
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bitefoundry_docx::{
-    DocEdit, DocxDocument, EditOptions, ParagraphAlign, StyledRunInput, VertAlign,
+    CellVAlign, CommentItem, DocEdit, DocxDocument, EditOptions, EditOutcome, ListKind, OpcConfig,
+    ParagraphAlign, PropChange, RevisionKind, StyledRunInput, VertAlign,
 };
 use bitefoundry_media::{
     flush_kitty_cleanup_if_used, kitty_cleanup_sequence, ActivePixelGraphic, PixelLayerTracker,
@@ -30,9 +33,12 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
+use clipboard::{RichClip, RichClipboard};
 use hangul::HangulComposer;
-pub use layout::Focus;
-use layout::{diff_to_edits, CanvasBlock, CanvasDoc, ParaBlock, SavedBaseline, DEFAULT_HALF_PT};
+use layout::{
+    diff_to_edits, CanvasBlock, CanvasDoc, CanvasList, ParaBlock, SavedBaseline, DEFAULT_HALF_PT,
+};
+pub use layout::{Focus, MarkupView};
 use picker::{filter_families, font_families, FontPicker};
 use render::ViewportTransform;
 use undo::{UndoSnapshot, UndoStack};
@@ -47,6 +53,8 @@ pub struct CanvasLaunch {
     pub pending_edits: Vec<DocEdit>,
     /// Start in built-in 2-beolsik Hangul composition mode (`--ko`).
     pub hangul_mode: bool,
+    /// Preserves unsaved semantic-edit state across `F6` Text Viewer <-> Canvas switches.
+    pub dirty: bool,
 }
 
 /// Outcome returned when the WYSIWYG canvas session yields control back to the shell.
@@ -70,8 +78,10 @@ pub const PALETTE: [&str; 5] = ["1E293B", "1F4E79", "B91C1C", "047857", "64748B"
 const HIGHLIGHT_CYCLE: [&str; 4] = ["yellow", "green", "cyan", "magenta"];
 /// Line spacings cycled by `Alt+L`, in 240ths of a line: 1.0x, 1.15x, 1.5x, 2.0x.
 const LINE_SPACINGS: [u32; 4] = [240, 276, 360, 480];
+/// Cell fills cycled by `H` in the table menu, after which the fill goes again.
+const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 
-const KEYMAP: [&str; 32] = [
+const KEYMAP: [&str; 40] = [
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
     "Ctrl+Z / Y    undo / redo",
@@ -86,10 +96,14 @@ const KEYMAP: [&str; 32] = [
     "Alt+H         highlight",
     "Alt+[ / ]     indent less / more",
     "Alt+L         line spacing",
-    "Alt+T         table: insert, rows, columns",
+    "Alt+U / Alt+1 bullet / numbered list",
+    "Ctrl+K        link (Ctrl+Click follows)",
+    "Ctrl+Enter    page break before (Alt+P)",
+    "Alt+T         table: rows, columns, cells",
     "Tab / S-Tab   next / previous table cell",
     "Alt+I         insert image",
     "Ctrl+C X V    copy cut paste",
+    "Ctrl+Shift+V  paste as plain text",
     "Ctrl+A        select all",
     "Ctrl+←/→      word left / right",
     "Shift+arrows  select (Ctrl: by word)",
@@ -99,6 +113,10 @@ const KEYMAP: [&str; 32] = [
     "Ctrl+Shift+E  track changes",
     "Alt+O         outline",
     "Alt+C         comments",
+    "Alt+Shift+C   add comment",
+    "Alt+R         revisions",
+    "Alt+Shift+A/R accept / reject revision",
+    "Alt+M         markup: simple, all, none",
     "F2 / S-Space  Hangul 2-beolsik",
     "F6            text viewer",
     "F1            this help",
@@ -110,12 +128,16 @@ const TOOLBAR: ((u8, u8, u8), (u8, u8, u8)) = ((15, 23, 42), (241, 245, 249));
 const STATUS: ((u8, u8, u8), (u8, u8, u8)) = ((30, 41, 59), (203, 213, 225));
 const SIDEBAR: ((u8, u8, u8), (u8, u8, u8)) = ((241, 245, 249), (30, 41, 59));
 const SIDEBAR_PICK: ((u8, u8, u8), (u8, u8, u8)) = ((29, 78, 216), (255, 255, 255));
+/// Buttons on the first row of the revisions and the comments panel.
+const REVISION_BAR: &str = "[Accept] [Reject] [All✓] [All✗]";
+const COMMENT_BAR: &str = "[+Add] [Reply] [Resolve] [Del]";
 
 /// Docked left panel. Only the font picker takes over the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Panel {
     Outline,
     Comments,
+    Revisions,
     Fonts(FontPicker),
     Help,
     Stats,
@@ -139,6 +161,15 @@ pub enum Prompt {
     TableAction,
     /// Path of the image file to insert.
     Image(String),
+    /// URL or `#bookmark` the selected text links to; empty removes the link.
+    Hyperlink(String),
+    /// Text of a new comment on what was selected when the prompt opened.
+    Comment(String),
+    /// Text of a reply in the thread of comment `parent_id`.
+    CommentReply {
+        parent_id: String,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +194,11 @@ struct FrameStats {
 /// The canvas editor without a terminal attached: events in, frames out.
 pub struct CanvasApp {
     docx: DocxDocument,
+    working_doc_bytes: Option<Arc<Vec<u8>>>,
+    baseline_arc: Option<Arc<SavedBaseline>>,
+    working_epoch: u64,
+    saved_epoch: u64,
+    originally_signed: bool,
     pub path: Option<PathBuf>,
     author: String,
     caps: TerminalGraphicsCaps,
@@ -196,7 +232,12 @@ pub struct CanvasApp {
     pub prompt: Option<Prompt>,
     quit_after_save: bool,
     pub families: Vec<String>,
-    clipboard: String,
+    /// Revision and comment picked in their panels.
+    rev_selected: usize,
+    comment_selected: usize,
+    /// Start path, start, end path and end of the text that the open comment prompt is about.
+    comment_anchor: (String, Option<usize>, Option<String>, Option<usize>),
+    clipboard: RichClipboard,
     osc52: Option<String>,
     pub status: String,
     cur_rgba: Vec<u8>,
@@ -218,8 +259,14 @@ impl CanvasApp {
         let active = (0..doc.blocks.len())
             .find(|&i| doc.para(i).is_some())
             .unwrap_or(0);
+        let originally_signed = docx.outline().digitally_signed;
         let mut app = Self {
             docx,
+            working_doc_bytes: None,
+            baseline_arc: None,
+            working_epoch: u64::from(launch.dirty),
+            saved_epoch: 0,
+            originally_signed,
             path: launch.path,
             author: launch.author,
             caps: launch.caps,
@@ -243,7 +290,10 @@ impl CanvasApp {
             prompt: None,
             quit_after_save: false,
             families,
-            clipboard: String::new(),
+            rev_selected: 0,
+            comment_selected: 0,
+            comment_anchor: Default::default(),
+            clipboard: RichClipboard::new_headless(),
             osc52: None,
             status: "F1 help".to_string(),
             cur_rgba: Vec::new(),
@@ -264,10 +314,11 @@ impl CanvasApp {
         match self.exit {
             Some(ExitRequest::SwitchToText) => {
                 let pending_edits = diff_to_edits(&self.baseline, &self.doc);
+                let dirty = !pending_edits.is_empty() || self.working_epoch != self.saved_epoch;
                 CanvasExit::SwitchToText {
                     doc: self.docx,
                     path: self.path,
-                    dirty: !pending_edits.is_empty(),
+                    dirty,
                     pending_edits,
                 }
             }
@@ -275,8 +326,23 @@ impl CanvasApp {
         }
     }
 
+    /// Copies to and pastes from the clipboard of the OS; without this call both stay in the
+    /// session.
+    pub fn enable_os_clipboard(&mut self) {
+        self.clipboard = RichClipboard::new();
+    }
+
+    pub fn set_clipboard(&mut self, clipboard: RichClipboard) {
+        self.clipboard = clipboard;
+    }
+
+    pub fn docx(&self) -> &DocxDocument {
+        &self.docx
+    }
+
     pub fn dirty(&self) -> bool {
         !diff_to_edits(&self.baseline, &self.doc).is_empty()
+            || self.working_epoch != self.saved_epoch
     }
 
     /// What the keyboard acts on: the active paragraph, the focused cell of the active table,
@@ -312,7 +378,7 @@ impl CanvasApp {
         if let Some(table) = self.doc.table(self.active) {
             let row = self.cell.0.min(table.rows.len().saturating_sub(1));
             let cells = table.rows.get(row).map_or(0, |r| r.cells.len());
-            self.cell = (row, self.cell.1.min(cells.saturating_sub(1)));
+            self.cell = table.master(row, self.cell.1.min(cells.saturating_sub(1)));
         }
         let images = self.doc.para(self.active).map_or(0, |p| p.images.len());
         self.image = self.image.filter(|&idx| idx < images);
@@ -353,6 +419,9 @@ impl CanvasApp {
                 self.para().map_or(layout::BlockId(0), |p| p.id),
                 self.caret(),
             ),
+            working_doc_bytes: self.working_doc_bytes.clone(),
+            working_epoch: self.working_epoch,
+            baseline: self.baseline_arc.clone(),
         }
     }
 
@@ -365,12 +434,95 @@ impl CanvasApp {
         self.image = None;
     }
 
+    /// Flushes any pending canvas diff together with one semantic `DocEdit` (comment, revision
+    /// accept/reject, table style/merge/split, ...) into a validated in-memory `DocxDocument`
+    /// transaction. On failure nothing changes; on success it records one undoable epoch step.
+    pub fn apply_semantic_edit(&mut self, edit: DocEdit) -> Result<EditOutcome, String> {
+        self.end_composition();
+        let mut edits = diff_to_edits(&self.baseline, &self.doc);
+        edits.push(edit);
+        let opts = EditOptions {
+            author: self.author.clone(),
+            timestamp_utc: None,
+            strip_signatures: true,
+            track_all_changes: self.track_all_changes,
+        };
+        let (new_bytes, outcome) = self
+            .docx
+            .apply_edits_bytes(&edits, &opts)
+            .map_err(|err| err.to_string())?;
+        let new_docx = DocxDocument::from_bytes(new_bytes.clone(), OpcConfig::default())
+            .map_err(|err| err.to_string())?;
+
+        let before_bytes = self
+            .working_doc_bytes
+            .get_or_insert_with(|| Arc::new(self.docx.source_bytes().to_vec()))
+            .clone();
+        let before_baseline = self
+            .baseline_arc
+            .get_or_insert_with(|| Arc::new(self.baseline.clone()))
+            .clone();
+        let before = UndoSnapshot {
+            blocks: self.doc.snapshot(),
+            caret: (
+                self.para().map_or(layout::BlockId(0), |p| p.id),
+                self.caret(),
+            ),
+            working_doc_bytes: Some(before_bytes),
+            working_epoch: self.working_epoch,
+            baseline: Some(before_baseline),
+        };
+        self.undo.record(before);
+
+        let caret = self.caret();
+        let (baseline, _) = self.doc.rebase(&new_docx);
+        self.baseline = baseline;
+        self.baseline_arc = Some(Arc::new(self.baseline.clone()));
+        self.docx = new_docx;
+        self.working_doc_bytes = Some(Arc::new(new_bytes));
+        self.working_epoch += 1;
+        self.typing = false;
+        self.doc_anchor = None;
+        self.image = None;
+        self.clamp_focus();
+        self.clamp_review();
+        if let Some(p) = self.para_mut() {
+            p.set_caret(caret);
+        }
+        self.after_move();
+        Ok(outcome)
+    }
+
+    /// Keeps the picked revision and comment inside their lists.
+    fn clamp_review(&mut self) {
+        let last = |len: usize| len.saturating_sub(1);
+        self.rev_selected = self.rev_selected.min(last(self.docx.revisions().len()));
+        self.comment_selected = self.comment_selected.min(last(self.docx.comments().len()));
+    }
+
     fn restore(&mut self, snapshot: &UndoSnapshot) {
         self.doc_anchor = None;
+        if snapshot.working_epoch != self.working_epoch {
+            if let Some(bytes) = &snapshot.working_doc_bytes {
+                if let Ok(restored_doc) =
+                    DocxDocument::from_bytes((**bytes).clone(), OpcConfig::default())
+                {
+                    self.docx = restored_doc;
+                    self.working_doc_bytes = Some(Arc::clone(bytes));
+                    self.working_epoch = snapshot.working_epoch;
+                    if let Some(baseline) = &snapshot.baseline {
+                        self.baseline = (**baseline).clone();
+                        self.baseline_arc = Some(Arc::clone(baseline));
+                    }
+                    self.doc.sync_saved(&self.docx, &self.baseline);
+                }
+            }
+        }
         self.doc.restore(&snapshot.blocks, &self.baseline);
         let to = self.doc.focus_of(snapshot.caret.0);
         self.place(to.unwrap_or(Focus::Paragraph(0)));
         self.clamp_focus();
+        self.clamp_review();
         if let Some(p) = self.para_mut() {
             p.set_caret(snapshot.caret.1);
         }
@@ -591,6 +743,29 @@ impl CanvasApp {
         self.scroll_to_caret();
     }
 
+    /// `Ctrl+V` pastes the clipboard with its formatting, `Ctrl+Shift+V` (`plain`) its text in
+    /// the typing style. Either way the selection goes first, all in one undo step.
+    fn paste_clipboard(&mut self, plain: bool) {
+        let Some(clip) = self.clipboard.paste(plain) else {
+            return;
+        };
+        if plain {
+            return self.paste(&clip.to_plain());
+        }
+        self.end_composition();
+        self.begin_edit(false);
+        self.delete_selection();
+        for (i, runs) in clip.paras.iter().enumerate() {
+            if i > 0 {
+                self.split_at_caret();
+            }
+            for run in runs {
+                self.doc.insert(self.focus(), self.caret(), &run.text, run);
+            }
+        }
+        self.after_move();
+    }
+
     /// Removes the selected image; `false` when no image is selected.
     fn delete_selected_image(&mut self) -> bool {
         let Focus::Image { block, image_idx } = self.focus() else {
@@ -774,6 +949,119 @@ impl CanvasApp {
         self.status = format!("Line spacing {}x", f64::from(line) / 240.0);
     }
 
+    // ---- lists, links, page breaks ------------------------------------------------------------
+
+    fn list_kind(&self) -> Option<ListKind> {
+        Some(self.doc.para(self.active)?.list.as_ref()?.kind)
+    }
+
+    /// Puts every body paragraph the selection touches, or else the active one, in a `kind`
+    /// list; `None` takes them out of their list.
+    fn set_list(&mut self, kind: Option<ListKind>) {
+        let mut targets: Vec<usize> = self.selected_slices().iter().map(|s| s.0.block()).collect();
+        if targets.is_empty() {
+            targets.push(self.active);
+        }
+        targets.retain(|&idx| self.doc.para(idx).is_some());
+        let (Some(&first), Some(&last)) = (targets.first(), targets.last()) else {
+            return;
+        };
+        self.end_composition();
+        let (caret, selection) = (self.caret(), self.para().and_then(ParaBlock::selection));
+        self.begin_edit(false);
+        let num_id = kind.map(|kind| self.doc.list_group(first, last, kind));
+        for idx in targets {
+            self.doc.format_para(idx, |p| {
+                let level = p.list.as_ref().map_or(0, |l| l.level);
+                p.list = kind.map(|kind| CanvasList {
+                    kind,
+                    level,
+                    num_id,
+                    marker: String::new(),
+                });
+            });
+        }
+        self.reselect(caret, selection);
+        self.scroll_to_caret();
+    }
+
+    /// `Alt+U` or the toolbar bullet: a bullet list, or no list when it is one already.
+    fn toggle_bullets(&mut self) {
+        let on = self.list_kind() != Some(ListKind::Bullet);
+        self.set_list(on.then_some(ListKind::Bullet));
+    }
+
+    /// `Alt+1` or the toolbar number: `1.`, then `가.`, then no list.
+    fn cycle_numbering(&mut self) {
+        self.set_list(match self.list_kind() {
+            Some(ListKind::Decimal) => Some(ListKind::Ganada),
+            Some(ListKind::Ganada) => None,
+            _ => Some(ListKind::Decimal),
+        });
+    }
+
+    /// `Tab` / `Shift+Tab` in a list item: one level deeper or back; back from the first level
+    /// leaves the list.
+    fn list_level(&mut self, deeper: bool) {
+        self.format_active(|p| match &mut p.list {
+            Some(list) if deeper => list.level = (list.level + 1).min(8),
+            Some(list) if list.level > 0 => list.level -= 1,
+            _ => p.list = None,
+        });
+    }
+
+    fn toggle_page_break(&mut self) {
+        let Some(on) = self.doc.para(self.active).map(|p| !p.page_break_before) else {
+            return;
+        };
+        self.format_active(|p| p.page_break_before = on);
+        self.status = format!("Page break before: {}", if on { "ON" } else { "OFF" });
+    }
+
+    /// Links the selected text to `url`, or unlinks it when `url` is blank. Without a selection
+    /// that is the run under the caret, and in an empty paragraph the text typed next.
+    fn set_hyperlink(&mut self, url: &str) {
+        let url = (!url.trim().is_empty()).then(|| url.trim().to_string());
+        let caret = self.caret();
+        let run = match self.para() {
+            Some(p) if !self.has_selection() => p.run_span(caret),
+            _ => None,
+        };
+        if let (Some((start, end)), Some(p)) = (run, self.para_mut()) {
+            p.select(start, end);
+        }
+        self.apply_style(|run| run.hyperlink.clone_from(&url));
+        if let (Some(_), Some(p)) = (run, self.para_mut()) {
+            p.editor.set_selection(Selection::None);
+            p.set_caret(caret);
+        }
+        self.status = url.map_or("Link removed".to_string(), |url| format!("Link: {url}"));
+    }
+
+    /// `Ctrl+Click`: jumps to the bookmark that the link under the caret names, or shows where
+    /// the link goes.
+    fn follow_link(&mut self) {
+        let Some(p) = self.doc.para(self.active) else {
+            return;
+        };
+        let at = p.caret();
+        let link = p.style_at(at + 1).hyperlink.or(p.style_at(at).hyperlink);
+        let Some(target) = link else { return };
+        let named = |idx: &usize| {
+            let names = self.doc.para(*idx).map_or(&[][..], |p| &p.bookmarks);
+            target
+                .strip_prefix('#')
+                .is_some_and(|name| names.iter().any(|n| n == name))
+        };
+        match (0..self.doc.blocks.len()).find(named) {
+            Some(idx) => {
+                self.jump_to(idx);
+                self.status = format!("Jumped to {target}");
+            }
+            None => self.status = format!("Link: {target}"),
+        }
+    }
+
     // ---- 2-beolsik Hangul ---------------------------------------------------------------------
 
     /// Replaces the syllable being composed with `committed` followed by the new `syllable`.
@@ -814,6 +1102,164 @@ impl CanvasApp {
         self.end_composition();
         self.prompt_composer.flush();
         self.hangul_mode = !self.hangul_mode;
+    }
+
+    // ---- review: markup, revisions, comments --------------------------------------------------
+
+    /// `Alt+M`: simple markup, all markup, no markup.
+    fn cycle_markup(&mut self) {
+        let (next, name) = match self.doc.markup {
+            MarkupView::Simple => (MarkupView::All, "All"),
+            MarkupView::All => (MarkupView::NoMarkup, "No Markup"),
+            MarkupView::NoMarkup => (MarkupView::Simple, "Simple"),
+        };
+        self.doc.set_markup(next);
+        self.status = format!("Markup: {name}");
+        self.scroll_to_caret();
+    }
+
+    /// Path that the paragraph at `at` has in the file once the pending edits are in it.
+    fn live_path(&self, at: Focus) -> String {
+        let is_table = |idx: &usize| self.doc.table(*idx).is_some();
+        let table = is_table(&at.block());
+        let n = (0..=at.block()).filter(|i| is_table(i) == table).count();
+        match at {
+            Focus::Cell { row, col, .. } => {
+                format!("/body/tbl[{n}]/tr[{}]/tc[{}]/p[1]", row + 1, col + 1)
+            }
+            _ => format!("/body/p[{n}]"),
+        }
+    }
+
+    /// The body paragraph that is at `path` in the open file.
+    fn block_of(&self, path: &str) -> Option<usize> {
+        self.doc.blocks.iter().position(|b| match b {
+            CanvasBlock::Paragraph(p) => p.orig_path.as_deref() == Some(path),
+            CanvasBlock::Table(_) => false,
+        })
+    }
+
+    /// Applies a review or comment `edit` and says `done`, or why `what` failed.
+    fn review_edit(&mut self, edit: DocEdit, done: String, what: &str) -> Option<EditOutcome> {
+        match self.apply_semantic_edit(edit) {
+            Ok(outcome) => {
+                self.status = done;
+                Some(outcome)
+            }
+            Err(err) => {
+                self.status = format!("{what} failed: {err}");
+                None
+            }
+        }
+    }
+
+    /// Accepts or rejects one revision, or `all` of them. The one is the revision picked in the
+    /// open revisions panel, else the first in the active paragraph, else the first in the file.
+    fn review(&mut self, accept: bool, all: bool) {
+        let (verb, past) = if accept {
+            ("Accept", "Accepted")
+        } else {
+            ("Reject", "Rejected")
+        };
+        if all {
+            let edit = if accept {
+                DocEdit::AcceptAllRevisions
+            } else {
+                DocEdit::RejectAllRevisions
+            };
+            let outcome = self.review_edit(edit, format!("{past} all revisions"), verb);
+            if let Some(left) = outcome.map(|o| o.skipped_revisions).filter(|&n| n > 0) {
+                self.status = format!("{past} all revisions but {left} of an unsupported kind");
+            }
+            return;
+        }
+        let revisions = self.docx.revisions();
+        let here = match self.para().and_then(|p| p.orig_path.clone()) {
+            Some(path) => path,
+            None => self.live_path(self.focus()),
+        };
+        let picked = revisions
+            .get(self.rev_selected)
+            .filter(|_| self.panel == Some(Panel::Revisions));
+        let target = picked
+            .or_else(|| revisions.iter().find(|r| r.path == here))
+            .or(revisions.first());
+        let Some(id) = target.map(|r| r.id.clone()) else {
+            self.status = "No revisions".to_string();
+            return;
+        };
+        let done = format!("{past} revision #{id}");
+        let edit = if accept {
+            DocEdit::AcceptRevision { id }
+        } else {
+            DocEdit::RejectRevision { id }
+        };
+        self.review_edit(edit, done, verb);
+    }
+
+    /// The comments in thread order: each top-level comment, then its replies.
+    fn threads(&self) -> Vec<&CommentItem> {
+        let all = self.docx.comments();
+        let mut threads = Vec::with_capacity(all.len());
+        for root in all.iter().filter(|c| c.parent_id.is_none()) {
+            let reply = |c: &&CommentItem| c.parent_id.as_deref() == Some(root.id.as_str());
+            threads.push(root);
+            threads.extend(all.iter().filter(reply));
+        }
+        threads
+    }
+
+    /// `Alt+Shift+C` or `[+Add]`: asks for the text of a comment on the selection, or else on
+    /// the whole active paragraph or cell. The file counts the range in characters.
+    fn begin_comment(&mut self) {
+        self.end_composition();
+        let chars = |at: Focus, to: usize| {
+            let text = self.doc.para_at(at)?.text();
+            Some(text[..to].chars().count())
+        };
+        let slices = self.selected_slices();
+        self.comment_anchor = match (slices.first(), slices.last()) {
+            (Some(&(first, start, _)), Some(&(last, _, end))) => {
+                let end_path = (slices.len() > 1).then(|| self.live_path(last));
+                let start_path = self.live_path(first);
+                (start_path, chars(first, start), end_path, chars(last, end))
+            }
+            _ => (self.live_path(self.focus()), None, None, None),
+        };
+        self.prompt = Some(Prompt::Comment(String::new()));
+    }
+
+    /// A button of the comments panel, acting on the picked comment.
+    fn comment_action(&mut self, button: &str) {
+        if button == "[+Add]" {
+            return self.begin_comment();
+        }
+        let threads = self.threads();
+        let Some(picked) = threads.get(self.comment_selected) else {
+            self.status = "No comments".to_string();
+            return;
+        };
+        let id = picked.id.clone();
+        let root = picked.parent_id.clone().unwrap_or_else(|| id.clone());
+        let resolved = !threads.iter().any(|c| c.id == root && c.resolved);
+        match button {
+            "[Reply]" => {
+                self.end_composition();
+                self.prompt = Some(Prompt::CommentReply {
+                    parent_id: root,
+                    text: String::new(),
+                });
+            }
+            "[Resolve]" => {
+                let done = if resolved { "resolved" } else { "reopened" };
+                let edit = DocEdit::ResolveComment { id: root, resolved };
+                self.review_edit(edit, format!("Comment {done}"), "Resolve");
+            }
+            _ => {
+                let edit = DocEdit::DeleteComment { id };
+                self.review_edit(edit, "Comment deleted".to_string(), "Delete");
+            }
+        }
     }
 
     fn toggle_track_changes(&mut self) {
@@ -886,20 +1332,26 @@ impl CanvasApp {
         if let Focus::Cell { block, row, col } = self.focus() {
             let table = self.doc.table(block)?;
             let cells = |row: usize| table.rows[row].cells.len();
-            let next_row = row
-                .checked_add_signed(step)
-                .filter(|&r| r < table.rows.len());
-            let inside = if vertical {
-                next_row.map(|r| (r, col.min(last(cells(r)))))
-            } else {
-                match col.checked_add_signed(step).filter(|&c| c < cells(row)) {
-                    Some(c) => Some((row, c)),
-                    None if step > 0 => next_row.map(|r| (r, 0)),
-                    None => next_row.map(|r| (r, last(cells(r)))),
+            let (mut row, mut col) = (row, col);
+            loop {
+                let next_row = row
+                    .checked_add_signed(step)
+                    .filter(|&r| r < table.rows.len());
+                let inside = if vertical {
+                    next_row.map(|r| (r, col.min(last(cells(r)))))
+                } else {
+                    match col.checked_add_signed(step).filter(|&c| c < cells(row)) {
+                        Some(c) => Some((row, c)),
+                        None if step > 0 => next_row.map(|r| (r, 0)),
+                        None => next_row.map(|r| (r, last(cells(r)))),
+                    }
+                };
+                match inside {
+                    // A cell that continues a vertical merge is passed over.
+                    Some(at) if table.master(at.0, at.1) != at => (row, col) = at,
+                    Some((row, col)) => return Some(Focus::Cell { block, row, col }),
+                    None => break,
                 }
-            };
-            if let Some((row, col)) = inside {
-                return Some(Focus::Cell { block, row, col });
             }
         }
         let block = self.active.checked_add_signed(step)?;
@@ -910,6 +1362,7 @@ impl CanvasApp {
                 let row = if step > 0 { 0 } else { last(table.rows.len()) };
                 let cells = table.rows.get(row).map_or(0, |r| r.cells.len());
                 let col = if step > 0 { 0 } else { last(cells) };
+                let (row, col) = table.master(row, col);
                 Some(Focus::Cell { block, row, col })
             }
         }
@@ -1092,8 +1545,27 @@ impl CanvasApp {
     // ---- sidebar ------------------------------------------------------------------------------
 
     fn sidebar(&self) -> (String, Vec<SidebarItem>, Option<usize>) {
+        // The review panels start with their buttons; the picked row comes after it.
+        let bar = |buttons: &str| {
+            std::iter::once(SidebarItem {
+                label: buttons.to_string(),
+                block: None,
+            })
+        };
         match &self.panel {
             Some(Panel::Outline) => {
+                // Bookmarks come after the headings; Word's own hidden ones (`_Toc..`) do not.
+                let bookmarks = self.doc.blocks.iter().enumerate().flat_map(|(idx, block)| {
+                    let names = match block {
+                        CanvasBlock::Paragraph(p) => p.bookmarks.as_slice(),
+                        CanvasBlock::Table(_) => &[],
+                    };
+                    let shown = names.iter().filter(|name| !name.starts_with('_'));
+                    shown.map(move |name| SidebarItem {
+                        label: format!("  #{name}"),
+                        block: Some(idx),
+                    })
+                });
                 let items = self
                     .doc
                     .blocks
@@ -1110,25 +1582,45 @@ impl CanvasApp {
                         }),
                         CanvasBlock::Table(_) => None,
                     })
+                    .chain(bookmarks)
                     .collect();
                 (" Outline".to_string(), items, None)
             }
             Some(Panel::Comments) => {
-                let items = self
-                    .docx
-                    .comments()
-                    .iter()
-                    .map(|c| SidebarItem {
-                        label: format!("{}: {}", c.author.as_deref().unwrap_or("?"), c.text),
-                        block: self.doc.blocks.iter().position(|b| match b {
-                            CanvasBlock::Paragraph(p) => {
-                                c.anchor_path.is_some() && p.orig_path == c.anchor_path
-                            }
-                            CanvasBlock::Table(_) => false,
-                        }),
-                    })
-                    .collect();
-                (" Comments".to_string(), items, None)
+                let rows = self.threads().into_iter().map(|c| SidebarItem {
+                    label: format!(
+                        "{}{}{}: {}",
+                        if c.parent_id.is_some() { "  ↳ " } else { "" },
+                        if c.resolved { "[✓] " } else { "" },
+                        c.author.as_deref().unwrap_or("?"),
+                        c.text
+                    ),
+                    block: c.anchor_path.as_deref().and_then(|at| self.block_of(at)),
+                });
+                (
+                    format!(" Comments ({})", self.docx.comments().len()),
+                    bar(COMMENT_BAR).chain(rows).collect(),
+                    Some(self.comment_selected + 1),
+                )
+            }
+            Some(Panel::Revisions) => {
+                let revisions = self.docx.revisions();
+                let rows = revisions.iter().map(|r| {
+                    let sign = match r.kind {
+                        RevisionKind::Insert | RevisionKind::ParagraphMarkInsert => '+',
+                        RevisionKind::Delete | RevisionKind::ParagraphMarkDelete => '-',
+                    };
+                    let author = r.author.as_deref().unwrap_or("?");
+                    SidebarItem {
+                        label: format!("#{} {sign} {author}: {}", r.id, r.text),
+                        block: self.block_of(&r.path),
+                    }
+                });
+                (
+                    format!(" Revisions ({})", revisions.len()),
+                    bar(REVISION_BAR).chain(rows).collect(),
+                    Some(self.rev_selected + 1),
+                )
             }
             Some(Panel::Fonts(picker)) => {
                 let items = filter_families(&self.families, &picker.query)
@@ -1182,7 +1674,7 @@ impl CanvasApp {
         selected.map_or(0, |s| (s + 1).saturating_sub(visible))
     }
 
-    fn sidebar_click(&mut self, row: u16) {
+    fn sidebar_click(&mut self, row: u16, column: u16) {
         let (_, items, selected) = self.sidebar();
         let Some(item) = usize::from(row)
             .checked_sub(2)
@@ -1191,10 +1683,28 @@ impl CanvasApp {
         else {
             return;
         };
-        if let Some(Panel::Fonts(picker)) = &mut self.panel {
-            picker.selected = item;
-            self.pick_font();
-        } else if let Some(idx) = items[item].block {
+        match &mut self.panel {
+            Some(Panel::Fonts(picker)) => {
+                picker.selected = item;
+                return self.pick_font();
+            }
+            Some(Panel::Revisions | Panel::Comments) if item == 0 => {
+                // The buttons are drawn one column in.
+                let at = usize::from(column).checked_sub(1);
+                return match at.and_then(|at| button_at(&items[0].label, at)) {
+                    Some("[Accept]") => self.review(true, false),
+                    Some("[Reject]") => self.review(false, false),
+                    Some("[All✓]") => self.review(true, true),
+                    Some("[All✗]") => self.review(false, true),
+                    Some(button) => self.comment_action(button),
+                    None => {}
+                };
+            }
+            Some(Panel::Revisions) => self.rev_selected = item - 1,
+            Some(Panel::Comments) => self.comment_selected = item - 1,
+            _ => {}
+        }
+        if let Some(idx) = items[item].block {
             self.jump_to(idx);
         }
     }
@@ -1275,6 +1785,27 @@ impl CanvasApp {
             }
             (Some(Prompt::Table(size)), KeyCode::Enter) => self.insert_table(&size),
             (Some(Prompt::Image(path)), KeyCode::Enter) => self.insert_image(&path),
+            (Some(Prompt::Hyperlink(url)), KeyCode::Enter) => self.set_hyperlink(&url),
+            (Some(Prompt::Comment(text)), KeyCode::Enter) => {
+                if !text.trim().is_empty() {
+                    let (start_path, start_char, end_path, end_char) = self.comment_anchor.clone();
+                    let edit = DocEdit::AddComment {
+                        start_path,
+                        start_char,
+                        end_path,
+                        end_char,
+                        text: text.trim().to_string(),
+                    };
+                    self.review_edit(edit, "Comment added".to_string(), "Comment");
+                }
+            }
+            (Some(Prompt::CommentReply { parent_id, text }), KeyCode::Enter) => {
+                if !text.trim().is_empty() {
+                    let text = text.trim().to_string();
+                    let edit = DocEdit::ReplyComment { parent_id, text };
+                    self.review_edit(edit, "Reply added".to_string(), "Reply");
+                }
+            }
             (Some(Prompt::TableAction), KeyCode::Char(ch)) => {
                 self.table_action(ch.to_ascii_lowercase());
             }
@@ -1300,13 +1831,17 @@ impl CanvasApp {
                 });
             }
             (Some(mut prompt), _) => {
-                // A table size is digits and an `x`, never Hangul.
-                let hangul = self.hangul_mode && !matches!(prompt, Prompt::Table(_));
+                // A table size is digits and an `x`, and a link is a URL: never Hangul.
+                let latin = matches!(prompt, Prompt::Table(_) | Prompt::Hyperlink(_));
+                let hangul = self.hangul_mode && !latin;
                 let text = match &mut prompt {
                     Prompt::SaveAs(text)
                     | Prompt::Find(text)
                     | Prompt::Table(text)
-                    | Prompt::Image(text) => Some(text),
+                    | Prompt::Image(text)
+                    | Prompt::Hyperlink(text)
+                    | Prompt::Comment(text)
+                    | Prompt::CommentReply { text, .. } => Some(text),
                     Prompt::Replace {
                         replace,
                         editing_replace: true,
@@ -1368,6 +1903,7 @@ impl CanvasApp {
                 self.prompt = Some(Prompt::Table(String::new()));
                 return;
             }
+            'h' | 'v' | 'm' | 'p' => return self.cell_action(key, block, row, col),
             'r' | 'd' | 'c' | 'x' => self.begin_edit(false),
             _ => {
                 self.prompt = Some(Prompt::TableAction);
@@ -1388,6 +1924,77 @@ impl CanvasApp {
         }
         self.clamp_focus();
         self.after_move();
+    }
+
+    /// `H`, `V`, `M` and `P` of the `Alt+T` menu: shades, aligns, merges or splits the focused
+    /// cell in the file itself, as one undo step.
+    fn cell_action(&mut self, key: char, block: usize, row: usize, col: usize) {
+        let Some(table) = self.doc.table(block) else {
+            return;
+        };
+        let is_table = |b: &&CanvasBlock| matches!(b, CanvasBlock::Table(_));
+        let nth = self.doc.blocks[..=block].iter().filter(is_table).count();
+        let table_path = format!("/body/tbl[{nth}]");
+        let cell_path = format!("{table_path}/tr[{}]/tc[{}]", row + 1, col + 1);
+        let (f, cell) = (table.footprint(row, col), &table.rows[row].cells[col]);
+        let (edit, done) = match key {
+            'h' => {
+                let at = SHADINGS.iter().position(|s| {
+                    cell.shading
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(s))
+                });
+                let next = SHADINGS.get(at.map_or(0, |i| i + 1));
+                let edit = DocEdit::TableStyleCell {
+                    cell_path,
+                    shading: next.map_or(PropChange::Clear, |s| PropChange::Set((*s).to_string())),
+                    v_align: PropChange::Keep,
+                    borders: None,
+                };
+                (edit, format!("Cell shading: {}", next.unwrap_or(&"none")))
+            }
+            'v' => {
+                let (next, name) = match cell.v_align {
+                    Some(CellVAlign::Center) => (CellVAlign::Bottom, "bottom"),
+                    Some(CellVAlign::Bottom) => (CellVAlign::Top, "top"),
+                    _ => (CellVAlign::Center, "center"),
+                };
+                let edit = DocEdit::TableStyleCell {
+                    cell_path,
+                    shading: PropChange::Keep,
+                    v_align: PropChange::Set(next),
+                    borders: None,
+                };
+                (edit, format!("Cell aligned: {name}"))
+            }
+            'm' => {
+                if col + 1 >= table.rows[row].cells.len() {
+                    self.status = "No cell to the right to merge with".into();
+                    return;
+                }
+                let right = table.footprint(row, col + 1);
+                let edit = DocEdit::TableMergeCells {
+                    table_path,
+                    start_row: f.row_start + 1,
+                    start_col: f.col_start + 1,
+                    end_row: f.row_start + f.row_span,
+                    end_col: right.col_start + right.col_span,
+                };
+                (edit, "Cells merged".to_string())
+            }
+            _ => {
+                let edit = DocEdit::TableSplitCell {
+                    table_path,
+                    row: f.row_start + 1,
+                    col: f.col_start + 1,
+                };
+                (edit, "Cell split".to_string())
+            }
+        };
+        self.status = match self.apply_semantic_edit(edit) {
+            Ok(_) => done,
+            Err(err) => format!("Table not changed: {err}"),
+        };
     }
 
     /// Reads the image file at `path` and inserts it in a paragraph of its own after the
@@ -1527,6 +2134,8 @@ impl CanvasApp {
             .and_then(|outcome| Ok((outcome, DocxDocument::open(&dst)?)));
         match saved {
             Ok((outcome, reopened)) => {
+                let stripped = outcome.signature_stripped
+                    || (self.originally_signed && !self.docx.outline().digitally_signed);
                 let caret = self.caret();
                 let (baseline, ids_kept) = self.doc.rebase(&reopened);
                 if !ids_kept {
@@ -1534,13 +2143,19 @@ impl CanvasApp {
                 }
                 self.baseline = baseline;
                 self.docx = reopened;
+                if self.working_doc_bytes.is_some() {
+                    self.working_doc_bytes = Some(Arc::new(self.docx.source_bytes().to_vec()));
+                    self.baseline_arc = Some(Arc::new(self.baseline.clone()));
+                }
+                self.saved_epoch = self.working_epoch;
+                self.originally_signed = self.docx.outline().digitally_signed;
                 self.path = Some(dst);
                 self.clamp_focus();
                 if let Some(p) = self.para_mut() {
                     p.set_caret(caret);
                 }
                 self.clamp_scroll();
-                self.status = if outcome.signature_stripped {
+                self.status = if stripped {
                     "Saved (removed digital signature)".to_string()
                 } else {
                     "Saved".to_string()
@@ -1550,16 +2165,20 @@ impl CanvasApp {
         }
     }
 
+    /// Copies the selected text with its formatting, one clipboard paragraph per paragraph.
     fn copy(&mut self) {
         let slices = self.selected_slices();
-        let texts = slices.iter().filter_map(|&(at, start, end)| {
-            Some(self.doc.para_at(at)?.text()[start..end].to_string())
-        });
-        let text = texts.collect::<Vec<_>>().join("\n");
+        let runs = |&(at, start, end): &(Focus, usize, usize)| {
+            Some(self.doc.para_at(at)?.runs_in(start, end))
+        };
+        let clip = RichClip {
+            paras: slices.iter().filter_map(runs).collect(),
+        };
         if !slices.is_empty() {
-            self.status = format!("Copied {} characters", text.chars().count());
-            self.clipboard.clone_from(&text);
-            self.osc52 = Some(text);
+            let plain_len = clip.to_plain().chars().count();
+            self.status = format!("Copied {plain_len} characters");
+            // The terminal's clipboard is written only when the OS clipboard was not.
+            self.osc52 = self.clipboard.copy(clip);
         }
     }
 
@@ -1608,7 +2227,12 @@ impl CanvasApp {
         match key.code {
             KeyCode::Char(ch) if ctrl => self.ctrl_key(ch.to_ascii_lowercase(), shift),
             KeyCode::Char('o' | 'O') if alt => self.toggle_panel(Panel::Outline),
+            KeyCode::Char('c' | 'C') if alt && shift => self.begin_comment(),
             KeyCode::Char('c' | 'C') if alt => self.toggle_panel(Panel::Comments),
+            KeyCode::Char('a' | 'A') if alt && shift => self.review(true, false),
+            KeyCode::Char('r' | 'R') if alt && shift => self.review(false, false),
+            KeyCode::Char('r' | 'R') if alt => self.toggle_panel(Panel::Revisions),
+            KeyCode::Char('m' | 'M') if alt => self.cycle_markup(),
             KeyCode::Char('k' | 'K') if alt => self.cycle_color(),
             KeyCode::Char('h' | 'H') if alt => self.cycle_highlight(),
             KeyCode::Char('s' | 'S') if alt => self.ctrl_key('x', true),
@@ -1617,6 +2241,9 @@ impl CanvasApp {
             KeyCode::Char(']') if alt => self.indent_by(360),
             KeyCode::Char('[') if alt => self.indent_by(-360),
             KeyCode::Char('l' | 'L') if alt => self.cycle_line_spacing(),
+            KeyCode::Char('u' | 'U') if alt => self.toggle_bullets(),
+            KeyCode::Char('1') if alt => self.cycle_numbering(),
+            KeyCode::Char('p' | 'P') if alt => self.toggle_page_break(),
             KeyCode::Char('w' | 'W') if alt => self.toggle_panel(Panel::Stats),
             KeyCode::Char('t' | 'T') if alt => {
                 self.end_composition();
@@ -1647,8 +2274,16 @@ impl CanvasApp {
                 self.clear_multi();
                 self.image = None;
             }
+            KeyCode::Enter if ctrl => self.toggle_page_break(),
             KeyCode::Enter => {
                 self.end_composition();
+                let empty_item = matches!(self.focus(), Focus::Paragraph(_))
+                    && self.list_kind().is_some()
+                    && self.para().is_some_and(|p| p.runs.is_empty());
+                if empty_item {
+                    // Enter in an empty list item ends the list.
+                    return self.format_active(|p| p.list = None);
+                }
                 self.begin_edit(false);
                 self.split_at_caret();
                 self.scroll_to_caret();
@@ -1657,6 +2292,9 @@ impl CanvasApp {
             KeyCode::Tab if ctrl => self.ctrl_key('i', shift),
             KeyCode::Tab | KeyCode::BackTab if matches!(self.focus(), Focus::Cell { .. }) => {
                 self.cell_tab(key.code == KeyCode::Tab && !shift);
+            }
+            KeyCode::Tab | KeyCode::BackTab if self.list_kind().is_some() => {
+                self.list_level(key.code == KeyCode::Tab && !shift);
             }
             KeyCode::Tab => self.type_text("\t"),
             KeyCode::Backspace if ctrl => self.delete_word(Motion::PreviousWord),
@@ -1727,6 +2365,14 @@ impl CanvasApp {
                 });
             }
             ('g', true) => self.toggle_panel(Panel::Stats),
+            ('k', _) => {
+                self.end_composition();
+                let link = match self.para().and_then(|p| Some((p, p.selection()?))) {
+                    Some((p, (start, _))) => p.style_at(start + 1).hyperlink,
+                    None => self.style.hyperlink.clone(),
+                };
+                self.prompt = Some(Prompt::Hyperlink(link.unwrap_or_default()));
+            }
             ('e', true) => self.toggle_track_changes(),
             ('l', _) => self.set_align(ParagraphAlign::Left),
             ('e', false) => self.set_align(ParagraphAlign::Center),
@@ -1756,10 +2402,7 @@ impl CanvasApp {
                 self.begin_edit(false);
                 self.delete_selection();
             }
-            ('v', _) => {
-                let text = self.clipboard.clone();
-                self.paste(&text);
-            }
+            ('v', plain) => self.paste_clipboard(plain),
             ('a', _) => {
                 self.end_composition();
                 match (self.body_edge(false), self.body_edge(true)) {
@@ -1806,6 +2449,8 @@ impl CanvasApp {
                             };
                             self.set_align(next);
                         }
+                        _ if label_span(&toolbar, "•").contains(&column) => self.toggle_bullets(),
+                        _ if label_span(&toolbar, "1.").contains(&column) => self.cycle_numbering(),
                         _ if label_span(&toolbar, "F2 ").contains(&column) => self.toggle_hangul(),
                         _ if label_span(&toolbar, "TRK").contains(&column) => {
                             self.toggle_track_changes();
@@ -1822,7 +2467,7 @@ impl CanvasApp {
                 }
                 let in_rows = mouse.row >= 1 && mouse.row <= self.vt.canvas_rows;
                 if in_rows && mouse.column < self.vt.sidebar_w {
-                    return self.sidebar_click(mouse.row);
+                    return self.sidebar_click(mouse.row, mouse.column);
                 }
                 if let Some((x, y)) = self.vt.cell_to_doc(mouse.column, mouse.row) {
                     let double = self.last_click.is_some_and(|(at, col, row)| {
@@ -1832,6 +2477,9 @@ impl CanvasApp {
                     self.last_click = Some((Instant::now(), mouse.column, mouse.row));
                     self.dragging = true;
                     self.point_at(x, y, true, double);
+                    if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+                        self.follow_link();
+                    }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
@@ -1863,7 +2511,7 @@ impl CanvasApp {
     pub fn toolbar_text(&self) -> String {
         let flag = |on: bool, ch: char| if on { ch } else { '·' };
         format!(
-            "{}{}{}{}{} │ {} │ #{} │ F2 {} │ {} │ F6:Text │ F1 Help",
+            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ F6:Text │ F1 Help",
             self.toolbar_head(),
             flag(self.style.bold, 'B'),
             flag(self.style.italic, 'I'),
@@ -1911,10 +2559,22 @@ impl CanvasApp {
                 format!(" Table (rows x cols, default 2x3): {size}_   (Enter insert · Esc cancel)")
             }
             Some(Prompt::TableAction) => " Table: (R) row below · (D) delete row · (C) column \
-                                          right · (X) delete column · (N) new table · Esc"
+                                          right · (X) delete column · (H) shade · (V) align · \
+                                          (M) merge · (P) split · (N) new table · Esc"
                 .into(),
+            Some(Prompt::Hyperlink(url)) => {
+                format!(
+                    " Link (URL or #bookmark; empty removes): {url}_   (Enter set · Esc cancel)"
+                )
+            }
             Some(Prompt::Image(path)) => {
                 format!(" Insert image path: {path}_   (Enter insert · Esc cancel)")
+            }
+            Some(Prompt::Comment(text)) => {
+                format!(" Comment: {text}_   (Enter add · Esc cancel)")
+            }
+            Some(Prompt::CommentReply { text, .. }) => {
+                format!(" Reply: {text}_   (Enter add · Esc cancel)")
             }
             None => {
                 let stats = self.doc.stats();
@@ -2060,6 +2720,16 @@ pub fn label_span(line: &str, label: &str) -> std::ops::Range<usize> {
     line[..at].width()..line[..end].width()
 }
 
+/// The `[button]` that covers terminal column `column` of an action bar drawn from column `0`.
+fn button_at(bar: &str, column: usize) -> Option<&str> {
+    let mut start = 0;
+    bar.split(' ').find(|button| {
+        let span = start..start + button.width();
+        start = span.end + 1;
+        span.contains(&column)
+    })
+}
+
 fn base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -2080,6 +2750,7 @@ fn base64(bytes: &[u8]) -> String {
 pub fn run_canvas(doc: DocxDocument, launch: CanvasLaunch) -> Result<CanvasExit> {
     let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
     let mut app = CanvasApp::new(doc, launch, crossterm::terminal::size()?);
+    app.enable_os_clipboard();
     let mut out = BufWriter::with_capacity(256 * 1024, io::stdout());
     while app.exit.is_none() {
         let sync = SyncGuard::begin()?;
