@@ -1,9 +1,9 @@
-//! Bounded data-only undo / redo history: runs, alignment, heading, table structure, image
+//! Bounded data-only undo / redo history: runs, alignment, spacing, indent, heading, table structure, image
 //! handles and caret. Never `cosmic-text` buffers, and pixels only by shared reference.
 
 use std::collections::VecDeque;
 
-use bitefoundry_docx::{ParagraphAlign, StyledRunInput, VMerge};
+use bitefoundry_docx::{ParagraphAlign, ParagraphIndent, ParagraphSpacing, StyledRunInput, VMerge};
 
 use super::image::ImageItem;
 use super::layout::BlockId;
@@ -17,6 +17,8 @@ pub enum UndoBlockData {
         id: BlockId,
         runs: Vec<StyledRunInput>,
         align: ParagraphAlign,
+        spacing: Option<ParagraphSpacing>,
+        indent: Option<ParagraphIndent>,
         heading_level: Option<u8>,
         /// Cloning an image copies its handle, not its bytes or pixels.
         images: Vec<ImageItem>,

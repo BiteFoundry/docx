@@ -42,6 +42,7 @@ fn launch(doc: DocxDocument, path: Option<PathBuf>, caps: TerminalGraphicsCaps) 
         author: "tester".to_string(),
         caps,
         pending_edits: Vec::new(),
+        hangul_mode: false,
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -102,6 +103,8 @@ fn para(id: u64, text: &str) -> UndoBlockData {
         id: BlockId(id),
         runs: vec![run(text)],
         align: ParagraphAlign::Left,
+        spacing: None,
+        indent: None,
         heading_level: None,
         images: Vec::new(),
     }
@@ -118,6 +121,8 @@ fn baseline_abc() -> SavedBaseline {
                 para: Some(BaselinePara {
                     runs: vec![run(text)],
                     align: ParagraphAlign::Left,
+                    spacing: None,
+                    indent: None,
                     heading_level: None,
                     has_revisions: false,
                     comment_ids: Vec::new(),
@@ -179,6 +184,8 @@ fn diff_delete_a_then_edit_b_targets_original_b_and_undo_is_clean() {
                 path: "/body/p[1]".to_string(),
                 runs: vec![run("B edited")],
                 align: None,
+                spacing: None,
+                indent: None,
                 preserve_base_style: true,
             },
         ]
@@ -617,6 +624,7 @@ fn f6_hands_unsaved_edits_to_the_text_viewer_and_back() {
         author: "tester".to_string(),
         caps: caps(TerminalImageProtocol::Sixel, 20),
         pending_edits: pending_edits.clone(),
+        hangul_mode: false,
     };
     let back = CanvasApp::new(doc, launch, (110, 32));
     assert_eq!(texts(&back), edited);

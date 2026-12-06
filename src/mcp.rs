@@ -1,4 +1,4 @@
-//! MCP tools (`docx_outline`, `docx_get`, `docx_revisions_list`, `docx_comments_list`,
+//! MCP tools (`docx_outline`, `docx_stats`, `docx_get`, `docx_revisions_list`, `docx_comments_list`,
 //! `docx_fill`, `docx_new`, `docx_set_paragraph`, `docx_table_edit`, `docx_image_insert`) over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
@@ -70,6 +70,11 @@ impl DocxMcp {
                 "Comments: id, author, date, initials, text and the anchored paragraph path",
                 path_only(),
             ),
+            McpToolDef::read_only(
+                "docx_stats",
+                "Counts: paragraphs, words, characters with and without spaces, Hangul characters and tables",
+                path_only(),
+            ),
             McpToolDef::write(
                 "docx_fill",
                 "Replace {{key}} placeholders (including ones split across runs) and save to output_path, which must differ from path. Fails without writing if a placeholder crosses a tracked change, field, hyperlink or similar boundary. Returns each replacement's path and keys with no placeholder",
@@ -98,7 +103,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_set_paragraph",
-                "Replace one paragraph's text with a single styled run and save in place, or to output_path when given. A paragraph that already has tracked changes records the edit as a tracked change by author. Fails without writing on a digitally signed document unless strip_signatures is true",
+                "Replace one paragraph's text with a single styled run and save in place, or to output_path when given. A paragraph that already has tracked changes, or any paragraph when track_changes is true, records the edit as a tracked change by author. Fails without writing on a digitally signed document unless strip_signatures is true",
                 schema(
                     json!({
                         "path": path,
@@ -114,6 +119,13 @@ impl DocxMcp {
                         "bold": { "type": "boolean", "default": false },
                         "italic": { "type": "boolean", "default": false },
                         "underline": { "type": "boolean", "default": false },
+                        "highlight": { "type": "string", "description": "Highlight color name, e.g. yellow, green, cyan, magenta" },
+                        "vert_align": { "type": "string", "enum": ["baseline", "superscript", "subscript"] },
+                        "space_before_pt": { "type": "number", "minimum": 0, "maximum": 1584, "description": "Space before the paragraph in points" },
+                        "space_after_pt": { "type": "number", "minimum": 0, "maximum": 1584, "description": "Space after the paragraph in points" },
+                        "line_spacing": { "type": "number", "minimum": 0.5, "maximum": 10, "description": "Line spacing as a multiple of single spacing, e.g. 1.5" },
+                        "indent_left_pt": { "type": "number", "minimum": -720, "maximum": 720, "description": "Left indent in points" },
+                        "track_changes": { "type": "boolean", "default": false, "description": "Record the edit as a tracked change even when the paragraph has no tracked changes yet" },
                         "author": { "type": "string", "description": "Tracked-change author (default: OS user name)" },
                         "strip_signatures": {
                             "type": "boolean",
@@ -219,12 +231,15 @@ impl McpHandler for DocxMcp {
         Box::pin(async move {
             let args = Args::new(&raw)?;
             match name {
-                "docx_outline" | "docx_revisions_list" | "docx_comments_list" => {
+                "docx_outline" | "docx_stats" | "docx_revisions_list" | "docx_comments_list" => {
                     args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     match name {
                         "docx_outline" => {
                             ToolCallOutput::json_structured(&ops::outline(&path).map_err(op_error)?)
+                        }
+                        "docx_stats" => {
+                            ToolCallOutput::json_structured(&ops::stats(&path).map_err(op_error)?)
                         }
                         "docx_revisions_list" => {
                             let revisions = ops::revisions(&path).map_err(op_error)?;
@@ -273,6 +288,13 @@ impl McpHandler for DocxMcp {
                         "bold",
                         "italic",
                         "underline",
+                        "highlight",
+                        "vert_align",
+                        "space_before_pt",
+                        "space_after_pt",
+                        "line_spacing",
+                        "indent_left_pt",
+                        "track_changes",
                         "author",
                         "strip_signatures",
                     ])?;

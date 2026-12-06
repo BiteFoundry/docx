@@ -33,16 +33,23 @@ while the document is open.
 | `Alt+T` | Tables: insert a table, add or delete rows and columns |
 | `Alt+I` | Insert an inline image |
 | `Ctrl+C` `Ctrl+X` `Ctrl+V`, `Ctrl+A` | Copy, cut, paste; select the paragraph |
-| `Ctrl+F` | Find |
+| `Ctrl+F` / `Ctrl+H` | Find / find and replace |
+| `Alt+H` | Highlight: yellow, green, cyan, magenta, off |
+| `Alt+.` / `Alt+,` | Superscript / subscript |
+| `Alt+]` / `Alt+[` | Increase / decrease the paragraph's left indent |
+| `Alt+L` | Line spacing: 1.0, 1.15, 1.5, 2.0 |
+| `Ctrl+Shift+E` | Track Changes for every edit, on / off |
+| `Ctrl+Shift+G` / `Alt+W` | Document statistics |
 | `Alt+O` / `Alt+C` | Outline / Comments sidebar |
-| `F2` | Korean 2-beolsik Hangul input |
+| `F2` / `Shift+Space` | Korean 2-beolsik Hangul input (`--ko` starts with it on) |
 | `F6` | Switch to the text viewer and back |
 | `F1` | Help |
 | `Ctrl+Q` | Quit |
 
 Track Changes is automatic and per paragraph: editing a paragraph that already carries tracked
 changes records your edit as a tracked insertion and deletion under your name (`--author`, default:
-OS user name). Other paragraphs are edited directly.
+OS user name). Other paragraphs are edited directly, unless `Ctrl+Shift+E` has turned Track Changes
+on for every edit.
 
 ### Text viewer
 
@@ -66,9 +73,9 @@ Hotkeys also work while the Korean 2-beolsik input mode is on; Hangul typed afte
 
 | Command | What it does |
 | :--- | :--- |
-| `docx [file] [--text-ui] [--author <name>]` / `docx open <file>` | Open the editor |
-| `docx new [file] [--no-open] [--json]` | Create a blank A4 document and open it; `--no-open` / `--json` only create the file |
-| `docx set <file> <path> --text <text> [--font <name>] [--size <pt>] [--color RRGGBB] [--bold] [--italic] [--underline]` | Replace one paragraph's text and style |
+| `docx [file] [--text-ui] [--ko] [--author <name>]` / `docx open <file>` | Open the editor; `--ko` starts in Hangul input |
+| `docx new [file] [--ko] [--no-open] [--json]` | Create a blank A4 document and open it; `--no-open` / `--json` only create the file |
+| `docx set <file> <path> --text <text> [--font <name>] [--size <pt>] [--color RRGGBB] [--bold] [--italic] [--underline] [--highlight <color>] [--vert-align baseline\|superscript\|subscript] [--space-before-pt <pt>] [--space-after-pt <pt>] [--line-spacing <mult>] [--indent-left-pt <pt>] [--track-changes]` | Replace one paragraph's text and style |
 | `docx table <file> insert [--after <path>] --rows <R> --cols <C>` | Insert an empty table |
 | `docx table <file> <tbl_path> add-row [--at <R>] [--cells '["A","B"]']` | Add a row (default: at the end), optionally with cell texts |
 | `docx table <file> <tbl_path> del-row <R>` | Delete row `R` |
@@ -76,6 +83,7 @@ Hotkeys also work while the Korean 2-beolsik input mode is on; Hangul typed afte
 | `docx table <file> <tbl_path> del-col <C>` | Delete column `C` |
 | `docx image <file> insert <image> [--after <path>] [--width-mm <N>] [--alt <name>]` | Insert an image as an inline picture |
 | `docx outline <file> [--json]` | Headings and paragraph, table, revision and comment counts |
+| `docx stats <file> [--json]` | Paragraph, word, character (with / without spaces), Hangul and table counts |
 | `docx get <file> [path] [--text\|--json]` | Read the body or one element (default `/body`) |
 | `docx revisions <file> list [--json]` | Tracked insertions and deletions with author, date and path |
 | `docx comments <file> list [--json]` | Comments with author, date and anchored paragraph |
@@ -92,6 +100,12 @@ and column numbers are 1-based too.
 take `--author <name>`, `--strip-signatures` and `--json`. A digitally signed document is refused
 unless `--strip-signatures` removes its signatures. `table` refuses tables with merged cells.
 `--width-mm` sets the picture width (up to 500) and the height keeps the aspect ratio.
+
+`set` formatting: `--highlight` takes a Word highlight name (`yellow`, `green`, `cyan`, `magenta`,
+...); `--space-before-pt` / `--space-after-pt` take 0 to 1584 pt; `--line-spacing` is a multiple of
+single spacing from 0.5 to 10 (`1.5`); `--indent-left-pt` takes -720 to 720 pt (negative values as
+`--indent-left-pt=-18`). `--track-changes` records the edit as a tracked change even when the
+paragraph has none yet.
 
 ```console
 $ docx get contract.docx /body/p[2]
@@ -131,9 +145,10 @@ Every failure exits `1`. With `--json`, errors are printed to stdout as
 | `docx_get` | `path`, `target` (default `"/body"`) |
 | `docx_revisions_list` | `path` |
 | `docx_comments_list` | `path` |
+| `docx_stats` | `path` |
 | `docx_fill` | `path`, `output_path`, `vars` (object of strings) |
 | `docx_new` | `output_path` |
-| `docx_set_paragraph` | `path`, `target`, `text`, optional `font`, `size_pt`, `color`, `bold`, `italic`, `underline`, `author`, `strip_signatures`, `output_path` |
+| `docx_set_paragraph` | `path`, `target`, `text`, optional `font`, `size_pt`, `color`, `bold`, `italic`, `underline`, `highlight`, `vert_align`, `space_before_pt`, `space_after_pt`, `line_spacing`, `indent_left_pt`, `track_changes`, `author`, `strip_signatures`, `output_path` |
 | `docx_table_edit` | `path`, `action` (`insert_table`, `add_row`, `delete_row`, `add_col`, `delete_col`), optional `target` (the table; every action except `insert_table`), `after`, `rows`, `cols` (`insert_table`), `at` (1-based row or column), `cells` (`add_row`), `author`, `strip_signatures`, `output_path` |
 | `docx_image_insert` | `path`, `image_path`, optional `after`, `width_mm`, `alt_name`, `author`, `strip_signatures`, `output_path` |
 
@@ -149,6 +164,7 @@ refused.
 | Route | Input |
 | :--- | :--- |
 | `GET /api/outline` | `?path=` |
+| `GET /api/stats` | `?path=` |
 | `GET /api/get` | `?path=&target=` (default `/body`) |
 | `GET /api/revisions` | `?path=` |
 | `GET /api/comments` | `?path=` |

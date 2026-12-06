@@ -485,7 +485,12 @@ fn run_text(app: &mut App) -> Result<()> {
 /// Opens `path` (or a blank untitled document) in the WYSIWYG canvas when the terminal draws
 /// pixel graphics, otherwise in the text viewer. `F6` switches between the two and carries the
 /// document and its unsaved edits across.
-pub fn run_interactive(path: Option<&Path>, force_text_ui: bool, author: String) -> Result<()> {
+pub fn run_interactive(
+    path: Option<&Path>,
+    force_text_ui: bool,
+    author: String,
+    hangul_mode: bool,
+) -> Result<()> {
     let mut doc = match path {
         Some(path) => ops::open(path)?,
         None => DocxDocument::create_blank()?,
@@ -514,6 +519,7 @@ pub fn run_interactive(path: Option<&Path>, force_text_ui: bool, author: String)
                 author: author.clone(),
                 caps,
                 pending_edits,
+                hangul_mode,
             };
             match canvas::run_canvas(doc, launch)? {
                 CanvasExit::Quit => return Ok(()),
@@ -547,5 +553,5 @@ pub fn run_interactive(path: Option<&Path>, force_text_ui: bool, author: String)
 }
 
 pub fn run(path: &Path) -> Result<()> {
-    run_interactive(Some(path), false, ops::default_author())
+    run_interactive(Some(path), false, ops::default_author(), false)
 }

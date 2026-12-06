@@ -8,12 +8,12 @@ use bitefoundry_media::{
     compute_sixel_safe_pixel_height, decode_and_render_for_protocol, encode_sixel_rgba, FitBox,
     TerminalGraphicsCaps,
 };
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
+use cosmic_text::{Attrs, Buffer, Color, Edit, Family, FontSystem, Metrics, Shaping, SwashCache};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use unicode_width::UnicodeWidthChar;
 
 use super::image::{blit, ImageItem};
-use super::layout::{CanvasBlock, CanvasDoc, Focus, ParaBlock, DEFAULT_FONT, INK};
+use super::layout::{CanvasBlock, CanvasDoc, Focus, ParaBlock, DEFAULT_FONT, HIGHLIGHTS, INK};
 use super::table::TableBlock;
 
 pub const DESK_BG: [u8; 4] = [0xE2, 0xE8, 0xF0, 0xFF];
@@ -199,6 +199,26 @@ impl Painter<'_> {
         let (w, h) = self.size;
         let (ox, oy) = self.vt.doc_to_canvas(p.x_left, p.y_top);
         let rgba = &mut *self.rgba;
+        // Glyph boxes `(x0, x1, y0, y1, dy)` of super- and subscript, whose pixels move by `dy`.
+        let mut shifted: Vec<(i32, i32, i32, i32, i32)> = Vec::new();
+        p.editor.with_buffer(|buffer| {
+            for run in buffer.layout_runs() {
+                let (top, line_h) = (run.line_top as i32, run.line_height as i32);
+                for glyph in run.glyphs {
+                    let (x, gw) = (glyph.x as i32, glyph.w.ceil() as i32 + 1);
+                    let highlight = (glyph.metadata >> 2).checked_sub(1);
+                    if let Some((_, color)) = highlight.and_then(|i| HIGHLIGHTS.get(i)) {
+                        fill_rect(rgba, w, h, (ox + x, oy + top, gw, line_h), *color);
+                    }
+                    let dy = match glyph.metadata & 3 {
+                        1 => -(run.line_height * 0.22),
+                        2 => run.line_height * 0.16,
+                        _ => continue,
+                    };
+                    shifted.push((x, x + gw, top, top + line_h, dy as i32));
+                }
+            }
+        });
         p.editor.draw(
             self.fonts,
             self.swash,
@@ -207,6 +227,17 @@ impl Painter<'_> {
             SELECT_BG,
             SELECT_FG,
             |rx, ry, rw, rh, color| {
+                // Glyphs arrive one pixel at a time; everything else is a larger rectangle.
+                let inside = |s: &&(i32, i32, i32, i32, i32)| {
+                    (s.0..s.1).contains(&rx) && (s.2..s.3).contains(&ry)
+                };
+                let glyph = (rw, rh) == (1, 1);
+                let ry = ry
+                    + shifted
+                        .iter()
+                        .find(inside)
+                        .filter(|_| glyph)
+                        .map_or(0, |s| s.4);
                 // The editor reports its caret as a 1px-wide rectangle of line height.
                 let is_caret = rw == 1 && rh > 1 && color == CURSOR_COLOR;
                 if is_caret && !caret {

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use bitefoundry_docx::{EditOutcome, FillOutcome, RevisionKind};
+use bitefoundry_docx::{EditOutcome, FillOutcome, RevisionKind, VertAlign};
 use bitefoundry_runtime::sanitize_terminal_inline;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -26,8 +26,15 @@ pub struct Cli {
     /// Author name recorded on tracked changes (default: OS user name)
     #[arg(long)]
     pub author: Option<String>,
+    /// Start the canvas in Hangul (2-beolsik) input mode
+    #[arg(long)]
+    pub ko: bool,
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+fn parse_vert_align(raw: &str) -> Result<VertAlign> {
+    serde_json::from_value(raw.into()).context("expected baseline, superscript or subscript")
 }
 
 /// The only action of `revisions` and `comments` in v0.1.
@@ -107,6 +114,9 @@ pub enum Command {
         /// Author name recorded on tracked changes (default: OS user name)
         #[arg(long)]
         author: Option<String>,
+        /// Start the canvas in Hangul (2-beolsik) input mode
+        #[arg(long)]
+        ko: bool,
     },
     /// Create a blank document and open it; without a file, open an untitled blank document
     New {
@@ -120,6 +130,9 @@ pub enum Command {
         /// Author name recorded on tracked changes (default: OS user name)
         #[arg(long)]
         author: Option<String>,
+        /// Start the canvas in Hangul (2-beolsik) input mode
+        #[arg(long)]
+        ko: bool,
         /// Create the file and print the result as JSON without opening the editor
         #[arg(long)]
         json: bool,
@@ -147,6 +160,27 @@ pub enum Command {
         italic: bool,
         #[arg(long)]
         underline: bool,
+        /// Highlight color name: yellow, green, cyan, magenta, ...
+        #[arg(long)]
+        highlight: Option<String>,
+        /// baseline, superscript or subscript
+        #[arg(long, value_parser = parse_vert_align)]
+        vert_align: Option<VertAlign>,
+        /// Space before the paragraph in points
+        #[arg(long)]
+        space_before_pt: Option<f32>,
+        /// Space after the paragraph in points
+        #[arg(long)]
+        space_after_pt: Option<f32>,
+        /// Line spacing as a multiple of single spacing, e.g. 1.5
+        #[arg(long)]
+        line_spacing: Option<f32>,
+        /// Left indent in points
+        #[arg(long, allow_hyphen_values = true)]
+        indent_left_pt: Option<f32>,
+        /// Record the edit as a tracked change even when the paragraph has none yet
+        #[arg(long)]
+        track_changes: bool,
         /// Author name recorded on tracked changes (default: OS user name)
         #[arg(long)]
         author: Option<String>,
@@ -202,6 +236,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Count paragraphs, words, characters, Hangul characters and tables
+    Stats {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Read the body or one element: "/body", "/body/p[2]", "/body/tbl[1]/tr[1]/tc[2]"
     Get {
         file: PathBuf,
@@ -250,7 +290,7 @@ pub enum Command {
         #[arg(long)]
         root: Option<PathBuf>,
     },
-    /// Run the HTTP API (/api/outline, /api/get, /api/revisions, /api/comments, /api/fill,
+    /// Run the HTTP API (/api/outline, /api/stats, /api/get, /api/revisions, /api/comments, /api/fill,
     /// /api/new, /api/set, /api/table, /api/image, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
@@ -273,6 +313,7 @@ impl Cli {
             self.command,
             Some(
                 Command::Outline { json: true, .. }
+                    | Command::Stats { json: true, .. }
                     | Command::Get { json: true, .. }
                     | Command::Revisions { json: true, .. }
                     | Command::Comments { json: true, .. }
@@ -289,26 +330,28 @@ impl Cli {
 pub async fn run(cli: Cli) -> Result<()> {
     let author = |name: Option<String>| name.unwrap_or_else(ops::default_author);
     let Some(command) = cli.command else {
-        return tui::run_interactive(cli.file.as_deref(), cli.text_ui, author(cli.author));
+        return tui::run_interactive(cli.file.as_deref(), cli.text_ui, author(cli.author), cli.ko);
     };
     match command {
         Command::Open {
             file,
             text_ui,
             author: name,
-        } => tui::run_interactive(Some(&file), text_ui, author(name)),
+            ko,
+        } => tui::run_interactive(Some(&file), text_ui, author(name), ko),
         Command::New {
             file,
             no_open,
             text_ui,
             author: name,
+            ko,
             json,
         } => {
             if !(no_open || json) {
                 if let Some(file) = file.as_deref().filter(|f| !f.exists()) {
                     ops::create_new(file)?;
                 }
-                return tui::run_interactive(file.as_deref(), text_ui, author(name));
+                return tui::run_interactive(file.as_deref(), text_ui, author(name), ko);
             }
             let Some(file) = file else {
                 bail!("`docx new --no-open` and `docx new --json` need an output file");
@@ -330,6 +373,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             bold,
             italic,
             underline,
+            highlight,
+            vert_align,
+            space_before_pt,
+            space_after_pt,
+            line_spacing,
+            indent_left_pt,
+            track_changes,
             author,
             strip_signatures,
             output,
@@ -344,6 +394,13 @@ pub async fn run(cli: Cli) -> Result<()> {
                 bold,
                 italic,
                 underline,
+                highlight,
+                vert_align,
+                space_before_pt,
+                space_after_pt,
+                line_spacing,
+                indent_left_pt,
+                track_changes,
                 author,
                 strip_signatures,
             };
@@ -436,6 +493,22 @@ pub async fn run(cli: Cli) -> Result<()> {
                 } else {
                     "no"
                 }
+            );
+            Ok(())
+        }
+        Command::Stats { file, json } => {
+            let stats = ops::stats(&file)?;
+            if json {
+                return print_json(&stats);
+            }
+            println!(
+                "paragraphs {} · words {} · characters {} ({} without spaces) · Hangul {} · tables {}",
+                stats.paragraphs,
+                stats.words,
+                stats.chars_with_spaces,
+                stats.chars_without_spaces,
+                stats.hangul_chars,
+                stats.tables
             );
             Ok(())
         }

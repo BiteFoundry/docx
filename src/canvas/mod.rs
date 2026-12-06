@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use bitefoundry_docx::{DocEdit, DocxDocument, EditOptions, StyledRunInput};
+use bitefoundry_docx::{DocEdit, DocxDocument, EditOptions, StyledRunInput, VertAlign};
 use bitefoundry_media::{
     flush_kitty_cleanup_if_used, kitty_cleanup_sequence, ActivePixelGraphic, PixelLayerTracker,
     TerminalGraphicsCaps, TerminalImageProtocol,
@@ -26,6 +26,7 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use unicode_width::UnicodeWidthStr;
 
 use hangul::HangulComposer;
 pub use layout::Focus;
@@ -42,6 +43,8 @@ pub struct CanvasLaunch {
     pub caps: TerminalGraphicsCaps,
     /// Optional unsaved edits preserved when toggling `F6` Text Viewer -> Canvas.
     pub pending_edits: Vec<DocEdit>,
+    /// Start in built-in 2-beolsik Hangul composition mode (`--ko`).
+    pub hangul_mode: bool,
 }
 
 /// Outcome returned when the WYSIWYG canvas session yields control back to the shell.
@@ -61,7 +64,12 @@ pub enum CanvasExit {
 /// Text colours cycled by `Alt+K`: ink, navy, crimson, emerald, slate.
 pub const PALETTE: [&str; 5] = ["1E293B", "1F4E79", "B91C1C", "047857", "64748B"];
 
-const KEYMAP: [&str; 20] = [
+/// Highlights cycled by `Alt+H`, after which the highlight goes again.
+const HIGHLIGHT_CYCLE: [&str; 4] = ["yellow", "green", "cyan", "magenta"];
+/// Line spacings cycled by `Alt+L`, in 240ths of a line: 1.0x, 1.15x, 1.5x, 2.0x.
+const LINE_SPACINGS: [u32; 4] = [240, 276, 360, 480];
+
+const KEYMAP: [&str; 26] = [
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
     "Ctrl+Z / Y    undo / redo",
@@ -69,15 +77,21 @@ const KEYMAP: [&str; 20] = [
     "F3 / F4       smaller / larger",
     "F5            font picker",
     "Alt+K         text colour",
+    "Alt+H         highlight",
+    "Alt+. / ,     superscript / subscript",
+    "Alt+[ / ]     indent less / more",
+    "Alt+L         line spacing",
     "Alt+T         table: insert, rows, columns",
     "Tab / S-Tab   next / previous table cell",
     "Alt+I         insert image",
     "Ctrl+C X V    copy cut paste",
     "Ctrl+A        select paragraph",
-    "Ctrl+F        find",
+    "Ctrl+F / H    find / replace",
+    "Ctrl+Shift+G  statistics (Alt+W)",
+    "Ctrl+Shift+E  track changes",
     "Alt+O         outline",
     "Alt+C         comments",
-    "F2            Hangul 2-beolsik",
+    "F2 / S-Space  Hangul 2-beolsik",
     "F6            text viewer",
     "F1            this help",
     "Esc           close panel",
@@ -96,6 +110,7 @@ pub enum Panel {
     Comments,
     Fonts(FontPicker),
     Help,
+    Stats,
 }
 
 /// One-line prompt shown in the status bar.
@@ -103,6 +118,12 @@ pub enum Panel {
 pub enum Prompt {
     SaveAs(String),
     Find(String),
+    /// Find and replace; `editing_replace` says which of the two fields the keys go to.
+    Replace {
+        find: String,
+        replace: String,
+        editing_replace: bool,
+    },
     Quit,
     /// Size of the table to insert, as `rows x cols`.
     Table(String),
@@ -153,6 +174,12 @@ pub struct CanvasApp {
     typing: bool,
     pub hangul_mode: bool,
     composer: HangulComposer,
+    /// Composes the last character of the prompt or font picker text.
+    prompt_composer: HangulComposer,
+    /// The tip about `F2` was shown once after the OS IME sent a Hangul syllable.
+    ime_hint_shown: bool,
+    /// Every edit of the next save is written as a tracked change.
+    pub track_all_changes: bool,
     pub vt: ViewportTransform,
     pub panel: Option<Panel>,
     pub prompt: Option<Prompt>,
@@ -194,8 +221,11 @@ impl CanvasApp {
             style: StyledRunInput::default(),
             undo: UndoStack::default(),
             typing: false,
-            hangul_mode: false,
+            hangul_mode: launch.hangul_mode,
             composer: HangulComposer::default(),
+            prompt_composer: HangulComposer::default(),
+            ime_hint_shown: false,
+            track_all_changes: false,
             vt,
             panel: None,
             prompt: None,
@@ -478,6 +508,49 @@ impl CanvasApp {
         self.apply_style(|run| run.color = Some(PALETTE[next].to_string()));
     }
 
+    fn cycle_highlight(&mut self) {
+        let at = HIGHLIGHT_CYCLE
+            .iter()
+            .position(|h| Some(*h) == self.style.highlight.as_deref());
+        let next = HIGHLIGHT_CYCLE.get(at.map_or(0, |i| i + 1));
+        self.apply_style(|run| run.highlight = next.map(|h| (*h).to_string()));
+    }
+
+    fn toggle_vert_align(&mut self, align: VertAlign) {
+        let next = (self.style.vert_align != Some(align)).then_some(align);
+        self.apply_style(|run| run.vert_align = next);
+    }
+
+    /// Changes the spacing or indent of the active body paragraph as one undo step.
+    fn format_active(&mut self, change: impl FnOnce(&mut ParaBlock)) {
+        if self.doc.para(self.active).is_none() {
+            return;
+        }
+        self.end_composition();
+        self.begin_edit(false);
+        self.doc.format_para(self.active, change);
+        self.scroll_to_caret();
+    }
+
+    fn indent_by(&mut self, delta_twips: i32) {
+        self.format_active(|p| {
+            let indent = p.indent.get_or_insert_default();
+            indent.left_twips = Some((indent.left_twips.unwrap_or(0) + delta_twips).max(0));
+        });
+    }
+
+    fn cycle_line_spacing(&mut self) {
+        let current = self.para().and_then(|p| p.spacing.as_ref()?.line);
+        let at = LINE_SPACINGS.iter().position(|s| Some(*s) == current);
+        let line = LINE_SPACINGS[at.map_or(1, |i| (i + 1) % LINE_SPACINGS.len())];
+        self.format_active(|p| {
+            let spacing = p.spacing.get_or_insert_default();
+            spacing.line = Some(line);
+            spacing.line_rule = Some("auto".to_string());
+        });
+        self.status = format!("Line spacing {}x", f64::from(line) / 240.0);
+    }
+
     // ---- 2-beolsik Hangul ---------------------------------------------------------------------
 
     /// Replaces the syllable being composed with `committed` followed by the new `syllable`.
@@ -511,6 +584,19 @@ impl CanvasApp {
         if self.para().is_some_and(|p| p.preedit.is_some()) {
             self.doc.set_preedit(self.focus(), None);
         }
+    }
+
+    /// `F2`, `Shift+Space` or a click on the toolbar indicator: Hangul or English input.
+    fn toggle_hangul(&mut self) {
+        self.end_composition();
+        self.prompt_composer.flush();
+        self.hangul_mode = !self.hangul_mode;
+    }
+
+    fn toggle_track_changes(&mut self) {
+        self.track_all_changes = !self.track_all_changes;
+        let state = if self.track_all_changes { "ON" } else { "OFF" };
+        self.status = format!("Track Changes: {state}");
     }
 
     // ---- caret and viewport -------------------------------------------------------------------
@@ -724,6 +810,7 @@ impl CanvasApp {
 
     fn set_panel(&mut self, panel: Option<Panel>) {
         let was_open = self.panel.is_some();
+        self.prompt_composer.flush();
         self.panel = panel;
         if was_open != self.panel.is_some() {
             self.relayout((self.vt.term_w, self.vt.term_h));
@@ -815,6 +902,24 @@ impl CanvasApp {
                     .collect();
                 (" Keys".to_string(), items, None)
             }
+            Some(Panel::Stats) => {
+                let stats = self.doc.stats();
+                let items = [
+                    ("Chars (incl. spaces):", stats.chars_with_spaces),
+                    ("Chars (no spaces):   ", stats.chars_without_spaces),
+                    ("Hangul chars:        ", stats.hangul_chars),
+                    ("Words:               ", stats.words),
+                    ("Paragraphs:          ", stats.paragraphs),
+                    ("Tables:              ", stats.tables),
+                ]
+                .iter()
+                .map(|(name, count)| SidebarItem {
+                    label: format!("{name} {count}"),
+                    block: None,
+                })
+                .collect();
+                (" Stats".to_string(), items, None)
+            }
             None => (String::new(), Vec::new(), None),
         }
     }
@@ -868,15 +973,10 @@ impl CanvasApp {
             KeyCode::Enter => self.pick_font(),
             KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
             KeyCode::Down => picker.selected = (picker.selected + 1).min(matches.saturating_sub(1)),
-            KeyCode::Backspace => {
-                picker.query.pop();
-                picker.selected = 0;
-            }
             _ => {
-                if let Some(ch) = printable_text_char(key) {
-                    picker.query.push(ch);
-                    picker.selected = 0;
-                }
+                let hangul = self.hangul_mode;
+                edit_line(&mut picker.query, key, &mut self.prompt_composer, hangul);
+                picker.selected = 0;
             }
         }
     }
@@ -885,6 +985,11 @@ impl CanvasApp {
 
     fn prompt_key(&mut self, key: KeyEvent) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Only typing and Backspace carry on with the syllable being composed.
+        if !matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
+            self.prompt_composer.flush();
+        }
         match (self.prompt.take(), key.code) {
             (Some(Prompt::Quit), KeyCode::Char('s' | 'S')) => match self.path.clone() {
                 Some(path) => {
@@ -921,13 +1026,45 @@ impl CanvasApp {
             (Some(Prompt::TableAction), KeyCode::Char(ch)) => {
                 self.table_action(ch.to_ascii_lowercase());
             }
-            (Some(mut prompt), code) => {
-                if let Prompt::SaveAs(text)
-                | Prompt::Find(text)
-                | Prompt::Table(text)
-                | Prompt::Image(text) = &mut prompt
-                {
-                    edit_line(text, key, code);
+            (
+                Some(Prompt::Replace {
+                    find,
+                    replace,
+                    editing_replace,
+                }),
+                code,
+            ) if matches!(code, KeyCode::Enter | KeyCode::Tab)
+                || (alt && matches!(code, KeyCode::Char('a' | 'A'))) =>
+            {
+                match code {
+                    KeyCode::Enter => self.replace_next(&find, &replace),
+                    KeyCode::Tab => {}
+                    _ => self.replace_all(&find, &replace),
+                }
+                self.prompt = Some(Prompt::Replace {
+                    find,
+                    replace,
+                    editing_replace: editing_replace != (code == KeyCode::Tab),
+                });
+            }
+            (Some(mut prompt), _) => {
+                // A table size is digits and an `x`, never Hangul.
+                let hangul = self.hangul_mode && !matches!(prompt, Prompt::Table(_));
+                let text = match &mut prompt {
+                    Prompt::SaveAs(text)
+                    | Prompt::Find(text)
+                    | Prompt::Table(text)
+                    | Prompt::Image(text) => Some(text),
+                    Prompt::Replace {
+                        replace,
+                        editing_replace: true,
+                        ..
+                    } => Some(replace),
+                    Prompt::Replace { find, .. } => Some(find),
+                    Prompt::Quit | Prompt::TableAction => None,
+                };
+                if let Some(text) = text {
+                    edit_line(text, key, &mut self.prompt_composer, hangul);
                 }
                 self.prompt = Some(prompt);
             }
@@ -1026,32 +1163,43 @@ impl CanvasApp {
         }
     }
 
-    /// Selects the next (or previous) occurrence of `query`, ignoring ASCII case, wrapping round.
+    /// Selects the next (or previous) occurrence of `query` in the body paragraphs and table
+    /// cells, ignoring ASCII case, wrapping round.
     fn find(&mut self, query: &str, forward: bool) {
         if query.is_empty() {
             return;
         }
         let needle = query.to_ascii_lowercase();
-        let hits: Vec<(usize, usize)> = (0..self.doc.blocks.len())
-            .filter_map(|idx| Some((idx, self.doc.para(idx)?.text().to_ascii_lowercase())))
-            .flat_map(|(idx, text)| {
+        let places = self.doc.para_focuses();
+        let hits: Vec<(usize, usize)> = places
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &at)| Some((i, self.doc.para_at(at)?.text().to_ascii_lowercase())))
+            .flat_map(|(i, text)| {
                 text.match_indices(&needle)
-                    .map(|(at, _)| (idx, at))
+                    .map(|(at, _)| (i, at))
                     .collect::<Vec<_>>()
             })
             .collect();
-        let here = self
-            .para()
-            .map_or(0, |p| p.selection().map_or(p.caret(), |s| s.0));
-        let here = (self.active, here);
+        let focus = match self.focus() {
+            Focus::Image { block, .. } => Focus::Paragraph(block),
+            at => at,
+        };
+        let selection = self.para().and_then(ParaBlock::selection);
+        let here = (
+            places.iter().position(|&at| at == focus).unwrap_or(0),
+            selection.map_or(self.caret(), |s| s.0),
+        );
+        // A match that starts at the bare caret is the next one; a selected match is passed.
+        let ahead = |h: &&(usize, usize)| **h > here || (selection.is_none() && **h == here);
         let hit = if forward {
-            hits.iter().find(|&&h| h > here).or(hits.first())
+            hits.iter().find(ahead).or(hits.first())
         } else {
             hits.iter().rev().find(|&&h| h < here).or(hits.last())
         };
         match hit.copied() {
-            Some((idx, at)) => {
-                self.set_focus(Focus::Paragraph(idx));
+            Some((i, at)) => {
+                self.set_focus(places[i]);
                 if let Some(p) = self.para_mut() {
                     p.select(at, at + needle.len());
                 }
@@ -1060,6 +1208,54 @@ impl CanvasApp {
             }
             None => self.status = format!("No match for \"{query}\""),
         }
+    }
+
+    /// Replaces the selection when it is a match of `find`, then selects the next match.
+    fn replace_next(&mut self, find: &str, replace: &str) {
+        let selected = self.para().and_then(|p| {
+            let (start, end) = p.selection()?;
+            Some(p.text()[start..end].eq_ignore_ascii_case(find))
+        });
+        if selected == Some(true) {
+            self.begin_edit(false);
+            self.insert(replace);
+        }
+        self.find(find, true);
+    }
+
+    /// Replaces every match of `find` in the body paragraphs and table cells as one undo step.
+    fn replace_all(&mut self, find: &str, replace: &str) {
+        if find.is_empty() {
+            return;
+        }
+        let needle = find.to_ascii_lowercase();
+        let mut count = 0;
+        for at in self.doc.para_focuses() {
+            let text = self
+                .doc
+                .para_at(at)
+                .map(ParaBlock::text)
+                .unwrap_or_default();
+            let text = text.to_ascii_lowercase();
+            let hits: Vec<usize> = text.match_indices(&needle).map(|(i, _)| i).collect();
+            // Back to front, so the offsets still to come stay valid.
+            for &start in hits.iter().rev() {
+                if count == 0 {
+                    self.end_composition();
+                    self.begin_edit(false);
+                }
+                count += 1;
+                let style = self.doc.para_at(at).map(|p| p.style_at(start + 1));
+                self.doc.delete(at, start, start + needle.len());
+                self.doc
+                    .insert(at, start, replace, &style.unwrap_or_default());
+            }
+        }
+        self.status = match count {
+            0 => format!("No match for \"{find}\""),
+            n => format!("Replaced {n} occurrences"),
+        };
+        self.after_move();
     }
 
     /// Writes the document to `dst`, then continues from the saved file. A failed save changes
@@ -1071,6 +1267,7 @@ impl CanvasApp {
             author: self.author.clone(),
             timestamp_utc: None,
             strip_signatures: true,
+            track_all_changes: self.track_all_changes,
         };
         let saved = self
             .docx
@@ -1125,6 +1322,10 @@ impl CanvasApp {
         if !is_actionable_key(key) {
             return;
         }
+        let shift_space = key.code == KeyCode::Char(' ') && key.modifiers == KeyModifiers::SHIFT;
+        if shift_space || key.code == KeyCode::F(2) {
+            return self.toggle_hangul();
+        }
         if self.prompt.is_some() {
             return self.prompt_key(key);
         }
@@ -1132,6 +1333,11 @@ impl CanvasApp {
             return self.picker_key(key);
         }
         if let Some(ch) = printable_text_char(key) {
+            let from_os_ime = ('\u{AC00}'..='\u{D7A3}').contains(&ch);
+            if from_os_ime && !self.hangul_mode && !self.ime_hint_shown {
+                self.ime_hint_shown = true;
+                self.status = "Tip: F2 or Shift+Space for instant Hangul preview".into();
+            }
             if self.hangul_mode && ch.is_ascii_alphabetic() {
                 if let Some(composed) = self.composer.push_ascii(ch) {
                     return self.replace_preedit(&composed.committed, composed.preedit);
@@ -1147,6 +1353,13 @@ impl CanvasApp {
             KeyCode::Char('o' | 'O') if alt => self.toggle_panel(Panel::Outline),
             KeyCode::Char('c' | 'C') if alt => self.toggle_panel(Panel::Comments),
             KeyCode::Char('k' | 'K') if alt => self.cycle_color(),
+            KeyCode::Char('h' | 'H') if alt => self.cycle_highlight(),
+            KeyCode::Char('.') if alt => self.toggle_vert_align(VertAlign::Superscript),
+            KeyCode::Char(',') if alt => self.toggle_vert_align(VertAlign::Subscript),
+            KeyCode::Char(']') if alt => self.indent_by(360),
+            KeyCode::Char('[') if alt => self.indent_by(-360),
+            KeyCode::Char('l' | 'L') if alt => self.cycle_line_spacing(),
+            KeyCode::Char('w' | 'W') if alt => self.toggle_panel(Panel::Stats),
             KeyCode::Char('t' | 'T') if alt => {
                 self.end_composition();
                 self.prompt = Some(match self.focus() {
@@ -1159,10 +1372,6 @@ impl CanvasApp {
                 self.prompt = Some(Prompt::Image(String::new()));
             }
             KeyCode::F(1) => self.toggle_panel(Panel::Help),
-            KeyCode::F(2) => {
-                self.end_composition();
-                self.hangul_mode = !self.hangul_mode;
-            }
             KeyCode::F(3) => self.resize_font(-2),
             KeyCode::F(4) => self.resize_font(2),
             KeyCode::F(5) => self.toggle_panel(Panel::Fonts(FontPicker::default())),
@@ -1236,6 +1445,19 @@ impl CanvasApp {
                 self.end_composition();
                 self.prompt = Some(Prompt::Find(String::new()));
             }
+            ('h', _) => {
+                self.end_composition();
+                self.prompt = Some(Prompt::Replace {
+                    find: String::new(),
+                    replace: String::new(),
+                    editing_replace: false,
+                });
+            }
+            ('g', true) => self.toggle_panel(Panel::Stats),
+            ('e', true) => self.toggle_track_changes(),
+            // With Shift held some terminals send the shifted symbol.
+            ('.' | '>', true) => self.toggle_vert_align(VertAlign::Superscript),
+            (',' | '<', true) => self.toggle_vert_align(VertAlign::Subscript),
             ('b', _) => {
                 let bold = !self.style.bold;
                 self.apply_style(|run| run.bold = bold);
@@ -1281,6 +1503,22 @@ impl CanvasApp {
                 self.clamp_scroll();
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                let column = usize::from(mouse.column);
+                if mouse.row == 0 {
+                    let toolbar = self.toolbar_text();
+                    if label_span(&toolbar, "F2 ").contains(&column) {
+                        self.toggle_hangul();
+                    } else if label_span(&toolbar, "TRK").contains(&column) {
+                        self.toggle_track_changes();
+                    }
+                    return;
+                }
+                // The live count is the first thing on the status bar.
+                let status = self.status_text();
+                let count_w = status.find(" │").map_or(0, |n| status[..n].width());
+                if mouse.row + 1 == self.vt.term_h && self.prompt.is_none() && column < count_w {
+                    return self.toggle_panel(Panel::Stats);
+                }
                 let in_rows = mouse.row >= 1 && mouse.row <= self.vt.canvas_rows;
                 if in_rows && mouse.column < self.vt.sidebar_w {
                     return self.sidebar_click(mouse.row);
@@ -1307,14 +1545,14 @@ impl CanvasApp {
 
     // ---- frame --------------------------------------------------------------------------------
 
-    fn toolbar_text(&self) -> String {
+    pub fn toolbar_text(&self) -> String {
         let name = self.path.as_ref().and_then(|p| p.file_name()).map_or_else(
             || "Untitled".to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
         let flag = |on: bool, ch: char| if on { ch } else { '·' };
         format!(
-            " {name}{} │ {} {}pt │ {}{}{} │ #{} │ F2 {} │ F6:Text │ F1 Help",
+            " {name}{} │ {} {}pt │ {}{}{} │ #{} │ F2 {} │ {} │ F6:Text │ F1 Help",
             if self.dirty() { "*" } else { "" },
             self.style.font.as_deref().unwrap_or(layout::DEFAULT_FONT),
             f32::from(self.style.font_size_half_pt.unwrap_or(DEFAULT_HALF_PT)) / 2.0,
@@ -1323,14 +1561,34 @@ impl CanvasApp {
             flag(self.style.underline, 'U'),
             self.style.color.as_deref().unwrap_or(PALETTE[0]),
             if self.hangul_mode { "한" } else { "EN" },
+            if self.track_all_changes {
+                "TRK ON"
+            } else {
+                "TRK"
+            },
         )
     }
 
-    fn status_text(&self) -> String {
+    pub fn status_text(&self) -> String {
         match &self.prompt {
             Some(Prompt::SaveAs(name)) => format!(" Save as: {name}_   (Enter save · Esc cancel)"),
             Some(Prompt::Find(query)) => {
                 format!(" Find: {query}_   (Enter next · Shift+Enter previous · Esc close)")
+            }
+            Some(Prompt::Replace {
+                find,
+                replace,
+                editing_replace,
+            }) => {
+                let (in_find, in_replace) = if *editing_replace {
+                    ("", "_")
+                } else {
+                    ("_", "")
+                };
+                format!(
+                    " Replace: [{find}{in_find}] -> [{replace}{in_replace}]  (Tab switch · Enter \
+                     replace/next · Alt+A replace all · Esc)"
+                )
             }
             Some(Prompt::Quit) => " Unsaved changes: Save (S) / Discard (D) / Cancel (Esc)".into(),
             Some(Prompt::Table(size)) => {
@@ -1342,15 +1600,20 @@ impl CanvasApp {
             Some(Prompt::Image(path)) => {
                 format!(" Insert image path: {path}_   (Enter insert · Esc cancel)")
             }
-            None => format!(
-                " {} · render {:.1}ms · encode {:.1}ms · {}/{} rows │ {}",
-                self.caps.protocol.as_str(),
-                self.stats.render_ms,
-                self.stats.encode_ms,
-                self.stats.dirty_rows,
-                self.vt.canvas_rows,
-                self.status
-            ),
+            None => {
+                let stats = self.doc.stats();
+                format!(
+                    " {}자 · {}단어 │ {} · render {:.1}ms · encode {:.1}ms · {}/{} rows │ {}",
+                    stats.chars_with_spaces,
+                    stats.words,
+                    self.caps.protocol.as_str(),
+                    self.stats.render_ms,
+                    self.stats.encode_ms,
+                    self.stats.dirty_rows,
+                    self.vt.canvas_rows,
+                    self.status
+                )
+            }
         }
     }
 
@@ -1445,13 +1708,40 @@ impl CanvasApp {
     }
 }
 
-/// Applies one key to a single-line prompt input.
-fn edit_line(text: &mut String, key: KeyEvent, code: KeyCode) {
-    if code == KeyCode::Backspace {
+/// Applies one key to a single-line prompt input. With `hangul` set, letters compose 2-beolsik
+/// syllables; the one being composed is the last character of `text`, and Backspace takes one
+/// jamo off it.
+fn edit_line(text: &mut String, key: KeyEvent, composer: &mut HangulComposer, hangul: bool) {
+    let composing = composer.is_composing();
+    if key.code == KeyCode::Backspace {
         text.pop();
+        if composer.backspace() {
+            text.extend(composer.current_char());
+        }
     } else if let Some(ch) = printable_text_char(key) {
-        text.push(ch);
+        let composed = (hangul && ch.is_ascii_alphabetic()).then(|| composer.push_ascii(ch));
+        match composed.flatten() {
+            Some(composed) => {
+                if composing {
+                    text.pop();
+                }
+                text.push_str(&composed.committed);
+                text.extend(composed.preedit);
+            }
+            None => {
+                composer.flush();
+                text.push(ch);
+            }
+        }
     }
+}
+
+/// Terminal columns of the indicator that starts at the last `label` in a toolbar or status
+/// `line` and runs up to the next separator.
+pub fn label_span(line: &str, label: &str) -> std::ops::Range<usize> {
+    let at = line.rfind(label).unwrap_or(line.len());
+    let end = line[at..].find(" │").map_or(line.len(), |n| at + n);
+    line[..at].width()..line[..end].width()
 }
 
 fn base64(bytes: &[u8]) -> String {

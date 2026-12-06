@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use bitefoundry_docx::{
-    BodyBlock, DocEdit, DocTarget, DocxDocument, InlineSegment, ParagraphAlign, ParagraphData,
-    StyledRunInput, TableData, TableRowData,
+    BodyBlock, DocEdit, DocStats, DocTarget, DocxDocument, InlineSegment, ParagraphAlign,
+    ParagraphData, ParagraphIndent, ParagraphSpacing, StyledRunInput, TableData, TableRowData,
+    VertAlign,
 };
 use cosmic_text::{
     Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family,
@@ -27,6 +28,21 @@ pub const DEFAULT_HALF_PT: u16 = 22;
 pub const BLOCK_GAP: i32 = 8;
 pub const INK: Color = Color::rgb(0x1E, 0x29, 0x3B);
 pub const PREEDIT_COLOR: Color = Color::rgb(0x1D, 0x4E, 0xD8);
+/// `w:highlight` names and the pastel each is painted with; an unknown name gets the first.
+pub const HIGHLIGHTS: [(&str, [u8; 4]); 7] = [
+    ("yellow", [0xFE, 0xF0, 0x8A, 0xFF]),
+    ("green", [0xBB, 0xF7, 0xD0, 0xFF]),
+    ("cyan", [0xA5, 0xF3, 0xFC, 0xFF]),
+    ("magenta", [0xF5, 0xD0, 0xFE, 0xFF]),
+    ("blue", [0xBF, 0xDB, 0xFE, 0xFF]),
+    ("red", [0xFE, 0xCA, 0xCA, 0xFF]),
+    ("lightGray", [0xE2, 0xE8, 0xF0, 0xFF]),
+];
+
+/// Twips to pixels at 96 dpi (1440 twips = 96 px).
+pub fn twips_to_px(twips: i32) -> i32 {
+    (twips as f32 / 15.0).round() as i32
+}
 
 fn same_style(a: &StyledRunInput, b: &StyledRunInput) -> bool {
     a.bold == b.bold
@@ -36,6 +52,8 @@ fn same_style(a: &StyledRunInput, b: &StyledRunInput) -> bool {
         && a.font == b.font
         && a.font_size_half_pt == b.font_size_half_pt
         && a.color == b.color
+        && a.highlight == b.highlight
+        && a.vert_align == b.vert_align
 }
 
 /// Drops empty runs and merges neighbours that share a style.
@@ -99,6 +117,8 @@ pub fn runs_from_paragraph(p: &ParagraphData) -> Vec<StyledRunInput> {
                 font,
                 font_size_half_pt,
                 color,
+                highlight,
+                vert_align,
             } => runs.push(StyledRunInput {
                 text: text.clone(),
                 bold: *bold,
@@ -108,6 +128,8 @@ pub fn runs_from_paragraph(p: &ParagraphData) -> Vec<StyledRunInput> {
                 font: font.clone(),
                 font_size_half_pt: *font_size_half_pt,
                 color: color.clone(),
+                highlight: highlight.clone(),
+                vert_align: *vert_align,
             }),
             InlineSegment::Inserted { text, .. } => runs.push(StyledRunInput {
                 text: text.clone(),
@@ -133,9 +155,24 @@ fn run_px(run: &StyledRunInput, heading: Option<u8>) -> f32 {
     }
 }
 
-fn run_metrics(run: &StyledRunInput, heading: Option<u8>) -> Metrics {
+/// Font size and line height of `run`: super- and subscript are set smaller, and the
+/// paragraph's line spacing (a multiple of the natural height, or exact twips) sets the height.
+fn run_metrics(
+    run: &StyledRunInput,
+    heading: Option<u8>,
+    spacing: Option<&ParagraphSpacing>,
+) -> Metrics {
     let px = run_px(run, heading);
-    Metrics::new(px, (px * 1.55).round())
+    let natural = (px * 1.55).round();
+    let line_height = match spacing.and_then(|s| Some((s.line?, s.line_rule.as_deref()))) {
+        Some((line, None | Some("auto"))) => {
+            (natural * (line as f32 / 240.0).clamp(0.8, 3.0)).round()
+        }
+        Some((line, _)) => (twips_to_px(line as i32) as f32).max(1.0),
+        None => natural,
+    };
+    let small = run.vert_align.is_some_and(|v| v != VertAlign::Baseline);
+    Metrics::new(if small { px * 0.72 } else { px }, line_height)
 }
 
 fn parse_hex_color(hex: &str) -> Option<Color> {
@@ -149,10 +186,26 @@ fn parse_hex_color(hex: &str) -> Option<Color> {
     })
 }
 
-fn run_attrs(run: &StyledRunInput, heading: Option<u8>) -> Attrs<'_> {
+fn run_attrs<'a>(
+    run: &'a StyledRunInput,
+    heading: Option<u8>,
+    spacing: Option<&ParagraphSpacing>,
+) -> Attrs<'a> {
+    // Glyph tag read back when painting: bits 0-1 are 1 for superscript and 2 for subscript,
+    // the rest is the 1-based index into `HIGHLIGHTS`.
+    let highlight = run.highlight.as_deref().filter(|name| *name != "none");
+    let highlight = highlight.map_or(0, |name| {
+        1 + HIGHLIGHTS.iter().position(|h| h.0 == name).unwrap_or(0)
+    });
+    let vert = match run.vert_align {
+        Some(VertAlign::Superscript) => 1,
+        Some(VertAlign::Subscript) => 2,
+        _ => 0,
+    };
     let mut attrs = Attrs::new()
         .family(Family::Name(run.font.as_deref().unwrap_or(DEFAULT_FONT)))
-        .metrics(run_metrics(run, heading))
+        .metrics(run_metrics(run, heading, spacing))
+        .metadata(highlight << 2 | vert)
         .weight(if run.bold || heading.is_some() {
             Weight::BOLD
         } else {
@@ -212,6 +265,8 @@ pub struct ParaBlock {
     pub orig_path: Option<String>,
     pub heading_level: Option<u8>,
     pub align: ParagraphAlign,
+    pub spacing: Option<ParagraphSpacing>,
+    pub indent: Option<ParagraphIndent>,
     pub has_revisions: bool,
     pub comment_ids: Vec<String>,
     pub runs: Vec<StyledRunInput>,
@@ -246,6 +301,8 @@ impl ParaBlock {
             orig_path: None,
             heading_level,
             align,
+            spacing: None,
+            indent: None,
             has_revisions: false,
             comment_ids: Vec::new(),
             runs,
@@ -270,10 +327,18 @@ impl ParaBlock {
         self.editor.with_buffer(buffer_height)
     }
 
-    /// Shapes the text and places the paragraph, with its images, at `(x_left, y_top)`.
+    /// Shapes the text and places the paragraph, with its images, at `(x_left, y_top)`. The
+    /// indents narrow the text, but never below 80 pixels.
     pub(super) fn layout(&mut self, fonts: &mut FontSystem, x_left: i32, y_top: i32, text_w: i32) {
+        let indent = self.indent.as_ref();
+        let px = |twips: Option<i32>| twips.map_or(0, twips_to_px).max(0);
+        let left = px(indent.and_then(|i| i.left_twips)).min((text_w - 80).max(0));
+        let right = px(indent.and_then(|i| i.right_twips)).min((text_w - 80 - left).max(0));
+        let width = (text_w - left - right) as f32;
+        self.editor
+            .with_buffer_mut(|buffer| buffer.set_size(Some(width), None));
         self.editor.shape_as_needed(fonts, false);
-        (self.x_left, self.y_top) = (x_left, y_top);
+        (self.x_left, self.y_top) = (x_left + left, y_top);
         self.height = self.text_height();
         for image in &mut self.images {
             let (w, h) = image.size_px(text_w);
@@ -367,15 +432,15 @@ impl ParaBlock {
 
     /// Re-lays the paragraph out from `runs`; the caller places the caret afterwards.
     fn rebuild(&mut self, fonts: &mut FontSystem) {
-        let heading = self.heading_level;
+        let (heading, spacing) = (self.heading_level, self.spacing.as_ref());
         let base = self.runs.first().unwrap_or(&self.empty_style);
-        let base_attrs = run_attrs(base, heading);
+        let base_attrs = run_attrs(base, heading, spacing);
         let (pre_start, pre_end) = self.preedit.unwrap_or((usize::MAX, usize::MAX));
         let mut spans: Vec<(&str, Attrs<'_>)> = Vec::with_capacity(self.runs.len() + 2);
         let mut start = 0;
         for run in &self.runs {
             let end = start + run.text.len();
-            let attrs = run_attrs(run, heading);
+            let attrs = run_attrs(run, heading, spacing);
             // Cut the run where the composing syllable begins and ends.
             let cut_a = pre_start.clamp(start, end) - start;
             let cut_b = pre_end.clamp(start, end) - start;
@@ -400,7 +465,7 @@ impl ParaBlock {
             ParagraphAlign::Right => Align::Right,
             ParagraphAlign::Justify => Align::Justified,
         };
-        let metrics = run_metrics(base, heading);
+        let metrics = run_metrics(base, heading, spacing);
         let newlines = |r: &StyledRunInput| r.text.matches('\n').count();
         let line_count = self.runs.iter().map(newlines).sum::<usize>() + 1;
         self.editor.with_buffer_mut(|buffer| {
@@ -505,6 +570,8 @@ fn para_in(blocks: &mut [CanvasBlock], at: Focus) -> Option<&mut ParaBlock> {
 pub struct BaselinePara {
     pub runs: Vec<StyledRunInput>,
     pub align: ParagraphAlign,
+    pub spacing: Option<ParagraphSpacing>,
+    pub indent: Option<ParagraphIndent>,
     pub heading_level: Option<u8>,
     pub has_revisions: bool,
     pub comment_ids: Vec<String>,
@@ -568,6 +635,8 @@ pub enum BlockView<'a> {
         id: BlockId,
         runs: &'a [StyledRunInput],
         align: ParagraphAlign,
+        spacing: &'a Option<ParagraphSpacing>,
+        indent: &'a Option<ParagraphIndent>,
         heading_level: Option<u8>,
         images: &'a [ImageItem],
     },
@@ -593,12 +662,16 @@ impl<'a> From<&'a UndoBlockData> for BlockView<'a> {
                 id,
                 runs,
                 align,
+                spacing,
+                indent,
                 heading_level,
                 images,
             } => Self::Paragraph {
                 id: *id,
                 runs,
                 align: *align,
+                spacing,
+                indent,
                 heading_level: *heading_level,
                 images,
             },
@@ -665,6 +738,8 @@ fn diff_cells(
                     path: format!("{path}/tr[{}]/tc[{}]/p[1]", r + 1, c + 1),
                     runs: cell.runs.to_vec(),
                     align: (old_align != cell.align).then_some(cell.align),
+                    spacing: None,
+                    indent: None,
                     preserve_base_style: true,
                 });
             }
@@ -773,6 +848,8 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                 BlockView::Paragraph {
                     runs,
                     align,
+                    spacing,
+                    indent,
                     images,
                     ..
                 },
@@ -790,11 +867,18 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                         removed += 1;
                     }
                 }
-                if old.runs != *runs || old.align != *align {
+                let spacing =
+                    (old.spacing != **spacing).then(|| (*spacing).clone().unwrap_or_default());
+                let indent =
+                    (old.indent != **indent).then(|| (*indent).clone().unwrap_or_default());
+                if old.runs != *runs || old.align != *align || spacing.is_some() || indent.is_some()
+                {
                     edits.push(DocEdit::SetParagraph {
                         path,
                         runs: runs.to_vec(),
                         align: (old.align != *align).then_some(*align),
+                        spacing,
+                        indent,
                         preserve_base_style: true,
                     });
                 }
@@ -834,6 +918,8 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                 id,
                 runs,
                 align,
+                spacing,
+                indent,
                 heading_level,
                 images,
             } => {
@@ -841,24 +927,29 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                 let align = (*align != ParagraphAlign::Left).then_some(*align);
                 // A new paragraph with an image is created by the image insert, then filled.
                 let image = images.first();
+                let mut fill = !runs.is_empty() || align.is_some();
                 match image.and_then(|i| i.insert_edit(after_path.clone())) {
-                    Some(edit) => {
-                        edits.push(edit);
-                        if !runs.is_empty() || align.is_some() {
-                            edits.push(DocEdit::SetParagraph {
-                                path: live_path(&live, cursor),
-                                runs: runs.to_vec(),
-                                align,
-                                preserve_base_style: true,
-                            });
-                        }
+                    Some(edit) => edits.push(edit),
+                    None => {
+                        edits.push(DocEdit::InsertParagraphAfter {
+                            after_path,
+                            runs: runs.to_vec(),
+                            heading_level: *heading_level,
+                            align,
+                        });
+                        fill = false;
                     }
-                    None => edits.push(DocEdit::InsertParagraphAfter {
-                        after_path,
+                }
+                // The insert carries no spacing or indent, so those follow in an edit of their own.
+                if fill || spacing.is_some() || indent.is_some() {
+                    edits.push(DocEdit::SetParagraph {
+                        path: live_path(&live, cursor),
                         runs: runs.to_vec(),
-                        heading_level: *heading_level,
-                        align,
-                    }),
+                        align: align.filter(|_| fill),
+                        spacing: (*spacing).clone(),
+                        indent: (*indent).clone(),
+                        preserve_base_style: true,
+                    });
                 }
             }
             BlockView::Table { id, cols, rows } => {
@@ -885,6 +976,8 @@ pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> 
                 id: p.id,
                 runs: &p.runs,
                 align: p.align,
+                spacing: &p.spacing,
+                indent: &p.indent,
                 heading_level: p.heading_level,
                 images: &p.images,
             },
@@ -980,6 +1073,11 @@ impl CanvasDoc {
                         self.text_w,
                     );
                     block.orig_path = Some(p.path.clone());
+                    block.indent.clone_from(&p.indent);
+                    if p.spacing.is_some() {
+                        block.spacing.clone_from(&p.spacing);
+                        block.rebuild(&mut self.fonts);
+                    }
                     block.has_revisions = p.has_revisions;
                     block.comment_ids.clone_from(&p.comment_ids);
                     let kept = match old.get(i) {
@@ -1022,6 +1120,8 @@ impl CanvasDoc {
                         para: Some(BaselinePara {
                             runs,
                             align: p.align,
+                            spacing: p.spacing.clone(),
+                            indent: p.indent.clone(),
                             heading_level: p.heading_level,
                             has_revisions: p.has_revisions,
                             comment_ids: p.comment_ids.clone(),
@@ -1172,7 +1272,14 @@ impl CanvasDoc {
         let (mut y, text_w) = (0, self.text_w);
         for block in &mut self.blocks {
             match block {
-                CanvasBlock::Paragraph(p) => p.layout(&mut self.fonts, 0, y, text_w as i32),
+                CanvasBlock::Paragraph(p) => {
+                    let spacing = p.spacing.as_ref();
+                    let px = |twips: Option<u32>| twips.map_or(0, |t| twips_to_px(t as i32));
+                    let before = px(spacing.and_then(|s| s.before_twips));
+                    let after = px(spacing.and_then(|s| s.after_twips));
+                    p.layout(&mut self.fonts, 0, y + before, text_w as i32);
+                    y += before + after;
+                }
                 CanvasBlock::Table(t) => t.layout(&mut self.fonts, text_w, y),
             }
             y += block.height() + BLOCK_GAP;
@@ -1219,6 +1326,56 @@ impl CanvasDoc {
 
     pub fn para_at_mut(&mut self, at: Focus) -> Option<&mut ParaBlock> {
         para_in(&mut self.blocks, at)
+    }
+
+    /// Every editable paragraph in document order: body paragraphs and table cells.
+    pub fn para_focuses(&self) -> Vec<Focus> {
+        let mut out = Vec::new();
+        for (block, b) in self.blocks.iter().enumerate() {
+            match b {
+                CanvasBlock::Paragraph(_) => out.push(Focus::Paragraph(block)),
+                CanvasBlock::Table(t) => {
+                    for (row, r) in t.rows.iter().enumerate() {
+                        out.extend((0..r.cells.len()).map(|col| Focus::Cell { block, row, col }));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Live counts over body paragraphs and table cells, as `DocxDocument::stats` counts them.
+    pub fn stats(&self) -> DocStats {
+        let is_table = |b: &&CanvasBlock| matches!(b, CanvasBlock::Table(_));
+        let mut stats = DocStats {
+            tables: self.blocks.iter().filter(is_table).count(),
+            ..DocStats::default()
+        };
+        for text in self
+            .para_focuses()
+            .into_iter()
+            .filter_map(|at| self.para_at(at))
+            .map(ParaBlock::text)
+        {
+            stats.paragraphs += 1;
+            stats.words += text.split_whitespace().count();
+            for ch in text.chars() {
+                stats.chars_with_spaces += 1;
+                stats.chars_without_spaces += usize::from(!ch.is_whitespace());
+                let hangul =
+                    matches!(ch as u32, 0xAC00..=0xD7A3 | 0x3131..=0x318E | 0x1100..=0x11FF);
+                stats.hangul_chars += usize::from(hangul);
+            }
+        }
+        stats
+    }
+
+    /// Changes the spacing or indent of body paragraph `idx` and lays it out again.
+    pub fn format_para(&mut self, idx: usize, change: impl FnOnce(&mut ParaBlock)) {
+        self.edit_para(Focus::Paragraph(idx), |p| {
+            change(p);
+            p.caret()
+        });
     }
 
     pub fn index_of(&self, id: BlockId) -> Option<usize> {
@@ -1440,6 +1597,8 @@ impl CanvasDoc {
                     id: p.id,
                     runs: p.runs.clone(),
                     align: p.align,
+                    spacing: p.spacing.clone(),
+                    indent: p.indent.clone(),
                     heading_level: p.heading_level,
                     images: p.images.clone(),
                 },
@@ -1559,6 +1718,8 @@ impl CanvasDoc {
                     id,
                     runs,
                     align,
+                    spacing,
+                    indent,
                     heading_level,
                     images,
                 } => {
@@ -1574,6 +1735,11 @@ impl CanvasDoc {
                             block.has_revisions = para.has_revisions;
                             block.comment_ids.clone_from(&para.comment_ids);
                         }
+                    }
+                    if block.spacing != *spacing || block.indent != *indent {
+                        block.spacing.clone_from(spacing);
+                        block.indent.clone_from(indent);
+                        block.rebuild(&mut self.fonts);
                     }
                     block.images.clone_from(images);
                     self.blocks.push(CanvasBlock::Paragraph(block));
@@ -1633,12 +1799,19 @@ impl CanvasDoc {
                     }
                 }
                 DocEdit::SetParagraph {
-                    path, runs, align, ..
+                    path,
+                    runs,
+                    align,
+                    spacing,
+                    indent,
+                    ..
                 } => {
                     if let Some(at) = self.focus_of_path(path) {
                         self.edit_para(at, |p| {
                             p.runs.clone_from(runs);
                             p.align = align.unwrap_or(p.align);
+                            p.spacing = spacing.clone().or(p.spacing.take());
+                            p.indent = indent.clone().or(p.indent.take());
                             p.settle();
                             0
                         });
