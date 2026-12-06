@@ -9,6 +9,7 @@ use axum::{
     http::{header, Request, StatusCode},
     Router,
 };
+use bitefoundry_docx::VertAlign;
 use bitefoundry_mcp::{handle_json_line, validate_schema_additional_properties, McpHandler};
 use bitefoundry_serve::{harden_router, HardenedServeConfig, ServeOptions};
 use bitefoundry_theme::{editorial_dark, SemanticStyles};
@@ -118,11 +119,12 @@ fn tool_failed(reply: &Value) -> bool {
     reply["error"].is_object() || reply["result"]["isError"] == true
 }
 
-const READ_TOOLS: [&str; 4] = [
+const READ_TOOLS: [&str; 5] = [
     "docx_outline",
     "docx_get",
     "docx_revisions_list",
     "docx_comments_list",
+    "docx_stats",
 ];
 
 // ---------------------------------------------------------------- CLI parsing
@@ -580,12 +582,12 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_nine_tools_and_read_only_hides_and_refuses_writes() {
+async fn mcp_exposes_ten_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names[..4], READ_TOOLS);
+    assert_eq!(names[..5], READ_TOOLS);
     assert_eq!(
-        names[4..],
+        names[5..],
         [
             "docx_fill",
             "docx_new",
@@ -605,7 +607,7 @@ async fn mcp_exposes_nine_tools_and_read_only_hides_and_refuses_writes() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 9);
+    assert_eq!(tool_names(&rw).len(), 10);
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
             .await
@@ -826,7 +828,7 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    for route in ["outline", "get", "revisions", "comments"] {
+    for route in ["outline", "stats", "get", "revisions", "comments"] {
         let uri = format!("/api/{route}?path=..%2Fcontract.docx");
         let (status, body) = send(&app, request("GET", &uri, t, None)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {body}");
@@ -850,7 +852,7 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 9);
+    assert_eq!(tool_names(&body).len(), 10);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),
@@ -1076,6 +1078,247 @@ async fn send_owned(
     body: Value,
 ) -> (StatusCode, Value) {
     send(&app, request("POST", route, token, Some(body))).await
+}
+
+// ---------------------------------------------------------------- v0.2.1: --ko, stats, set formatting
+
+#[test]
+fn cli_parses_ko_stats_and_set_formatting_flags() {
+    assert!(!parse(&["c.docx"]).unwrap().ko);
+    assert!(parse(&["--ko"]).unwrap().ko);
+    assert!(parse(&["c.docx", "--ko"]).unwrap().ko);
+    assert!(matches!(
+        parse(&["open", "c.docx", "--ko"]).unwrap().command,
+        Some(Command::Open { ko: true, .. })
+    ));
+    assert!(matches!(
+        parse(&["new", "--ko"]).unwrap().command,
+        Some(Command::New { ko: true, .. })
+    ));
+    assert!(matches!(
+        parse(&["new", "c.docx"]).unwrap().command,
+        Some(Command::New { ko: false, .. })
+    ));
+
+    let stats = parse(&["stats", "c.docx", "--json"]).unwrap();
+    assert!(stats.wants_json());
+    assert!(matches!(
+        stats.command,
+        Some(Command::Stats { json: true, .. })
+    ));
+
+    let set = parse(&[
+        "set",
+        "c.docx",
+        "/body/p[1]",
+        "--text",
+        "hi",
+        "--highlight",
+        "yellow",
+        "--vert-align",
+        "superscript",
+        "--space-before-pt",
+        "6",
+        "--space-after-pt",
+        "12.5",
+        "--line-spacing",
+        "1.5",
+        "--indent-left-pt",
+        "-18",
+        "--track-changes",
+    ])
+    .unwrap();
+    match set.command {
+        Some(Command::Set {
+            highlight,
+            vert_align,
+            space_before_pt,
+            space_after_pt,
+            line_spacing,
+            indent_left_pt,
+            track_changes: true,
+            ..
+        }) => {
+            assert_eq!(highlight.as_deref(), Some("yellow"));
+            assert_eq!(vert_align, Some(VertAlign::Superscript));
+            assert_eq!((space_before_pt, space_after_pt), (Some(6.0), Some(12.5)));
+            assert_eq!((line_spacing, indent_left_pt), (Some(1.5), Some(-18.0)));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let plain = parse(&["set", "c.docx", "/body/p[1]", "--text", "hi"]).unwrap();
+    assert!(matches!(
+        plain.command,
+        Some(Command::Set {
+            highlight: None,
+            vert_align: None,
+            line_spacing: None,
+            track_changes: false,
+            ..
+        })
+    ));
+    let bad = ["set", "c.docx", "/body/p[1]", "--text", "x", "--vert-align"];
+    assert!(parse(&[&bad[..], &["sideways"]].concat()).is_err());
+    assert!(parse(&[&bad[..], &["subscript"]].concat()).is_ok());
+}
+
+#[tokio::test]
+async fn stats_agree_across_ops_cli_mcp_and_http() {
+    let (dir, doc) = fixture(CONTRACT);
+    let doc_s = doc.to_str().unwrap();
+    let stats = ops::stats(&doc).unwrap();
+    assert_eq!(stats, ops::open(&doc).unwrap().stats());
+    assert!(stats.paragraphs > 0 && stats.words > 0 && stats.hangul_chars > 0 && stats.tables > 0);
+    assert!(stats.chars_with_spaces > stats.chars_without_spaces);
+    let expected = serde_json::to_value(stats).unwrap();
+
+    let json = docx(&["stats", doc_s, "--json"]);
+    assert!(json.status.success());
+    assert_eq!(stdout_json(&json), expected);
+    let text = docx(&["stats", doc_s]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    for count in [
+        format!("paragraphs {}", stats.paragraphs),
+        format!("words {}", stats.words),
+        format!("characters {}", stats.chars_with_spaces),
+        format!("({} without spaces)", stats.chars_without_spaces),
+        format!("Hangul {}", stats.hangul_chars),
+        format!("tables {}", stats.tables),
+    ] {
+        assert!(text.contains(&count), "{count}: {text}");
+    }
+    let missing = docx(&["stats", "missing.docx", "--json"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(stdout_json(&missing)["ok"], false);
+
+    let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let args = json!({ "path": "contract.docx" });
+    let reply = mcp_call(&handler, true, "docx_stats", args).await;
+    assert_eq!(reply["result"]["structuredContent"], expected, "{reply}");
+    let outside = json!({ "path": "../contract.docx" });
+    assert!(tool_failed(
+        &mcp_call(&handler, true, "docx_stats", outside).await
+    ));
+
+    let (app, token) = hardened(dir.path(), true);
+    let t = Some(token.as_str());
+    for (path, status) in [
+        ("contract.docx", StatusCode::OK),
+        ("..%2Fcontract.docx", StatusCode::FORBIDDEN),
+        ("missing.docx", StatusCode::NOT_FOUND),
+    ] {
+        let uri = format!("/api/stats?path={path}");
+        let (got, body) = send(&app, request("GET", &uri, t, None)).await;
+        assert_eq!(got, status, "{path}: {body}");
+        if status == StatusCode::OK {
+            assert_eq!(body, expected);
+        }
+    }
+}
+
+/// The formatting fields every interface sends with a `set`.
+fn formatting() -> Value {
+    json!({
+        "highlight": "yellow",
+        "vert_align": "superscript",
+        "space_before_pt": 6,
+        "space_after_pt": 12.5,
+        "line_spacing": 1.5,
+        "indent_left_pt": 18,
+        "track_changes": true
+    })
+}
+
+fn with_formatting(mut body: Value, extra: Value) -> Value {
+    let fields = body.as_object_mut().unwrap();
+    fields.extend(extra.as_object().unwrap().clone());
+    body
+}
+
+#[tokio::test]
+async fn cli_mcp_and_http_set_formatting_and_reject_out_of_range_values_without_writing() {
+    let (dir, doc) = fixture(CONTRACT);
+    let doc_s = doc.to_str().unwrap();
+    let cli_out = dir.path().join("cli-fmt.docx");
+    let set = docx(&[
+        "set",
+        doc_s,
+        "/body/p[1]",
+        "--text",
+        "서식 문단",
+        "--highlight",
+        "yellow",
+        "--vert-align",
+        "superscript",
+        "--space-before-pt",
+        "6",
+        "--space-after-pt",
+        "12.5",
+        "--line-spacing",
+        "1.5",
+        "--indent-left-pt",
+        "18",
+        "--track-changes",
+        "-o",
+        cli_out.to_str().unwrap(),
+        "--json",
+    ]);
+    let result = stdout_json(&set);
+    assert!(set.status.success(), "{result}");
+    assert_eq!(result["applied"], 1);
+    let p1 = serde_json::to_value(ops::get(&cli_out, Some("/body/p[1]")).unwrap()).unwrap();
+    assert_eq!(p1["text"], "서식 문단", "{p1}");
+
+    let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let base = set_body("contract.docx", "/body/p[1]", Some("mcp-fmt.docx"));
+    let args = with_formatting(base.clone(), formatting());
+    let set = mcp_call(&handler, false, "docx_set_paragraph", args).await;
+    assert!(!tool_failed(&set), "{set}");
+    assert_eq!(set["result"]["structuredContent"]["applied"], 1, "{set}");
+
+    let (app, token) = hardened(dir.path(), false);
+    let t = Some(token.as_str());
+    let base_http = set_body("contract.docx", "/body/p[1]", Some("http-fmt.docx"));
+    let body = with_formatting(base_http, formatting());
+    let (status, body) = send(&app, request("POST", "/api/set", t, Some(body))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"], 1);
+
+    for (flag, field, value) in [
+        ("--space-before-pt", "space_before_pt", -1.0),
+        ("--space-before-pt", "space_before_pt", 1584.5),
+        ("--space-after-pt", "space_after_pt", 1585.0),
+        ("--line-spacing", "line_spacing", 0.4),
+        ("--line-spacing", "line_spacing", 10.5),
+        ("--indent-left-pt", "indent_left_pt", -720.5),
+        ("--indent-left-pt", "indent_left_pt", 721.0),
+    ] {
+        let text = value.to_string();
+        let cli = docx(&[
+            "set",
+            doc_s,
+            "/body/p[1]",
+            "--text",
+            "x",
+            &format!("{flag}={text}"),
+            "--json",
+        ]);
+        assert_eq!(cli.status.code(), Some(1), "{flag} {text}");
+        assert_eq!(stdout_json(&cli)["ok"], false);
+
+        let bad = json!({ field: value });
+        let out = set_body("contract.docx", "/body/p[1]", Some("bad.docx"));
+        let args = with_formatting(out, bad);
+        let reply = mcp_call(&handler, false, "docx_set_paragraph", args.clone()).await;
+        assert!(tool_failed(&reply), "{field} {value}: {reply}");
+        let (status, body) = send(&app, request("POST", "/api/set", t, Some(args))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field} {value}: {body}");
+    }
+    let bad_align = with_formatting(base, json!({ "vert_align": "sideways" }));
+    let reply = mcp_call(&handler, false, "docx_set_paragraph", bad_align).await;
+    assert!(tool_failed(&reply), "{reply}");
+    assert!(!dir.path().join("bad.docx").exists());
+    assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
 }
 
 // ---------------------------------------------------------------- new + set (engine: W2A-1)

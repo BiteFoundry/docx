@@ -47,6 +47,7 @@ fn launch(doc: DocxDocument, path: Option<PathBuf>, pending_edits: Vec<DocEdit>)
         author: "tester".to_string(),
         caps: sixel(),
         pending_edits,
+        hangul_mode: false,
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -166,6 +167,8 @@ fn set_cell(path: &str, text: &str) -> DocEdit {
         path: path.to_string(),
         runs: vec![run(text)],
         align: None,
+        spacing: None,
+        indent: None,
         preserve_base_style: true,
     }
 }
@@ -982,6 +985,8 @@ fn deleting_several_drawings_of_one_paragraph_shifts_the_later_indexes() {
             para: Some(BaselinePara {
                 runs: vec![run("text")],
                 align: ParagraphAlign::Left,
+                spacing: None,
+                indent: None,
                 heading_level: None,
                 has_revisions: false,
                 comment_ids: Vec::new(),
@@ -995,6 +1000,8 @@ fn deleting_several_drawings_of_one_paragraph_shifts_the_later_indexes() {
         id: BlockId(1),
         runs: vec![run("text")],
         align: ParagraphAlign::Left,
+        spacing: None,
+        indent: None,
         heading_level: None,
         images: vec![image(11, 2)],
     }];

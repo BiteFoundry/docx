@@ -8,8 +8,9 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
-    BodyBlock, CommentItem, DocEdit, DocOutline, DocTarget, DocxDocument, EditOptions, EditOutcome,
-    FillOutcome, GetContent, RevisionItem, StyledRunInput, TableData,
+    BodyBlock, CommentItem, DocEdit, DocOutline, DocStats, DocTarget, DocxDocument, EditOptions,
+    EditOutcome, FillOutcome, GetContent, ParagraphIndent, ParagraphSpacing, RevisionItem,
+    StyledRunInput, TableData, VertAlign,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
@@ -56,12 +57,38 @@ pub struct SetParagraphParams {
     pub italic: bool,
     #[serde(default)]
     pub underline: bool,
+    /// Highlight color name, e.g. `yellow`, `green`, `cyan`, `magenta`
+    #[serde(default)]
+    pub highlight: Option<String>,
+    #[serde(default)]
+    pub vert_align: Option<VertAlign>,
+    #[serde(default)]
+    pub space_before_pt: Option<f32>,
+    #[serde(default)]
+    pub space_after_pt: Option<f32>,
+    /// Line spacing as a multiple of single spacing, e.g. `1.5`
+    #[serde(default)]
+    pub line_spacing: Option<f32>,
+    #[serde(default)]
+    pub indent_left_pt: Option<f32>,
+    /// Record the edit as a tracked change even when the paragraph has none yet.
+    #[serde(default)]
+    pub track_changes: bool,
     /// Author recorded on tracked changes; defaults to [`default_author`].
     #[serde(default)]
     pub author: Option<String>,
     /// Remove digital signatures instead of refusing to edit a signed document.
     #[serde(default)]
     pub strip_signatures: bool,
+}
+
+/// `value * scale`, rounded, when `value` is inside `min..=max`.
+fn scaled(value: Option<f32>, name: &str, min: f32, max: f32, scale: f32) -> Result<Option<f32>> {
+    match value {
+        Some(v) if (min..=max).contains(&v) => Ok(Some((v * scale).round())),
+        Some(v) => bail!("{name} {v} is outside {min}..={max}"),
+        None => Ok(None),
+    }
 }
 
 /// OS login name used as the tracked-change author when none is given.
@@ -90,6 +117,11 @@ pub fn get(path: &Path, target: Option<&str>) -> Result<GetContent> {
     let doc = open(path)?;
     let target = DocTarget::parse(target.unwrap_or(DEFAULT_TARGET))?;
     Ok(doc.get(&target)?)
+}
+
+/// Paragraph, word, character, Hangul and table counts.
+pub fn stats(path: &Path) -> Result<DocStats> {
+    Ok(open(path)?.stats())
 }
 
 pub fn revisions(path: &Path) -> Result<Vec<RevisionItem>> {
@@ -122,7 +154,8 @@ pub fn create_new(output: &Path) -> Result<NewResult> {
 }
 
 /// Replaces one paragraph's text with a single styled run and saves to `output` (default: in
-/// place). Paragraphs that already carry tracked changes record the edit as a tracked change.
+/// place). Paragraphs that already carry tracked changes, and every paragraph with
+/// `track_changes`, record the edit as a tracked change.
 pub fn set_paragraph(
     path: &Path,
     output: Option<&Path>,
@@ -143,6 +176,22 @@ pub fn set_paragraph(
         Some(pt) => bail!("font size {pt} is outside 1..=1600 pt"),
         None => None,
     };
+    let twips = |value, name, min, max| scaled(value, name, min, max, 20.0);
+    let before = twips(params.space_before_pt, "space before (pt)", 0.0, 1584.0)?;
+    let after = twips(params.space_after_pt, "space after (pt)", 0.0, 1584.0)?;
+    let line = scaled(params.line_spacing, "line spacing", 0.5, 10.0, 240.0)?;
+    let left = twips(params.indent_left_pt, "left indent (pt)", -720.0, 720.0)?;
+    let spacing =
+        (before.is_some() || after.is_some() || line.is_some()).then(|| ParagraphSpacing {
+            before_twips: before.map(|v| v as u32),
+            after_twips: after.map(|v| v as u32),
+            line: line.map(|v| v as u32),
+            line_rule: line.map(|_| "auto".to_string()),
+        });
+    let indent = left.map(|v| ParagraphIndent {
+        left_twips: Some(v as i32),
+        ..ParagraphIndent::default()
+    });
     let edit = DocEdit::SetParagraph {
         path: target.to_path_string(),
         runs: vec![StyledRunInput {
@@ -154,11 +203,22 @@ pub fn set_paragraph(
             font: params.font,
             font_size_half_pt,
             color: params.color,
+            highlight: params.highlight,
+            vert_align: params.vert_align,
         }],
         align: None,
+        spacing,
+        indent,
         preserve_base_style: false,
     };
-    save_edit(path, output, edit, params.author, params.strip_signatures)
+    save_edit(
+        path,
+        output,
+        edit,
+        params.author,
+        params.strip_signatures,
+        params.track_changes,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -233,11 +293,13 @@ fn save_edit(
     edit: DocEdit,
     author: Option<String>,
     strip_signatures: bool,
+    track_all_changes: bool,
 ) -> Result<EditResult> {
     let opts = EditOptions {
         author: author.unwrap_or_else(default_author),
         timestamp_utc: None,
         strip_signatures,
+        track_all_changes,
     };
     let output = output.unwrap_or(path);
     let outcome = open(path)?.apply_edits_save(output, &[edit], &opts)?;
@@ -297,7 +359,14 @@ pub fn table_edit(
             col: count(position, "the column number")?,
         },
     };
-    save_edit(path, output, edit, params.author, params.strip_signatures)
+    save_edit(
+        path,
+        output,
+        edit,
+        params.author,
+        params.strip_signatures,
+        false,
+    )
 }
 
 /// Inserts the image file at `image_path` as an inline picture and saves to `output` (default:
@@ -328,7 +397,14 @@ pub fn insert_image(
         height_emu: None,
         alt_name: params.alt_name.or(file_name.map(str::to_string)),
     };
-    save_edit(path, output, edit, params.author, params.strip_signatures)
+    save_edit(
+        path,
+        output,
+        edit,
+        params.author,
+        params.strip_signatures,
+        false,
+    )
 }
 
 /// Reads `--data`: a UTF-8 JSON object whose values are all strings.

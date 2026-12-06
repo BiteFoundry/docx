@@ -1,4 +1,4 @@
-//! Hardened loopback HTTP API (`/api/outline`, `/api/get`, `/api/revisions`, `/api/comments`,
+//! Hardened loopback HTTP API (`/api/outline`, `/api/stats`, `/api/get`, `/api/revisions`, `/api/comments`,
 //! `/api/fill`, `/api/new`, `/api/set`, `/api/table`, `/api/image`) plus Streamable HTTP `/mcp`.
 
 use std::{
@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use bitefoundry_docx::{CommentItem, DocOutline, DocxError, GetContent, RevisionItem};
+use bitefoundry_docx::{CommentItem, DocOutline, DocStats, DocxError, GetContent, RevisionItem};
 use bitefoundry_serve::{
     bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
 };
@@ -120,6 +120,7 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
     );
     Router::new()
         .route("/api/outline", get(http_outline))
+        .route("/api/stats", get(http_stats))
         .route("/api/get", get(http_get))
         .route("/api/revisions", get(http_revisions))
         .route("/api/comments", get(http_comments))
@@ -141,6 +142,14 @@ async fn http_outline(
 ) -> Result<Json<DocOutline>, ApiError> {
     let path = document(&state, &q.path)?;
     Ok(Json(ops::outline(&path).map_err(op_error)?))
+}
+
+async fn http_stats(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<DocStats>, ApiError> {
+    let path = document(&state, &q.path)?;
+    Ok(Json(ops::stats(&path).map_err(op_error)?))
 }
 
 async fn http_get(
