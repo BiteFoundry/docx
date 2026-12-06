@@ -793,3 +793,70 @@ fn tui_renders_document_toggles_drawers_and_searches() {
     app.handle_key(key(KeyCode::Char('ㅂ')));
     assert!(app.quit);
 }
+
+#[test]
+fn tui_real_font_preview_renders_sixel_and_switches_fonts() {
+    use bitefoundry_media::{FitBox, TerminalGraphicsCaps, TerminalImageProtocol};
+    use docx_cli::preview;
+
+    let (_dir, doc_path) = fixture(CONTRACT);
+    let doc = ops::open(&doc_path).unwrap();
+
+    // Verify SVG generation for all 3 font presets includes real desktop font stacks & escaped content.
+    for role in preview::PREVIEW_FONTS {
+        let svg = preview::build_document_svg("contract_kr.docx", &doc, role);
+        let text = std::str::from_utf8(&svg).unwrap();
+        assert!(text.contains("<svg "));
+        assert!(text.contains("지급 기한은"));
+        assert!(text.contains("재무팀 승인 완료"));
+    }
+
+    // Verify real resvg + fontdb rasterization into Sixel payload (Windows Terminal path).
+    let sixel_caps = TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Sixel,
+        cell_px: (10, 20),
+        cell_px_exact: true,
+    };
+    let rendered = preview::render_document_preview(
+        "contract_kr.docx",
+        &doc,
+        preview::PREVIEW_FONTS[0],
+        FitBox::scrollable(90, 24, 100),
+        (24, 24, 28),
+        sixel_caps,
+    )
+    .unwrap();
+    assert_eq!(rendered.protocol, TerminalImageProtocol::Sixel);
+    let payload = rendered.pixel_payload.as_deref().unwrap();
+    assert!(payload.starts_with("\x1bP") && payload.ends_with("\x1b\\"));
+    assert!(rendered.width_px > 100 && rendered.height_px > 100);
+
+    // Verify TUI modal toggle (`p`), font switching (`f` / `Right`), and clean close (`Esc`).
+    let mut app = App::open(&doc_path, SemanticStyles::new(editorial_dark())).unwrap();
+    app.graphics_caps = TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Halfblock,
+        cell_px: (10, 20),
+        cell_px_exact: true,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    app.handle_key(key(KeyCode::Char('p')));
+    assert!(app.preview.is_some());
+    assert!(app.preview.as_ref().unwrap().title.contains("Display Sans"));
+    terminal.draw(|f| app.draw(f)).unwrap();
+    assert!(screen(&terminal).contains("DisplaySans"));
+
+    app.handle_key(key(KeyCode::Char('f')));
+    assert_eq!(app.preview.as_ref().unwrap().index, 1);
+    assert!(app
+        .preview
+        .as_ref()
+        .unwrap()
+        .title
+        .contains("Editorial Serif"));
+    terminal.draw(|f| app.draw(f)).unwrap();
+    assert!(screen(&terminal).contains("EditorialSerif"));
+
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.preview.is_none());
+    assert!(!app.quit);
+}

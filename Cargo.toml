@@ -30,15 +30,18 @@ anyhow = "1"
 axum = "0.8"
 bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.2.0", features = ["serde", "tui"] }
 bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
+bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false, features = ["svg-graphics"] }
 bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false, features = ["cli"] }
 bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", features = ["mcp"] }
 bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
 bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
 bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
+bitefoundry-tui-preview = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false }
 clap = { version = "4", features = ["derive"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+unicode-width = "0.2"
 
 [dev-dependencies]
 http-body-util = "0.1"
