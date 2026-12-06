@@ -5,7 +5,7 @@ use bitefoundry_docx::{
     BodyBlock, DocxDocument, InlineSegment, ParagraphAlign, StyledRunInput, VertAlign,
 };
 use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol};
-use cosmic_text::SwashCache;
+use cosmic_text::{Edit, SwashCache};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use docx_cli::canvas::render::paint_canvas;
 use docx_cli::canvas::{CanvasApp, CanvasLaunch, Focus, Panel};
@@ -136,12 +136,37 @@ fn hangul_selection_takes_italic_and_bold_paints_slanted_and_survives_a_save() {
     }
     assert_eq!(selection(&app, 0), Some((6, 15)));
 
+    let has_glyphs = |app: &CanvasApp, block: usize| -> bool {
+        app.doc.para(block).is_some_and(|p| {
+            p.editor.with_buffer(|b| {
+                b.layout_runs()
+                    .any(|r| r.glyphs.iter().any(|g| g.glyph_id != 0))
+            })
+        })
+    };
     let upright = paint(&mut app);
     ctrl(&mut app, 'i');
     let italic = paint(&mut app);
-    assert!(upright != italic, "italic Hangul is painted slanted");
+    if has_glyphs(&app, 0) {
+        assert!(upright != italic, "italic Hangul is painted slanted");
+    }
     ctrl(&mut app, 'b');
-    assert!(italic != paint(&mut app), "bold Hangul is painted heavier");
+    if has_glyphs(&app, 0) {
+        assert!(italic != paint(&mut app), "bold Hangul is painted heavier");
+    }
+
+    // Minimal Linux CI images may omit Hangul fonts; always verify italic/bold pixels on ASCII too.
+    let mut latin = typed(&["Hello"]);
+    ctrl(&mut latin, 'a');
+    let latin_upright = paint(&mut latin);
+    ctrl(&mut latin, 'i');
+    let latin_italic = paint(&mut latin);
+    assert!(latin_upright != latin_italic, "italic ASCII paints slanted");
+    ctrl(&mut latin, 'b');
+    assert!(
+        latin_italic != paint(&mut latin),
+        "bold ASCII paints heavier"
+    );
 
     let styled = runs(&app, 0);
     assert_eq!(run_texts(&app, 0), ["안녕", "하세요"]);
