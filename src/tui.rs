@@ -1,8 +1,6 @@
-//! Interactive viewer: stats bar, Outline / Comments drawer, `DocViewer` canvas, `/` search,
-//! and `p` real-font A4 visual preview (Sixel / Kitty / iTerm2 / Halfblock).
+//! Interactive shell: picks the WYSIWYG canvas or the text viewer and switches between them on
+//! `F6`. The text viewer has a stats bar, Outline / Comments drawer, `DocViewer` and `/` search.
 
-use std::borrow::Cow;
-use std::io::{self, BufWriter};
 use std::path::Path;
 
 use anyhow::Result;
@@ -11,33 +9,28 @@ use bitefoundry_docx::{
     DocxDocument,
 };
 use bitefoundry_media::{
-    clamp_pixel_rect_above_status, color_to_rgb, detect_graphics_caps_auto, emit_pixel_payloads,
-    erase_pixel_plan, flush_kitty_cleanup_if_used, mark_always_update_rects, parse_pixel_key,
-    prewarm_fonts, probe_terminal_graphics_caps, ActivePixelGraphic, DecodedImageCache,
-    ImageProtocolPreference, PixelLayerTracker, TerminalGraphicsCaps, DEFAULT_PREVIEW_BG_RGB,
+    detect_graphics_caps_auto, probe_terminal_graphics_caps, ImageProtocolPreference,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
 use bitefoundry_tui_chrome::{
-    fill_surface, is_actionable_key, is_safe_terminal_area, normalize_ime_key,
-    open_resilient_terminal, paint_vertical_divider, printable_text_char, render_help_modal,
-    render_responsive_keycap_hints, render_section_header, selection_offset, truncate_width,
-    ActionDescriptor, ActionRegistry, FrameStyles, HelpModalConfig, SyncGuard, TerminalGuard,
-    TerminalOptions,
+    fill_surface, is_actionable_key, normalize_ime_key, open_resilient_stdout,
+    paint_vertical_divider, printable_text_char, render_help_modal, render_responsive_keycap_hints,
+    render_section_header, selection_offset, truncate_width, ActionDescriptor, ActionRegistry,
+    FrameStyles, HelpModalConfig, TerminalGuard, TerminalOptions,
 };
 use bitefoundry_tui_mouse::HitMap;
-use bitefoundry_tui_preview::{
-    draw_image_preview_modal, ImagePreviewOutcome, ImagePreviewState, ImageRenderContext,
-    PixelLayerPlacement,
-};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{self, Event, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind},
-    layout::{Constraint, Layout, Position, Rect},
+    layout::{Constraint, Layout, Rect},
     Frame,
 };
 
-use crate::{ops, preview};
+use crate::{
+    canvas::{self, CanvasExit, CanvasLaunch},
+    ops,
+};
 
 const fn action(
     keys: &'static [&'static str],
@@ -57,7 +50,7 @@ const fn action(
     }
 }
 
-static ACTIONS: [ActionDescriptor<u8, ()>; 12] = [
+static ACTIONS: [ActionDescriptor<u8, ()>; 11] = [
     action(&["j k", "↑ ↓"], "Scroll", "Navigate"),
     action(&["PgUp", "PgDn"], "Page up / down", "Navigate"),
     action(&["Home g", "End G"], "Top / bottom", "Navigate"),
@@ -70,34 +63,33 @@ static ACTIONS: [ActionDescriptor<u8, ()>; 12] = [
     ),
     action(&["/"], "Search (Enter jumps, Esc clears)", "Search"),
     action(&["n", "N"], "Next / previous match", "Search"),
-    action(
-        &["p"],
-        "Real-font page preview (Sixel/Kitty/Halfblock)",
-        "View",
-    ),
-    action(
-        &["f", "← →"],
-        "Switch preview font (Sans/Serif/Mono)",
-        "View",
-    ),
+    action(&["F6"], "WYSIWYG canvas (pixel terminals)", "View"),
     action(&["?"], "Toggle this help", "View"),
     action(&["q", "Esc"], "Quit", "View"),
 ];
 const KEYMAP: ActionRegistry<u8, ()> = ActionRegistry::new(&ACTIONS);
 
 const HINTS_FULL: &[(&str, &str)] = &[
-    ("p", "font preview"),
     ("o", "outline"),
     ("c", "comments"),
     ("/", "search"),
     ("?", "help"),
     ("q", "quit"),
 ];
-const HINTS_SHORT: &[(&str, &str)] = &[("p", "preview"), ("?", "help"), ("q", "quit")];
+const HINTS_SHORT: &[(&str, &str)] = &[("?", "help"), ("q", "quit")];
+const HINTS_FULL_CANVAS: &[(&str, &str)] = &[
+    ("F6", "canvas"),
+    ("o", "outline"),
+    ("c", "comments"),
+    ("/", "search"),
+    ("?", "help"),
+    ("q", "quit"),
+];
+const HINTS_SHORT_CANVAS: &[(&str, &str)] = &[("F6", "canvas"), ("?", "help"), ("q", "quit")];
+
+const UNTITLED: &str = "untitled";
 
 const DRAWER_WIDTH: u16 = 36;
-const PREVIEW_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const PREVIEW_CACHE_ENTRIES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drawer {
@@ -116,26 +108,45 @@ pub struct App {
     /// Query being typed after `/`; `None` when not typing.
     pub search_input: Option<String>,
     pub help: bool,
-    /// Active real-font visual page preview modal (`p` to open, `Esc`/`q` to close).
-    pub preview: Option<ImagePreviewState>,
-    pub graphics_caps: TerminalGraphicsCaps,
-    preview_cache: DecodedImageCache,
-    pending_pixels: Vec<PixelLayerPlacement>,
-    active_pixels: Vec<ActivePixelGraphic>,
-    hovered_pos: Option<(u16, u16)>,
     drawer_hits: HitMap<usize>,
     styles: SemanticStyles,
     pub quit: bool,
+    /// `F6` returns to the WYSIWYG canvas; false on terminals without pixel graphics.
+    can_switch_canvas: bool,
+    /// Set by `F6`; the shell then hands the document back to the canvas.
+    pub switch_to_canvas: bool,
+    /// The canvas holds edits that are not saved yet.
+    dirty: bool,
+    /// `q` was pressed once with unsaved edits; a second `q` quits.
+    quit_armed: bool,
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 impl App {
     pub fn open(path: &Path, styles: SemanticStyles) -> Result<Self> {
-        let doc = ops::open(path)?;
-        let name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        Ok(Self {
+        Ok(Self::from_doc(
+            file_name(path),
+            ops::open(path)?,
+            styles,
+            false,
+            false,
+        ))
+    }
+
+    pub fn from_doc(
+        name: String,
+        doc: DocxDocument,
+        styles: SemanticStyles,
+        can_switch_canvas: bool,
+        dirty: bool,
+    ) -> Self {
+        Self {
             name,
             doc,
             state: DocViewState::new(),
@@ -144,36 +155,14 @@ impl App {
             drawer_offset: 0,
             search_input: None,
             help: false,
-            preview: None,
-            graphics_caps: detect_graphics_caps_auto(),
-            preview_cache: DecodedImageCache::with_limits(
-                PREVIEW_CACHE_BYTES,
-                PREVIEW_CACHE_ENTRIES,
-            ),
-            pending_pixels: Vec::new(),
-            active_pixels: Vec::new(),
-            hovered_pos: None,
             drawer_hits: HitMap::new(),
             styles,
             quit: false,
-        })
-    }
-
-    fn preview_title_for(name: &str, idx: usize) -> String {
-        let role = preview::PREVIEW_FONTS[idx % preview::PREVIEW_FONTS.len()];
-        format!("{} · {}", sanitize_terminal_inline(name), role.label())
-    }
-
-    pub fn open_preview(&mut self) {
-        let mut st = ImagePreviewState::new(
-            Self::preview_title_for(&self.name, 0),
-            0,
-            preview::PREVIEW_FONTS.len(),
-        )
-        .with_protocol(self.graphics_caps.protocol);
-        st.show_open_hint = false;
-        st.show_save_hint = false;
-        self.preview = Some(st);
+            can_switch_canvas,
+            switch_to_canvas: false,
+            dirty,
+            quit_armed: false,
+        }
     }
 
     fn drawer_len(&self) -> usize {
@@ -215,19 +204,6 @@ impl App {
         if !is_actionable_key(key) {
             return;
         }
-        if self.preview.is_some() {
-            let norm = normalize_ime_key(key);
-            if matches!(norm.code, KeyCode::Char('f' | 'F')) {
-                if let Some(st) = &mut self.preview {
-                    st.next_image();
-                    st.title = Self::preview_title_for(&self.name, st.index);
-                }
-                return;
-            }
-            let outcome = self.preview.as_mut().map(|st| st.handle_key(key));
-            self.apply_preview_outcome(outcome);
-            return;
-        }
         if let Some(query) = &mut self.search_input {
             match key.code {
                 KeyCode::Enter => {
@@ -259,10 +235,15 @@ impl App {
             return;
         }
         let in_drawer = self.drawer.is_some();
+        let quit_armed = std::mem::take(&mut self.quit_armed);
         match key.code {
+            // Unsaved canvas edits are lost on quit, so the first `q` only asks.
+            KeyCode::Char('q') | KeyCode::Esc if self.dirty && !quit_armed => {
+                self.quit_armed = true;
+            }
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::F(6) if self.can_switch_canvas => self.switch_to_canvas = true,
             KeyCode::Char('?') => self.help = true,
-            KeyCode::Char('p') => self.open_preview(),
             KeyCode::Char('o') => self.toggle(Drawer::Outline),
             KeyCode::Char('c') => self.toggle(Drawer::Comments),
             KeyCode::Char('/') => self.search_input = Some(String::new()),
@@ -287,18 +268,6 @@ impl App {
         }
     }
 
-    fn apply_preview_outcome(&mut self, outcome: Option<ImagePreviewOutcome>) {
-        match outcome {
-            Some(ImagePreviewOutcome::Close) => self.preview = None,
-            Some(ImagePreviewOutcome::PrevImage | ImagePreviewOutcome::NextImage) => {
-                if let Some(st) = &mut self.preview {
-                    st.title = Self::preview_title_for(&self.name, st.index);
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// Pasted text goes into the search query while typing one.
     pub fn paste(&mut self, text: &str) {
         if let Some(query) = &mut self.search_input {
@@ -308,25 +277,6 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent) {
-        self.hovered_pos = Some((m.column, m.row));
-        if self.preview.is_some() {
-            let outcome = self.preview.as_mut().map(|st| match m.kind {
-                MouseEventKind::ScrollDown => st.handle_scroll(3),
-                MouseEventKind::ScrollUp => st.handle_scroll(-3),
-                MouseEventKind::Down(MouseButton::Left) => {
-                    let layout = st.last_layout;
-                    st.handle_mouse_click(m.column, m.row, &layout)
-                }
-                MouseEventKind::Drag(MouseButton::Left) => st.handle_scrollbar_drag(m.row),
-                MouseEventKind::Up(MouseButton::Left) => {
-                    st.handle_scrollbar_release();
-                    ImagePreviewOutcome::Continue
-                }
-                _ => ImagePreviewOutcome::Continue,
-            });
-            self.apply_preview_outcome(outcome);
-            return;
-        }
         if self.help || self.search_input.is_some() {
             return;
         }
@@ -350,14 +300,9 @@ impl App {
     }
 
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
-        let _ = self.draw_with_cursor(frame);
-    }
-
-    fn draw_with_cursor(&mut self, frame: &mut Frame<'_>) -> Option<(u16, u16)> {
-        self.pending_pixels.clear();
         let area = frame.area();
         if area.height < 3 || area.width < 10 {
-            return None;
+            return;
         }
         let fs = FrameStyles::from_semantic(&self.styles);
         let [bar, body, footer] = Layout::vertical([
@@ -388,62 +333,16 @@ impl App {
             &mut self.state,
         );
 
-        let mut cursor = self
-            .draw_footer(frame.buffer_mut(), footer, &fs)
-            .map(|x| (x, footer.y));
-        if self.preview.is_some() {
-            cursor = None;
-            self.draw_preview_modal(frame, area);
-        } else if self.help {
-            cursor = None;
+        if let Some(x) = self.draw_footer(frame.buffer_mut(), footer, &fs) {
+            frame.set_cursor_position((x, footer.y));
+        }
+        if self.help {
             let cfg = HelpModalConfig {
                 title: "docx keys",
                 ..HelpModalConfig::default()
             };
             render_help_modal(frame.buffer_mut(), area, &KEYMAP, &cfg, &self.styles);
         }
-        if let Some((cx, cy)) = cursor {
-            frame.set_cursor_position((cx, cy));
-        }
-        cursor
-    }
-
-    fn draw_preview_modal(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let Some(mut st) = self.preview.take() else {
-            return;
-        };
-        let role = preview::PREVIEW_FONTS[st.index % preview::PREVIEW_FONTS.len()];
-        let fit = st.fit_box(area);
-        let eff_caps = TerminalGraphicsCaps {
-            protocol: st.protocol,
-            ..self.graphics_caps
-        };
-        let cache_key = format!(
-            "docx:f{}:z{}:{}x{}:{:?}",
-            st.index, st.zoom_pct, fit.view_cols, fit.view_rows, st.protocol
-        );
-        if self.preview_cache.get(&cache_key).is_none() {
-            let bg_rgb = color_to_rgb(
-                self.styles.tokens().elevated_surface_bg(),
-                DEFAULT_PREVIEW_BG_RGB,
-            );
-            match preview::render_document_preview(
-                &self.name, &self.doc, role, fit, bg_rgb, eff_caps,
-            ) {
-                Ok(img) => {
-                    st.set_error(None);
-                    self.preview_cache.insert(cache_key.clone(), img);
-                }
-                Err(err) => st.set_error(Some(format!("{err:#}"))),
-            }
-        }
-        let rendered = self.preview_cache.get(&cache_key);
-        let ctx = ImageRenderContext::new(&self.styles, &cache_key, rendered)
-            .with_graphics_caps(eff_caps)
-            .with_active_pixels(&self.active_pixels)
-            .with_hovered_pos(self.hovered_pos);
-        draw_image_preview_modal(frame, area, &mut st, &ctx, &mut self.pending_pixels);
-        self.preview = Some(st);
     }
 
     /// File name, `[signed]`, then paragraph / table / revision / comment counts.
@@ -453,6 +352,11 @@ impl App {
         let room = |x: u16| usize::from(bar.right().saturating_sub(x));
         let name = format!(" {} ", sanitize_terminal_inline(&self.name));
         let (mut x, _) = buf.set_stringn(bar.x, bar.y, &name, room(bar.x), fs.active_pill);
+        if self.dirty {
+            x = buf
+                .set_stringn(x + 1, bar.y, "[modified]", room(x + 1), fs.accent)
+                .0;
+        }
         if o.digitally_signed {
             x = buf
                 .set_stringn(x + 1, bar.y, "[signed]", room(x + 1), fs.accent)
@@ -528,6 +432,11 @@ impl App {
             let (x, _) = buf.set_stringn(footer.x, footer.y, &text, width, fs.body);
             return Some(x.min(footer.right().saturating_sub(1)));
         }
+        if self.quit_armed {
+            let text = " Unsaved edits: F6 returns to the canvas to save, q again discards them";
+            buf.set_stringn(footer.x, footer.y, text, width, fs.accent);
+            return None;
+        }
         let mut x = footer.x;
         if !self.state.search_query.is_empty() {
             let text = format!(
@@ -544,7 +453,11 @@ impl App {
             footer.right(),
             footer.y,
             footer.right().saturating_sub(x + 1),
-            &[HINTS_FULL, HINTS_SHORT],
+            if self.can_switch_canvas {
+                &[HINTS_FULL_CANVAS, HINTS_SHORT_CANVAS]
+            } else {
+                &[HINTS_FULL, HINTS_SHORT]
+            },
             fs.keycap,
             fs.muted,
             fs.rule,
@@ -553,149 +466,86 @@ impl App {
     }
 }
 
-pub fn run(path: &Path) -> Result<()> {
-    let theme = builtin_theme("editorial-auto").unwrap_or_else(editorial_dark);
-    let mut app = App::open(path, SemanticStyles::new(theme))?;
-
-    // Enter raw mode before mouse capture so Windows Terminal Sixel & cell-px probing is clean.
-    let guard = TerminalGuard::enter_with_options(TerminalOptions {
-        mouse: false,
-        bracketed_paste: cfg!(not(windows)),
-        focus_change: true,
-        keyboard_enhancement: true,
-    })?;
-    app.graphics_caps = probe_terminal_graphics_caps(ImageProtocolPreference::Auto);
-    guard.set_mouse_capture(true)?;
-    prewarm_fonts();
-
-    let mut terminal = open_resilient_terminal(BufWriter::with_capacity(64 * 1024, io::stdout()))?;
-    terminal.hide_cursor()?;
-    terminal.clear()?;
-    let mut pixel_tracker = PixelLayerTracker::new();
-
-    while !app.quit {
-        draw_frame(&mut terminal, &mut app, &mut pixel_tracker)?;
+/// Runs the text viewer until quit or `F6`.
+fn run_text(app: &mut App) -> Result<()> {
+    let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
+    let mut terminal = open_resilient_stdout()?;
+    while !app.quit && !app.switch_to_canvas {
+        terminal.draw(|frame| app.draw(frame))?;
         match event::read()? {
             Event::Key(key) => app.handle_key(key),
             Event::Mouse(mouse) => app.handle_mouse(mouse),
             Event::Paste(text) => app.paste(&text),
-            Event::Resize(_, _) => app.preview_cache.clear(),
             _ => {}
         }
     }
-    let _ = flush_kitty_cleanup_if_used(terminal.backend_mut().inner_mut(), false);
     Ok(())
 }
 
-type ResilientTerminal = ratatui::Terminal<
-    bitefoundry_tui_chrome::SafeCursorBackend<
-        ratatui::backend::CrosstermBackend<BufWriter<io::Stdout>>,
-    >,
->;
-
-fn draw_frame(
-    terminal: &mut ResilientTerminal,
-    app: &mut App,
-    pixel_tracker: &mut PixelLayerTracker,
-) -> Result<()> {
-    let size = terminal.size()?;
-    if !is_safe_terminal_area(Rect::new(0, 0, size.width, size.height)) {
-        return Ok(());
-    }
-    let term_size = (size.width, size.height);
-    let sync_guard = SyncGuard::begin()?;
-
-    terminal.autoresize()?;
-    let cursor_pos = {
-        let mut frame = terminal.get_frame();
-        app.draw_with_cursor(&mut frame)
+/// Opens `path` (or a blank untitled document) in the WYSIWYG canvas when the terminal draws
+/// pixel graphics, otherwise in the text viewer. `F6` switches between the two and carries the
+/// document and its unsaved edits across.
+pub fn run_interactive(path: Option<&Path>, force_text_ui: bool, author: String) -> Result<()> {
+    let mut doc = match path {
+        Some(path) => ops::open(path)?,
+        None => DocxDocument::create_blank()?,
     };
+    let mut path = path.map(Path::to_path_buf);
+    let caps = if force_text_ui {
+        detect_graphics_caps_auto()
+    } else {
+        // The probe reads terminal replies, which needs raw mode and no mouse reports.
+        let _guard = TerminalGuard::enter_with_options(TerminalOptions {
+            mouse: false,
+            ..TerminalOptions::default()
+        })?;
+        probe_terminal_graphics_caps(ImageProtocolPreference::Auto)
+    };
+    let can_canvas = !force_text_ui && caps.protocol.is_pixel();
+    let theme = builtin_theme("editorial-auto").unwrap_or_else(editorial_dark);
 
-    let mut desired: Vec<ActivePixelGraphic> = Vec::new();
-    let mut deferred: Vec<Option<(PixelLayerPlacement, Rect)>> = Vec::new();
-    if app.preview.is_some() {
-        for pg in std::mem::take(&mut app.pending_pixels) {
-            let Some(clamped) = clamp_pixel_rect_above_status(pg.rect, size.width, size.height)
-            else {
-                continue;
+    let mut in_canvas = can_canvas;
+    let mut pending_edits = Vec::new();
+    let mut dirty = false;
+    loop {
+        if in_canvas {
+            let launch = CanvasLaunch {
+                path: path.clone(),
+                author: author.clone(),
+                caps,
+                pending_edits,
             };
-            let parsed = parse_pixel_key(&pg.cache_key);
-            let payload_len = app.preview_cache.get(parsed.base_key).and_then(|img| {
-                if !img.protocol.is_pixel() {
-                    return None;
+            match canvas::run_canvas(doc, launch)? {
+                CanvasExit::Quit => return Ok(()),
+                CanvasExit::SwitchToText {
+                    doc: returned,
+                    path: saved_path,
+                    pending_edits: edits,
+                    dirty: unsaved,
+                } => {
+                    doc = returned;
+                    path = saved_path;
+                    pending_edits = edits;
+                    dirty = unsaved;
+                    in_canvas = false;
                 }
-                if parsed.crop.is_some() || img.cols > clamped.width || img.rows > clamped.height {
-                    (img.has_scroll_backing()
-                        || (img.cols <= clamped.width
-                            && img.rows <= clamped.height
-                            && img.pixel_payload.is_some()))
-                    .then(|| img.pixel_payload.as_deref().map_or(0, str::len))
-                } else {
-                    img.pixel_payload.as_deref().map(str::len)
-                }
-            });
-            if let Some(len) = payload_len {
-                desired.push(ActivePixelGraphic::new(
-                    pg.cache_key.clone(),
-                    clamped,
-                    pg.protocol,
-                    len,
-                ));
-                deferred.push(Some((pg, clamped)));
             }
+        } else {
+            let name = path
+                .as_deref()
+                .map_or_else(|| UNTITLED.to_string(), file_name);
+            let styles = SemanticStyles::new(theme.clone());
+            let mut app = App::from_doc(name, doc, styles, can_canvas, dirty);
+            run_text(&mut app)?;
+            if !app.switch_to_canvas {
+                return Ok(());
+            }
+            doc = app.doc;
+            in_canvas = true;
         }
     }
+}
 
-    let plan = pixel_tracker.plan_transition(&desired, term_size);
-    if plan.erase_and_redraw {
-        erase_pixel_plan(terminal.backend_mut().inner_mut(), &plan, term_size)?;
-        app.active_pixels.clear();
-        mark_always_update_rects(terminal.current_buffer_mut(), &plan.erase_rects);
-    }
-
-    let apply_cursor = (!plan.emit_desired)
-        .then_some(cursor_pos)
-        .flatten()
-        .map(|(cx, cy)| Position::new(cx, cy));
-    terminal.apply_buffer_with_cursor(apply_cursor)?;
-
-    let committed = emit_pixel_payloads(
-        terminal.backend_mut().inner_mut(),
-        &desired,
-        &plan,
-        |idx, _| {
-            let (pg, clamped) = deferred.get(idx)?.as_ref()?;
-            let parsed = parse_pixel_key(&pg.cache_key);
-            let img = app.preview_cache.get(parsed.base_key)?;
-            let (fw, fh) = (clamped.width, clamped.height);
-            if let Some((sx, sy, vw, vh)) = parsed.crop {
-                img.viewport_pixel_payload_cow(sx, sy, vw.min(fw), vh.min(fh))
-                    .map(|(p, _, _)| p)
-                    .or_else(|| {
-                        (img.cols <= fw && img.rows <= fh)
-                            .then(|| img.pixel_payload.as_deref().map(Cow::Borrowed))
-                            .flatten()
-                    })
-            } else if img.cols <= fw && img.rows <= fh {
-                img.pixel_payload.as_deref().map(Cow::Borrowed)
-            } else {
-                img.viewport_pixel_payload_cow(0, 0, fw, fh)
-                    .map(|(p, _, _)| p)
-            }
-        },
-    )?;
-
-    if plan.emit_desired {
-        app.active_pixels = committed.clone();
-        if let Some((cx, cy)) = cursor_pos {
-            let _ = terminal.show_cursor();
-            let _ = terminal.set_cursor_position((cx, cy));
-        }
-    } else if desired.is_empty() {
-        app.active_pixels.clear();
-    }
-
-    pixel_tracker.commit_with_plan(committed, term_size, &plan);
-    sync_guard.finish()?;
-    Ok(())
+pub fn run(path: &Path) -> Result<()> {
+    run_interactive(Some(path), false, ops::default_author())
 }

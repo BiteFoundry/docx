@@ -8,11 +8,11 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
-    BodyBlock, CommentItem, DocOutline, DocTarget, DocxDocument, FillOutcome, GetContent,
-    RevisionItem, TableData,
+    BodyBlock, CommentItem, DocEdit, DocOutline, DocTarget, DocxDocument, EditOptions, EditOutcome,
+    FillOutcome, GetContent, RevisionItem, StyledRunInput, TableData,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Target read by `get` when none is given.
@@ -23,6 +23,53 @@ pub struct FillResult {
     pub output: String,
     #[serde(flatten)]
     pub outcome: FillOutcome,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NewResult {
+    pub output: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EditResult {
+    pub output: String,
+    #[serde(flatten)]
+    pub outcome: EditOutcome,
+}
+
+/// One paragraph's replacement text and run style, as sent by `docx set`, MCP and HTTP.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SetParagraphParams {
+    /// `/body/p[N]` or `/body/tbl[T]/tr[R]/tc[C]/p[P]`
+    pub target: String,
+    pub text: String,
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub size_pt: Option<f32>,
+    /// `RRGGBB`
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    /// Author recorded on tracked changes; defaults to [`default_author`].
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document.
+    #[serde(default)]
+    pub strip_signatures: bool,
+}
+
+/// OS login name used as the tracked-change author when none is given.
+pub fn default_author() -> String {
+    ["USERNAME", "USER"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|name| !name.is_empty()))
+        .unwrap_or_else(|| "user".to_string())
 }
 
 /// Path as shown to users, without the Windows `\\?\` prefix that `--root` resolution adds.
@@ -61,6 +108,227 @@ pub fn fill(path: &Path, output: &Path, vars: &BTreeMap<String, String>) -> Resu
         output: shown(output),
         outcome,
     })
+}
+
+/// Writes a blank document to `output`. An existing file is never replaced.
+pub fn create_new(output: &Path) -> Result<NewResult> {
+    if output.exists() {
+        bail!("{} already exists", shown(output));
+    }
+    DocxDocument::create_blank()?.apply_edits_save(output, &[], &EditOptions::default())?;
+    Ok(NewResult {
+        output: shown(output),
+    })
+}
+
+/// Replaces one paragraph's text with a single styled run and saves to `output` (default: in
+/// place). Paragraphs that already carry tracked changes record the edit as a tracked change.
+pub fn set_paragraph(
+    path: &Path,
+    output: Option<&Path>,
+    params: SetParagraphParams,
+) -> Result<EditResult> {
+    let target = DocTarget::parse(&params.target)?;
+    if !matches!(
+        target,
+        DocTarget::Paragraph(_) | DocTarget::CellParagraph { .. }
+    ) {
+        bail!(
+            "{} is not a paragraph; use /body/p[N] or /body/tbl[T]/tr[R]/tc[C]/p[P]",
+            params.target
+        );
+    }
+    let font_size_half_pt = match params.size_pt {
+        Some(pt) if (1.0..=1600.0).contains(&pt) => Some((pt * 2.0).round() as u16),
+        Some(pt) => bail!("font size {pt} is outside 1..=1600 pt"),
+        None => None,
+    };
+    let edit = DocEdit::SetParagraph {
+        path: target.to_path_string(),
+        runs: vec![StyledRunInput {
+            text: params.text,
+            bold: params.bold,
+            italic: params.italic,
+            underline: params.underline,
+            strike: false,
+            font: params.font,
+            font_size_half_pt,
+            color: params.color,
+        }],
+        align: None,
+        preserve_base_style: false,
+    };
+    save_edit(path, output, edit, params.author, params.strip_signatures)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableEditAction {
+    InsertTable,
+    AddRow,
+    DeleteRow,
+    AddCol,
+    DeleteCol,
+}
+
+/// One table edit, as sent by `docx table`, MCP and HTTP. Row and column numbers are 1-based.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TableEditParams {
+    pub action: TableEditAction,
+    /// `/body/tbl[T]` to change; every action except `insert_table` needs it.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// `insert_table`: block to insert after; the table goes to the start of the body without it.
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub rows: Option<usize>,
+    #[serde(default)]
+    pub cols: Option<usize>,
+    /// Where `add_row` / `add_col` insert (default: at the end); the row or column that
+    /// `delete_row` / `delete_col` remove.
+    #[serde(default)]
+    pub at: Option<usize>,
+    /// `add_row`: text of the new row's cells, left to right.
+    #[serde(default)]
+    pub cells: Vec<String>,
+    /// Author recorded on tracked changes; defaults to [`default_author`].
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document.
+    #[serde(default)]
+    pub strip_signatures: bool,
+}
+
+/// One image insertion, as sent by `docx image`, MCP and HTTP.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct InsertImageParams {
+    /// Block to insert after; the image goes to the start of the body without it.
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Displayed width; the height follows the image's aspect ratio.
+    #[serde(default)]
+    pub width_mm: Option<f64>,
+    /// Name stored as the picture's alternative text; defaults to the image file name.
+    #[serde(default)]
+    pub alt_name: Option<String>,
+    /// Author recorded on tracked changes; defaults to [`default_author`].
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document.
+    #[serde(default)]
+    pub strip_signatures: bool,
+}
+
+fn after_path(after: Option<&str>) -> Result<Option<String>> {
+    Ok(match after {
+        Some(raw) => Some(DocTarget::parse(raw)?.to_path_string()),
+        None => None,
+    })
+}
+
+fn save_edit(
+    path: &Path,
+    output: Option<&Path>,
+    edit: DocEdit,
+    author: Option<String>,
+    strip_signatures: bool,
+) -> Result<EditResult> {
+    let opts = EditOptions {
+        author: author.unwrap_or_else(default_author),
+        timestamp_utc: None,
+        strip_signatures,
+    };
+    let output = output.unwrap_or(path);
+    let outcome = open(path)?.apply_edits_save(output, &[edit], &opts)?;
+    Ok(EditResult {
+        output: shown(output),
+        outcome,
+    })
+}
+
+/// Inserts a table, or adds / deletes one row or column of an existing table, and saves to
+/// `output` (default: in place).
+pub fn table_edit(
+    path: &Path,
+    output: Option<&Path>,
+    params: TableEditParams,
+) -> Result<EditResult> {
+    let table_path = || -> Result<String> {
+        let Some(raw) = params.target.as_deref() else {
+            bail!("this table action needs a target table such as /body/tbl[1]");
+        };
+        let target = DocTarget::parse(raw)?;
+        if !matches!(target, DocTarget::Table { .. }) {
+            bail!("{raw} is not a table; use /body/tbl[T]");
+        }
+        Ok(target.to_path_string())
+    };
+    let count = |value: Option<usize>, name: &str| match value {
+        Some(n) if n >= 1 => Ok(n),
+        Some(_) => bail!("{name} must be 1 or more"),
+        None => bail!("this table action needs {name}"),
+    };
+    let position = match params.at {
+        Some(0) => bail!("row and column numbers start at 1"),
+        at => at,
+    };
+    let edit = match params.action {
+        TableEditAction::InsertTable => DocEdit::InsertTable {
+            after_path: after_path(params.after.as_deref())?,
+            rows: count(params.rows, "rows")?,
+            cols: count(params.cols, "cols")?,
+        },
+        TableEditAction::AddRow => DocEdit::TableAddRow {
+            table_path: table_path()?,
+            at_row: position,
+            cells: params.cells,
+        },
+        TableEditAction::DeleteRow => DocEdit::TableDeleteRow {
+            table_path: table_path()?,
+            row: count(position, "the row number")?,
+        },
+        TableEditAction::AddCol => DocEdit::TableAddCol {
+            table_path: table_path()?,
+            at_col: position,
+        },
+        TableEditAction::DeleteCol => DocEdit::TableDeleteCol {
+            table_path: table_path()?,
+            col: count(position, "the column number")?,
+        },
+    };
+    save_edit(path, output, edit, params.author, params.strip_signatures)
+}
+
+/// Inserts the image file at `image_path` as an inline picture and saves to `output` (default:
+/// in place).
+pub fn insert_image(
+    path: &Path,
+    image_path: &Path,
+    output: Option<&Path>,
+    params: InsertImageParams,
+) -> Result<EditResult> {
+    let after_path = after_path(params.after.as_deref())?;
+    let width_emu = match params.width_mm {
+        Some(mm) if mm.is_finite() && mm > 0.0 && mm <= 500.0 => {
+            Some((mm * 36_000.0).round() as u64)
+        }
+        Some(mm) => bail!("image width {mm} mm is outside 0..=500 mm"),
+        None => None,
+    };
+    let image_bytes =
+        fs::read(image_path).with_context(|| format!("cannot read {}", shown(image_path)))?;
+    let extension = image_path.extension().and_then(|e| e.to_str());
+    let file_name = image_path.file_name().and_then(|n| n.to_str());
+    let edit = DocEdit::InsertImage {
+        after_path,
+        image_bytes,
+        extension: extension.unwrap_or_default().to_lowercase(),
+        width_emu,
+        height_emu: None,
+        alt_name: params.alt_name.or(file_name.map(str::to_string)),
+    };
+    save_edit(path, output, edit, params.author, params.strip_signatures)
 }
 
 /// Reads `--data`: a UTF-8 JSON object whose values are all strings.
