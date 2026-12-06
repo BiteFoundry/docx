@@ -1,0 +1,27 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.BiteFoundry/docx",
+  "title": "docx Document Workspace (TUI, CLI & MCP)",
+  "description": "Read .docx/.docm tracked changes and comments, fill split-run templates; MCP server, CLI and TUI in Rust.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/BiteFoundry/docx",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@bitefoundry/docx",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "name": "@bitefoundry/docx-linux-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt docx binary for Linux arm64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BiteFoundry/docx.git",
+    "directory": "npm/docx-linux-arm64"
+  },
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin"
+  ]
+}
