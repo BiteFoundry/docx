@@ -1,0 +1,96 @@
+//! Bounded data-only undo / redo history: runs, alignment, heading, table structure, image
+//! handles and caret. Never `cosmic-text` buffers, and pixels only by shared reference.
+
+use std::collections::VecDeque;
+
+use bitefoundry_docx::{ParagraphAlign, StyledRunInput, VMerge};
+
+use super::image::ImageItem;
+use super::layout::BlockId;
+
+pub const UNDO_LIMIT: usize = 200;
+
+/// Editable data of one block, enough to rebuild it without its `cosmic-text` buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoBlockData {
+    Paragraph {
+        id: BlockId,
+        runs: Vec<StyledRunInput>,
+        align: ParagraphAlign,
+        heading_level: Option<u8>,
+        /// Cloning an image copies its handle, not its bytes or pixels.
+        images: Vec<ImageItem>,
+    },
+    Table {
+        id: BlockId,
+        grid_cols_dxa: Vec<u32>,
+        col_ids: Vec<BlockId>,
+        has_merged_cells: bool,
+        rows: Vec<UndoRow>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoRow {
+    pub id: BlockId,
+    pub cells: Vec<UndoCell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoCell {
+    pub id: BlockId,
+    pub grid_span: u16,
+    pub v_merge: Option<VMerge>,
+    pub runs: Vec<StyledRunInput>,
+    pub align: ParagraphAlign,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoSnapshot {
+    pub blocks: Vec<UndoBlockData>,
+    /// Active caret as `(paragraph or table cell, byte offset in its text)`.
+    pub caret: (BlockId, usize),
+}
+
+#[derive(Debug, Default)]
+pub struct UndoStack {
+    undo: VecDeque<UndoSnapshot>,
+    redo: Vec<UndoSnapshot>,
+}
+
+impl UndoStack {
+    /// Records the state before an edit; a new edit discards the redo branch.
+    pub fn record(&mut self, before: UndoSnapshot) {
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(before);
+        self.redo.clear();
+    }
+
+    /// Returns the state to restore, keeping `current` for redo.
+    pub fn undo(&mut self, current: UndoSnapshot) -> Option<UndoSnapshot> {
+        let previous = self.undo.pop_back()?;
+        self.redo.push(current);
+        Some(previous)
+    }
+
+    pub fn redo(&mut self, current: UndoSnapshot) -> Option<UndoSnapshot> {
+        let next = self.redo.pop()?;
+        self.undo.push_back(current);
+        Some(next)
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.undo.is_empty()
+    }
+}

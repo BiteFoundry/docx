@@ -1,0 +1,1731 @@
+//! Canvas document model: blocks with stable identity, paragraph editing on run data, and the
+//! diff that turns the edited document into save operations.
+
+use std::collections::HashMap;
+
+use bitefoundry_docx::{
+    BodyBlock, DocEdit, DocTarget, DocxDocument, InlineSegment, ParagraphAlign, ParagraphData,
+    StyledRunInput, TableData, TableRowData,
+};
+use cosmic_text::{
+    Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family,
+    FontSystem, LineEnding, Metrics, Selection, Shaping, Style, TextDecoration, UnderlineStyle,
+    Weight,
+};
+
+use super::image::{ImageItem, IMAGE_GAP};
+use super::table::{TableBlock, TableCellBlock, TableRowBlock};
+use super::undo::{UndoBlockData, UndoCell, UndoRow};
+
+/// Identity of a block that survives edits, undo and saves; paths are derived from it at save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockId(pub u64);
+
+pub const DEFAULT_FONT: &str = "Malgun Gothic";
+pub const DEFAULT_HALF_PT: u16 = 22;
+/// Vertical gap between blocks in pixels.
+pub const BLOCK_GAP: i32 = 8;
+pub const INK: Color = Color::rgb(0x1E, 0x29, 0x3B);
+pub const PREEDIT_COLOR: Color = Color::rgb(0x1D, 0x4E, 0xD8);
+
+fn same_style(a: &StyledRunInput, b: &StyledRunInput) -> bool {
+    a.bold == b.bold
+        && a.italic == b.italic
+        && a.underline == b.underline
+        && a.strike == b.strike
+        && a.font == b.font
+        && a.font_size_half_pt == b.font_size_half_pt
+        && a.color == b.color
+}
+
+/// Drops empty runs and merges neighbours that share a style.
+pub fn normalize_runs(runs: &mut Vec<StyledRunInput>) {
+    let mut out: Vec<StyledRunInput> = Vec::with_capacity(runs.len());
+    for run in runs.drain(..) {
+        if run.text.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if same_style(last, &run) => last.text.push_str(&run.text),
+            _ => out.push(run),
+        }
+    }
+    *runs = out;
+}
+
+pub fn runs_text(runs: &[StyledRunInput]) -> String {
+    runs.iter().map(|r| r.text.as_str()).collect()
+}
+
+/// Makes `offset` a run boundary and returns the index of the first run at or after it.
+fn split_runs_at(runs: &mut Vec<StyledRunInput>, offset: usize) -> usize {
+    let mut start = 0;
+    for i in 0..runs.len() {
+        let end = start + runs[i].text.len();
+        if offset == start {
+            return i;
+        }
+        if offset < end {
+            let tail = runs[i].text.split_off(offset - start);
+            let mut right = runs[i].clone();
+            right.text = tail;
+            runs.insert(i + 1, right);
+            return i + 1;
+        }
+        start = end;
+    }
+    runs.len()
+}
+
+/// Visible, editable runs of a paragraph. Deleted (`<w:del>`) text is never loaded, so an edit
+/// cannot bring it back.
+pub fn runs_from_paragraph(p: &ParagraphData) -> Vec<StyledRunInput> {
+    let mut runs: Vec<StyledRunInput> = Vec::new();
+    let push_char = |runs: &mut Vec<StyledRunInput>, ch: char| match runs.last_mut() {
+        Some(last) => last.text.push(ch),
+        None => runs.push(StyledRunInput {
+            text: ch.to_string(),
+            ..StyledRunInput::default()
+        }),
+    };
+    for seg in &p.segments {
+        match seg {
+            InlineSegment::Text {
+                text,
+                bold,
+                italic,
+                underline,
+                strike,
+                font,
+                font_size_half_pt,
+                color,
+            } => runs.push(StyledRunInput {
+                text: text.clone(),
+                bold: *bold,
+                italic: *italic,
+                underline: *underline,
+                strike: *strike,
+                font: font.clone(),
+                font_size_half_pt: *font_size_half_pt,
+                color: color.clone(),
+            }),
+            InlineSegment::Inserted { text, .. } => runs.push(StyledRunInput {
+                text: text.clone(),
+                ..StyledRunInput::default()
+            }),
+            InlineSegment::Tab => push_char(&mut runs, '\t'),
+            InlineSegment::LineBreak => push_char(&mut runs, '\n'),
+            InlineSegment::Deleted { .. } | InlineSegment::Image { .. } => {}
+        }
+    }
+    normalize_runs(&mut runs);
+    runs
+}
+
+fn run_px(run: &StyledRunInput, heading: Option<u8>) -> f32 {
+    match (run.font_size_half_pt, heading) {
+        // Half-points to CSS pixels at 96 dpi.
+        (Some(half_pt), _) => f32::from(half_pt) * 2.0 / 3.0,
+        (None, Some(1)) => 26.0,
+        (None, Some(2)) => 22.0,
+        (None, Some(3)) => 19.0,
+        (None, _) => f32::from(DEFAULT_HALF_PT) * 2.0 / 3.0,
+    }
+}
+
+fn run_metrics(run: &StyledRunInput, heading: Option<u8>) -> Metrics {
+    let px = run_px(run, heading);
+    Metrics::new(px, (px * 1.55).round())
+}
+
+fn parse_hex_color(hex: &str) -> Option<Color> {
+    let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()?;
+    (hex.trim_start_matches('#').len() == 6).then(|| {
+        Color::rgb(
+            ((v >> 16) & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            (v & 0xFF) as u8,
+        )
+    })
+}
+
+fn run_attrs(run: &StyledRunInput, heading: Option<u8>) -> Attrs<'_> {
+    let mut attrs = Attrs::new()
+        .family(Family::Name(run.font.as_deref().unwrap_or(DEFAULT_FONT)))
+        .metrics(run_metrics(run, heading))
+        .weight(if run.bold || heading.is_some() {
+            Weight::BOLD
+        } else {
+            Weight::NORMAL
+        })
+        .style(if run.italic {
+            Style::Italic
+        } else {
+            Style::Normal
+        })
+        .color(
+            run.color
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(INK),
+        );
+    attrs.text_decoration = TextDecoration {
+        underline: if run.underline {
+            UnderlineStyle::Single
+        } else {
+            UnderlineStyle::None
+        },
+        strikethrough: run.strike,
+        ..TextDecoration::new()
+    };
+    attrs
+}
+
+fn cursor_at(text: &str, offset: usize) -> Cursor {
+    let before = &text[..offset];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    Cursor::new(before.matches('\n').count(), offset - line_start)
+}
+
+fn offset_of(text: &str, cursor: Cursor) -> usize {
+    let line_start: usize = text
+        .split('\n')
+        .take(cursor.line)
+        .map(|line| line.len() + 1)
+        .sum();
+    (line_start + cursor.index).min(text.len())
+}
+
+fn buffer_height(buffer: &Buffer) -> i32 {
+    buffer
+        .layout_runs()
+        .last()
+        .map_or(buffer.metrics().line_height, |run| {
+            run.line_top + run.line_height
+        })
+        .ceil() as i32
+}
+
+/// One editable paragraph: `runs` is the data that gets saved, `editor` is its laid-out cache.
+pub struct ParaBlock {
+    pub id: BlockId,
+    pub orig_path: Option<String>,
+    pub heading_level: Option<u8>,
+    pub align: ParagraphAlign,
+    pub has_revisions: bool,
+    pub comment_ids: Vec<String>,
+    pub runs: Vec<StyledRunInput>,
+    pub editor: Editor<'static>,
+    /// Style used while the paragraph has no text.
+    empty_style: StyledRunInput,
+    /// Byte range of the Hangul syllable being composed, drawn underlined.
+    pub preedit: Option<(usize, usize)>,
+    /// Inline images, drawn below the text.
+    pub images: Vec<ImageItem>,
+    /// Document position of the text's top-left corner (`x_left` is `0` outside a table).
+    pub x_left: i32,
+    pub y_top: i32,
+    /// Height of the text and the images below it.
+    pub height: i32,
+}
+
+impl ParaBlock {
+    pub(super) fn new(
+        fonts: &mut FontSystem,
+        id: BlockId,
+        runs: Vec<StyledRunInput>,
+        align: ParagraphAlign,
+        heading_level: Option<u8>,
+        text_w: f32,
+    ) -> Self {
+        let mut buffer = Buffer::new(fonts, Metrics::new(15.0, 23.0));
+        buffer.set_size(Some(text_w), None);
+        let empty_style = runs.first().map(style_of).unwrap_or_default();
+        let mut block = Self {
+            id,
+            orig_path: None,
+            heading_level,
+            align,
+            has_revisions: false,
+            comment_ids: Vec::new(),
+            runs,
+            editor: Editor::new(buffer),
+            empty_style,
+            preedit: None,
+            images: Vec::new(),
+            x_left: 0,
+            y_top: 0,
+            height: 0,
+        };
+        block.rebuild(fonts);
+        block
+    }
+
+    pub fn text(&self) -> String {
+        runs_text(&self.runs)
+    }
+
+    /// Height of the laid-out text alone, without the images below it.
+    pub fn text_height(&self) -> i32 {
+        self.editor.with_buffer(buffer_height)
+    }
+
+    /// Shapes the text and places the paragraph, with its images, at `(x_left, y_top)`.
+    pub(super) fn layout(&mut self, fonts: &mut FontSystem, x_left: i32, y_top: i32, text_w: i32) {
+        self.editor.shape_as_needed(fonts, false);
+        (self.x_left, self.y_top) = (x_left, y_top);
+        self.height = self.text_height();
+        for image in &mut self.images {
+            let (w, h) = image.size_px(text_w);
+            image.rect = (0, self.height + IMAGE_GAP, w, h);
+            self.height += IMAGE_GAP + h;
+        }
+    }
+
+    pub fn caret(&self) -> usize {
+        offset_of(&self.text(), self.editor.cursor())
+    }
+
+    pub fn set_caret(&mut self, offset: usize) {
+        let text = self.text();
+        self.editor
+            .set_cursor(cursor_at(&text, offset.min(text.len())));
+    }
+
+    /// Selected byte range, if any text is selected.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let (start, end) = self.editor.selection_bounds()?;
+        let text = self.text();
+        let range = (offset_of(&text, start), offset_of(&text, end));
+        (range.0 < range.1).then_some(range)
+    }
+
+    pub fn select(&mut self, start: usize, end: usize) {
+        let text = self.text();
+        self.editor
+            .set_selection(Selection::Normal(cursor_at(&text, start)));
+        self.editor.set_cursor(cursor_at(&text, end));
+    }
+
+    /// Style of the character before `offset`, which is what typing there continues.
+    pub fn style_at(&self, offset: usize) -> StyledRunInput {
+        let mut end = 0;
+        for run in &self.runs {
+            end += run.text.len();
+            if offset <= end {
+                return style_of(run);
+            }
+        }
+        self.runs
+            .last()
+            .map_or_else(|| self.empty_style.clone(), style_of)
+    }
+
+    /// Caret rectangle inside the paragraph as `(x, y, height)`.
+    pub fn caret_rect(&self) -> (i32, i32, i32) {
+        let cursor = self.editor.cursor();
+        self.editor.with_buffer(|buffer| {
+            buffer
+                .layout_runs()
+                .filter(|run| run.line_i == cursor.line)
+                .find_map(|run| {
+                    run.cursor_position(&cursor)
+                        .map(|x| (x as i32, run.line_top as i32, run.line_height as i32))
+                })
+                .unwrap_or((0, 0, buffer.metrics().line_height as i32))
+        })
+    }
+
+    fn insert(&mut self, offset: usize, text: &str, style: &StyledRunInput) {
+        let at = split_runs_at(&mut self.runs, offset);
+        self.runs.insert(
+            at,
+            StyledRunInput {
+                text: text.to_string(),
+                ..style.clone()
+            },
+        );
+        self.settle();
+    }
+
+    fn delete(&mut self, start: usize, end: usize) {
+        let a = split_runs_at(&mut self.runs, start);
+        let b = split_runs_at(&mut self.runs, end);
+        if let Some(first) = self.runs.get(a) {
+            self.empty_style = style_of(first);
+        }
+        self.runs.drain(a..b);
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        normalize_runs(&mut self.runs);
+        if let Some(first) = self.runs.first() {
+            self.empty_style = style_of(first);
+        }
+    }
+
+    /// Re-lays the paragraph out from `runs`; the caller places the caret afterwards.
+    fn rebuild(&mut self, fonts: &mut FontSystem) {
+        let heading = self.heading_level;
+        let base = self.runs.first().unwrap_or(&self.empty_style);
+        let base_attrs = run_attrs(base, heading);
+        let (pre_start, pre_end) = self.preedit.unwrap_or((usize::MAX, usize::MAX));
+        let mut spans: Vec<(&str, Attrs<'_>)> = Vec::with_capacity(self.runs.len() + 2);
+        let mut start = 0;
+        for run in &self.runs {
+            let end = start + run.text.len();
+            let attrs = run_attrs(run, heading);
+            // Cut the run where the composing syllable begins and ends.
+            let cut_a = pre_start.clamp(start, end) - start;
+            let cut_b = pre_end.clamp(start, end) - start;
+            let mut composing = attrs.clone();
+            composing.text_decoration = TextDecoration {
+                underline: UnderlineStyle::Single,
+                underline_color_opt: Some(PREEDIT_COLOR),
+                ..TextDecoration::new()
+            };
+            spans.push((&run.text[..cut_a], attrs.clone()));
+            spans.push((&run.text[cut_a..cut_b], composing));
+            spans.push((&run.text[cut_b..], attrs));
+            start = end;
+        }
+        spans.retain(|(text, _)| !text.is_empty());
+        if spans.is_empty() {
+            spans.push(("", base_attrs.clone()));
+        }
+        let align = match self.align {
+            ParagraphAlign::Left => Align::Left,
+            ParagraphAlign::Center => Align::Center,
+            ParagraphAlign::Right => Align::Right,
+            ParagraphAlign::Justify => Align::Justified,
+        };
+        let metrics = run_metrics(base, heading);
+        let newlines = |r: &StyledRunInput| r.text.matches('\n').count();
+        let line_count = self.runs.iter().map(newlines).sum::<usize>() + 1;
+        self.editor.with_buffer_mut(|buffer| {
+            buffer.set_metrics(metrics);
+            buffer.set_rich_text(spans, &base_attrs, Shaping::Advanced, Some(align));
+            // The buffer drops the empty line after a trailing newline; the caret needs it.
+            while buffer.lines.len() < line_count {
+                buffer.lines.push(BufferLine::new(
+                    "",
+                    LineEnding::default(),
+                    AttrsList::new(&base_attrs),
+                    Shaping::Advanced,
+                ));
+            }
+        });
+        self.editor.set_selection(Selection::None);
+        self.editor.set_cursor(Cursor::new(0, 0));
+        self.editor.shape_as_needed(fonts, false);
+    }
+}
+
+fn style_of(run: &StyledRunInput) -> StyledRunInput {
+    StyledRunInput {
+        text: String::new(),
+        ..run.clone()
+    }
+}
+
+// Nearly every block is a paragraph, so boxing the larger variant would save nothing.
+#[allow(clippy::large_enum_variant)]
+pub enum CanvasBlock {
+    Paragraph(ParaBlock),
+    Table(TableBlock),
+}
+
+impl CanvasBlock {
+    pub fn id(&self) -> BlockId {
+        match self {
+            Self::Paragraph(p) => p.id,
+            Self::Table(t) => t.id,
+        }
+    }
+
+    pub fn y_top(&self) -> i32 {
+        match self {
+            Self::Paragraph(p) => p.y_top,
+            Self::Table(t) => t.y_top,
+        }
+    }
+
+    pub fn height(&self) -> i32 {
+        match self {
+            Self::Paragraph(p) => p.height,
+            Self::Table(t) => t.height,
+        }
+    }
+}
+
+/// What the keyboard acts on: a body paragraph, a table cell, or a selected image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Paragraph(usize),
+    Cell {
+        block: usize,
+        row: usize,
+        col: usize,
+    },
+    Image {
+        block: usize,
+        image_idx: usize,
+    },
+}
+
+impl Focus {
+    pub fn block(self) -> usize {
+        match self {
+            Self::Paragraph(block) | Self::Cell { block, .. } | Self::Image { block, .. } => block,
+        }
+    }
+}
+
+impl From<usize> for Focus {
+    fn from(block: usize) -> Self {
+        Self::Paragraph(block)
+    }
+}
+
+/// The paragraph `at` edits: a body paragraph (also the one holding a selected image) or the
+/// paragraph of a table cell.
+fn para_in(blocks: &mut [CanvasBlock], at: Focus) -> Option<&mut ParaBlock> {
+    match (blocks.get_mut(at.block())?, at) {
+        (CanvasBlock::Paragraph(p), _) => Some(p),
+        (CanvasBlock::Table(t), Focus::Cell { row, col, .. }) => {
+            Some(&mut t.rows.get_mut(row)?.cells.get_mut(col)?.para)
+        }
+        (CanvasBlock::Table(_), _) => None,
+    }
+}
+
+/// Paragraph state as last saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselinePara {
+    pub runs: Vec<StyledRunInput>,
+    pub align: ParagraphAlign,
+    pub heading_level: Option<u8>,
+    pub has_revisions: bool,
+    pub comment_ids: Vec<String>,
+    /// Each image with its 0-based `<w:drawing>` index, in document order.
+    pub images: Vec<(BlockId, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineCell {
+    pub id: BlockId,
+    pub runs: Vec<StyledRunInput>,
+    pub align: ParagraphAlign,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineRow {
+    pub id: BlockId,
+    pub cells: Vec<BaselineCell>,
+}
+
+/// Table state as last saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineTable {
+    pub cols: Vec<BlockId>,
+    pub rows: Vec<BaselineRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineBlock {
+    pub id: BlockId,
+    pub path: String,
+    /// `None` for a table.
+    pub para: Option<BaselinePara>,
+    /// `None` for a paragraph.
+    pub table: Option<BaselineTable>,
+}
+
+/// The document as it is on disk, in order, keyed by the same [`BlockId`]s as the canvas.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedBaseline {
+    pub blocks: Vec<BaselineBlock>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CellView<'a> {
+    pub id: BlockId,
+    pub runs: &'a [StyledRunInput],
+    pub align: ParagraphAlign,
+}
+
+#[derive(Debug, Clone)]
+pub struct RowView<'a> {
+    pub id: BlockId,
+    pub cells: Vec<CellView<'a>>,
+}
+
+/// Borrowed view of one current block, the input of [`diff_blocks`].
+#[derive(Debug, Clone)]
+pub enum BlockView<'a> {
+    Paragraph {
+        id: BlockId,
+        runs: &'a [StyledRunInput],
+        align: ParagraphAlign,
+        heading_level: Option<u8>,
+        images: &'a [ImageItem],
+    },
+    Table {
+        id: BlockId,
+        cols: &'a [BlockId],
+        rows: Vec<RowView<'a>>,
+    },
+}
+
+impl BlockView<'_> {
+    pub fn id(&self) -> BlockId {
+        match self {
+            Self::Paragraph { id, .. } | Self::Table { id, .. } => *id,
+        }
+    }
+}
+
+impl<'a> From<&'a UndoBlockData> for BlockView<'a> {
+    fn from(data: &'a UndoBlockData) -> Self {
+        match data {
+            UndoBlockData::Paragraph {
+                id,
+                runs,
+                align,
+                heading_level,
+                images,
+            } => Self::Paragraph {
+                id: *id,
+                runs,
+                align: *align,
+                heading_level: *heading_level,
+                images,
+            },
+            UndoBlockData::Table {
+                id, col_ids, rows, ..
+            } => Self::Table {
+                id: *id,
+                cols: col_ids,
+                rows: rows
+                    .iter()
+                    .map(|row| RowView {
+                        id: row.id,
+                        cells: row
+                            .cells
+                            .iter()
+                            .map(|cell| CellView {
+                                id: cell.id,
+                                runs: &cell.runs,
+                                align: cell.align,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            },
+        }
+    }
+}
+
+/// 1-based semantic path of `live[idx]`, counting blocks of the same kind before it.
+fn live_path(live: &[(BlockId, bool)], idx: usize) -> String {
+    let is_table = live[idx].1;
+    let n = live[..=idx].iter().filter(|b| b.1 == is_table).count();
+    if is_table {
+        format!("/body/tbl[{n}]")
+    } else {
+        format!("/body/p[{n}]")
+    }
+}
+
+/// `SetParagraph` edits for the cells of the table at `path` that differ from `old` (every cell
+/// with text when the table is new). Cell paths are the current positions, so these run after
+/// the table's rows and columns are in place.
+fn diff_cells(
+    edits: &mut Vec<DocEdit>,
+    path: &str,
+    old: Option<&BaselineTable>,
+    rows: &[RowView<'_>],
+) {
+    let saved: HashMap<BlockId, &BaselineCell> = old
+        .iter()
+        .flat_map(|t| t.rows.iter().flat_map(|row| &row.cells))
+        .map(|cell| (cell.id, cell))
+        .collect();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, cell) in row.cells.iter().enumerate() {
+            let old = saved.get(&cell.id);
+            let old_align = old.map_or(ParagraphAlign::Left, |o| o.align);
+            let changed = match old {
+                Some(old) => old.runs != cell.runs || old.align != cell.align,
+                None => !cell.runs.is_empty() || cell.align != ParagraphAlign::Left,
+            };
+            if changed {
+                edits.push(DocEdit::SetParagraph {
+                    path: format!("{path}/tr[{}]/tc[{}]/p[1]", r + 1, c + 1),
+                    runs: cell.runs.to_vec(),
+                    align: (old_align != cell.align).then_some(cell.align),
+                    preserve_base_style: true,
+                });
+            }
+        }
+    }
+}
+
+/// Edits that turn the saved table `old` at `path` into `cols` x `rows`. Rows and columns are
+/// added before any is deleted, so the table never loses its last row or column on the way.
+fn diff_table(
+    edits: &mut Vec<DocEdit>,
+    path: &str,
+    old: &BaselineTable,
+    cols: &[BlockId],
+    rows: &[RowView<'_>],
+) {
+    let table_path = || path.to_string();
+    let mut live: Vec<BlockId> = old.rows.iter().map(|row| row.id).collect();
+    let mut at = 0;
+    for row in rows {
+        match live.iter().position(|id| *id == row.id) {
+            Some(idx) => at = idx + 1,
+            None => {
+                edits.push(DocEdit::TableAddRow {
+                    table_path: table_path(),
+                    at_row: Some(at + 1),
+                    cells: Vec::new(),
+                });
+                live.insert(at, row.id);
+                at += 1;
+            }
+        }
+    }
+    let mut live_cols = old.cols.clone();
+    let mut at = 0;
+    for col in cols {
+        match live_cols.iter().position(|id| id == col) {
+            Some(idx) => at = idx + 1,
+            None => {
+                edits.push(DocEdit::TableAddCol {
+                    table_path: table_path(),
+                    at_col: Some(at + 1),
+                });
+                live_cols.insert(at, *col);
+                at += 1;
+            }
+        }
+    }
+    for row in &old.rows {
+        if !rows.iter().any(|r| r.id == row.id) {
+            let idx = live.iter().position(|id| *id == row.id).unwrap_or(0);
+            edits.push(DocEdit::TableDeleteRow {
+                table_path: table_path(),
+                row: idx + 1,
+            });
+            live.remove(idx);
+        }
+    }
+    for col in &old.cols {
+        if !cols.contains(col) {
+            let idx = live_cols.iter().position(|id| id == col).unwrap_or(0);
+            edits.push(DocEdit::TableDeleteCol {
+                table_path: table_path(),
+                col: idx + 1,
+            });
+            live_cols.remove(idx);
+        }
+    }
+    diff_cells(edits, path, Some(old), rows);
+}
+
+/// Edits that turn the saved document into `current`. Each path is the block's path at the moment
+/// that edit runs, so an earlier delete or insert never shifts a later target.
+pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<DocEdit> {
+    let mut edits = Vec::new();
+    let mut live: Vec<(BlockId, bool)> = baseline
+        .blocks
+        .iter()
+        .map(|b| (b.id, b.para.is_none()))
+        .collect();
+    let now: HashMap<BlockId, &BlockView<'_>> = current.iter().map(|b| (b.id(), b)).collect();
+    let saved: HashMap<BlockId, &BaselineBlock> =
+        baseline.blocks.iter().map(|b| (b.id, b)).collect();
+
+    for block in &baseline.blocks {
+        if now.contains_key(&block.id) {
+            continue;
+        }
+        let idx = live.iter().position(|b| b.0 == block.id).unwrap_or(0);
+        let path = live_path(&live, idx);
+        match &block.table {
+            None => edits.push(DocEdit::DeleteParagraph { path }),
+            // Deleting its last row removes the table from the file.
+            Some(table) => edits.extend(table.rows.iter().map(|_| DocEdit::TableDeleteRow {
+                table_path: path.clone(),
+                row: 1,
+            })),
+        }
+        live.remove(idx);
+    }
+
+    for (idx, (id, _)) in live.iter().enumerate() {
+        let path = live_path(&live, idx);
+        match (now[id], &saved[id].para, &saved[id].table) {
+            (
+                BlockView::Paragraph {
+                    runs,
+                    align,
+                    images,
+                    ..
+                },
+                Some(old),
+                _,
+            ) => {
+                // A drawing removed earlier in this batch shifts the index of the later ones.
+                let mut removed = 0;
+                for (image, drawing_index) in &old.images {
+                    if !images.iter().any(|i| i.id == *image) {
+                        edits.push(DocEdit::DeleteImage {
+                            path: path.clone(),
+                            drawing_index: drawing_index - removed,
+                        });
+                        removed += 1;
+                    }
+                }
+                if old.runs != *runs || old.align != *align {
+                    edits.push(DocEdit::SetParagraph {
+                        path,
+                        runs: runs.to_vec(),
+                        align: (old.align != *align).then_some(*align),
+                        preserve_base_style: true,
+                    });
+                }
+            }
+            (BlockView::Table { cols, rows, .. }, _, Some(old)) => {
+                diff_table(&mut edits, &path, old, cols, rows);
+            }
+            _ => {}
+        }
+    }
+
+    // Index in `live` where the next new block goes.
+    let mut cursor = 0;
+    for block in current {
+        if let Some(old) = saved.get(&block.id()) {
+            let mut at = live.iter().position(|b| b.0 == block.id()).unwrap_or(0);
+            // An image a saved paragraph did not have (its deletion was saved, then undone)
+            // goes into a paragraph of its own right after it.
+            if let (BlockView::Paragraph { images, .. }, Some(old)) = (block, &old.para) {
+                for image in images.iter() {
+                    if old.images.iter().any(|(id, _)| *id == image.id) {
+                        continue;
+                    }
+                    if let Some(edit) = image.insert_edit(Some(live_path(&live, at))) {
+                        edits.push(edit);
+                        at += 1;
+                        live.insert(at, (BlockId(0), false));
+                    }
+                }
+            }
+            cursor = at + 1;
+            continue;
+        }
+        let after_path = cursor.checked_sub(1).map(|prev| live_path(&live, prev));
+        match block {
+            BlockView::Paragraph {
+                id,
+                runs,
+                align,
+                heading_level,
+                images,
+            } => {
+                live.insert(cursor, (*id, false));
+                let align = (*align != ParagraphAlign::Left).then_some(*align);
+                // A new paragraph with an image is created by the image insert, then filled.
+                let image = images.first();
+                match image.and_then(|i| i.insert_edit(after_path.clone())) {
+                    Some(edit) => {
+                        edits.push(edit);
+                        if !runs.is_empty() || align.is_some() {
+                            edits.push(DocEdit::SetParagraph {
+                                path: live_path(&live, cursor),
+                                runs: runs.to_vec(),
+                                align,
+                                preserve_base_style: true,
+                            });
+                        }
+                    }
+                    None => edits.push(DocEdit::InsertParagraphAfter {
+                        after_path,
+                        runs: runs.to_vec(),
+                        heading_level: *heading_level,
+                        align,
+                    }),
+                }
+            }
+            BlockView::Table { id, cols, rows } => {
+                live.insert(cursor, (*id, true));
+                edits.push(DocEdit::InsertTable {
+                    after_path,
+                    rows: rows.len(),
+                    cols: cols.len(),
+                });
+                diff_cells(&mut edits, &live_path(&live, cursor), None, rows);
+            }
+        }
+        cursor += 1;
+    }
+    edits
+}
+
+pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> {
+    let views: Vec<BlockView<'_>> = doc
+        .blocks
+        .iter()
+        .map(|block| match block {
+            CanvasBlock::Paragraph(p) => BlockView::Paragraph {
+                id: p.id,
+                runs: &p.runs,
+                align: p.align,
+                heading_level: p.heading_level,
+                images: &p.images,
+            },
+            CanvasBlock::Table(t) => BlockView::Table {
+                id: t.id,
+                cols: &t.col_ids,
+                rows: t
+                    .rows
+                    .iter()
+                    .map(|row| RowView {
+                        id: row.id,
+                        cells: row
+                            .cells
+                            .iter()
+                            .map(|cell| CellView {
+                                id: cell.id,
+                                runs: &cell.para.runs,
+                                align: cell.para.align,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            },
+        })
+        .collect();
+    diff_blocks(baseline, &views)
+}
+
+fn image_count(p: &ParagraphData) -> usize {
+    let is_image = |seg: &&InlineSegment| matches!(seg, InlineSegment::Image { .. });
+    p.segments.iter().filter(is_image).count()
+}
+
+/// Whether canvas block `mine` and file block `theirs` have the same shape, so `theirs` can
+/// take over the ids of `mine`, its images, rows and cells.
+fn lines_up(mine: &CanvasBlock, theirs: &BodyBlock) -> bool {
+    match (mine, theirs) {
+        (CanvasBlock::Paragraph(p), BodyBlock::Paragraph(q)) => p.images.len() == image_count(q),
+        (CanvasBlock::Table(t), BodyBlock::Table(u)) => {
+            t.rows.len() == u.rows.len()
+                && t.rows
+                    .iter()
+                    .zip(&u.rows)
+                    .all(|(a, b)| a.cells.len() == b.cells.len())
+        }
+        _ => false,
+    }
+}
+
+/// The editable document: ordered blocks plus the font system that lays them out.
+pub struct CanvasDoc {
+    pub fonts: FontSystem,
+    pub blocks: Vec<CanvasBlock>,
+    pub text_w: f32,
+    /// Total laid-out height in pixels.
+    pub height: i32,
+    next_id: u64,
+}
+
+impl CanvasDoc {
+    /// Builds the canvas document and its saved baseline from an opened file.
+    pub fn from_docx(fonts: FontSystem, docx: &DocxDocument, text_w: f32) -> (Self, SavedBaseline) {
+        let mut doc = Self {
+            fonts,
+            blocks: Vec::new(),
+            text_w,
+            height: 0,
+            next_id: 1,
+        };
+        let baseline = doc.load(docx, Vec::new());
+        (doc, baseline)
+    }
+
+    /// Replaces the blocks with the content of `docx`. Each block takes its ids, and the
+    /// pixels of its images, from the block of `old` at the same position.
+    fn load(&mut self, docx: &DocxDocument, old: Vec<CanvasBlock>) -> SavedBaseline {
+        let mut baseline = SavedBaseline::default();
+        self.blocks.clear();
+        for (i, body) in docx.blocks().iter().enumerate() {
+            let id = match old.get(i) {
+                Some(kept) => kept.id(),
+                None => self.fresh_id(),
+            };
+            match body {
+                BodyBlock::Paragraph(p) => {
+                    let runs = runs_from_paragraph(p);
+                    let mut block = ParaBlock::new(
+                        &mut self.fonts,
+                        id,
+                        runs.clone(),
+                        p.align,
+                        p.heading_level,
+                        self.text_w,
+                    );
+                    block.orig_path = Some(p.path.clone());
+                    block.has_revisions = p.has_revisions;
+                    block.comment_ids.clone_from(&p.comment_ids);
+                    let kept = match old.get(i) {
+                        Some(CanvasBlock::Paragraph(o)) => o.images.as_slice(),
+                        _ => &[],
+                    };
+                    for seg in &p.segments {
+                        let InlineSegment::Image {
+                            drawing_index,
+                            part_path,
+                            name,
+                            width_emu,
+                            height_emu,
+                            ..
+                        } = seg
+                        else {
+                            continue;
+                        };
+                        let image = match kept.get(block.images.len()) {
+                            Some(kept) => ImageItem {
+                                drawing_index: *drawing_index,
+                                ..kept.clone()
+                            },
+                            None => ImageItem::from_part(
+                                self.fresh_id(),
+                                *drawing_index,
+                                name.clone(),
+                                (*width_emu, *height_emu),
+                                part_path.as_deref(),
+                                part_path
+                                    .as_deref()
+                                    .and_then(|part| docx.read_part_bytes(part).ok()),
+                            ),
+                        };
+                        block.images.push(image);
+                    }
+                    baseline.blocks.push(BaselineBlock {
+                        id,
+                        path: p.path.clone(),
+                        para: Some(BaselinePara {
+                            runs,
+                            align: p.align,
+                            heading_level: p.heading_level,
+                            has_revisions: p.has_revisions,
+                            comment_ids: p.comment_ids.clone(),
+                            images: block
+                                .images
+                                .iter()
+                                .map(|i| (i.id, i.drawing_index))
+                                .collect(),
+                        }),
+                        table: None,
+                    });
+                    self.blocks.push(CanvasBlock::Paragraph(block));
+                }
+                BodyBlock::Table(t) => {
+                    let kept = match old.get(i) {
+                        Some(CanvasBlock::Table(o)) => Some(o),
+                        _ => None,
+                    };
+                    let (table, saved) = self.load_table(t, id, kept);
+                    baseline.blocks.push(BaselineBlock {
+                        id,
+                        path: t.path.clone(),
+                        para: None,
+                        table: Some(saved),
+                    });
+                    self.blocks.push(CanvasBlock::Table(table));
+                }
+            }
+        }
+        self.layout();
+        baseline
+    }
+
+    /// Builds the table block for `data`. Each cell shows and edits its first paragraph; what
+    /// else the cell holds stays in the file untouched.
+    fn load_table(
+        &mut self,
+        data: &TableData,
+        id: BlockId,
+        kept: Option<&TableBlock>,
+    ) -> (TableBlock, BaselineTable) {
+        let span = |row: &TableRowData| -> usize {
+            let spans = row.cells.iter().map(|c| usize::from(c.grid_span.max(1)));
+            spans.sum()
+        };
+        let widest = data.rows.iter().map(span).max().unwrap_or(0);
+        let cols = widest.max(data.grid_cols_dxa.len());
+        let mut col_ids = Vec::with_capacity(cols);
+        for c in 0..cols {
+            col_ids.push(match kept.and_then(|k| k.col_ids.get(c)) {
+                Some(id) => *id,
+                None => self.fresh_id(),
+            });
+        }
+        let mut saved = BaselineTable {
+            cols: col_ids.clone(),
+            rows: Vec::new(),
+        };
+        let mut rows = Vec::new();
+        for (r, row) in data.rows.iter().enumerate() {
+            let kept_row = kept.and_then(|k| k.rows.get(r));
+            let row_id = match kept_row {
+                Some(kept) => kept.id,
+                None => self.fresh_id(),
+            };
+            let (mut cells, mut saved_cells) = (Vec::new(), Vec::new());
+            for (c, cell) in row.cells.iter().enumerate() {
+                let cell_id = match kept_row.and_then(|k| k.cells.get(c)) {
+                    Some(kept) => kept.id,
+                    None => self.fresh_id(),
+                };
+                let first = cell.blocks.iter().find_map(|block| match block {
+                    BodyBlock::Paragraph(p) => Some(p),
+                    BodyBlock::Table(_) => None,
+                });
+                let runs = first.map(runs_from_paragraph).unwrap_or_default();
+                let align = first.map_or(ParagraphAlign::Left, |p| p.align);
+                saved_cells.push(BaselineCell {
+                    id: cell_id,
+                    runs: runs.clone(),
+                    align,
+                });
+                let text_w = self.text_w;
+                cells.push(TableCellBlock {
+                    id: cell_id,
+                    grid_span: cell.grid_span,
+                    v_merge: cell.v_merge,
+                    para: ParaBlock::new(&mut self.fonts, cell_id, runs, align, None, text_w),
+                });
+            }
+            saved.rows.push(BaselineRow {
+                id: row_id,
+                cells: saved_cells,
+            });
+            rows.push(TableRowBlock { id: row_id, cells });
+        }
+        let merged = |row: &TableRowBlock| {
+            row.cells.len() != cols
+                || row
+                    .cells
+                    .iter()
+                    .any(|cell| cell.grid_span > 1 || cell.v_merge.is_some())
+        };
+        let table = TableBlock {
+            id,
+            orig_path: Some(data.path.clone()),
+            grid_cols_dxa: data.grid_cols_dxa.clone(),
+            col_ids,
+            has_merged_cells: rows.iter().any(merged),
+            rows,
+            y_top: 0,
+            height: 0,
+            col_xs: Vec::new(),
+            col_ws: Vec::new(),
+            row_ys: Vec::new(),
+            row_hs: Vec::new(),
+        };
+        (table, saved)
+    }
+
+    /// After a save: reloads from the reopened file, keeping the ids of the blocks, rows, cells
+    /// and images that were saved. The flag is `false` when the file does not line up with the
+    /// canvas block for block; everything then has a fresh id and older undo steps no longer
+    /// apply.
+    pub fn rebase(&mut self, docx: &DocxDocument) -> (SavedBaseline, bool) {
+        let lines_up = self.blocks.len() == docx.blocks().len()
+            && self
+                .blocks
+                .iter()
+                .zip(docx.blocks())
+                .all(|(mine, theirs)| lines_up(mine, theirs));
+        let old = if lines_up {
+            std::mem::take(&mut self.blocks)
+        } else {
+            Vec::new()
+        };
+        (self.load(docx, old), lines_up)
+    }
+
+    pub(super) fn fresh_id(&mut self) -> BlockId {
+        let id = BlockId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    /// Assigns each block its vertical position.
+    pub fn layout(&mut self) {
+        let (mut y, text_w) = (0, self.text_w);
+        for block in &mut self.blocks {
+            match block {
+                CanvasBlock::Paragraph(p) => p.layout(&mut self.fonts, 0, y, text_w as i32),
+                CanvasBlock::Table(t) => t.layout(&mut self.fonts, text_w, y),
+            }
+            y += block.height() + BLOCK_GAP;
+        }
+        self.height = (y - BLOCK_GAP).max(0);
+    }
+
+    pub fn set_width(&mut self, text_w: f32) {
+        self.text_w = text_w;
+        for block in &mut self.blocks {
+            // Table cells take their width from the table layout.
+            if let CanvasBlock::Paragraph(p) = block {
+                p.editor.with_buffer_mut(|b| b.set_size(Some(text_w), None));
+            }
+        }
+        self.layout();
+    }
+
+    /// Body paragraph `idx`; `None` for a table.
+    pub fn para(&self, idx: usize) -> Option<&ParaBlock> {
+        match self.blocks.get(idx)? {
+            CanvasBlock::Paragraph(p) => Some(p),
+            CanvasBlock::Table(_) => None,
+        }
+    }
+
+    pub fn para_mut(&mut self, idx: usize) -> Option<&mut ParaBlock> {
+        match self.blocks.get_mut(idx)? {
+            CanvasBlock::Paragraph(p) => Some(p),
+            CanvasBlock::Table(_) => None,
+        }
+    }
+
+    /// The paragraph that `at` edits: a body paragraph or the paragraph of a table cell.
+    pub fn para_at(&self, at: Focus) -> Option<&ParaBlock> {
+        match (self.blocks.get(at.block())?, at) {
+            (CanvasBlock::Paragraph(p), _) => Some(p),
+            (CanvasBlock::Table(t), Focus::Cell { row, col, .. }) => {
+                Some(&t.rows.get(row)?.cells.get(col)?.para)
+            }
+            (CanvasBlock::Table(_), _) => None,
+        }
+    }
+
+    pub fn para_at_mut(&mut self, at: Focus) -> Option<&mut ParaBlock> {
+        para_in(&mut self.blocks, at)
+    }
+
+    pub fn index_of(&self, id: BlockId) -> Option<usize> {
+        self.blocks.iter().position(|b| b.id() == id)
+    }
+
+    /// Where the paragraph or table cell with `id` is now.
+    pub fn focus_of(&self, id: BlockId) -> Option<Focus> {
+        let find = |(block, b): (usize, &CanvasBlock)| match b {
+            CanvasBlock::Paragraph(p) => (p.id == id).then_some(Focus::Paragraph(block)),
+            CanvasBlock::Table(t) => t.rows.iter().enumerate().find_map(|(row, r)| {
+                let col = r.cells.iter().position(|cell| cell.id == id)?;
+                Some(Focus::Cell { block, row, col })
+            }),
+        };
+        self.blocks.iter().enumerate().find_map(find)
+    }
+
+    /// What a click at document point `(x, y)` on block `block` focuses.
+    pub fn focus_at(&self, block: usize, x: i32, y: i32) -> Focus {
+        match self.blocks.get(block) {
+            Some(CanvasBlock::Paragraph(p)) => {
+                let hit = |image: &ImageItem| {
+                    let (ix, iy, iw, ih) = image.rect;
+                    let (ix, iy) = (p.x_left + ix, p.y_top + iy);
+                    (ix..ix + iw).contains(&x) && (iy..iy + ih).contains(&y)
+                };
+                match p.images.iter().position(hit) {
+                    Some(image_idx) => Focus::Image { block, image_idx },
+                    None => Focus::Paragraph(block),
+                }
+            }
+            Some(CanvasBlock::Table(t)) => match t.cell_at(x, y - t.y_top) {
+                Some((row, col)) => Focus::Cell { block, row, col },
+                None => Focus::Paragraph(block),
+            },
+            None => Focus::Paragraph(block),
+        }
+    }
+
+    /// Index of the paragraph nearest to `from` in direction `step` (`-1` or `1`).
+    pub fn adjacent_para(&self, from: usize, step: isize) -> Option<usize> {
+        let mut idx = from.checked_add_signed(step)?;
+        while idx < self.blocks.len() {
+            if self.para(idx).is_some() {
+                return Some(idx);
+            }
+            idx = idx.checked_add_signed(step)?;
+        }
+        None
+    }
+
+    /// Index of the block drawn at document height `y` (the nearest one when `y` is in a gap).
+    pub fn block_at_y(&self, y: i32) -> Option<usize> {
+        let after = self.blocks.partition_point(|b| b.y_top() <= y);
+        after
+            .checked_sub(1)
+            .or((!self.blocks.is_empty()).then_some(0))
+    }
+
+    /// Runs `edit` on the paragraph at `at`, re-lays it out and puts the caret at the returned
+    /// offset.
+    fn edit_para(&mut self, at: Focus, edit: impl FnOnce(&mut ParaBlock) -> usize) {
+        let Some(p) = para_in(&mut self.blocks, at) else {
+            return;
+        };
+        let caret = edit(p);
+        p.rebuild(&mut self.fonts);
+        p.set_caret(caret);
+        self.layout();
+    }
+
+    /// Runs a caret or selection `action` (in paragraph coordinates) on the paragraph at `at`.
+    pub fn act(&mut self, at: Focus, action: Action) {
+        if let Some(p) = para_in(&mut self.blocks, at) {
+            p.editor.action(&mut self.fonts, action);
+            p.editor.shape_as_needed(&mut self.fonts, false);
+        }
+    }
+
+    pub fn insert(&mut self, at: Focus, offset: usize, text: &str, style: &StyledRunInput) {
+        self.edit_para(at, |p| {
+            p.insert(offset, text, style);
+            offset + text.len()
+        });
+    }
+
+    pub fn delete(&mut self, at: Focus, start: usize, end: usize) {
+        self.edit_para(at, |p| {
+            p.delete(start, end);
+            start
+        });
+    }
+
+    /// Applies `change` to the style of `start..end` and keeps that range selected.
+    pub fn restyle(
+        &mut self,
+        at: Focus,
+        start: usize,
+        end: usize,
+        change: impl Fn(&mut StyledRunInput),
+    ) {
+        self.edit_para(at, |p| {
+            let a = split_runs_at(&mut p.runs, start);
+            let b = split_runs_at(&mut p.runs, end);
+            p.runs[a..b].iter_mut().for_each(&change);
+            p.settle();
+            end
+        });
+        if let Some(p) = self.para_at_mut(at) {
+            p.select(start, end);
+        }
+    }
+
+    /// Marks `range` of the paragraph at `at` as the syllable being composed (or clears it).
+    pub fn set_preedit(&mut self, at: Focus, range: Option<(usize, usize)>) {
+        self.edit_para(at, |p| {
+            p.preedit = range;
+            range.map_or_else(|| p.caret(), |r| r.1)
+        });
+    }
+
+    /// Splits paragraph `idx` at `offset`; the tail becomes a new paragraph right after it.
+    pub fn split(&mut self, idx: usize, offset: usize) {
+        let id = self.fresh_id();
+        let text_w = self.text_w;
+        let Some(CanvasBlock::Paragraph(p)) = self.blocks.get_mut(idx) else {
+            return;
+        };
+        let at_end = offset >= p.text().len();
+        let style = p.style_at(offset);
+        let at = split_runs_at(&mut p.runs, offset);
+        let tail = p.runs.split_off(at);
+        if p.runs.is_empty() {
+            p.empty_style = style.clone();
+        }
+        p.settle();
+        p.rebuild(&mut self.fonts);
+        // Enter at the end of a heading starts body text, as in Word.
+        let heading = if at_end { None } else { p.heading_level };
+        let mut new = ParaBlock::new(&mut self.fonts, id, tail, p.align, heading, text_w);
+        if new.runs.is_empty() {
+            new.empty_style = style;
+            new.rebuild(&mut self.fonts);
+        }
+        self.blocks.insert(idx + 1, CanvasBlock::Paragraph(new));
+        self.layout();
+    }
+
+    /// Joins paragraph `idx` onto the end of the block before it and returns the join offset.
+    /// Only two plain paragraphs join: a table or a paragraph with tracked changes on either
+    /// side stays a separate block, and so does a paragraph whose images the join would drop.
+    pub fn merge_with_prev(&mut self, idx: usize) -> Option<usize> {
+        let prev = idx.checked_sub(1)?;
+        let plain = |p: &ParaBlock| !p.has_revisions;
+        let joins = |p: &ParaBlock| plain(p) && p.images.is_empty();
+        if !(self.para(prev).is_some_and(plain) && self.para(idx).is_some_and(joins)) {
+            return None;
+        }
+        // Joining onto an empty paragraph removes the empty one, so the paragraph with the text
+        // keeps its identity and with it its bookmarks and comments in the file.
+        let empty = |p: &ParaBlock| p.runs.is_empty() && p.images.is_empty();
+        if self.para(prev).is_some_and(empty) {
+            self.blocks.remove(prev);
+            self.edit_para(Focus::Paragraph(prev), |_| 0);
+            return Some(0);
+        }
+        let CanvasBlock::Paragraph(removed) = self.blocks.remove(idx) else {
+            return None;
+        };
+        let offset = self.para(prev).map_or(0, |p| p.text().len());
+        self.edit_para(Focus::Paragraph(prev), |p| {
+            p.runs.extend(removed.runs);
+            p.settle();
+            offset
+        });
+        Some(offset)
+    }
+
+    /// Inserts a new paragraph holding the image in `bytes` (PNG, JPEG, BMP or WebP) as block
+    /// `at`. `size_emu` overrides the natural size.
+    pub fn insert_image(
+        &mut self,
+        at: usize,
+        bytes: Vec<u8>,
+        name: Option<String>,
+        size_emu: Option<(u64, u64)>,
+    ) -> Result<(), String> {
+        let image = ImageItem::from_bytes(self.fresh_id(), bytes, name, size_emu)?;
+        let (id, align, text_w) = (self.fresh_id(), ParagraphAlign::Left, self.text_w);
+        let mut para = ParaBlock::new(&mut self.fonts, id, Vec::new(), align, None, text_w);
+        para.images.push(image);
+        self.blocks.insert(at, CanvasBlock::Paragraph(para));
+        self.layout();
+        Ok(())
+    }
+
+    pub fn remove_image(&mut self, block: usize, image_idx: usize) {
+        if let Some(p) = self.para_mut(block) {
+            if image_idx < p.images.len() {
+                p.images.remove(image_idx);
+            }
+        }
+        self.layout();
+    }
+
+    pub fn snapshot(&self) -> Vec<UndoBlockData> {
+        let cell_data = |cell: &TableCellBlock| UndoCell {
+            id: cell.id,
+            grid_span: cell.grid_span,
+            v_merge: cell.v_merge,
+            runs: cell.para.runs.clone(),
+            align: cell.para.align,
+        };
+        self.blocks
+            .iter()
+            .map(|block| match block {
+                CanvasBlock::Paragraph(p) => UndoBlockData::Paragraph {
+                    id: p.id,
+                    runs: p.runs.clone(),
+                    align: p.align,
+                    heading_level: p.heading_level,
+                    images: p.images.clone(),
+                },
+                CanvasBlock::Table(t) => UndoBlockData::Table {
+                    id: t.id,
+                    grid_cols_dxa: t.grid_cols_dxa.clone(),
+                    col_ids: t.col_ids.clone(),
+                    has_merged_cells: t.has_merged_cells,
+                    rows: t
+                        .rows
+                        .iter()
+                        .map(|row| UndoRow {
+                            id: row.id,
+                            cells: row.cells.iter().map(cell_data).collect(),
+                        })
+                        .collect(),
+                },
+            })
+            .collect()
+    }
+
+    /// `existing` (or a new paragraph) brought to the given content.
+    fn restored_para(
+        &mut self,
+        existing: Option<ParaBlock>,
+        id: BlockId,
+        runs: &[StyledRunInput],
+        align: ParagraphAlign,
+        heading_level: Option<u8>,
+    ) -> ParaBlock {
+        let text_w = self.text_w;
+        let mut block = match existing {
+            Some(block) => block,
+            None => ParaBlock::new(
+                &mut self.fonts,
+                id,
+                Vec::new(),
+                align,
+                heading_level,
+                text_w,
+            ),
+        };
+        if block.runs != runs
+            || block.align != align
+            || block.heading_level != heading_level
+            || block.preedit.is_some()
+        {
+            block.runs = runs.to_vec();
+            block.align = align;
+            block.heading_level = heading_level;
+            block.preedit = None;
+            block.settle();
+            block.rebuild(&mut self.fonts);
+        }
+        block
+    }
+
+    /// Puts the document back to `snapshot`. Paragraphs and cells that still exist are reused;
+    /// one that was removed since is rebuilt, taking its saved metadata from `baseline`.
+    pub fn restore(&mut self, snapshot: &[UndoBlockData], baseline: &SavedBaseline) {
+        let mut old: HashMap<BlockId, CanvasBlock> =
+            self.blocks.drain(..).map(|b| (b.id(), b)).collect();
+        for data in snapshot {
+            match data {
+                UndoBlockData::Table {
+                    id,
+                    grid_cols_dxa,
+                    col_ids,
+                    has_merged_cells,
+                    rows,
+                } => {
+                    let mut cells: HashMap<BlockId, TableCellBlock> = match old.remove(id) {
+                        Some(CanvasBlock::Table(t)) => t
+                            .rows
+                            .into_iter()
+                            .flat_map(|row| row.cells)
+                            .map(|cell| (cell.id, cell))
+                            .collect(),
+                        _ => HashMap::new(),
+                    };
+                    let mut restored = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let mut row_cells = Vec::with_capacity(row.cells.len());
+                        for cell in &row.cells {
+                            let existing = cells.remove(&cell.id).map(|c| c.para);
+                            let para =
+                                self.restored_para(existing, cell.id, &cell.runs, cell.align, None);
+                            row_cells.push(TableCellBlock {
+                                id: cell.id,
+                                grid_span: cell.grid_span,
+                                v_merge: cell.v_merge,
+                                para,
+                            });
+                        }
+                        restored.push(TableRowBlock {
+                            id: row.id,
+                            cells: row_cells,
+                        });
+                    }
+                    let saved = baseline.blocks.iter().find(|b| b.id == *id);
+                    self.blocks.push(CanvasBlock::Table(TableBlock {
+                        id: *id,
+                        orig_path: saved.map(|b| b.path.clone()),
+                        grid_cols_dxa: grid_cols_dxa.clone(),
+                        col_ids: col_ids.clone(),
+                        rows: restored,
+                        has_merged_cells: *has_merged_cells,
+                        y_top: 0,
+                        height: 0,
+                        col_xs: Vec::new(),
+                        col_ws: Vec::new(),
+                        row_ys: Vec::new(),
+                        row_hs: Vec::new(),
+                    }));
+                }
+                UndoBlockData::Paragraph {
+                    id,
+                    runs,
+                    align,
+                    heading_level,
+                    images,
+                } => {
+                    let existing = match old.remove(id) {
+                        Some(CanvasBlock::Paragraph(p)) => Some(p),
+                        _ => None,
+                    };
+                    let rebuilt = existing.is_none();
+                    let mut block = self.restored_para(existing, *id, runs, *align, *heading_level);
+                    if let Some(saved) = baseline.blocks.iter().find(|b| rebuilt && b.id == *id) {
+                        block.orig_path = Some(saved.path.clone());
+                        if let Some(para) = &saved.para {
+                            block.has_revisions = para.has_revisions;
+                            block.comment_ids.clone_from(&para.comment_ids);
+                        }
+                    }
+                    block.images.clone_from(images);
+                    self.blocks.push(CanvasBlock::Paragraph(block));
+                }
+            }
+        }
+        self.layout();
+    }
+
+    /// Index of the block that `path` (`/body/p[N]` or `/body/tbl[N]`) names right now.
+    fn index_of_path(&self, path: &str) -> Option<usize> {
+        let (is_table, rest) = match path.strip_prefix("/body/p[") {
+            Some(rest) => (false, rest),
+            None => (true, path.strip_prefix("/body/tbl[")?),
+        };
+        let n: usize = rest.strip_suffix(']')?.parse().ok()?;
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b, CanvasBlock::Table(_)) == is_table)
+            .nth(n.checked_sub(1)?)
+            .map(|(idx, _)| idx)
+    }
+
+    /// The paragraph that `path` (`/body/p[N]` or `/body/tbl[T]/tr[R]/tc[C]/p[1]`) names now.
+    fn focus_of_path(&self, path: &str) -> Option<Focus> {
+        match DocTarget::parse(path).ok()? {
+            DocTarget::Paragraph(_) => self.index_of_path(path).map(Focus::Paragraph),
+            DocTarget::CellParagraph {
+                steps,
+                paragraph: 1,
+            } if steps.len() == 1 => Some(Focus::Cell {
+                block: self.index_of_path(&format!("/body/tbl[{}]", steps[0].table))?,
+                row: steps[0].row - 1,
+                col: steps[0].col - 1,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Block index right after the block `after_path` names; `0` for `None`.
+    fn index_after(&self, after_path: Option<&str>) -> Option<usize> {
+        match after_path {
+            Some(path) => self.index_of_path(path).map(|idx| idx + 1),
+            None => Some(0),
+        }
+    }
+
+    /// Replays unsaved edits (as produced by [`diff_to_edits`]) onto the document, so work
+    /// carried through the text viewer is back on the canvas.
+    pub fn apply_edits(&mut self, edits: &[DocEdit]) {
+        for edit in edits {
+            match edit {
+                DocEdit::DeleteParagraph { path } => {
+                    if let Some(idx) = self.index_of_path(path) {
+                        self.blocks.remove(idx);
+                    }
+                }
+                DocEdit::SetParagraph {
+                    path, runs, align, ..
+                } => {
+                    if let Some(at) = self.focus_of_path(path) {
+                        self.edit_para(at, |p| {
+                            p.runs.clone_from(runs);
+                            p.align = align.unwrap_or(p.align);
+                            p.settle();
+                            0
+                        });
+                    }
+                }
+                DocEdit::InsertParagraphAfter {
+                    after_path,
+                    runs,
+                    heading_level,
+                    align,
+                } => {
+                    if let Some(at) = self.index_after(after_path.as_deref()) {
+                        let id = self.fresh_id();
+                        let block = ParaBlock::new(
+                            &mut self.fonts,
+                            id,
+                            runs.clone(),
+                            align.unwrap_or_default(),
+                            *heading_level,
+                            self.text_w,
+                        );
+                        self.blocks.insert(at, CanvasBlock::Paragraph(block));
+                    }
+                }
+                DocEdit::InsertTable {
+                    after_path,
+                    rows,
+                    cols,
+                } => {
+                    if let Some(at) = self.index_after(after_path.as_deref()) {
+                        self.insert_table(at, *rows, *cols);
+                    }
+                }
+                DocEdit::TableAddRow {
+                    table_path, at_row, ..
+                } => {
+                    if let Some(block) = self.index_of_path(table_path) {
+                        let rows = self.table(block).map_or(0, |t| t.rows.len());
+                        self.table_add_row(block, at_row.map_or(rows, |row| row - 1));
+                    }
+                }
+                DocEdit::TableDeleteRow { table_path, row } => {
+                    if let Some(block) = self.index_of_path(table_path) {
+                        self.table_delete_row(block, row - 1);
+                    }
+                }
+                DocEdit::TableAddCol { table_path, at_col } => {
+                    if let Some(block) = self.index_of_path(table_path) {
+                        let cols = self.table(block).map_or(0, |t| t.col_ids.len());
+                        self.table_add_col(block, at_col.map_or(cols, |col| col - 1));
+                    }
+                }
+                DocEdit::TableDeleteCol { table_path, col } => {
+                    if let Some(block) = self.index_of_path(table_path) {
+                        self.table_delete_col(block, col - 1);
+                    }
+                }
+                DocEdit::InsertImage {
+                    after_path,
+                    image_bytes,
+                    width_emu,
+                    height_emu,
+                    alt_name,
+                    ..
+                } => {
+                    if let Some(at) = self.index_after(after_path.as_deref()) {
+                        let size = width_emu.zip(*height_emu);
+                        // These bytes were decoded before, when the image was first inserted.
+                        let _ = self.insert_image(at, image_bytes.clone(), alt_name.clone(), size);
+                    }
+                }
+                DocEdit::DeleteImage {
+                    path,
+                    drawing_index,
+                } => {
+                    let para = self.index_of_path(path).and_then(|idx| self.para_mut(idx));
+                    if let Some(p) = para {
+                        p.images.retain(|i| i.drawing_index != *drawing_index);
+                        for image in &mut p.images {
+                            if image.drawing_index > *drawing_index {
+                                image.drawing_index -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.layout();
+    }
+}

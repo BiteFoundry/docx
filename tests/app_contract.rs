@@ -14,7 +14,7 @@ use bitefoundry_serve::{harden_router, HardenedServeConfig, ServeOptions};
 use bitefoundry_theme::{editorial_dark, SemanticStyles};
 use clap::Parser;
 use docx_cli::{
-    cli::{Cli, Command},
+    cli::{Cells, Cli, Command, ImageAction, TableAction},
     mcp::{self, DocxMcp},
     ops::{self, PathScope},
     serve,
@@ -65,6 +65,26 @@ fn fixture(src: &str) -> (tempfile::TempDir, PathBuf) {
     let path = dir.path().join("contract.docx");
     fs::copy(src, &path).unwrap();
     (dir, path)
+}
+
+/// Writes a small valid PNG and returns its path.
+fn write_png(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    image::RgbImage::from_pixel(8, 4, image::Rgb([200, 30, 30]))
+        .save(&path)
+        .unwrap();
+    path
+}
+
+/// Cell count of each row of the table at `target`.
+fn table_shape(doc: &Path, target: &str) -> Vec<usize> {
+    let table = serde_json::to_value(ops::get(doc, Some(target)).unwrap()).unwrap();
+    table["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["cells"].as_array().unwrap().len())
+        .collect()
 }
 
 fn write_vars(dir: &Path, vars: Value) -> PathBuf {
@@ -206,8 +226,280 @@ fn cli_parses_the_v010_command_set() {
         other => panic!("unexpected {other:?}"),
     }
 
-    assert!(parse(&[]).is_err());
     assert!(parse(&["accept", "c.docx"]).is_err());
+}
+
+#[test]
+fn cli_parses_bare_launch_editor_flags_new_and_set() {
+    let bare = parse(&[]).unwrap();
+    assert!(bare.file.is_none() && bare.command.is_none());
+    assert!(!bare.text_ui && bare.author.is_none() && !bare.wants_json());
+
+    let open = parse(&["file.docx", "--text-ui", "--author", "Alice"]).unwrap();
+    assert_eq!(open.file.as_deref(), Some(Path::new("file.docx")));
+    assert!(open.text_ui && open.command.is_none());
+    assert_eq!(open.author.as_deref(), Some("Alice"));
+    match parse(&["open", "c.docx", "--text-ui", "--author", "Bob"])
+        .unwrap()
+        .command
+    {
+        Some(Command::Open {
+            text_ui: true,
+            author,
+            ..
+        }) => assert_eq!(author.as_deref(), Some("Bob")),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let new = parse(&["new", "out.docx", "--no-open", "--json"]).unwrap();
+    assert!(new.wants_json());
+    match new.command {
+        Some(Command::New {
+            file,
+            no_open: true,
+            json: true,
+            text_ui: false,
+            ..
+        }) => assert_eq!(file.as_deref(), Some(Path::new("out.docx"))),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(
+        parse(&["new"]).unwrap().command,
+        Some(Command::New {
+            file: None,
+            no_open: false,
+            json: false,
+            ..
+        })
+    ));
+
+    let set = parse(&[
+        "set",
+        "file.docx",
+        "/body/p[1]",
+        "--text",
+        "hi",
+        "--font",
+        "Batang",
+        "--size",
+        "14",
+        "--bold",
+        "--json",
+    ])
+    .unwrap();
+    assert!(set.wants_json());
+    match set.command {
+        Some(Command::Set {
+            file,
+            target,
+            text,
+            font,
+            size,
+            color: None,
+            bold: true,
+            italic: false,
+            underline: false,
+            strip_signatures: false,
+            output: None,
+            json: true,
+            ..
+        }) => {
+            assert_eq!(file, Path::new("file.docx"));
+            assert_eq!((target.as_str(), text.as_str()), ("/body/p[1]", "hi"));
+            assert_eq!(font.as_deref(), Some("Batang"));
+            assert_eq!(size, Some(14.0));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(parse(&["set", "file.docx", "/body/p[1]"]).is_err());
+
+    // `new --no-open` and `new --json` create a file, so they need its path.
+    let no_path = docx(&["new", "--json"]);
+    assert_eq!(no_path.status.code(), Some(1));
+    assert_eq!(stdout_json(&no_path)["ok"], false);
+    assert_eq!(docx(&["new", "--no-open"]).status.code(), Some(1));
+}
+
+#[test]
+fn cli_parses_table_and_image_commands() {
+    let insert = parse(&[
+        "table",
+        "a.docx",
+        "insert",
+        "--after",
+        "/body/p[1]",
+        "--rows",
+        "2",
+        "--cols",
+        "3",
+        "-o",
+        "out.docx",
+        "--json",
+    ])
+    .unwrap();
+    assert!(insert.wants_json());
+    match insert.command {
+        Some(Command::Table {
+            file,
+            table_path: None,
+            action:
+                TableAction::Insert {
+                    after,
+                    rows: 2,
+                    cols: 3,
+                },
+            strip_signatures: false,
+            output,
+            json: true,
+            ..
+        }) => {
+            assert_eq!(file, Path::new("a.docx"));
+            assert_eq!(after.as_deref(), Some("/body/p[1]"));
+            assert_eq!(output.as_deref(), Some(Path::new("out.docx")));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(parse(&["table", "a.docx", "insert", "--rows", "2"]).is_err());
+
+    let table = |args: &[&str]| {
+        let all = [&["table", "a.docx", "/body/tbl[1]"], args].concat();
+        match parse(&all).unwrap().command {
+            Some(Command::Table {
+                table_path,
+                action,
+                strip_signatures,
+                json,
+                ..
+            }) => {
+                assert_eq!(table_path.as_deref(), Some("/body/tbl[1]"));
+                (action, strip_signatures, json)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    match table(&["add-row", "--at", "2", "--cells", r#"["A","B"]"#]).0 {
+        TableAction::AddRow { at: Some(2), cells } => {
+            assert_eq!(cells, Cells(vec!["A".into(), "B".into()]));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match table(&["add-row"]).0 {
+        TableAction::AddRow { at: None, cells } => assert!(cells.0.is_empty()),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(
+        table(&["del-row", "2", "--json"]),
+        (TableAction::DelRow { row: 2 }, false, true)
+    ));
+    assert!(matches!(
+        table(&["add-col", "--at", "1"]).0,
+        TableAction::AddCol { at: Some(1) }
+    ));
+    assert!(matches!(
+        table(&["add-col"]).0,
+        TableAction::AddCol { at: None }
+    ));
+    assert!(matches!(
+        table(&["del-col", "3", "--strip-signatures"]),
+        (TableAction::DelCol { col: 3 }, true, false)
+    ));
+    for bad in [
+        &["add-row", "--cells", "A,B"][..],
+        &["add-row", "--cells", "[1]"],
+        &["del-row"],
+        &["del-col", "x"],
+        &["merge"],
+    ] {
+        let all = [&["table", "a.docx", "/body/tbl[1]"], bad].concat();
+        assert!(parse(&all).is_err(), "{bad:?}");
+    }
+
+    let image = parse(&[
+        "image",
+        "a.docx",
+        "insert",
+        "logo.png",
+        "--after",
+        "/body/p[2]",
+        "--width-mm",
+        "80",
+        "--alt",
+        "Logo",
+        "--strip-signatures",
+        "-o",
+        "out.docx",
+        "--json",
+    ])
+    .unwrap();
+    assert!(image.wants_json());
+    match image.command {
+        Some(Command::Image {
+            file,
+            action:
+                ImageAction::Insert {
+                    image,
+                    after,
+                    width_mm,
+                    alt,
+                },
+            strip_signatures: true,
+            output,
+            json: true,
+            ..
+        }) => {
+            assert_eq!(file, Path::new("a.docx"));
+            assert_eq!(image, Path::new("logo.png"));
+            assert_eq!(after.as_deref(), Some("/body/p[2]"));
+            assert_eq!(width_mm, Some(80.0));
+            assert_eq!(alt.as_deref(), Some("Logo"));
+            assert_eq!(output.as_deref(), Some(Path::new("out.docx")));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(parse(&["image", "a.docx", "insert"]).is_err());
+}
+
+#[test]
+fn cli_table_and_image_reject_bad_arguments_without_writing() {
+    let (dir, doc) = fixture(CONTRACT);
+    let doc_s = doc.to_str().unwrap();
+    let png = write_png(dir.path(), "logo.png");
+    let png_s = png.to_str().unwrap();
+    let missing_png = dir.path().join("none.png");
+    for args in [
+        &["table", doc_s, "/body/p[1]", "add-row", "--json"][..],
+        &["table", doc_s, "add-row", "--json"],
+        &["table", doc_s, "/body/tbl[1]", "del-row", "0", "--json"],
+        &[
+            "table", doc_s, "insert", "--rows", "0", "--cols", "2", "--json",
+        ],
+        &[
+            "table", doc_s, "insert", "--rows", "1", "--cols", "1", "--after", "nope", "--json",
+        ],
+        &["image", doc_s, "insert", png_s, "--width-mm", "0", "--json"],
+        &[
+            "image",
+            doc_s,
+            "insert",
+            png_s,
+            "--width-mm",
+            "501",
+            "--json",
+        ],
+        &["image", doc_s, "insert", png_s, "--after", "nope", "--json"],
+        &[
+            "image",
+            doc_s,
+            "insert",
+            missing_png.to_str().unwrap(),
+            "--json",
+        ],
+    ] {
+        let out = docx(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout_json(&out)["ok"], false, "{args:?}");
+    }
+    assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
 }
 
 #[test]
@@ -288,11 +580,20 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_five_tools_and_read_only_hides_and_refuses_fill() {
+async fn mcp_exposes_nine_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names[..4], READ_TOOLS);
-    assert_eq!(names[4], "docx_fill");
+    assert_eq!(
+        names[4..],
+        [
+            "docx_fill",
+            "docx_new",
+            "docx_set_paragraph",
+            "docx_table_edit",
+            "docx_image_insert"
+        ]
+    );
     for tool in handler.tools() {
         validate_schema_additional_properties(&tool.input_schema).unwrap();
     }
@@ -304,7 +605,7 @@ async fn mcp_exposes_five_tools_and_read_only_hides_and_refuses_fill() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 5);
+    assert_eq!(tool_names(&rw).len(), 9);
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
             .await
@@ -324,6 +625,32 @@ async fn mcp_exposes_five_tools_and_read_only_hides_and_refuses_fill() {
     .await;
     assert!(tool_failed(&blocked), "{blocked}");
     assert!(!out.exists());
+
+    let blocked = mcp_call(&handler, true, "docx_new", json!({ "output_path": out })).await;
+    assert!(tool_failed(&blocked), "{blocked}");
+    assert!(!out.exists());
+    let blocked = mcp_call(
+        &handler,
+        true,
+        "docx_set_paragraph",
+        json!({ "path": doc, "target": "/body/p[1]", "text": "x" }),
+    )
+    .await;
+    assert!(tool_failed(&blocked), "{blocked}");
+    let png = write_png(dir.path(), "logo.png");
+    for (tool, args) in [
+        (
+            "docx_table_edit",
+            json!({ "path": doc, "action": "insert_table", "rows": 1, "cols": 1 }),
+        ),
+        (
+            "docx_image_insert",
+            json!({ "path": doc, "image_path": png }),
+        ),
+    ] {
+        let blocked = mcp_call(&handler, true, tool, args).await;
+        assert!(tool_failed(&blocked), "{tool}: {blocked}");
+    }
     assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
 }
 
@@ -346,6 +673,71 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
         let escaped = mcp_call(&handler, false, "docx_fill", args).await;
         assert!(escaped.to_string().contains("outside --root"), "{escaped}");
     }
+
+    let escaped = mcp_call(
+        &handler,
+        false,
+        "docx_new",
+        json!({ "output_path": "../new.docx" }),
+    )
+    .await;
+    assert!(escaped.to_string().contains("outside --root"), "{escaped}");
+    let set = |path: &str, output: Option<&str>| {
+        let mut args = json!({ "path": path, "target": "/body/p[1]", "text": "x" });
+        if let Some(output) = output {
+            args["output_path"] = json!(output);
+        }
+        args
+    };
+    for args in [set("../in.docx", None), set("in.docx", Some("../out.docx"))] {
+        let escaped = mcp_call(&handler, false, "docx_set_paragraph", args).await;
+        assert!(escaped.to_string().contains("outside --root"), "{escaped}");
+    }
+    let table =
+        |path: &str| json!({ "path": path, "action": "insert_table", "rows": 1, "cols": 1 });
+    let image = |path: &str, image: &str| json!({ "path": path, "image_path": image });
+    let with_output = |mut args: Value| {
+        args["output_path"] = json!("../out.docx");
+        args
+    };
+    for (tool, args) in [
+        ("docx_table_edit", table("../in.docx")),
+        ("docx_table_edit", with_output(table("in.docx"))),
+        ("docx_image_insert", image("../in.docx", "logo.png")),
+        ("docx_image_insert", image("in.docx", "../logo.png")),
+        (
+            "docx_image_insert",
+            with_output(image("in.docx", "logo.png")),
+        ),
+    ] {
+        let escaped = mcp_call(&handler, false, tool, args.clone()).await;
+        assert!(tool_failed(&escaped), "{tool} {args}");
+        assert!(
+            escaped.to_string().contains("outside --root"),
+            "{tool} {args}: {escaped}"
+        );
+    }
+    for (tool, mut args) in [
+        ("docx_table_edit", table("in.docx")),
+        ("docx_image_insert", image("in.docx", "logo.png")),
+    ] {
+        args["height_mm"] = json!(10);
+        let unknown_arg = mcp_call(&handler, false, tool, args).await;
+        assert!(tool_failed(&unknown_arg), "{tool}: {unknown_arg}");
+    }
+    let bad_action = mcp_call(
+        &handler,
+        false,
+        "docx_table_edit",
+        json!({ "path": "in.docx", "action": "merge_cells" }),
+    )
+    .await;
+    assert!(tool_failed(&bad_action), "{bad_action}");
+
+    let mut unknown_arg = set("in.docx", None);
+    unknown_arg["align"] = json!("center");
+    let unknown_arg = mcp_call(&handler, false, "docx_set_paragraph", unknown_arg).await;
+    assert!(tool_failed(&unknown_arg), "{unknown_arg}");
 
     let bad_vars = mcp_call(
         &handler,
@@ -405,6 +797,14 @@ fn hardened(root: &Path, read_only: bool) -> (Router, String) {
     )
 }
 
+fn set_body(path: &str, target: &str, output: Option<&str>) -> Value {
+    let mut body = json!({ "path": path, "target": target, "text": "변경된 문단" });
+    if let Some(output) = output {
+        body["output_path"] = json!(output);
+    }
+    body
+}
+
 fn fill_body(path: &str, output: &str) -> Value {
     json!({
         "path": path,
@@ -450,7 +850,7 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 5);
+    assert_eq!(tool_names(&body).len(), 9);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),
@@ -465,6 +865,596 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = send(&writable, request("GET", "/api/query", t, None)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn http_new_and_set_enforce_read_only_root_missing_files_and_bad_input() {
+    let (dir, doc) = fixture(CONTRACT);
+    let (app, token) = hardened(dir.path(), true);
+    let t = Some(token.as_str());
+    let new = json!({ "output_path": "new.docx" });
+    let set = set_body("contract.docx", "/body/p[1]", None);
+    for (route, body) in [("/api/new", new), ("/api/set", set)] {
+        let (status, reply) = send(&app, request("POST", route, t, Some(body))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {reply}");
+        assert!(reply.to_string().contains("--read-only"), "{reply}");
+    }
+
+    let (app, token) = hardened(dir.path(), false);
+    let t = Some(token.as_str());
+    let post = |route: &'static str, body: Value| send_owned(app.clone(), route, t, body);
+
+    let (status, _) = post("/api/new", json!({ "output_path": "../new.docx" })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for escaped in [
+        set_body("../contract.docx", "/body/p[1]", None),
+        set_body("contract.docx", "/body/p[1]", Some("../out.docx")),
+    ] {
+        let (status, reply) = post("/api/set", escaped).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    }
+    let (status, _) = post("/api/set", set_body("missing.docx", "/body/p[1]", None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = post("/api/new", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post("/api/new", json!({ "output_path": "contract.docx" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "existing file is kept");
+    let (status, _) = post("/api/set", json!({ "path": "contract.docx" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut bad_size = set_body("contract.docx", "/body/p[1]", None);
+    bad_size["size_pt"] = json!("big");
+    let (status, _) = post("/api/set", bad_size).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for target in ["/body/tbl[1]", "nope"] {
+        let (status, reply) = post("/api/set", set_body("contract.docx", target, None)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{target}: {reply}");
+    }
+
+    assert!(!dir.path().join("new.docx").exists());
+    assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
+}
+
+#[tokio::test]
+async fn http_table_and_image_enforce_read_only_root_missing_files_and_bad_input() {
+    let (dir, doc) = fixture(CONTRACT);
+    write_png(dir.path(), "logo.png");
+    let table =
+        |path: &str| json!({ "path": path, "action": "insert_table", "rows": 2, "cols": 2 });
+    let image = |path: &str, image: &str| json!({ "path": path, "image_path": image });
+    let with = |mut body: Value, key: &str, value: Value| {
+        body[key] = value;
+        body
+    };
+
+    let (app, token) = hardened(dir.path(), true);
+    let t = Some(token.as_str());
+    for (route, body) in [
+        ("/api/table", table("contract.docx")),
+        ("/api/image", image("contract.docx", "logo.png")),
+    ] {
+        let (status, reply) = send(&app, request("POST", route, t, Some(body))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {reply}");
+        assert!(reply.to_string().contains("--read-only"), "{reply}");
+    }
+
+    let (app, token) = hardened(dir.path(), false);
+    let t = Some(token.as_str());
+    let out = || json!("../out.docx");
+    let cases = [
+        // outside --root
+        (
+            "/api/table",
+            table("../contract.docx"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/table",
+            with(table("contract.docx"), "output_path", out()),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/image",
+            image("../contract.docx", "logo.png"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/image",
+            image("contract.docx", "../logo.png"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/image",
+            with(image("contract.docx", "logo.png"), "output_path", out()),
+            StatusCode::FORBIDDEN,
+        ),
+        // missing files
+        ("/api/table", table("none.docx"), StatusCode::NOT_FOUND),
+        (
+            "/api/image",
+            image("none.docx", "logo.png"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/image",
+            image("contract.docx", "none.png"),
+            StatusCode::NOT_FOUND,
+        ),
+        // bad arguments
+        (
+            "/api/table",
+            json!({ "path": "contract.docx" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/table",
+            json!({ "path": "contract.docx", "action": "merge_cells" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/table",
+            json!({ "path": "contract.docx", "action": "insert_table", "rows": 0, "cols": 2 }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/table",
+            json!({ "path": "contract.docx", "action": "insert_table", "rows": 2 }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/table",
+            with(table("contract.docx"), "after", json!("nope")),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/table",
+            json!({ "path": "contract.docx", "action": "add_row" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/table",
+            json!({ "path": "contract.docx", "action": "add_row", "target": "/body/p[1]" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/table",
+            json!({ "path": "contract.docx", "action": "delete_row", "target": "/body/tbl[1]" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/table",
+            json!({ "path": "contract.docx", "action": "delete_col", "target": "/body/tbl[1]", "at": 0 }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/image",
+            json!({ "path": "contract.docx" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/image",
+            with(image("contract.docx", "logo.png"), "width_mm", json!(0)),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/image",
+            with(
+                image("contract.docx", "logo.png"),
+                "width_mm",
+                json!("wide"),
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/image",
+            with(image("contract.docx", "logo.png"), "after", json!("nope")),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    for (route, body, expected) in cases {
+        let (status, reply) = send(&app, request("POST", route, t, Some(body.clone()))).await;
+        assert_eq!(status, expected, "{route} {body}: {reply}");
+    }
+    let broken = Request::builder()
+        .method("POST")
+        .uri("/api/table")
+        .header(header::HOST, "127.0.0.1:8788")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{ not json"))
+        .unwrap();
+    assert_eq!(send(&app, broken).await.0, StatusCode::BAD_REQUEST);
+
+    assert!(!dir.path().parent().unwrap().join("out.docx").exists());
+    assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
+}
+
+async fn send_owned(
+    app: Router,
+    route: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    send(&app, request("POST", route, token, Some(body))).await
+}
+
+// ---------------------------------------------------------------- new + set (engine: W2A-1)
+
+fn set_params(target: &str, text: &str) -> ops::SetParagraphParams {
+    ops::SetParagraphParams {
+        target: target.to_string(),
+        text: text.to_string(),
+        ..ops::SetParagraphParams::default()
+    }
+}
+
+#[test]
+fn set_paragraph_rejects_bad_targets_and_sizes_without_writing() {
+    let (_dir, doc) = fixture(CONTRACT);
+    for target in ["/body", "/body/tbl[1]", "/body/tbl[1]/tr[1]/tc[2]", "nope"] {
+        assert!(
+            ops::set_paragraph(&doc, None, set_params(target, "x")).is_err(),
+            "{target}"
+        );
+    }
+    for size_pt in [0.0, 1600.5, f32::NAN] {
+        let params = ops::SetParagraphParams {
+            size_pt: Some(size_pt),
+            ..set_params("/body/p[1]", "x")
+        };
+        let err = ops::set_paragraph(&doc, None, params).unwrap_err();
+        assert!(err.to_string().contains("font size"), "{err}");
+    }
+    assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
+    assert!(!ops::default_author().is_empty());
+}
+
+#[test]
+fn blank_document_is_created_then_saved_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("new.docx");
+    assert!(ops::create_new(&out).unwrap().output.ends_with("new.docx"));
+    let blank = fs::read(&out).unwrap();
+    assert!(ops::create_new(&out).is_err(), "existing file is kept");
+    assert_eq!(fs::read(&out).unwrap(), blank);
+    assert!(!ops::outline(&out).unwrap().digitally_signed);
+
+    let first = ops::set_paragraph(&out, None, set_params("/body/p[1]", "첫 저장")).unwrap();
+    assert_eq!(first.outcome.applied, 1);
+    assert_eq!(first.outcome.tracked_revisions_added, 0);
+    let p1 = ops::get(&out, Some("/body/p[1]")).unwrap();
+    assert_eq!(ops::content_lines(&p1), ["첫 저장"]);
+
+    let styled = ops::SetParagraphParams {
+        font: Some("Batang".to_string()),
+        size_pt: Some(14.0),
+        color: Some("1F4E79".to_string()),
+        bold: true,
+        ..set_params("/body/p[1]", "두 번째 저장")
+    };
+    ops::set_paragraph(&out, None, styled).unwrap();
+    let p1 = ops::get(&out, Some("/body/p[1]")).unwrap();
+    assert_eq!(ops::content_lines(&p1), ["두 번째 저장"]);
+    let json = serde_json::to_string(&p1).unwrap();
+    for expected in [
+        "\"font\":\"Batang\"",
+        "\"font_size_half_pt\":28",
+        "\"color\":\"1F4E79\"",
+        "\"bold\":true",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+}
+
+#[test]
+fn contract_kr_set_paragraph_tracks_revised_paragraphs_and_failed_saves_change_nothing() {
+    let (dir, doc) = fixture(CONTRACT);
+    let original = fs::read(CONTRACT).unwrap();
+
+    // A missing target fails the whole save: neither the source nor the output is written.
+    let copy = dir.path().join("copy.docx");
+    assert!(ops::set_paragraph(&doc, Some(&copy), set_params("/body/p[99]", "x")).is_err());
+    assert!(!copy.exists());
+    assert!(ops::set_paragraph(&doc, None, set_params("/body/p[99]", "x")).is_err());
+    assert_eq!(fs::read(&doc).unwrap(), original);
+
+    // -o leaves the source alone; a plain paragraph gets no tracked change.
+    let plain = ops::set_paragraph(&doc, Some(&copy), set_params("/body/p[1]", "새 문단")).unwrap();
+    assert!(plain.output.ends_with("copy.docx"));
+    assert_eq!(plain.outcome.tracked_revisions_added, 0);
+    assert_eq!(fs::read(&doc).unwrap(), original);
+    let p1 = ops::get(&copy, Some("/body/p[1]")).unwrap();
+    assert_eq!(ops::content_lines(&p1), ["새 문단"]);
+    assert_eq!(ops::outline(&copy).unwrap().revision_count, 3);
+
+    // /body/p[2] already has tracked changes, so the edit is tracked under the given author.
+    let tracked = ops::SetParagraphParams {
+        author: Some("Alice".to_string()),
+        ..set_params("/body/p[2]", "지급 기한은 45일 이내입니다.")
+    };
+    let tracked = ops::set_paragraph(&doc, None, tracked).unwrap();
+    assert!(tracked.outcome.tracked_revisions_added > 0);
+    let revisions = ops::revisions(&doc).unwrap();
+    assert!(revisions.len() > 3);
+    assert!(revisions
+        .iter()
+        .any(|r| r.author.as_deref() == Some("Alice")));
+    assert_eq!(ops::comments(&doc).unwrap()[0].id, "30");
+
+    // A signed document is refused untouched unless signatures are stripped.
+    let (_signed_dir, signed) = fixture(SIGNED);
+    assert!(ops::set_paragraph(&signed, None, set_params("/body/p[1]", "x")).is_err());
+    assert_eq!(fs::read(&signed).unwrap(), fs::read(SIGNED).unwrap());
+    let strip = ops::SetParagraphParams {
+        strip_signatures: true,
+        ..set_params("/body/p[1]", "x")
+    };
+    assert!(
+        ops::set_paragraph(&signed, None, strip)
+            .unwrap()
+            .outcome
+            .signature_stripped
+    );
+    assert!(!ops::outline(&signed).unwrap().digitally_signed);
+}
+
+#[tokio::test]
+async fn cli_mcp_and_http_create_and_set_documents() {
+    let (dir, _doc) = fixture(CONTRACT);
+
+    let cli_new = dir.path().join("cli.docx");
+    let cli_new_s = cli_new.to_str().unwrap();
+    let created = docx(&["new", cli_new_s, "--no-open", "--json"]);
+    let result = stdout_json(&created);
+    assert!(created.status.success(), "{result}");
+    assert!(result["output"].as_str().unwrap().ends_with("cli.docx"));
+    let set = docx(&[
+        "set",
+        cli_new_s,
+        "/body/p[1]",
+        "--text",
+        "hi",
+        "--font",
+        "Batang",
+        "--size",
+        "14",
+        "--bold",
+        "--json",
+    ]);
+    let result = stdout_json(&set);
+    assert!(set.status.success(), "{result}");
+    assert_eq!(result["applied"], 1);
+    let p1 = docx(&["get", cli_new_s, "/body/p[1]"]);
+    assert_eq!(String::from_utf8_lossy(&p1.stdout).trim(), "hi");
+    let missing = docx(&["set", cli_new_s, "/body/p[9]", "--text", "x", "--json"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(stdout_json(&missing)["ok"], false);
+
+    let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let new = mcp_call(
+        &handler,
+        false,
+        "docx_new",
+        json!({ "output_path": "mcp.docx" }),
+    )
+    .await;
+    assert!(!tool_failed(&new), "{new}");
+    let set = mcp_call(
+        &handler,
+        false,
+        "docx_set_paragraph",
+        json!({
+            "path": "contract.docx",
+            "target": "/body/p[1]",
+            "text": "MCP 문단",
+            "output_path": "mcp-set.docx",
+            "size_pt": 14,
+            "bold": true
+        }),
+    )
+    .await;
+    assert!(!tool_failed(&set), "{set}");
+    assert_eq!(set["result"]["structuredContent"]["applied"], 1, "{set}");
+    let p1 = mcp_call(
+        &handler,
+        false,
+        "docx_get",
+        json!({ "path": "mcp-set.docx", "target": "/body/p[1]" }),
+    )
+    .await;
+    assert_eq!(
+        p1["result"]["structuredContent"]["text"], "MCP 문단",
+        "{p1}"
+    );
+
+    let (app, token) = hardened(dir.path(), false);
+    let t = Some(token.as_str());
+    let new = json!({ "output_path": "http.docx" });
+    let (status, body) = send(&app, request("POST", "/api/new", t, Some(new))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let output = body["output"].as_str().unwrap();
+    assert!(
+        output.ends_with("http.docx") && !output.starts_with(r"\\?\"),
+        "{output}"
+    );
+    let set = set_body("contract.docx", "/body/p[1]", Some("http-set.docx"));
+    let (status, body) = send(&app, request("POST", "/api/set", t, Some(set))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"], 1);
+    let uri = "/api/get?path=http-set.docx&target=%2Fbody%2Fp%5B1%5D";
+    let (_, body) = send(&app, request("GET", uri, t, None)).await;
+    assert_eq!(body["text"], "변경된 문단", "{body}");
+    let missing = set_body("contract.docx", "/body/p[99]", Some("http-miss.docx"));
+    let (status, _) = send(&app, request("POST", "/api/set", t, Some(missing))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!dir.path().join("http-miss.docx").exists());
+    assert_eq!(
+        fs::read(dir.path().join("contract.docx")).unwrap(),
+        fs::read(CONTRACT).unwrap()
+    );
+}
+
+/// Needs the engine's Milestone 2B table / image handlers (`bitefoundry-docx`).
+#[tokio::test]
+async fn cli_mcp_and_http_edit_tables_and_insert_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = write_png(dir.path(), "logo.png");
+    let png_s = png.to_str().unwrap();
+
+    // CLI
+    let doc = dir.path().join("cli.docx");
+    let doc_s = doc.to_str().unwrap();
+    assert!(docx(&["new", doc_s, "--no-open"]).status.success());
+    let ok = |args: &[&str]| {
+        let out = docx(args);
+        let result = stdout_json(&out);
+        assert!(out.status.success(), "{args:?}: {result}");
+        assert_eq!(result["applied"], 1, "{args:?}: {result}");
+        result
+    };
+    let table = |rest: &[&str]| ok(&[&["table", doc_s], rest, &["--json"]].concat());
+    let inserted = table(&["insert", "--rows", "2", "--cols", "3"]);
+    assert_eq!(inserted["created_paths"][0], "/body/tbl[1]", "{inserted}");
+    assert_eq!(table_shape(&doc, "/body/tbl[1]"), [3, 3]);
+    table(&["/body/tbl[1]", "add-row", "--cells", r#"["A","B","C"]"#]);
+    assert_eq!(table_shape(&doc, "/body/tbl[1]"), [3, 3, 3]);
+    let lines = ops::content_lines(&ops::get(&doc, Some("/body/tbl[1]")).unwrap());
+    assert_eq!(lines[2], "A | B | C");
+    table(&["/body/tbl[1]", "del-row", "1"]);
+    assert_eq!(table_shape(&doc, "/body/tbl[1]"), [3, 3]);
+    table(&["/body/tbl[1]", "add-col"]);
+    assert_eq!(table_shape(&doc, "/body/tbl[1]"), [4, 4]);
+    table(&["/body/tbl[1]", "del-col", "1"]);
+    assert_eq!(table_shape(&doc, "/body/tbl[1]"), [3, 3]);
+    let lines = ops::content_lines(&ops::get(&doc, Some("/body/tbl[1]")).unwrap());
+    assert_eq!(lines[1], "B | C | ");
+
+    let copy = dir.path().join("cli-copy.docx");
+    let text = docx(&[
+        "table",
+        doc_s,
+        "insert",
+        "--rows",
+        "1",
+        "--cols",
+        "1",
+        "-o",
+        copy.to_str().unwrap(),
+    ]);
+    let line = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.status.success(), "{line}");
+    assert!(
+        line.starts_with("Updated ")
+            && line.contains("cli-copy.docx")
+            && line.contains("/body/tbl["),
+        "{line}"
+    );
+    assert_eq!(ops::outline(&copy).unwrap().table_count, 2);
+    assert_eq!(ops::outline(&doc).unwrap().table_count, 1);
+
+    ok(&[
+        "image",
+        doc_s,
+        "insert",
+        png_s,
+        "--width-mm",
+        "80",
+        "--json",
+    ]);
+    let missing = docx(&["table", doc_s, "/body/tbl[9]", "add-row", "--json"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(stdout_json(&missing)["ok"], false);
+
+    // MCP
+    let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let new = json!({ "output_path": "mcp.docx" });
+    assert!(!tool_failed(
+        &mcp_call(&handler, false, "docx_new", new).await
+    ));
+    let mcp_doc = dir.path().join("mcp.docx");
+    for (tool, args) in [
+        (
+            "docx_table_edit",
+            json!({ "path": "mcp.docx", "action": "insert_table", "rows": 2, "cols": 2 }),
+        ),
+        (
+            "docx_table_edit",
+            json!({ "path": "mcp.docx", "action": "add_row", "target": "/body/tbl[1]", "cells": ["가", "나"] }),
+        ),
+        (
+            "docx_table_edit",
+            json!({ "path": "mcp.docx", "action": "add_col", "target": "/body/tbl[1]" }),
+        ),
+        (
+            "docx_table_edit",
+            json!({ "path": "mcp.docx", "action": "delete_row", "target": "/body/tbl[1]", "at": 1 }),
+        ),
+        (
+            "docx_table_edit",
+            json!({ "path": "mcp.docx", "action": "delete_col", "target": "/body/tbl[1]", "at": 3 }),
+        ),
+        (
+            "docx_image_insert",
+            json!({ "path": "mcp.docx", "image_path": "logo.png", "width_mm": 80, "output_path": "mcp-image.docx" }),
+        ),
+    ] {
+        let reply = mcp_call(&handler, false, tool, args.clone()).await;
+        assert!(!tool_failed(&reply), "{tool} {args}: {reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["applied"], 1,
+            "{reply}"
+        );
+    }
+    assert_eq!(table_shape(&mcp_doc, "/body/tbl[1]"), [2, 2]);
+    let lines = ops::content_lines(&ops::get(&mcp_doc, Some("/body/tbl[1]")).unwrap());
+    assert_eq!(lines[1], "가 | 나");
+    assert!(dir.path().join("mcp-image.docx").is_file());
+
+    // HTTP
+    let (app, token) = hardened(dir.path(), false);
+    let t = Some(token.as_str());
+    let new = json!({ "output_path": "http.docx" });
+    let (status, _) = send(&app, request("POST", "/api/new", t, Some(new))).await;
+    assert_eq!(status, StatusCode::OK);
+    let http_doc = dir.path().join("http.docx");
+    for (route, body) in [
+        (
+            "/api/table",
+            json!({ "path": "http.docx", "action": "insert_table", "rows": 2, "cols": 2 }),
+        ),
+        (
+            "/api/table",
+            json!({ "path": "http.docx", "action": "add_row", "target": "/body/tbl[1]", "cells": ["A", "B"] }),
+        ),
+        (
+            "/api/table",
+            json!({ "path": "http.docx", "action": "add_col", "target": "/body/tbl[1]" }),
+        ),
+        (
+            "/api/image",
+            json!({ "path": "http.docx", "image_path": "logo.png", "width_mm": 80, "output_path": "http-image.docx" }),
+        ),
+    ] {
+        let (status, reply) = send(&app, request("POST", route, t, Some(body.clone()))).await;
+        assert_eq!(status, StatusCode::OK, "{route} {body}: {reply}");
+        assert_eq!(reply["applied"], 1, "{reply}");
+        let output = reply["output"].as_str().unwrap();
+        assert!(!output.starts_with(r"\\?\"), "{output}");
+    }
+    assert_eq!(table_shape(&http_doc, "/body/tbl[1]"), [3, 3, 3]);
+    assert!(dir.path().join("http-image.docx").is_file());
+
+    let before = fs::read(&http_doc).unwrap();
+    let missing = json!({ "path": "http.docx", "action": "add_row", "target": "/body/tbl[9]", "output_path": "http-miss.docx" });
+    let (status, reply) = send(&app, request("POST", "/api/table", t, Some(missing))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    let text = dir.path().join("notes.txt");
+    fs::write(&text, "not an image").unwrap();
+    let not_image = json!({ "path": "http.docx", "image_path": "notes.txt" });
+    let (status, reply) = send(&app, request("POST", "/api/image", t, Some(not_image))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(!dir.path().join("http-miss.docx").exists());
+    assert_eq!(fs::read(&http_doc).unwrap(), before);
 }
 
 // ---------------------------------------------------------------- end to end (contract_kr.docx)
@@ -795,68 +1785,50 @@ fn tui_renders_document_toggles_drawers_and_searches() {
 }
 
 #[test]
-fn tui_real_font_preview_renders_sixel_and_switches_fonts() {
-    use bitefoundry_media::{FitBox, TerminalGraphicsCaps, TerminalImageProtocol};
-    use docx_cli::preview;
+fn tui_f6_requests_the_canvas_only_when_the_terminal_supports_it() {
+    let (_dir, doc) = fixture(CONTRACT);
+    let styles = || SemanticStyles::new(editorial_dark());
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
 
-    let (_dir, doc_path) = fixture(CONTRACT);
-    let doc = ops::open(&doc_path).unwrap();
-
-    // Verify SVG generation for all 3 font presets includes real desktop font stacks & escaped content.
-    for role in preview::PREVIEW_FONTS {
-        let svg = preview::build_document_svg("contract_kr.docx", &doc, role);
-        let text = std::str::from_utf8(&svg).unwrap();
-        assert!(text.contains("<svg "));
-        assert!(text.contains("지급 기한은"));
-        assert!(text.contains("재무팀 승인 완료"));
-    }
-
-    // Verify real resvg + fontdb rasterization into Sixel payload (Windows Terminal path).
-    let sixel_caps = TerminalGraphicsCaps {
-        protocol: TerminalImageProtocol::Sixel,
-        cell_px: (10, 20),
-        cell_px_exact: true,
-    };
-    let rendered = preview::render_document_preview(
-        "contract_kr.docx",
-        &doc,
-        preview::PREVIEW_FONTS[0],
-        FitBox::scrollable(90, 24, 100),
-        (24, 24, 28),
-        sixel_caps,
-    )
-    .unwrap();
-    assert_eq!(rendered.protocol, TerminalImageProtocol::Sixel);
-    let payload = rendered.pixel_payload.as_deref().unwrap();
-    assert!(payload.starts_with("\x1bP") && payload.ends_with("\x1b\\"));
-    assert!(rendered.width_px > 100 && rendered.height_px > 100);
-
-    // Verify TUI modal toggle (`p`), font switching (`f` / `Right`), and clean close (`Esc`).
-    let mut app = App::open(&doc_path, SemanticStyles::new(editorial_dark())).unwrap();
-    app.graphics_caps = TerminalGraphicsCaps {
-        protocol: TerminalImageProtocol::Halfblock,
-        cell_px: (10, 20),
-        cell_px_exact: true,
-    };
-    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
-    app.handle_key(key(KeyCode::Char('p')));
-    assert!(app.preview.is_some());
-    assert!(app.preview.as_ref().unwrap().title.contains("Display Sans"));
+    let opened = || ops::open(&doc).unwrap();
+    let mut app = App::from_doc("contract.docx".to_string(), opened(), styles(), true, true);
     terminal.draw(|f| app.draw(f)).unwrap();
-    assert!(screen(&terminal).contains("DisplaySans"));
+    let text = screen(&terminal);
+    assert!(text.contains("[modified]"), "{text}");
+    assert!(text.contains("F6canvas"), "{text}");
 
-    app.handle_key(key(KeyCode::Char('f')));
-    assert_eq!(app.preview.as_ref().unwrap().index, 1);
-    assert!(app
-        .preview
-        .as_ref()
-        .unwrap()
-        .title
-        .contains("Editorial Serif"));
-    terminal.draw(|f| app.draw(f)).unwrap();
-    assert!(screen(&terminal).contains("EditorialSerif"));
-
-    app.handle_key(key(KeyCode::Esc));
-    assert!(app.preview.is_none());
+    // Unsaved canvas edits: the first `q` asks, any other key cancels, `q` twice quits.
+    app.handle_key(key(KeyCode::Char('q')));
     assert!(!app.quit);
+    terminal.draw(|f| app.draw(f)).unwrap();
+    assert!(screen(&terminal).contains("Unsavededits"));
+    app.handle_key(key(KeyCode::Char('j')));
+    app.handle_key(key(KeyCode::Char('q')));
+    assert!(!app.quit);
+    app.handle_key(key(KeyCode::Char('q')));
+    assert!(app.quit);
+
+    let mut app = App::from_doc("contract.docx".to_string(), opened(), styles(), true, false);
+    assert!(!app.switch_to_canvas);
+    app.handle_key(key(KeyCode::F(6)));
+    assert!(app.switch_to_canvas && !app.quit);
+
+    // SSH / non-pixel fallback: F6 does nothing and is not advertised.
+    let mut app = App::from_doc(
+        "contract.docx".to_string(),
+        opened(),
+        styles(),
+        false,
+        false,
+    );
+    app.handle_key(key(KeyCode::F(6)));
+    assert!(!app.switch_to_canvas && !app.quit);
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let text = screen(&terminal);
+    assert!(
+        !text.contains("F6canvas") && !text.contains("[modified]"),
+        "{text}"
+    );
+    app.handle_key(key(KeyCode::Char('q')));
+    assert!(app.quit);
 }

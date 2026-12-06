@@ -1,0 +1,1491 @@
+//! WYSIWYG Sixel / Kitty / iTerm2 pixel canvas document editor (Milestone 2A + 2B).
+
+pub mod hangul;
+pub mod image;
+pub mod layout;
+pub mod picker;
+pub mod render;
+pub mod table;
+pub mod undo;
+
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use bitefoundry_docx::{DocEdit, DocxDocument, EditOptions, StyledRunInput};
+use bitefoundry_media::{
+    flush_kitty_cleanup_if_used, kitty_cleanup_sequence, ActivePixelGraphic, PixelLayerTracker,
+    TerminalGraphicsCaps, TerminalImageProtocol,
+};
+use bitefoundry_tui_chrome::{
+    is_actionable_key, printable_text_char, SyncGuard, TerminalGuard, TerminalOptions,
+};
+use cosmic_text::{Action, Edit, FontSystem, Motion, Selection, SwashCache};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+
+use hangul::HangulComposer;
+pub use layout::Focus;
+use layout::{diff_to_edits, CanvasBlock, CanvasDoc, ParaBlock, SavedBaseline, DEFAULT_HALF_PT};
+use picker::{filter_families, font_families, FontPicker};
+use render::ViewportTransform;
+use undo::{UndoSnapshot, UndoStack};
+
+/// Launch configuration handed from the app shell into the WYSIWYG canvas editor.
+#[derive(Debug, Clone)]
+pub struct CanvasLaunch {
+    pub path: Option<PathBuf>,
+    pub author: String,
+    pub caps: TerminalGraphicsCaps,
+    /// Optional unsaved edits preserved when toggling `F6` Text Viewer -> Canvas.
+    pub pending_edits: Vec<DocEdit>,
+}
+
+/// Outcome returned when the WYSIWYG canvas session yields control back to the shell.
+// The variant layout is the locked shell contract; one value exists per session.
+#[allow(clippy::large_enum_variant)]
+pub enum CanvasExit {
+    Quit,
+    /// User pressed `F6` to switch to the text `DocViewer`, preserving in-memory state.
+    SwitchToText {
+        doc: DocxDocument,
+        path: Option<PathBuf>,
+        pending_edits: Vec<DocEdit>,
+        dirty: bool,
+    },
+}
+
+/// Text colours cycled by `Alt+K`: ink, navy, crimson, emerald, slate.
+pub const PALETTE: [&str; 5] = ["1E293B", "1F4E79", "B91C1C", "047857", "64748B"];
+
+const KEYMAP: [&str; 20] = [
+    "Ctrl+S        save",
+    "Ctrl+Shift+S  save as",
+    "Ctrl+Z / Y    undo / redo",
+    "Ctrl+B I U    bold italic underline",
+    "F3 / F4       smaller / larger",
+    "F5            font picker",
+    "Alt+K         text colour",
+    "Alt+T         table: insert, rows, columns",
+    "Tab / S-Tab   next / previous table cell",
+    "Alt+I         insert image",
+    "Ctrl+C X V    copy cut paste",
+    "Ctrl+A        select paragraph",
+    "Ctrl+F        find",
+    "Alt+O         outline",
+    "Alt+C         comments",
+    "F2            Hangul 2-beolsik",
+    "F6            text viewer",
+    "F1            this help",
+    "Esc           close panel",
+    "Ctrl+Q        quit",
+];
+
+const TOOLBAR: ((u8, u8, u8), (u8, u8, u8)) = ((15, 23, 42), (241, 245, 249));
+const STATUS: ((u8, u8, u8), (u8, u8, u8)) = ((30, 41, 59), (203, 213, 225));
+const SIDEBAR: ((u8, u8, u8), (u8, u8, u8)) = ((241, 245, 249), (30, 41, 59));
+const SIDEBAR_PICK: ((u8, u8, u8), (u8, u8, u8)) = ((29, 78, 216), (255, 255, 255));
+
+/// Docked left panel. Only the font picker takes over the keyboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Panel {
+    Outline,
+    Comments,
+    Fonts(FontPicker),
+    Help,
+}
+
+/// One-line prompt shown in the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prompt {
+    SaveAs(String),
+    Find(String),
+    Quit,
+    /// Size of the table to insert, as `rows x cols`.
+    Table(String),
+    /// One-key menu for the table that has the focus.
+    TableAction,
+    /// Path of the image file to insert.
+    Image(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitRequest {
+    Quit,
+    SwitchToText,
+}
+
+struct SidebarItem {
+    label: String,
+    /// Block the canvas jumps to when the item is clicked.
+    block: Option<usize>,
+}
+
+#[derive(Default)]
+struct FrameStats {
+    render_ms: f32,
+    encode_ms: f32,
+    dirty_rows: u16,
+}
+
+/// The canvas editor without a terminal attached: events in, frames out.
+pub struct CanvasApp {
+    docx: DocxDocument,
+    pub path: Option<PathBuf>,
+    author: String,
+    caps: TerminalGraphicsCaps,
+    swash: SwashCache,
+    pub doc: CanvasDoc,
+    pub baseline: SavedBaseline,
+    /// Index of the block that has the focus.
+    pub active: usize,
+    /// `(row, column)` of the focused cell while the active block is a table.
+    pub cell: (usize, usize),
+    /// Index of the selected image in the active paragraph.
+    pub image: Option<usize>,
+    /// Style that the next typed character gets.
+    pub style: StyledRunInput,
+    undo: UndoStack,
+    /// The last edit was plain typing, so the next typed character joins its undo step.
+    typing: bool,
+    pub hangul_mode: bool,
+    composer: HangulComposer,
+    pub vt: ViewportTransform,
+    pub panel: Option<Panel>,
+    pub prompt: Option<Prompt>,
+    quit_after_save: bool,
+    pub families: Vec<String>,
+    clipboard: String,
+    osc52: Option<String>,
+    pub status: String,
+    cur_rgba: Vec<u8>,
+    prev_rgba: Vec<u8>,
+    force_full: bool,
+    tracker: PixelLayerTracker,
+    stats: FrameStats,
+    last_click: Option<(Instant, u16, u16)>,
+    dragging: bool,
+    pub exit: Option<ExitRequest>,
+}
+
+impl CanvasApp {
+    pub fn new(docx: DocxDocument, launch: CanvasLaunch, term: (u16, u16)) -> Self {
+        let vt = ViewportTransform::new(term, launch.caps.cell_px, false, 0);
+        let (mut doc, baseline) = CanvasDoc::from_docx(FontSystem::new(), &docx, vt.text_w);
+        doc.apply_edits(&launch.pending_edits);
+        let families = font_families(doc.fonts.db());
+        let active = (0..doc.blocks.len())
+            .find(|&i| doc.para(i).is_some())
+            .unwrap_or(0);
+        let mut app = Self {
+            docx,
+            path: launch.path,
+            author: launch.author,
+            caps: launch.caps,
+            swash: SwashCache::new(),
+            doc,
+            baseline,
+            active,
+            cell: (0, 0),
+            image: None,
+            style: StyledRunInput::default(),
+            undo: UndoStack::default(),
+            typing: false,
+            hangul_mode: false,
+            composer: HangulComposer::default(),
+            vt,
+            panel: None,
+            prompt: None,
+            quit_after_save: false,
+            families,
+            clipboard: String::new(),
+            osc52: None,
+            status: "F1 help".to_string(),
+            cur_rgba: Vec::new(),
+            prev_rgba: Vec::new(),
+            force_full: true,
+            tracker: PixelLayerTracker::new(),
+            stats: FrameStats::default(),
+            last_click: None,
+            dragging: false,
+            exit: None,
+        };
+        app.sync_style();
+        app
+    }
+
+    /// Hands the session back to the shell once [`Self::exit`] is set.
+    pub fn into_exit(self) -> CanvasExit {
+        match self.exit {
+            Some(ExitRequest::SwitchToText) => {
+                let pending_edits = diff_to_edits(&self.baseline, &self.doc);
+                CanvasExit::SwitchToText {
+                    doc: self.docx,
+                    path: self.path,
+                    dirty: !pending_edits.is_empty(),
+                    pending_edits,
+                }
+            }
+            _ => CanvasExit::Quit,
+        }
+    }
+
+    pub fn dirty(&self) -> bool {
+        !diff_to_edits(&self.baseline, &self.doc).is_empty()
+    }
+
+    /// What the keyboard acts on: the active paragraph, the focused cell of the active table,
+    /// or the selected image of the active paragraph.
+    pub fn focus(&self) -> Focus {
+        let block = self.active;
+        match (self.doc.table(block), self.image) {
+            (Some(_), _) => Focus::Cell {
+                block,
+                row: self.cell.0,
+                col: self.cell.1,
+            },
+            (None, Some(image_idx)) => Focus::Image { block, image_idx },
+            (None, None) => Focus::Paragraph(block),
+        }
+    }
+
+    fn place(&mut self, to: Focus) {
+        self.active = to.block();
+        self.cell = match to {
+            Focus::Cell { row, col, .. } => (row, col),
+            _ => (0, 0),
+        };
+        self.image = match to {
+            Focus::Image { image_idx, .. } => Some(image_idx),
+            _ => None,
+        };
+    }
+
+    /// Brings the focus back inside the document after blocks, rows, columns or images went.
+    fn clamp_focus(&mut self) {
+        self.active = self.active.min(self.doc.blocks.len().saturating_sub(1));
+        if let Some(table) = self.doc.table(self.active) {
+            let row = self.cell.0.min(table.rows.len().saturating_sub(1));
+            let cells = table.rows.get(row).map_or(0, |r| r.cells.len());
+            self.cell = (row, self.cell.1.min(cells.saturating_sub(1)));
+        }
+        let images = self.doc.para(self.active).map_or(0, |p| p.images.len());
+        self.image = self.image.filter(|&idx| idx < images);
+    }
+
+    /// The paragraph being edited: a body paragraph or the paragraph of the focused cell.
+    fn para(&self) -> Option<&ParaBlock> {
+        self.doc.para_at(self.focus())
+    }
+
+    fn para_mut(&mut self) -> Option<&mut ParaBlock> {
+        let at = self.focus();
+        self.doc.para_at_mut(at)
+    }
+
+    pub fn caret(&self) -> usize {
+        self.para().map_or(0, ParaBlock::caret)
+    }
+
+    /// Terminal cell under the caret, where the hardware cursor goes so the OS IME composes
+    /// there; `None` while the caret is scrolled out of view.
+    pub fn caret_cell(&self) -> Option<(u16, u16)> {
+        let p = self.para()?;
+        let (x, y, h) = p.caret_rect();
+        self.vt.doc_to_cell(p.x_left + x, p.y_top + y + h / 2)
+    }
+
+    fn modal(&self) -> bool {
+        self.prompt.is_some() || matches!(self.panel, Some(Panel::Fonts(_)))
+    }
+
+    // ---- undo -------------------------------------------------------------------------------
+
+    fn snapshot(&self) -> UndoSnapshot {
+        UndoSnapshot {
+            blocks: self.doc.snapshot(),
+            caret: (
+                self.para().map_or(layout::BlockId(0), |p| p.id),
+                self.caret(),
+            ),
+        }
+    }
+
+    /// Records an undo step before an edit. Consecutive typing shares one step.
+    fn begin_edit(&mut self, typing: bool) {
+        if !(typing && self.typing) {
+            self.undo.record(self.snapshot());
+        }
+        self.typing = typing;
+        self.image = None;
+    }
+
+    fn restore(&mut self, snapshot: &UndoSnapshot) {
+        self.doc.restore(&snapshot.blocks, &self.baseline);
+        let to = self.doc.focus_of(snapshot.caret.0);
+        self.place(to.unwrap_or(Focus::Paragraph(0)));
+        self.clamp_focus();
+        if let Some(p) = self.para_mut() {
+            p.set_caret(snapshot.caret.1);
+        }
+        self.typing = false;
+        self.after_move();
+    }
+
+    fn undo(&mut self) {
+        self.end_composition();
+        let current = self.snapshot();
+        if let Some(previous) = self.undo.undo(current) {
+            self.restore(&previous);
+        }
+    }
+
+    fn redo(&mut self) {
+        self.end_composition();
+        let current = self.snapshot();
+        if let Some(next) = self.undo.redo(current) {
+            self.restore(&next);
+        }
+    }
+
+    // ---- editing ----------------------------------------------------------------------------
+
+    fn delete_selection(&mut self) {
+        if let Some((start, end)) = self.para().and_then(ParaBlock::selection) {
+            self.doc.delete(self.focus(), start, end);
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.delete_selection();
+        let (at, style) = (self.caret(), self.style.clone());
+        self.doc.insert(self.focus(), at, text, &style);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.end_composition();
+        self.begin_edit(!text.contains(char::is_whitespace));
+        self.insert(text);
+        self.scroll_to_caret();
+    }
+
+    fn split_at_caret(&mut self) {
+        // A table cell has one editable paragraph: Enter starts a new line inside it.
+        if matches!(self.focus(), Focus::Cell { .. }) {
+            return self.insert("\n");
+        }
+        self.delete_selection();
+        let at = self.caret();
+        if self.para().is_some() {
+            self.doc.split(self.active, at);
+            self.active += 1;
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        self.end_composition();
+        self.begin_edit(false);
+        for (i, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
+            if i > 0 {
+                self.split_at_caret();
+            }
+            if !line.is_empty() {
+                self.insert(line);
+            }
+        }
+        self.scroll_to_caret();
+    }
+
+    /// Removes the selected image; `false` when no image is selected.
+    fn delete_selected_image(&mut self) -> bool {
+        let Focus::Image { block, image_idx } = self.focus() else {
+            return false;
+        };
+        self.end_composition();
+        self.begin_edit(false);
+        self.doc.remove_image(block, image_idx);
+        self.status = "Image deleted".to_string();
+        true
+    }
+
+    fn backspace(&mut self) {
+        if self.delete_selected_image() {
+            return;
+        }
+        if self.hangul_mode && self.composer.backspace() {
+            let syllable = self.composer.current_char();
+            self.replace_preedit("", syllable);
+            return;
+        }
+        self.end_composition();
+        self.begin_edit(false);
+        let at = self.caret();
+        if self.para().and_then(ParaBlock::selection).is_some() {
+            self.delete_selection();
+        } else if at > 0 {
+            let text = self.para().map(ParaBlock::text).unwrap_or_default();
+            let prev = text[..at].char_indices().last().map_or(0, |(i, _)| i);
+            self.doc.delete(self.focus(), prev, at);
+        } else if self.doc.merge_with_prev(self.active).is_some() {
+            self.active -= 1;
+        }
+        self.scroll_to_caret();
+    }
+
+    fn delete_forward(&mut self) {
+        if self.delete_selected_image() {
+            return;
+        }
+        self.end_composition();
+        self.begin_edit(false);
+        let at = self.caret();
+        let text = self.para().map(ParaBlock::text).unwrap_or_default();
+        if self.para().and_then(ParaBlock::selection).is_some() {
+            self.delete_selection();
+        } else if let Some(ch) = text[at..].chars().next() {
+            self.doc.delete(self.focus(), at, at + ch.len_utf8());
+        } else {
+            self.doc.merge_with_prev(self.active + 1);
+        }
+    }
+
+    /// Changes the typing style and, when text is selected, that text.
+    fn apply_style(&mut self, change: impl Fn(&mut StyledRunInput)) {
+        self.end_composition();
+        change(&mut self.style);
+        if let Some((start, end)) = self.para().and_then(ParaBlock::selection) {
+            self.begin_edit(false);
+            self.doc.restyle(self.focus(), start, end, change);
+        }
+    }
+
+    fn resize_font(&mut self, delta_half_pt: i16) {
+        let size = self.style.font_size_half_pt.unwrap_or(DEFAULT_HALF_PT);
+        // 8pt..72pt in half-points.
+        let size = size.saturating_add_signed(delta_half_pt).clamp(16, 144);
+        self.apply_style(|run| run.font_size_half_pt = Some(size));
+    }
+
+    fn cycle_color(&mut self) {
+        let current = self.style.color.as_deref().unwrap_or(PALETTE[0]);
+        let next = PALETTE
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(current))
+            .map_or(0, |i| (i + 1) % PALETTE.len());
+        self.apply_style(|run| run.color = Some(PALETTE[next].to_string()));
+    }
+
+    // ---- 2-beolsik Hangul ---------------------------------------------------------------------
+
+    /// Replaces the syllable being composed with `committed` followed by the new `syllable`.
+    fn replace_preedit(&mut self, committed: &str, syllable: Option<char>) {
+        let start = match self.para().and_then(|p| p.preedit) {
+            Some((start, end)) => {
+                self.doc.delete(self.focus(), start, end);
+                start
+            }
+            None => {
+                self.begin_edit(false);
+                self.delete_selection();
+                self.caret()
+            }
+        };
+        let mut text = committed.to_string();
+        text.extend(syllable);
+        let style = self.style.clone();
+        self.doc.insert(self.focus(), start, &text, &style);
+        let composing = syllable.map(|ch| {
+            let from = start + committed.len();
+            (from, from + ch.len_utf8())
+        });
+        self.doc.set_preedit(self.focus(), composing);
+        self.scroll_to_caret();
+    }
+
+    /// Finishes the syllable being composed; it is already in the text, only its mark goes.
+    fn end_composition(&mut self) {
+        self.composer.flush();
+        if self.para().is_some_and(|p| p.preedit.is_some()) {
+            self.doc.set_preedit(self.focus(), None);
+        }
+    }
+
+    // ---- caret and viewport -------------------------------------------------------------------
+
+    fn sync_style(&mut self) {
+        if let Some(p) = self.para() {
+            self.style = p.style_at(p.caret());
+        }
+    }
+
+    fn after_move(&mut self) {
+        self.sync_style();
+        self.scroll_to_caret();
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max = self.vt.max_scroll(self.doc.height);
+        self.vt.scroll_y_px = self.vt.scroll_y_px.clamp(0, max);
+    }
+
+    fn scroll_to_caret(&mut self) {
+        let Some(p) = self.para() else { return };
+        // A selected image is what has to be in view, not the caret above it.
+        let (y, h) = match self.image.and_then(|idx| p.images.get(idx)) {
+            Some(image) => (image.rect.1, image.rect.3),
+            None => {
+                let (_, y, h) = p.caret_rect();
+                (y, h)
+            }
+        };
+        let (_, top) = self.vt.doc_to_canvas(0, p.y_top + y);
+        let view_h = self.vt.px_h as i32;
+        if top < 0 {
+            self.vt.scroll_y_px += top - 8;
+        } else if top + h > view_h {
+            self.vt.scroll_y_px += top + h - view_h + 8;
+        }
+        self.clamp_scroll();
+    }
+
+    /// Moves the focus to `to`, dropping any selection left in the paragraph it leaves.
+    fn set_focus(&mut self, to: Focus) {
+        self.end_composition();
+        if to != self.focus() {
+            if let Some(p) = self.para_mut() {
+                p.editor.set_selection(Selection::None);
+            }
+            self.place(to);
+        }
+        self.typing = false;
+    }
+
+    fn act(&mut self, action: Action) {
+        let at = self.focus();
+        self.doc.act(at, action);
+    }
+
+    /// Where the caret goes when it leaves its paragraph in direction `step` (`-1` or `1`):
+    /// the neighbouring cell while inside a table, else the neighbouring block. Up and Down
+    /// (`vertical`) move by table row, Left and Right by cell.
+    fn neighbor(&self, step: isize, vertical: bool) -> Option<Focus> {
+        let last = |cells: usize| cells.saturating_sub(1);
+        if let Focus::Cell { block, row, col } = self.focus() {
+            let table = self.doc.table(block)?;
+            let cells = |row: usize| table.rows[row].cells.len();
+            let next_row = row
+                .checked_add_signed(step)
+                .filter(|&r| r < table.rows.len());
+            let inside = if vertical {
+                next_row.map(|r| (r, col.min(last(cells(r)))))
+            } else {
+                match col.checked_add_signed(step).filter(|&c| c < cells(row)) {
+                    Some(c) => Some((row, c)),
+                    None if step > 0 => next_row.map(|r| (r, 0)),
+                    None => next_row.map(|r| (r, last(cells(r)))),
+                }
+            };
+            if let Some((row, col)) = inside {
+                return Some(Focus::Cell { block, row, col });
+            }
+        }
+        let block = self.active.checked_add_signed(step)?;
+        match self.doc.blocks.get(block)? {
+            CanvasBlock::Paragraph(_) => Some(Focus::Paragraph(block)),
+            // A table is entered at its first cell from above and at its last from below.
+            CanvasBlock::Table(table) => {
+                let row = if step > 0 { 0 } else { last(table.rows.len()) };
+                let cells = table.rows.get(row).map_or(0, |r| r.cells.len());
+                let col = if step > 0 { 0 } else { last(cells) };
+                Some(Focus::Cell { block, row, col })
+            }
+        }
+    }
+
+    /// `Tab` / `Shift+Tab` in a table: the next or previous cell. `Tab` in the last cell adds
+    /// a row and moves into it.
+    fn cell_tab(&mut self, forward: bool) {
+        let Focus::Cell { block, row, col } = self.focus() else {
+            return;
+        };
+        let step = if forward { 1 } else { -1 };
+        let next = match self.neighbor(step, false) {
+            Some(next @ Focus::Cell { block: b, .. }) if b == block => next,
+            _ if forward => {
+                self.end_composition();
+                self.begin_edit(false);
+                self.doc.table_add_row(block, row + 1);
+                Focus::Cell {
+                    block,
+                    row: row + 1,
+                    col: 0,
+                }
+            }
+            _ => Focus::Cell { block, row, col },
+        };
+        self.set_focus(next);
+        self.after_move();
+    }
+
+    fn motion(&mut self, motion: Motion, extend: bool) {
+        self.end_composition();
+        self.typing = false;
+        self.image = None;
+        let Some(p) = self.para_mut() else { return };
+        match (extend, p.editor.selection()) {
+            (true, Selection::None) => {
+                let anchor = p.editor.cursor();
+                p.editor.set_selection(Selection::Normal(anchor));
+            }
+            (false, _) => p.editor.set_selection(Selection::None),
+            _ => {}
+        }
+        let (before, len) = (p.caret(), p.text().len());
+        let (x, y, _) = p.caret_rect();
+        self.act(Action::Motion(motion));
+        let stayed_on_line = self.para().is_some_and(|p| p.caret_rect().1 == y);
+        // At the edge of a paragraph the caret carries on into the neighbouring one.
+        let step = match motion {
+            Motion::Up if stayed_on_line => -1,
+            Motion::Left if before == 0 => -1,
+            Motion::Down if stayed_on_line => 1,
+            Motion::Right if before == len => 1,
+            _ => 0,
+        };
+        if step != 0 && !extend {
+            let vertical = matches!(motion, Motion::Up | Motion::Down);
+            if let Some(next) = self.neighbor(step, vertical) {
+                self.set_focus(next);
+                let height = self.para().map_or(1, ParaBlock::text_height);
+                match motion {
+                    Motion::Up => self.act(Action::Click { x, y: height - 1 }),
+                    Motion::Down => self.act(Action::Click { x, y: 0 }),
+                    Motion::Left => self.act(Action::Motion(Motion::BufferEnd)),
+                    _ => self.act(Action::Motion(Motion::BufferStart)),
+                }
+            }
+        }
+        self.after_move();
+    }
+
+    /// Mouse press or drag at document point `(x, y)`.
+    fn point_at(&mut self, x: i32, y: i32, press: bool, double: bool) {
+        if press {
+            let Some(idx) = self.doc.block_at_y(y) else {
+                return;
+            };
+            let to = self.doc.focus_at(idx, x, y);
+            self.set_focus(to);
+        }
+        // A click on an image selects it; the caret stays where it was.
+        if self.image.is_some() {
+            return;
+        }
+        let Some((left, top)) = self.para().map(|p| (p.x_left, p.y_top)) else {
+            return;
+        };
+        let (x, y) = (x - left, y - top);
+        self.act(match (press, double) {
+            (true, true) => Action::DoubleClick { x, y },
+            (true, false) => Action::Click { x, y },
+            (false, _) => Action::Drag { x, y },
+        });
+        self.sync_style();
+    }
+
+    fn page(&mut self, direction: i32) {
+        self.end_composition();
+        let Some(p) = self.para() else { return };
+        let (x, y, h) = p.caret_rect();
+        let on_screen = self.vt.doc_to_canvas(p.x_left + x, p.y_top + y + h / 2);
+        self.vt.scroll_y_px += direction * (self.vt.px_h as i32 - self.vt.cell_h as i32);
+        self.clamp_scroll();
+        let (x, y) = self.vt.canvas_to_doc(on_screen.0, on_screen.1);
+        self.point_at(x, y.clamp(0, self.doc.height - 1), true, false);
+    }
+
+    /// Scrolls block `idx` to the top of the view and puts the caret at its start.
+    fn jump_to(&mut self, idx: usize) {
+        if self.doc.para(idx).is_none() {
+            return;
+        }
+        self.set_focus(Focus::Paragraph(idx));
+        if let Some(p) = self.para_mut() {
+            p.editor.set_selection(Selection::None);
+            p.set_caret(0);
+        }
+        self.vt.scroll_y_px = self.doc.blocks[idx].y_top();
+        self.clamp_scroll();
+        self.sync_style();
+    }
+
+    fn set_panel(&mut self, panel: Option<Panel>) {
+        let was_open = self.panel.is_some();
+        self.panel = panel;
+        if was_open != self.panel.is_some() {
+            self.relayout((self.vt.term_w, self.vt.term_h));
+        }
+    }
+
+    fn toggle_panel(&mut self, panel: Panel) {
+        self.end_composition();
+        let same =
+            self.panel.as_ref().map(std::mem::discriminant) == Some(std::mem::discriminant(&panel));
+        self.set_panel((!same).then_some(panel));
+    }
+
+    /// Recomputes the geometry for a terminal size or sidebar change and repaints from scratch.
+    fn relayout(&mut self, term: (u16, u16)) {
+        let scroll = self.vt.scroll_y_px;
+        self.vt = ViewportTransform::new(term, self.caps.cell_px, self.panel.is_some(), scroll);
+        self.doc.set_width(self.vt.text_w);
+        self.clamp_scroll();
+        self.force_full = true;
+    }
+
+    pub fn resize(&mut self, term_w: u16, term_h: u16) {
+        self.relayout((term_w, term_h));
+    }
+
+    // ---- sidebar ------------------------------------------------------------------------------
+
+    fn sidebar(&self) -> (String, Vec<SidebarItem>, Option<usize>) {
+        match &self.panel {
+            Some(Panel::Outline) => {
+                let items = self
+                    .doc
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, block)| match block {
+                        CanvasBlock::Paragraph(p) => p.heading_level.map(|level| SidebarItem {
+                            label: format!(
+                                "{}{}",
+                                "  ".repeat(usize::from(level.saturating_sub(1))),
+                                p.text()
+                            ),
+                            block: Some(idx),
+                        }),
+                        CanvasBlock::Table(_) => None,
+                    })
+                    .collect();
+                (" Outline".to_string(), items, None)
+            }
+            Some(Panel::Comments) => {
+                let items = self
+                    .docx
+                    .comments()
+                    .iter()
+                    .map(|c| SidebarItem {
+                        label: format!("{}: {}", c.author.as_deref().unwrap_or("?"), c.text),
+                        block: self.doc.blocks.iter().position(|b| match b {
+                            CanvasBlock::Paragraph(p) => {
+                                c.anchor_path.is_some() && p.orig_path == c.anchor_path
+                            }
+                            CanvasBlock::Table(_) => false,
+                        }),
+                    })
+                    .collect();
+                (" Comments".to_string(), items, None)
+            }
+            Some(Panel::Fonts(picker)) => {
+                let items = filter_families(&self.families, &picker.query)
+                    .into_iter()
+                    .map(|name| SidebarItem {
+                        label: name.to_string(),
+                        block: None,
+                    })
+                    .collect();
+                (
+                    format!(" Font: {}_", picker.query),
+                    items,
+                    Some(picker.selected),
+                )
+            }
+            Some(Panel::Help) => {
+                let items = KEYMAP
+                    .iter()
+                    .map(|line| SidebarItem {
+                        label: (*line).to_string(),
+                        block: None,
+                    })
+                    .collect();
+                (" Keys".to_string(), items, None)
+            }
+            None => (String::new(), Vec::new(), None),
+        }
+    }
+
+    /// First sidebar item shown, so that the selected one stays visible.
+    fn sidebar_offset(&self, selected: Option<usize>) -> usize {
+        let visible = usize::from(self.vt.canvas_rows.saturating_sub(1));
+        selected.map_or(0, |s| (s + 1).saturating_sub(visible))
+    }
+
+    fn sidebar_click(&mut self, row: u16) {
+        let (_, items, selected) = self.sidebar();
+        let Some(item) = usize::from(row)
+            .checked_sub(2)
+            .map(|i| i + self.sidebar_offset(selected))
+            .filter(|&i| i < items.len())
+        else {
+            return;
+        };
+        if let Some(Panel::Fonts(picker)) = &mut self.panel {
+            picker.selected = item;
+            self.pick_font();
+        } else if let Some(idx) = items[item].block {
+            self.jump_to(idx);
+        }
+    }
+
+    // ---- font picker --------------------------------------------------------------------------
+
+    fn pick_font(&mut self) {
+        let Some(Panel::Fonts(picker)) = &self.panel else {
+            return;
+        };
+        let chosen = filter_families(&self.families, &picker.query)
+            .get(picker.selected)
+            .map(|name| (*name).to_string());
+        self.set_panel(None);
+        if let Some(name) = chosen {
+            self.status = format!("Font: {name}");
+            self.apply_style(|run| run.font = Some(name.clone()));
+        }
+    }
+
+    fn picker_key(&mut self, key: KeyEvent) {
+        let Some(Panel::Fonts(picker)) = &mut self.panel else {
+            return;
+        };
+        let matches = filter_families(&self.families, &picker.query).len();
+        match key.code {
+            KeyCode::Esc | KeyCode::F(5) => self.set_panel(None),
+            KeyCode::Enter => self.pick_font(),
+            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+            KeyCode::Down => picker.selected = (picker.selected + 1).min(matches.saturating_sub(1)),
+            KeyCode::Backspace => {
+                picker.query.pop();
+                picker.selected = 0;
+            }
+            _ => {
+                if let Some(ch) = printable_text_char(key) {
+                    picker.query.push(ch);
+                    picker.selected = 0;
+                }
+            }
+        }
+    }
+
+    // ---- prompts, find, save ------------------------------------------------------------------
+
+    fn prompt_key(&mut self, key: KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match (self.prompt.take(), key.code) {
+            (Some(Prompt::Quit), KeyCode::Char('s' | 'S')) => match self.path.clone() {
+                Some(path) => {
+                    self.save(path);
+                    if !self.dirty() {
+                        self.exit = Some(ExitRequest::Quit);
+                    }
+                }
+                None => {
+                    self.quit_after_save = true;
+                    self.prompt = Some(Prompt::SaveAs(String::new()));
+                }
+            },
+            (Some(Prompt::Quit), KeyCode::Char('d' | 'D')) => self.exit = Some(ExitRequest::Quit),
+            (Some(Prompt::Quit), KeyCode::Esc) => {}
+            (Some(Prompt::Quit), _) => self.prompt = Some(Prompt::Quit),
+            (Some(_), KeyCode::Esc) => self.quit_after_save = false,
+            (Some(Prompt::SaveAs(name)), KeyCode::Enter) => {
+                if name.trim().is_empty() {
+                    self.prompt = Some(Prompt::SaveAs(name));
+                    return;
+                }
+                self.save(PathBuf::from(name.trim()));
+                if std::mem::take(&mut self.quit_after_save) && !self.dirty() {
+                    self.exit = Some(ExitRequest::Quit);
+                }
+            }
+            (Some(Prompt::Find(query)), KeyCode::Enter) => {
+                self.find(&query, !shift);
+                self.prompt = Some(Prompt::Find(query));
+            }
+            (Some(Prompt::Table(size)), KeyCode::Enter) => self.insert_table(&size),
+            (Some(Prompt::Image(path)), KeyCode::Enter) => self.insert_image(&path),
+            (Some(Prompt::TableAction), KeyCode::Char(ch)) => {
+                self.table_action(ch.to_ascii_lowercase());
+            }
+            (Some(mut prompt), code) => {
+                if let Prompt::SaveAs(text)
+                | Prompt::Find(text)
+                | Prompt::Table(text)
+                | Prompt::Image(text) = &mut prompt
+                {
+                    edit_line(text, key, code);
+                }
+                self.prompt = Some(prompt);
+            }
+            (None, _) => {}
+        }
+    }
+
+    // ---- tables and images --------------------------------------------------------------------
+
+    /// Inserts an empty table of `size` (`rows x cols`; `2x3` when blank) after the active
+    /// block and moves into its first cell.
+    fn insert_table(&mut self, size: &str) {
+        let size = if size.trim().is_empty() {
+            "2x3"
+        } else {
+            size.trim()
+        };
+        let count = |text: &str| text.trim().parse::<usize>().ok().filter(|&n| n > 0);
+        let parsed = size.split_once(['x', 'X']);
+        let Some((rows, cols)) = parsed.and_then(|(r, c)| count(r).zip(count(c))) else {
+            self.status = format!("Table size \"{size}\" is not rows x cols, such as 2x3");
+            return;
+        };
+        self.begin_edit(false);
+        let at = (self.active + 1).min(self.doc.blocks.len());
+        self.doc.insert_table(at, rows, cols);
+        self.place(Focus::Cell {
+            block: at,
+            row: 0,
+            col: 0,
+        });
+        self.status = format!("Inserted a {rows}x{cols} table");
+        self.after_move();
+    }
+
+    /// One key of the `Alt+T` menu, acting on the focused cell's row, column or table.
+    fn table_action(&mut self, key: char) {
+        let Focus::Cell { block, row, col } = self.focus() else {
+            return;
+        };
+        let merged = self.doc.table(block).is_some_and(|t| t.has_merged_cells);
+        match key {
+            'c' | 'x' if merged => {
+                self.status =
+                    "This table has merged cells: its columns cannot be added or deleted".into();
+                return;
+            }
+            'n' => {
+                self.prompt = Some(Prompt::Table(String::new()));
+                return;
+            }
+            'r' | 'd' | 'c' | 'x' => self.begin_edit(false),
+            _ => {
+                self.prompt = Some(Prompt::TableAction);
+                return;
+            }
+        }
+        match key {
+            'r' => {
+                self.doc.table_add_row(block, row + 1);
+                self.cell = (row + 1, col);
+            }
+            'd' => self.doc.table_delete_row(block, row),
+            'c' => {
+                self.doc.table_add_col(block, col + 1);
+                self.cell = (row, col + 1);
+            }
+            _ => self.doc.table_delete_col(block, col),
+        }
+        self.clamp_focus();
+        self.after_move();
+    }
+
+    /// Reads the image file at `path` and inserts it in a paragraph of its own after the
+    /// active block, selected.
+    fn insert_image(&mut self, path: &str) {
+        let path = Path::new(path.trim().trim_matches('"'));
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        let before = self.snapshot();
+        let at = (self.active + 1).min(self.doc.blocks.len());
+        let inserted = std::fs::read(path)
+            .map_err(|err| err.to_string())
+            .and_then(|bytes| self.doc.insert_image(at, bytes, name, None));
+        match inserted {
+            Ok(()) => {
+                self.undo.record(before);
+                self.typing = false;
+                self.place(Focus::Image {
+                    block: at,
+                    image_idx: 0,
+                });
+                self.status = format!("Inserted image {}", path.display());
+                self.after_move();
+            }
+            Err(err) => self.status = format!("Image not inserted: {err}"),
+        }
+    }
+
+    /// Selects the next (or previous) occurrence of `query`, ignoring ASCII case, wrapping round.
+    fn find(&mut self, query: &str, forward: bool) {
+        if query.is_empty() {
+            return;
+        }
+        let needle = query.to_ascii_lowercase();
+        let hits: Vec<(usize, usize)> = (0..self.doc.blocks.len())
+            .filter_map(|idx| Some((idx, self.doc.para(idx)?.text().to_ascii_lowercase())))
+            .flat_map(|(idx, text)| {
+                text.match_indices(&needle)
+                    .map(|(at, _)| (idx, at))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let here = self
+            .para()
+            .map_or(0, |p| p.selection().map_or(p.caret(), |s| s.0));
+        let here = (self.active, here);
+        let hit = if forward {
+            hits.iter().find(|&&h| h > here).or(hits.first())
+        } else {
+            hits.iter().rev().find(|&&h| h < here).or(hits.last())
+        };
+        match hit.copied() {
+            Some((idx, at)) => {
+                self.set_focus(Focus::Paragraph(idx));
+                if let Some(p) = self.para_mut() {
+                    p.select(at, at + needle.len());
+                }
+                self.after_move();
+                self.status = format!("{} matches", hits.len());
+            }
+            None => self.status = format!("No match for \"{query}\""),
+        }
+    }
+
+    /// Writes the document to `dst`, then continues from the saved file. A failed save changes
+    /// nothing: the edits and the previous baseline stay.
+    pub fn save(&mut self, dst: PathBuf) {
+        self.end_composition();
+        let edits = diff_to_edits(&self.baseline, &self.doc);
+        let opts = EditOptions {
+            author: self.author.clone(),
+            timestamp_utc: None,
+            strip_signatures: true,
+        };
+        let saved = self
+            .docx
+            .apply_edits_save(&dst, &edits, &opts)
+            .and_then(|outcome| Ok((outcome, DocxDocument::open(&dst)?)));
+        match saved {
+            Ok((outcome, reopened)) => {
+                let caret = self.caret();
+                let (baseline, ids_kept) = self.doc.rebase(&reopened);
+                if !ids_kept {
+                    self.undo.clear();
+                }
+                self.baseline = baseline;
+                self.docx = reopened;
+                self.path = Some(dst);
+                self.clamp_focus();
+                if let Some(p) = self.para_mut() {
+                    p.set_caret(caret);
+                }
+                self.clamp_scroll();
+                self.status = if outcome.signature_stripped {
+                    "Saved (removed digital signature)".to_string()
+                } else {
+                    "Saved".to_string()
+                };
+            }
+            Err(err) => self.status = format!("Save failed: {err}"),
+        }
+    }
+
+    fn copy(&mut self) {
+        if let Some(text) = self.para().and_then(|p| p.editor.copy_selection()) {
+            self.status = format!("Copied {} characters", text.chars().count());
+            self.clipboard.clone_from(&text);
+            self.osc52 = Some(text);
+        }
+    }
+
+    // ---- events -------------------------------------------------------------------------------
+
+    pub fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Paste(text) => self.paste(&text),
+            Event::Resize(w, h) => self.resize(w, h),
+            _ => {}
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if !is_actionable_key(key) {
+            return;
+        }
+        if self.prompt.is_some() {
+            return self.prompt_key(key);
+        }
+        if matches!(self.panel, Some(Panel::Fonts(_))) {
+            return self.picker_key(key);
+        }
+        if let Some(ch) = printable_text_char(key) {
+            if self.hangul_mode && ch.is_ascii_alphabetic() {
+                if let Some(composed) = self.composer.push_ascii(ch) {
+                    return self.replace_preedit(&composed.committed, composed.preedit);
+                }
+            }
+            return self.type_text(ch.encode_utf8(&mut [0; 4]));
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Char(ch) if ctrl => self.ctrl_key(ch.to_ascii_lowercase(), shift),
+            KeyCode::Char('o' | 'O') if alt => self.toggle_panel(Panel::Outline),
+            KeyCode::Char('c' | 'C') if alt => self.toggle_panel(Panel::Comments),
+            KeyCode::Char('k' | 'K') if alt => self.cycle_color(),
+            KeyCode::Char('t' | 'T') if alt => {
+                self.end_composition();
+                self.prompt = Some(match self.focus() {
+                    Focus::Cell { .. } => Prompt::TableAction,
+                    _ => Prompt::Table(String::new()),
+                });
+            }
+            KeyCode::Char('i' | 'I') if alt => {
+                self.end_composition();
+                self.prompt = Some(Prompt::Image(String::new()));
+            }
+            KeyCode::F(1) => self.toggle_panel(Panel::Help),
+            KeyCode::F(2) => {
+                self.end_composition();
+                self.hangul_mode = !self.hangul_mode;
+            }
+            KeyCode::F(3) => self.resize_font(-2),
+            KeyCode::F(4) => self.resize_font(2),
+            KeyCode::F(5) => self.toggle_panel(Panel::Fonts(FontPicker::default())),
+            KeyCode::F(6) => {
+                self.end_composition();
+                self.exit = Some(ExitRequest::SwitchToText);
+            }
+            KeyCode::Esc => {
+                self.end_composition();
+                if self.panel.is_some() {
+                    self.set_panel(None);
+                } else if let Some(p) = self.para_mut() {
+                    p.editor.set_selection(Selection::None);
+                }
+                self.image = None;
+            }
+            KeyCode::Enter => {
+                self.end_composition();
+                self.begin_edit(false);
+                self.split_at_caret();
+                self.scroll_to_caret();
+            }
+            KeyCode::Tab | KeyCode::BackTab if matches!(self.focus(), Focus::Cell { .. }) => {
+                self.cell_tab(key.code == KeyCode::Tab && !shift);
+            }
+            KeyCode::Tab => self.type_text("\t"),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete_forward(),
+            KeyCode::Left => self.motion(Motion::Left, shift),
+            KeyCode::Right => self.motion(Motion::Right, shift),
+            KeyCode::Up => self.motion(Motion::Up, shift),
+            KeyCode::Down => self.motion(Motion::Down, shift),
+            KeyCode::Home if ctrl => {
+                self.jump_to(self.doc.adjacent_para(usize::MAX, 1).unwrap_or(0))
+            }
+            KeyCode::End if ctrl => {
+                if let Some(last) = self.doc.adjacent_para(self.doc.blocks.len(), -1) {
+                    self.set_focus(Focus::Paragraph(last));
+                    self.motion(Motion::BufferEnd, false);
+                }
+            }
+            KeyCode::Home => self.motion(Motion::Home, shift),
+            KeyCode::End => self.motion(Motion::End, shift),
+            KeyCode::PageUp => self.page(-1),
+            KeyCode::PageDown => self.page(1),
+            _ => {}
+        }
+    }
+
+    fn ctrl_key(&mut self, ch: char, shift: bool) {
+        match (ch, shift) {
+            ('q', _) => {
+                self.end_composition();
+                if self.dirty() {
+                    self.prompt = Some(Prompt::Quit);
+                } else {
+                    self.exit = Some(ExitRequest::Quit);
+                }
+            }
+            ('s', false) if self.path.is_some() => {
+                if let Some(path) = self.path.clone() {
+                    self.save(path);
+                }
+            }
+            ('s', _) => {
+                let name = self.path.as_ref().map(|p| p.display().to_string());
+                self.prompt = Some(Prompt::SaveAs(name.unwrap_or_default()));
+            }
+            ('f', true) => self.toggle_panel(Panel::Fonts(FontPicker::default())),
+            ('f', false) => {
+                self.end_composition();
+                self.prompt = Some(Prompt::Find(String::new()));
+            }
+            ('b', _) => {
+                let bold = !self.style.bold;
+                self.apply_style(|run| run.bold = bold);
+            }
+            ('i', _) => {
+                let italic = !self.style.italic;
+                self.apply_style(|run| run.italic = italic);
+            }
+            ('u', _) => {
+                let underline = !self.style.underline;
+                self.apply_style(|run| run.underline = underline);
+            }
+            ('c', true) => self.cycle_color(),
+            ('c', false) => self.copy(),
+            ('x', _) => {
+                self.end_composition();
+                self.copy();
+                self.begin_edit(false);
+                self.delete_selection();
+            }
+            ('v', _) => {
+                let text = self.clipboard.clone();
+                self.paste(&text);
+            }
+            ('a', _) => {
+                self.end_composition();
+                if let Some(p) = self.para_mut() {
+                    p.select(0, p.text().len());
+                }
+            }
+            ('z', false) => self.undo(),
+            ('y', _) | ('z', true) => self.redo(),
+            _ => {}
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let wheel = 3 * self.vt.cell_h as i32;
+        match mouse.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let down = mouse.kind == MouseEventKind::ScrollDown;
+                self.vt.scroll_y_px += if down { wheel } else { -wheel };
+                self.clamp_scroll();
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let in_rows = mouse.row >= 1 && mouse.row <= self.vt.canvas_rows;
+                if in_rows && mouse.column < self.vt.sidebar_w {
+                    return self.sidebar_click(mouse.row);
+                }
+                if let Some((x, y)) = self.vt.cell_to_doc(mouse.column, mouse.row) {
+                    let double = self.last_click.is_some_and(|(at, col, row)| {
+                        at.elapsed() < Duration::from_millis(380)
+                            && (col, row) == (mouse.column, mouse.row)
+                    });
+                    self.last_click = Some((Instant::now(), mouse.column, mouse.row));
+                    self.dragging = true;
+                    self.point_at(x, y, true, double);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                if let Some((x, y)) = self.vt.cell_to_doc(mouse.column, mouse.row) {
+                    self.point_at(x, y, false, false);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.dragging = false,
+            _ => {}
+        }
+    }
+
+    // ---- frame --------------------------------------------------------------------------------
+
+    fn toolbar_text(&self) -> String {
+        let name = self.path.as_ref().and_then(|p| p.file_name()).map_or_else(
+            || "Untitled".to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let flag = |on: bool, ch: char| if on { ch } else { '·' };
+        format!(
+            " {name}{} │ {} {}pt │ {}{}{} │ #{} │ F2 {} │ F6:Text │ F1 Help",
+            if self.dirty() { "*" } else { "" },
+            self.style.font.as_deref().unwrap_or(layout::DEFAULT_FONT),
+            f32::from(self.style.font_size_half_pt.unwrap_or(DEFAULT_HALF_PT)) / 2.0,
+            flag(self.style.bold, 'B'),
+            flag(self.style.italic, 'I'),
+            flag(self.style.underline, 'U'),
+            self.style.color.as_deref().unwrap_or(PALETTE[0]),
+            if self.hangul_mode { "한" } else { "EN" },
+        )
+    }
+
+    fn status_text(&self) -> String {
+        match &self.prompt {
+            Some(Prompt::SaveAs(name)) => format!(" Save as: {name}_   (Enter save · Esc cancel)"),
+            Some(Prompt::Find(query)) => {
+                format!(" Find: {query}_   (Enter next · Shift+Enter previous · Esc close)")
+            }
+            Some(Prompt::Quit) => " Unsaved changes: Save (S) / Discard (D) / Cancel (Esc)".into(),
+            Some(Prompt::Table(size)) => {
+                format!(" Table (rows x cols, default 2x3): {size}_   (Enter insert · Esc cancel)")
+            }
+            Some(Prompt::TableAction) => " Table: (R) row below · (D) delete row · (C) column \
+                                          right · (X) delete column · (N) new table · Esc"
+                .into(),
+            Some(Prompt::Image(path)) => {
+                format!(" Insert image path: {path}_   (Enter insert · Esc cancel)")
+            }
+            None => format!(
+                " {} · render {:.1}ms · encode {:.1}ms · {}/{} rows │ {}",
+                self.caps.protocol.as_str(),
+                self.stats.render_ms,
+                self.stats.encode_ms,
+                self.stats.dirty_rows,
+                self.vt.canvas_rows,
+                self.status
+            ),
+        }
+    }
+
+    /// Paints one frame: native toolbar, status bar and sidebar cells, then the changed canvas
+    /// pixels, then the hardware cursor at the caret.
+    pub fn emit_frame<W: Write>(&mut self, out: &mut W) -> Result<()> {
+        let vt = self.vt;
+        if std::mem::take(&mut self.force_full) {
+            // Old pixels sit at a stale position or size: drop them and repaint everything.
+            if self.tracker.was_kitty_used() {
+                out.write_all(kitty_cleanup_sequence())?;
+            }
+            out.write_all(b"\x1b[2J")?;
+            self.prev_rgba.clear();
+        }
+        let started = Instant::now();
+        let show_caret = !self.modal();
+        let focus = self.focus();
+        render::paint_canvas(
+            &mut self.doc,
+            &mut self.swash,
+            &vt,
+            focus,
+            show_caret,
+            &mut self.cur_rgba,
+        );
+        self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.0;
+
+        render::write_cells(out, (0, 0), vt.term_w, TOOLBAR, &self.toolbar_text())?;
+        let status_row = vt.term_h.saturating_sub(1);
+        render::write_cells(out, (0, status_row), vt.term_w, STATUS, &self.status_text())?;
+        if vt.sidebar_w > 0 {
+            let (title, items, selected) = self.sidebar();
+            let offset = self.sidebar_offset(selected);
+            render::write_cells(out, (0, 1), vt.sidebar_w, TOOLBAR, &title)?;
+            for row in 2..=vt.canvas_rows {
+                let item = usize::from(row - 2) + offset;
+                let label = items.get(item).map_or("", |i| i.label.as_str());
+                let colors = if selected == Some(item) && item < items.len() {
+                    SIDEBAR_PICK
+                } else {
+                    SIDEBAR
+                };
+                render::write_cells(out, (0, row), vt.sidebar_w, colors, &format!(" {label}"))?;
+            }
+        }
+
+        let started = Instant::now();
+        if self.caps.protocol == TerminalImageProtocol::Sixel {
+            let strip = render::dirty_strip(
+                &self.cur_rgba,
+                &self.prev_rgba,
+                vt.px_w,
+                vt.cell_h,
+                vt.canvas_rows,
+            );
+            self.stats.dirty_rows = strip.map_or(0, |s| s.rows);
+            if let Some(strip) = strip {
+                render::emit_sixel_strip(out, &self.cur_rgba, &mut self.prev_rgba, &vt, strip)?;
+            }
+        } else if self.cur_rgba != self.prev_rgba {
+            let payload = render::pixel_frame_payload(&self.cur_rgba, &vt, self.caps)?;
+            write!(out, "\x1b[2;{}H{payload}", vt.canvas_col0 + 1)?;
+            self.prev_rgba.clone_from(&self.cur_rgba);
+            self.stats.dirty_rows = vt.canvas_rows;
+            let placed = ActivePixelGraphic::new(
+                "canvas",
+                Rect::new(vt.canvas_col0, 1, vt.canvas_cols, vt.canvas_rows),
+                self.caps.protocol,
+                payload.len(),
+            );
+            self.tracker.commit(vec![placed], (vt.term_w, vt.term_h));
+        } else {
+            self.stats.dirty_rows = 0;
+        }
+        self.stats.encode_ms = started.elapsed().as_secs_f32() * 1000.0;
+
+        match self.caret_cell().filter(|_| show_caret) {
+            Some((col, row)) => write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1)?,
+            None => out.write_all(b"\x1b[?25l")?,
+        }
+        if let Some(text) = self.osc52.take() {
+            write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+        }
+        Ok(())
+    }
+
+    /// Removes Kitty image placements before the terminal goes back to the shell or text viewer.
+    pub fn leave<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        flush_kitty_cleanup_if_used(out, self.tracker.was_kitty_used())?;
+        out.flush()
+    }
+}
+
+/// Applies one key to a single-line prompt input.
+fn edit_line(text: &mut String, key: KeyEvent, code: KeyCode) {
+    if code == KeyCode::Backspace {
+        text.pop();
+    } else if let Some(ch) = printable_text_char(key) {
+        text.push(ch);
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        let sextet = |shift: u32| TABLE[((n >> shift) & 63) as usize] as char;
+        out.push(sextet(18));
+        out.push(sextet(12));
+        out.push(if chunk.len() > 1 { sextet(6) } else { '=' });
+        out.push(if chunk.len() > 2 { sextet(0) } else { '=' });
+    }
+    out
+}
+
+/// Runs the interactive WYSIWYG pixel canvas editor until quit or `F6` mode switch.
+pub fn run_canvas(doc: DocxDocument, launch: CanvasLaunch) -> Result<CanvasExit> {
+    let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
+    let mut app = CanvasApp::new(doc, launch, crossterm::terminal::size()?);
+    let mut out = BufWriter::with_capacity(256 * 1024, io::stdout());
+    while app.exit.is_none() {
+        let sync = SyncGuard::begin()?;
+        app.emit_frame(&mut out)?;
+        out.flush()?;
+        sync.finish()?;
+        app.handle_event(event::read()?);
+        // Drain what is already queued so fast typing or dragging paints once.
+        while app.exit.is_none() && event::poll(Duration::ZERO)? {
+            app.handle_event(event::read()?);
+        }
+    }
+    app.leave(&mut out)?;
+    Ok(app.into_exit())
+}

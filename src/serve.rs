@@ -1,5 +1,5 @@
 //! Hardened loopback HTTP API (`/api/outline`, `/api/get`, `/api/revisions`, `/api/comments`,
-//! `/api/fill`) plus Streamable HTTP `/mcp`.
+//! `/api/fill`, `/api/new`, `/api/set`, `/api/table`, `/api/image`) plus Streamable HTTP `/mcp`.
 
 use std::{
     collections::BTreeMap,
@@ -21,7 +21,10 @@ use serde::Deserialize;
 
 use crate::{
     mcp::{DocxMcp, SERVER_NAME},
-    ops::{self, FillResult, OutsideRoot, PathScope},
+    ops::{
+        self, EditResult, FillResult, InsertImageParams, NewResult, OutsideRoot, PathScope,
+        SetParagraphParams, TableEditParams,
+    },
 };
 
 #[derive(Clone)]
@@ -48,17 +51,56 @@ struct FillBody {
     vars: BTreeMap<String, String>,
 }
 
+#[derive(Deserialize)]
+struct NewBody {
+    output_path: String,
+}
+
+#[derive(Deserialize)]
+struct SetBody {
+    path: String,
+    output_path: Option<String>,
+    #[serde(flatten)]
+    params: SetParagraphParams,
+}
+
+#[derive(Deserialize)]
+struct TableBody {
+    path: String,
+    output_path: Option<String>,
+    #[serde(flatten)]
+    params: TableEditParams,
+}
+
+#[derive(Deserialize)]
+struct ImageBody {
+    path: String,
+    image_path: String,
+    output_path: Option<String>,
+    #[serde(flatten)]
+    params: InsertImageParams,
+}
+
 fn forbidden(err: OutsideRoot) -> ApiError {
     ApiError::forbidden(err.to_string())
 }
 
-/// Resolves a document path: `403` outside `--root`, `404` when there is no file.
-fn document(state: &AppState, raw: &str) -> Result<PathBuf, ApiError> {
+/// Resolves an input file path: `403` outside `--root`, `404` when there is no file.
+fn existing(state: &AppState, raw: &str, what: &str) -> Result<PathBuf, ApiError> {
     let path = state.scope.resolve(raw).map_err(forbidden)?;
     if !path.is_file() {
-        return Err(ApiError::not_found(format!("no document at {raw:?}")));
+        return Err(ApiError::not_found(format!("no {what} at {raw:?}")));
     }
     Ok(path)
+}
+
+fn document(state: &AppState, raw: &str) -> Result<PathBuf, ApiError> {
+    existing(state, raw, "document")
+}
+
+fn output(state: &AppState, raw: Option<&str>) -> Result<Option<PathBuf>, ApiError> {
+    raw.map(|raw| state.scope.resolve(raw).map_err(forbidden))
+        .transpose()
 }
 
 /// `404` for a missing target, `400` for everything else the caller sent.
@@ -82,6 +124,10 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/revisions", get(http_revisions))
         .route("/api/comments", get(http_comments))
         .route("/api/fill", post(http_fill))
+        .route("/api/new", post(http_new))
+        .route("/api/set", post(http_set))
+        .route("/api/table", post(http_table))
+        .route("/api/image", post(http_image))
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -135,6 +181,67 @@ async fn http_fill(
     let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
     Ok(Json(
         ops::fill(&path, &output, &body.vars).map_err(op_error)?,
+    ))
+}
+
+async fn http_new(
+    State(state): State<AppState>,
+    body: Result<Json<NewBody>, JsonRejection>,
+) -> Result<Json<NewResult>, ApiError> {
+    if state.read_only {
+        return Err(ApiError::forbidden("server is running with --read-only"));
+    }
+    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    Ok(Json(ops::create_new(&output).map_err(op_error)?))
+}
+
+async fn http_set(
+    State(state): State<AppState>,
+    body: Result<Json<SetBody>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    if state.read_only {
+        return Err(ApiError::forbidden("server is running with --read-only"));
+    }
+    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let path = document(&state, &body.path)?;
+    let output = match &body.output_path {
+        Some(raw) => Some(state.scope.resolve(raw).map_err(forbidden)?),
+        None => None,
+    };
+    Ok(Json(
+        ops::set_paragraph(&path, output.as_deref(), body.params).map_err(op_error)?,
+    ))
+}
+
+async fn http_table(
+    State(state): State<AppState>,
+    body: Result<Json<TableBody>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    if state.read_only {
+        return Err(ApiError::forbidden("server is running with --read-only"));
+    }
+    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let path = document(&state, &body.path)?;
+    let output = output(&state, body.output_path.as_deref())?;
+    Ok(Json(
+        ops::table_edit(&path, output.as_deref(), body.params).map_err(op_error)?,
+    ))
+}
+
+async fn http_image(
+    State(state): State<AppState>,
+    body: Result<Json<ImageBody>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    if state.read_only {
+        return Err(ApiError::forbidden("server is running with --read-only"));
+    }
+    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let path = document(&state, &body.path)?;
+    let image = existing(&state, &body.image_path, "image")?;
+    let output = output(&state, body.output_path.as_deref())?;
+    Ok(Json(
+        ops::insert_image(&path, &image, output.as_deref(), body.params).map_err(op_error)?,
     ))
 }
 
