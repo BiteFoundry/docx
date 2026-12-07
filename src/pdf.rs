@@ -8,7 +8,9 @@ use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use bitefoundry_docx::{BorderSpec, CellBorders, DocxDocument, NoteKind, StyledRunInput};
+use bitefoundry_docx::{
+    BorderSpec, CellBorders, DocxDocument, NoteKind, StyledRunInput, WatermarkSpec,
+};
 use bitefoundry_runtime::canonicalize_existing_ancestor;
 use cosmic_text::{
     fontdb, Attrs, Buffer, Color, Family, FontSystem, LayoutRun, Metrics, Shaping, UnderlineStyle,
@@ -28,8 +30,8 @@ use krilla::{Data, Document};
 use serde::Serialize;
 
 use crate::canvas::layout::{
-    glyph_highlight, glyph_shading, run_leaders, shown_text, BoxPaint, CanvasBlock, CanvasDoc,
-    InlineAnchor, InlineAnchorKind, MarkupView, DEFAULT_FONT, INK,
+    glyph_highlight, glyph_shading, run_leaders, shown_text, watermark_buffer, BoxPaint,
+    CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind, MarkupView, DEFAULT_FONT, INK,
 };
 use crate::canvas::paginate::{
     paginate, PageLayout, PageSheet, PageSliceKind, PaginatedTable, ResolvedStoryPara,
@@ -161,6 +163,19 @@ pub fn draw_layout_run(
     oy_px: f32,
     default_color: Color,
 ) -> Result<()> {
+    let ink = (default_color, NormalizedF32::ONE);
+    draw_run(surface, fonts, cache, run, (ox_px, oy_px), ink)
+}
+
+/// [`draw_layout_run`] with the opacity the glyphs are filled at.
+fn draw_run(
+    surface: &mut Surface<'_>,
+    fonts: &FontSystem,
+    cache: &mut PdfFontCache,
+    run: &LayoutRun<'_>,
+    (ox_px, oy_px): (f32, f32),
+    (default_color, opacity): (Color, NormalizedF32),
+) -> Result<()> {
     let glyphs = run.glyphs;
     if glyphs.is_empty() {
         return Ok(());
@@ -213,7 +228,10 @@ pub fn draw_layout_run(
         }
         let (r, g, b, _) = color.as_rgba_tuple();
         surface.set_stroke(None);
-        surface.set_fill(Some(fill_color(r, g, b)));
+        surface.set_fill(Some(Fill {
+            opacity,
+            ..fill_color(r, g, b)
+        }));
         let origin = Point::from_xy(
             (ox_px + first.x) * PX_TO_PT,
             (oy_px + run.line_y + dy_px) * PX_TO_PT,
@@ -323,9 +341,46 @@ struct Painter<'a> {
     cache: PdfFontCache,
     /// Rectangle in points and target of each link on the page.
     links: Vec<(Rect, String)>,
+    /// Text watermark behind every page.
+    watermark: Option<&'a WatermarkSpec>,
 }
 
 impl Painter<'_> {
+    /// Draws the watermark about the centre of `sheet`, turned up to the right when it is
+    /// diagonal. It is drawn before the page's own content, which so lies over it.
+    fn watermark(&mut self, surface: &mut Surface<'_>, sheet: &PageSheet) -> Result<()> {
+        let Some(mark) = self.watermark.filter(|m| !m.text.trim().is_empty()) else {
+            return Ok(());
+        };
+        let page = (sheet.width_px as f32, sheet.height_px as f32);
+        let (buffer, w, h) = watermark_buffer(self.fonts, mark, page);
+        let [r, g, b] = mark.color.as_deref().and_then(hex_rgb).unwrap_or([0xC0; 3]);
+        let opacity = if mark.semitransparent { 0.45 } else { 1.0 };
+        let ink = (
+            Color::rgb(r, g, b),
+            NormalizedF32::new(opacity).unwrap_or(NormalizedF32::ONE),
+        );
+        let turn = if mark.diagonal { -45.0 } else { 0.0 };
+        let centre = Transform::from_translate(sheet.width_pt / 2.0, sheet.height_pt / 2.0);
+        surface.push_transform(&centre);
+        surface.push_transform(&Transform::from_rotate(turn));
+        let mut drawn = Ok(());
+        for run in buffer.layout_runs() {
+            let at = (-w / 2.0, -h / 2.0);
+            drawn = drawn.and(draw_run(
+                surface,
+                self.fonts,
+                &mut self.cache,
+                &run,
+                at,
+                ink,
+            ));
+        }
+        surface.pop();
+        surface.pop();
+        drawn
+    }
+
     /// Draws one line of `text` with its top at `y` px: its left end at `x`, or with `right` its
     /// right end.
     fn label(
@@ -606,6 +661,7 @@ impl Painter<'_> {
         blocks: &[CanvasBlock],
         first_endnote: Option<i32>,
     ) -> Result<()> {
+        self.watermark(surface, sheet)?;
         for story in sheet.header.iter().chain(&sheet.footer) {
             self.story(
                 surface,
@@ -746,6 +802,7 @@ pub fn export_canvas_draft_to_pdf(
         fonts,
         cache: PdfFontCache::default(),
         links: Vec::new(),
+        watermark: docx.watermark(),
     };
     let mut pdf_doc = Document::new();
     for sheet in &layout.pages {

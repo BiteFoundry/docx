@@ -4,7 +4,8 @@
 //! `docx_notes_list`, `docx_styles_list`, `docx_page_setup`, `docx_header_footer`,
 //! `docx_notes_edit`, `docx_export_pdf`, `docx_sanitize`, `docx_export_md`, `docx_export_rtf`,
 //! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`, `docx_fields_list`,
-//! `docx_merge`, `docx_toc_update`) over stdio and HTTP `/mcp`.
+//! `docx_merge`, `docx_toc_update`, `docx_sdt_list`, `docx_watermark_get`, `docx_sdt_set`,
+//! `docx_watermark_set`) over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,7 @@ use crate::merge_cli::MergeParams;
 use crate::ops::{
     self, CommentEditParams, Forced, HeaderFooterParams, InsertImageParams, NoteEditParams,
     PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams,
-    SetParagraphParams, TableEditParams,
+    SdtSetParams, SetParagraphParams, TableEditParams, WatermarkParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
@@ -180,6 +181,16 @@ impl DocxMcp {
             McpToolDef::read_only(
                 "docx_fields_list",
                 "Fields of the body, headers and footers (story part, paragraph path, kind such as page / date / ref / merge_field / toc, instruction and cached result) and toc: the switches, heading levels and entry count of the table of contents, or null without one",
+                path_only(),
+            ),
+            McpToolDef::read_only(
+                "docx_sdt_list",
+                "Content controls of the body: target path (the selector docx_sdt_set takes), id, tag, alias, kind (checkbox with checked, dropdown with options and selected_value, date with full_date and format, plain_text, rich_text), shown text, lock, data_bound and section_index",
+                path_only(),
+            ),
+            McpToolDef::read_only(
+                "docx_watermark_get",
+                "The text watermark behind the pages: watermark with text, font, color, diagonal and semitransparent, or null without one",
                 path_only(),
             ),
             McpToolDef::write(
@@ -544,6 +555,45 @@ impl DocxMcp {
                 schema(
                     json!({
                         "path": path,
+                        "output_path": output_path,
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_sdt_set",
+                "Set the value of one content control and save in place, or to output_path when given: exactly one of checked (checkbox), dropdown (list item), date (date picker) and text (plain or rich text), by the kind of the control. Allowed on a document protected for forms. Fails without writing on a control locked against content changes or bound to a custom XML part",
+                schema(
+                    json!({
+                        "path": path,
+                        "selector": { "type": "string", "description": "target from docx_sdt_list such as \"/body/sdt[1]\", \"id:<w:id>\" or \"tag:<w:tag>\"" },
+                        "checked": { "type": "boolean", "description": "Check or uncheck a checkbox" },
+                        "dropdown": { "type": "string", "description": "Value or display text of a list item; a combo box also takes other text" },
+                        "date": { "type": "string", "description": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ" },
+                        "display_text": { "type": "string", "description": "With date: text shown instead of the date in the control's own format" },
+                        "text": { "type": "string", "description": "Text of a plain or rich text control" },
+                        "output_path": output_path,
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path", "selector"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_watermark_set",
+                "Put a text watermark behind the pages (text), replacing the one there, or remove it (clear: true), and save in place, or to output_path when given. Exactly one of text and clear. Other content of the headers is kept as it is",
+                schema(
+                    json!({
+                        "path": path,
+                        "text": { "type": "string", "description": "Watermark text, e.g. CONFIDENTIAL" },
+                        "clear": { "type": "boolean", "default": false, "description": "Remove the watermark" },
+                        "font": { "type": "string", "description": "Default: Malgun Gothic for Korean text, Calibri otherwise" },
+                        "color": { "type": "string", "description": "RRGGBB (default C0C0C0)" },
+                        "diagonal": { "type": "boolean", "default": true, "description": "false lays the text level" },
+                        "semitransparent": { "type": "boolean", "default": true },
+                        "section_index": { "type": "integer", "minimum": 0, "description": "0-based section; every section when absent" },
                         "output_path": output_path,
                         "force_unprotect": force_unprotect,
                         "strip_signatures": strip_signatures
@@ -982,6 +1032,59 @@ impl McpHandler for DocxMcp {
                     args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     ToolCallOutput::json_structured(&ops::fields(&path).map_err(op_error)?)
+                }
+                "docx_sdt_list" | "docx_watermark_get" => {
+                    args.reject_unknown(&["path"])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    match name {
+                        "docx_sdt_list" => {
+                            ToolCallOutput::json_structured(&ops::sdts(&path).map_err(op_error)?)
+                        }
+                        _ => ToolCallOutput::json_structured(
+                            &ops::watermark(&path).map_err(op_error)?,
+                        ),
+                    }
+                }
+                "docx_sdt_set" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "selector",
+                        "checked",
+                        "dropdown",
+                        "date",
+                        "display_text",
+                        "text",
+                        "output_path",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let set = params::<SdtSetParams>(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::set_sdt(&path, output.as_deref(), set).map_err(op_error)?,
+                    )
+                }
+                "docx_watermark_set" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "text",
+                        "clear",
+                        "font",
+                        "color",
+                        "diagonal",
+                        "semitransparent",
+                        "section_index",
+                        "output_path",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let set = params::<WatermarkParams>(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::set_watermark(&path, output.as_deref(), set).map_err(op_error)?,
+                    )
                 }
                 "docx_merge" => {
                     args.reject_unknown(&[

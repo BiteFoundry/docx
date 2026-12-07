@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
     CellVAlign, DiffKind, EditOutcome, FieldKind, FillOutcome, HeaderFooterKind, HeaderFooterSlot,
-    MarkdownRevisionView, NoteKind, PageNumberStyle, ParagraphAlign, RevisionKind, TabAlign,
-    TabLeader, TabStop, VertAlign,
+    MarkdownRevisionView, NoteKind, PageNumberStyle, ParagraphAlign, RevisionKind, SdtKind,
+    TabAlign, TabLeader, TabStop, VertAlign,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
 use clap::{Args, Parser, Subcommand};
@@ -118,6 +118,115 @@ pub struct TocUpdateArgs {
 pub enum TocAction {
     /// Rebuild the entries and page numbers of the existing table of contents
     Update(TocUpdateArgs),
+}
+
+/// Where `watermark` and `sdt` save their edit.
+#[derive(Debug, Args)]
+pub struct EditSaveArgs {
+    /// Output document (default: save in place)
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Edit a protected document anyway and remove its protection from the output
+    #[arg(long)]
+    pub force_unprotect: bool,
+    /// Remove digital signatures instead of refusing to edit a signed document
+    #[arg(long)]
+    pub strip_signatures: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct WatermarkSetArgs {
+    pub text: String,
+    /// Font of the watermark (default: Malgun Gothic for Korean text, Calibri otherwise)
+    #[arg(long)]
+    pub font: Option<String>,
+    /// Color as RRGGBB (default: C0C0C0)
+    #[arg(long)]
+    pub color: Option<String>,
+    /// Lay the text level instead of across the page
+    #[arg(long)]
+    pub horizontal: bool,
+    /// Solid instead of semitransparent
+    #[arg(long)]
+    pub opaque: bool,
+    /// 0-based section (default: every section)
+    #[arg(long)]
+    pub section: Option<usize>,
+    #[command(flatten)]
+    pub save: EditSaveArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct WatermarkClearArgs {
+    /// 0-based section (default: every section)
+    #[arg(long)]
+    pub section: Option<usize>,
+    #[command(flatten)]
+    pub save: EditSaveArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatermarkAction {
+    /// Print the text watermark
+    Get {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put a text watermark behind the pages, replacing the one there
+    Set(WatermarkSetArgs),
+    /// Remove the text watermark
+    Clear(WatermarkClearArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WatermarkArgs {
+    pub file: PathBuf,
+    #[command(subcommand)]
+    pub action: WatermarkAction,
+}
+
+#[derive(Debug, Args)]
+#[group(id = "sdt_value", required = true, multiple = false)]
+pub struct SdtSetArgs {
+    /// The control's path such as "/body/sdt[1]", "id:<w:id>" or "tag:<w:tag>"
+    pub selector: String,
+    /// Check or uncheck a checkbox: true or false
+    #[arg(long, group = "sdt_value", action = clap::ArgAction::Set)]
+    pub checked: Option<bool>,
+    /// Pick an item of a drop-down list or combo box, by its value or display text
+    #[arg(long, group = "sdt_value")]
+    pub dropdown: Option<String>,
+    /// Date of a date picker: YYYY-MM-DD
+    #[arg(long, group = "sdt_value")]
+    pub date: Option<String>,
+    /// Text the date picker shows instead of the date in its own format
+    #[arg(long, requires = "date")]
+    pub display: Option<String>,
+    /// Text of a plain or rich text control
+    #[arg(long, group = "sdt_value")]
+    pub text: Option<String>,
+    #[command(flatten)]
+    pub save: EditSaveArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SdtAction {
+    /// List the content controls with their path, kind and text
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set the value of one content control
+    Set(SdtSetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SdtArgs {
+    pub file: PathBuf,
+    #[command(subcommand)]
+    pub action: SdtAction,
 }
 
 #[derive(Debug, Args)]
@@ -834,6 +943,11 @@ pub enum Command {
         #[command(subcommand)]
         action: TocAction,
     },
+    /// Text watermark behind the pages: docx watermark <FILE> get | set <TEXT> | clear
+    Watermark(Box<WatermarkArgs>),
+    /// Content controls (checkbox, drop-down list, date picker, text): docx sdt <FILE> list | set
+    /// <SELECTOR>
+    Sdt(Box<SdtArgs>),
     /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf>
     Export(Box<ExportArgs>),
     /// Create a document from a Markdown file: docx import-md <FILE> -o <OUT>
@@ -866,7 +980,8 @@ pub enum Command {
         /// Hide and refuse the write tools (docx_fill, docx_new, docx_set_paragraph,
         /// docx_table_edit, docx_image_insert, docx_compare, docx_revisions_review,
         /// docx_comments_edit, docx_page_setup, docx_header_footer, docx_notes_edit,
-        /// docx_export_pdf, docx_sanitize, docx_merge, docx_toc_update)
+        /// docx_export_pdf, docx_sanitize, docx_merge, docx_toc_update, docx_sdt_set,
+        /// docx_watermark_set)
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
@@ -877,7 +992,7 @@ pub enum Command {
     /// /api/comments, /api/fill, /api/new, /api/set, /api/table, /api/image, /api/compare,
     /// /api/revisions/review, /api/comments/edit, /api/notes, /api/notes/edit, /api/page-setup,
     /// /api/header-footer, /api/export/pdf, /api/styles, /api/sanitize, /api/fields, /api/merge,
-    /// /api/toc/update, /mcp)
+    /// /api/toc/update, /api/sdt, /api/watermark, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -919,6 +1034,15 @@ impl Cli {
             Some(Command::Toc {
                 action: TocAction::Update(args),
             }) => args.json,
+            Some(Command::Watermark(args)) => match &args.action {
+                WatermarkAction::Get { json } => *json,
+                WatermarkAction::Set(a) => a.save.json,
+                WatermarkAction::Clear(a) => a.save.json,
+            },
+            Some(Command::Sdt(args)) => match &args.action {
+                SdtAction::List { json } => *json,
+                SdtAction::Set(a) => a.save.json,
+            },
             Some(Command::ImportMd(args)) => args.json,
             Some(Command::ExportMd(args)) => args.json,
             Some(Command::ExportRtf(args)) => args.json,
@@ -1609,6 +1733,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             println!("Updated TOC of {output}: {entries} entries in {passes} passes");
             Ok(())
         }
+        Command::Watermark(args) => watermark(*args),
+        Command::Sdt(args) => sdt(*args),
         Command::Mcp { read_only, root } => mcp::run(read_only, root.as_deref()).await,
         Command::Serve {
             host,
@@ -1617,6 +1743,101 @@ pub async fn run(cli: Cli) -> Result<()> {
             root,
         } => serve::run(host, port, read_only, root.as_deref()).await,
     }
+}
+
+fn watermark(args: WatermarkArgs) -> Result<()> {
+    let (params, save) = match args.action {
+        WatermarkAction::Get { json } => {
+            let result = ops::watermark(&args.file)?;
+            if json {
+                return print_json(&result);
+            }
+            match &result.watermark {
+                Some(w) => {
+                    let lay = if w.diagonal { "diagonal" } else { "horizontal" };
+                    let fill = if w.semitransparent {
+                        "semitransparent"
+                    } else {
+                        "opaque"
+                    };
+                    let color = w.color.as_deref().unwrap_or("C0C0C0");
+                    println!("{}\t{lay}\t{fill}\t{}", clean(&w.text), clean(color));
+                }
+                None => println!("no watermark"),
+            }
+            return Ok(());
+        }
+        WatermarkAction::Set(a) => (
+            ops::WatermarkParams {
+                text: Some(a.text),
+                font: a.font,
+                color: a.color,
+                diagonal: Some(!a.horizontal),
+                semitransparent: Some(!a.opaque),
+                section_index: a.section,
+                ..Default::default()
+            },
+            a.save,
+        ),
+        WatermarkAction::Clear(a) => (
+            ops::WatermarkParams {
+                clear: true,
+                section_index: a.section,
+                ..Default::default()
+            },
+            a.save,
+        ),
+    };
+    let params = ops::WatermarkParams {
+        strip_signatures: save.strip_signatures,
+        force_unprotect: save.force_unprotect,
+        ..params
+    };
+    let result = ops::set_watermark(&args.file, save.output.as_deref(), params)?;
+    print_updated(&result, save.json)
+}
+
+fn sdt(args: SdtArgs) -> Result<()> {
+    let a = match args.action {
+        SdtAction::List { json } => {
+            let result = ops::sdts(&args.file)?;
+            if json {
+                return print_json(&result);
+            }
+            for c in &result.sdts {
+                let kind = match &c.kind {
+                    SdtKind::Checkbox { .. } => "checkbox",
+                    SdtKind::Dropdown { .. } => "dropdown",
+                    SdtKind::Date { .. } => "date",
+                    SdtKind::PlainText => "text",
+                    SdtKind::RichText => "rich_text",
+                    SdtKind::Other(name) => name,
+                };
+                let name = c.tag.as_ref().or(c.alias.as_ref());
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    c.target,
+                    clean(kind),
+                    name.map_or_else(|| "-".to_string(), |n| clean(n)),
+                    clean(&c.text)
+                );
+            }
+            return Ok(());
+        }
+        SdtAction::Set(a) => a,
+    };
+    let params = ops::SdtSetParams {
+        selector: a.selector,
+        checked: a.checked,
+        dropdown: a.dropdown,
+        date: a.date,
+        display_text: a.display,
+        text: a.text,
+        strip_signatures: a.save.strip_signatures,
+        force_unprotect: a.save.force_unprotect,
+    };
+    let result = ops::set_sdt(&args.file, a.save.output.as_deref(), params)?;
+    print_updated(&result, a.save.json)
 }
 
 fn header_footer(kind: HeaderFooterKind, a: HeaderFooterArgs) -> Result<()> {
