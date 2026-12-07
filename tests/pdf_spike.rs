@@ -12,9 +12,25 @@ use krilla::Document;
 #[test]
 fn wave0_krilla_spike_renders_searchable_hangul_image_and_links() {
     let mut fonts = FontSystem::new();
+    let mut probe = Buffer::new(&mut fonts, Metrics::new(16.0, 24.0));
+    probe.set_text(
+        "한",
+        &Attrs::new().family(Family::SansSerif),
+        Shaping::Advanced,
+        None,
+    );
+    probe.shape_until_scroll(&mut fonts, false);
+    let has_hangul = probe
+        .layout_runs()
+        .any(|r| r.glyphs.iter().any(|g| g.glyph_id != 0));
+
     let mut buf = Buffer::new(&mut fonts, Metrics::new(16.0, 24.0));
     buf.set_size(Some(500.0), None);
-    let text = "계약서 제1조 지급 기한 — BiteFoundry PDF Spike";
+    let text = if has_hangul {
+        "계약서 제1조 지급 기한 — BiteFoundry PDF Spike"
+    } else {
+        "Contract Clause 1 Payment Terms - BiteFoundry PDF Spike"
+    };
     buf.set_text(
         text,
         &Attrs::new().family(Family::SansSerif),

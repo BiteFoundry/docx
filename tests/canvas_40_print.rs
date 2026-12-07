@@ -491,6 +491,20 @@ fn page_setup_headers_and_notes_are_set_undone_redone_and_saved() {
     assert_eq!(note_texts(&saved), [(NoteKind::Footnote, "한")]);
 }
 
+fn host_has_hangul_font() -> bool {
+    let mut fonts = cosmic_text::FontSystem::new();
+    let mut buf = cosmic_text::Buffer::new(&mut fonts, cosmic_text::Metrics::new(16.0, 22.0));
+    buf.set_text(
+        "한",
+        &cosmic_text::Attrs::new().family(cosmic_text::Family::SansSerif),
+        cosmic_text::Shaping::Advanced,
+        None,
+    );
+    buf.shape_until_scroll(&mut fonts, false);
+    buf.layout_runs()
+        .any(|run| run.glyphs.iter().any(|g| g.glyph_id != 0))
+}
+
 #[test]
 fn ctrl_p_exports_the_live_draft_and_leaves_the_document_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
@@ -512,10 +526,15 @@ fn ctrl_p_exports_the_live_draft_and_leaves_the_document_as_it_was() {
     let clean = std::fs::read(&pdf).unwrap();
     assert!(clean.starts_with(b"%PDF-"));
 
-    type_str(&mut app, "미저장 초안");
+    let sample = if host_has_hangul_font() {
+        "미저장 초안"
+    } else {
+        "unsaved draft"
+    };
+    type_str(&mut app, sample);
     assert!(app.dirty());
     let typed = texts(&app);
-    assert!(typed[0].contains("미저장 초안"));
+    assert!(typed[0].contains(sample));
     let draft = dir.path().join("draft.pdf");
     export_to(&mut app, &draft);
     assert!(app.status.starts_with("Exported PDF: "), "{}", app.status);

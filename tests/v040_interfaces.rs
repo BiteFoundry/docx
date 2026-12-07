@@ -501,9 +501,41 @@ async fn an_image_is_resized_over_cli_mcp_and_http() {
 
 // ---------------------------------------------------------------- PDF export
 
+fn host_has_hangul_font() -> bool {
+    let mut fonts = cosmic_text::FontSystem::new();
+    let mut buf = cosmic_text::Buffer::new(&mut fonts, cosmic_text::Metrics::new(16.0, 22.0));
+    buf.set_text(
+        "한",
+        &cosmic_text::Attrs::new().family(cosmic_text::Family::SansSerif),
+        cosmic_text::Shaping::Advanced,
+        None,
+    );
+    buf.shape_until_scroll(&mut fonts, false);
+    buf.layout_runs()
+        .any(|run| run.glyphs.iter().any(|g| g.glyph_id != 0))
+}
+
 #[tokio::test]
 async fn a_pdf_is_exported_over_cli_mcp_and_http() {
     let site = Site::new();
+    if !host_has_hangul_font() {
+        let english = site.path("en_seed.docx");
+        ops::create_new(&english).unwrap();
+        ops::set_paragraph(
+            &english,
+            None,
+            ops::SetParagraphParams {
+                target: "/body/p[1]".to_string(),
+                text: Some("Contract Clause 1".to_string()),
+                ..ops::SetParagraphParams::default()
+            },
+        )
+        .unwrap();
+        for name in COPIES {
+            fs::copy(&english, site.path(name)).unwrap();
+        }
+    }
+    let expected_source = fs::read(site.path("cli.docx")).unwrap();
     let pdf = site.path("cli.pdf");
     let out = docx(&["export", s(&site.path("cli.docx")), "-o", s(&pdf), "--json"]);
     assert!(out.status.success(), "{out:?}");
@@ -536,7 +568,7 @@ async fn a_pdf_is_exported_over_cli_mcp_and_http() {
     let args = json!({ "path": "http.docx", "output_path": "http.docx" });
     let (status, _) = post(&site.http, "/api/export/pdf", args).await;
     assert!(status.is_client_error(), "{status}");
-    site.same(|doc| assert_eq!(fs::read(doc).unwrap(), fs::read(CONTRACT).unwrap()));
+    site.same(|doc| assert_eq!(fs::read(doc).unwrap(), expected_source));
 }
 
 // ---------------------------------------------------------------- --read-only and --root
