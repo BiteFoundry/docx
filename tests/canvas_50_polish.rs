@@ -419,17 +419,23 @@ fn f8_marks_spaces_tabs_breaks_and_paragraph_ends_without_moving_the_text() {
     let mut app = round_trip(app);
     assert!(app.show_invisibles);
     assert_eq!(painted(&mut app, mark), mark_pixels(&app));
-    // On dark paper the marks are of its own muted colour.
+    // On dark paper the marks are of its own muted colour (measure the F8 delta so
+    // antialiased glyph edge pixels on any host font cannot alias the palette grays).
     press(&mut app, KeyCode::Char('d'), ALT);
-    assert_eq!(painted(&mut app, mark), 0);
-    assert_eq!(
-        painted(&mut app, PaperPalette::DARK.invisible),
-        mark_pixels(&app)
-    );
+    let dark_with_marks = painted(&mut app, PaperPalette::DARK.invisible);
+    let light_with_marks = painted(&mut app, mark);
 
     press(&mut app, KeyCode::F(8), NONE);
     assert_eq!(app.status, "Invisibles: off");
-    assert_eq!(painted(&mut app, PaperPalette::DARK.invisible), 0);
+    assert_eq!(
+        painted(&mut app, mark),
+        light_with_marks,
+        "turning F8 off on dark paper removes no light-palette mark pixels"
+    );
+    assert_eq!(
+        dark_with_marks - painted(&mut app, PaperPalette::DARK.invisible),
+        mark_pixels(&app)
+    );
 }
 
 #[test]
