@@ -40,6 +40,7 @@ bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit"
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
 crossterm = "0.29"
+csv = "1.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
 pulldown-cmark = { version = "0.13", default-features = false }

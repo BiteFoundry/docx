@@ -2,8 +2,8 @@
 //! `/api/revisions`, `/api/comments`, `/api/fill`, `/api/new`, `/api/set`, `/api/table`,
 //! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes`,
 //! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`, `/api/styles`,
-//! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`) plus Streamable HTTP
-//! `/mcp`.
+//! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/fields`,
+//! `/api/merge`, `/api/toc/update`) plus Streamable HTTP `/mcp`.
 
 use std::{
     collections::BTreeMap,
@@ -31,13 +31,15 @@ use serde_json::Value;
 
 use crate::{
     mcp::{DocxMcp, SERVER_NAME},
+    merge_cli::{MergeBatchResult, MergeParams},
     ops::{
-        self, CommentEditParams, CompareResult, EditResult, ExportTextResult, FillResult, Forced,
-        HeaderFooterParams, ImportMdResult, InsertImageParams, NewResult, NoteEditParams,
-        OutsideRoot, PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams,
-        SanitizeParams, SanitizeResult, SetParagraphParams, TableEditParams,
+        self, CommentEditParams, CompareResult, EditResult, ExportTextResult, FieldsResult,
+        FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams, NewResult,
+        NoteEditParams, OutsideRoot, PageSetupParams, PathScope, ResizeImageParams,
+        ReviewRevisionsParams, SanitizeParams, SanitizeResult, SetParagraphParams, TableEditParams,
     },
     pdf::PdfExportOutcome,
+    toc_update::TocUpdateResult,
 };
 
 #[derive(Clone)]
@@ -186,6 +188,27 @@ struct ImportMdBody {
     markdown: Option<String>,
 }
 
+/// Exactly one of `data_path` and `records`.
+#[derive(Deserialize)]
+struct MergeBody {
+    path: String,
+    data_path: Option<String>,
+    records: Option<Value>,
+    out_dir: String,
+    #[serde(flatten)]
+    params: MergeParams,
+}
+
+#[derive(Deserialize)]
+struct TocUpdateBody {
+    path: String,
+    output_path: Option<String>,
+    #[serde(default)]
+    force_unprotect: bool,
+    #[serde(default)]
+    strip_signatures: bool,
+}
+
 fn forbidden(err: OutsideRoot) -> ApiError {
     ApiError::forbidden(err.to_string())
 }
@@ -254,6 +277,9 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
             "/api/export/rtf",
             get(http_export_rtf).post(http_export_rtf_file),
         )
+        .route("/api/fields", get(http_fields))
+        .route("/api/merge", post(http_merge))
+        .route("/api/toc/update", post(http_toc_update))
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -607,6 +633,44 @@ async fn http_export_rtf_file(
     let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
     Ok(Json(
         ops::export_rtf(&path, Some(&output)).map_err(op_error)?,
+    ))
+}
+
+async fn http_fields(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<FieldsResult>, ApiError> {
+    let path = document(&state, &q.path)?;
+    Ok(Json(ops::fields(&path).map_err(op_error)?))
+}
+
+async fn http_merge(
+    State(state): State<AppState>,
+    body: Result<Json<MergeBody>, JsonRejection>,
+) -> Result<Json<MergeBatchResult>, ApiError> {
+    let body = writable(&state, body)?;
+    let path = existing(&state, &body.path, "template")?;
+    let out_dir = state.scope.resolve(&body.out_dir).map_err(forbidden)?;
+    let data = match &body.data_path {
+        Some(raw) => Some(existing(&state, raw, "data file")?),
+        None => None,
+    };
+    let records = body.records.as_ref().filter(|v| !v.is_null());
+    Ok(Json(
+        ops::merge(&path, data.as_deref(), records, &out_dir, &body.params).map_err(op_error)?,
+    ))
+}
+
+async fn http_toc_update(
+    State(state): State<AppState>,
+    body: Result<Json<TocUpdateBody>, JsonRejection>,
+) -> Result<Json<TocUpdateResult>, ApiError> {
+    let body = writable(&state, body)?;
+    let path = document(&state, &body.path)?;
+    let output = output(&state, body.output_path.as_deref())?;
+    let (force, strip) = (body.force_unprotect, body.strip_signatures);
+    Ok(Json(
+        ops::toc_update(&path, output.as_deref(), force, strip).map_err(op_error)?,
     ))
 }
 

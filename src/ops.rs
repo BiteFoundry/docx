@@ -12,11 +12,11 @@ pub use bitefoundry_docx::SanitizeOptions as SanitizeParams;
 use bitefoundry_docx::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, CleanMarkdownOptions, CommentItem,
     CompareOutcome, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
-    DocxDocument, EditOptions, EditOutcome, FillOutcome, GetContent, HeaderFooterAction,
+    DocxDocument, EditOptions, EditOutcome, FieldItem, FillOutcome, GetContent, HeaderFooterAction,
     HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind, ListSpec, MarkdownRevisionView,
     NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphIndent,
     ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome, StyleSummary,
-    StyledRunInput, TabStop, TableData, VertAlign,
+    StyledRunInput, TabStop, TableData, TocInfo, VertAlign,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,9 @@ use serde_json::{json, Value};
 
 use crate::{
     md_import,
+    merge_cli::{self, MergeBatchResult, MergeParams},
     pdf::{self, PdfExportOutcome},
+    toc_update::{self, TocUpdateResult},
 };
 
 /// Target read by `get` when none is given.
@@ -227,7 +229,7 @@ pub fn default_author() -> String {
 }
 
 /// Path as shown to users, without the Windows `\\?\` prefix that `--root` resolution adds.
-fn shown(path: &Path) -> String {
+pub(crate) fn shown(path: &Path) -> String {
     strip_verbatim_prefix(&path.display().to_string()).into_owned()
 }
 
@@ -979,12 +981,12 @@ impl ExportTextResult {
     }
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     canonicalize_existing_ancestor(a) == canonicalize_existing_ancestor(b)
 }
 
 /// Writes `dst` through a sibling temp file, so it is replaced only by a complete file.
-fn write_replacing(dst: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_replacing(dst: &Path, data: &[u8]) -> Result<()> {
     let name = dst.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dst.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let written = fs::write(&tmp, data).and_then(|()| fs::rename(&tmp, dst));
@@ -1390,6 +1392,50 @@ pub fn resize_image(
     let (author, strip) = (params.author, params.strip_signatures);
     let force = params.force_unprotect;
     save_edit(path, output, vec![edit], author, strip, force, false)
+}
+
+/// The fields of every story and the table of contents, when the document has one.
+#[derive(Debug, Serialize)]
+pub struct FieldsResult {
+    pub fields: Vec<FieldItem>,
+    pub toc: Option<TocInfo>,
+}
+
+pub fn fields(path: &Path) -> Result<FieldsResult> {
+    let doc = open(path)?;
+    Ok(FieldsResult {
+        fields: doc.fields().to_vec(),
+        toc: doc.inspect_toc(),
+    })
+}
+
+/// Mail merge: one document per record in `out_dir`, the records read from the file `data` or
+/// given as `records` (exactly one of the two). See [`merge_cli::run_merge`].
+pub fn merge(
+    template: &Path,
+    data: Option<&Path>,
+    records: Option<&Value>,
+    out_dir: &Path,
+    params: &MergeParams,
+) -> Result<MergeBatchResult> {
+    let records = merge_cli::records_from(data, records)?;
+    merge_cli::run_merge(template, data, &records, out_dir, params)
+}
+
+/// Rebuilds the entries and page numbers of the existing table of contents and saves to
+/// `output` (default: in place). See [`toc_update::update_toc`].
+pub fn toc_update(
+    path: &Path,
+    output: Option<&Path>,
+    force_unprotect: bool,
+    strip_signatures: bool,
+) -> Result<TocUpdateResult> {
+    let opts = EditOptions {
+        force_unprotect,
+        strip_signatures,
+        ..EditOptions::default()
+    };
+    toc_update::update_toc(path, output.unwrap_or(path), &opts)
 }
 
 /// Reads `--data`: a UTF-8 JSON object whose values are all strings.
