@@ -5,7 +5,8 @@
 //! `docx_notes_edit`, `docx_export_pdf`, `docx_sanitize`, `docx_export_md`, `docx_export_rtf`,
 //! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`, `docx_fields_list`,
 //! `docx_merge`, `docx_toc_update`, `docx_sdt_list`, `docx_watermark_get`, `docx_sdt_set`,
-//! `docx_watermark_set`) over stdio and HTTP `/mcp`.
+//! `docx_watermark_set`, `docx_textboxes_list`, `docx_columns_set`, `docx_textbox_set`) over
+//! stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
@@ -19,9 +20,10 @@ use serde_json::{json, Value};
 
 use crate::merge_cli::MergeParams;
 use crate::ops::{
-    self, CommentEditParams, Forced, HeaderFooterParams, InsertImageParams, NoteEditParams,
-    PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams,
-    SdtSetParams, SetParagraphParams, TableEditParams, WatermarkParams,
+    self, ColumnsParams, CommentEditParams, Forced, HeaderFooterParams, InsertImageParams,
+    NoteEditParams, PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams,
+    SanitizeParams, SdtSetParams, SetParagraphParams, TableEditParams, TextboxSetParams,
+    WatermarkParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
@@ -191,6 +193,11 @@ impl DocxMcp {
             McpToolDef::read_only(
                 "docx_watermark_get",
                 "The text watermark behind the pages: watermark with text, font, color, diagonal and semitransparent, or null without one",
+                path_only(),
+            ),
+            McpToolDef::read_only(
+                "docx_textboxes_list",
+                "Text boxes of the body: target path (the target docx_textbox_set takes), anchor_path of the paragraph that holds it, has_choice (DrawingML) and has_fallback (VML), active_branch, the text of each paragraph, fill_color and border_color. A box written as DrawingML with a VML fallback is one item",
                 path_only(),
             ),
             McpToolDef::write(
@@ -599,6 +606,39 @@ impl DocxMcp {
                         "strip_signatures": strip_signatures
                     }),
                     &["path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_columns_set",
+                "Set the text columns of a section and save in place, or to output_path when given: num columns of equal width space_twips apart, or of the widths in widths_twips. num: 1 goes back to a single column",
+                schema(
+                    json!({
+                        "path": path,
+                        "num": { "type": "integer", "minimum": 1, "maximum": 12 },
+                        "section_index": { "type": "integer", "minimum": 0, "description": "0-based section; the final one when absent" },
+                        "space_twips": { "type": "integer", "minimum": 0, "default": 720, "description": "Gap between the columns in twentieths of a point" },
+                        "sep": { "type": "boolean", "default": false, "description": "Draw a line between the columns" },
+                        "widths_twips": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Width of each of the num columns, for columns of unequal width" },
+                        "output_path": output_path,
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path", "num"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_textbox_set",
+                "Replace the text of one text box with paragraphs, in its DrawingML and its VML copy alike, and save in place, or to output_path when given. The shape around the text and the formatting of its first paragraph are kept",
+                schema(
+                    json!({
+                        "path": path,
+                        "target": { "type": "string", "description": "target from docx_textboxes_list such as \"/body/p[2]/txbx[1]\"" },
+                        "paragraphs": { "type": "array", "items": { "type": "string" }, "description": "Text of each paragraph" },
+                        "output_path": output_path,
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path", "target", "paragraphs"],
                 ),
             ),
         ];
@@ -1033,10 +1073,13 @@ impl McpHandler for DocxMcp {
                     let path = self.path(&args.required_str("path")?)?;
                     ToolCallOutput::json_structured(&ops::fields(&path).map_err(op_error)?)
                 }
-                "docx_sdt_list" | "docx_watermark_get" => {
+                "docx_sdt_list" | "docx_watermark_get" | "docx_textboxes_list" => {
                     args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     match name {
+                        "docx_textboxes_list" => ToolCallOutput::json_structured(
+                            &ops::textboxes(&path).map_err(op_error)?,
+                        ),
                         "docx_sdt_list" => {
                             ToolCallOutput::json_structured(&ops::sdts(&path).map_err(op_error)?)
                         }
@@ -1063,6 +1106,41 @@ impl McpHandler for DocxMcp {
                     let set = params::<SdtSetParams>(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::set_sdt(&path, output.as_deref(), set).map_err(op_error)?,
+                    )
+                }
+                "docx_columns_set" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "num",
+                        "section_index",
+                        "space_twips",
+                        "sep",
+                        "widths_twips",
+                        "output_path",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let set = params::<ColumnsParams>(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::set_columns(&path, output.as_deref(), set).map_err(op_error)?,
+                    )
+                }
+                "docx_textbox_set" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "target",
+                        "paragraphs",
+                        "output_path",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let set = params::<TextboxSetParams>(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::set_textbox(&path, output.as_deref(), set).map_err(op_error)?,
                     )
                 }
                 "docx_watermark_set" => {

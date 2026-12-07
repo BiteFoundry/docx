@@ -10,14 +10,14 @@ use anyhow::{bail, Context, Result};
 /// What `sanitize` removes: the engine's options, as sent by `docx sanitize`, MCP and HTTP.
 pub use bitefoundry_docx::SanitizeOptions as SanitizeParams;
 use bitefoundry_docx::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, CleanMarkdownOptions, CommentItem,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, CleanMarkdownOptions, ColumnSpec, CommentItem,
     CompareOutcome, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
     DocxDocument, EditOptions, EditOutcome, FieldItem, FillOutcome, GetContent, HeaderFooterAction,
     HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind, ListSpec, MarkdownRevisionView,
     NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphIndent,
     ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome, SdtControl,
-    SdtValue, StyleSummary, StyledRunInput, TabStop, TableData, TocInfo, VertAlign,
-    WatermarkAction, WatermarkSpec,
+    SdtValue, SectionColumns, StyleSummary, StyledRunInput, TabStop, TableData, TextboxItem,
+    TocInfo, VertAlign, WatermarkAction, WatermarkSpec,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
@@ -1508,6 +1508,95 @@ pub fn set_watermark(
     let edit = DocEdit::SetWatermark {
         section_index: params.section_index,
         action,
+    };
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    save_edit(path, output, vec![edit], None, strip, force, false)
+}
+
+/// The text columns of a section: `num` columns `space_twips` apart (default 720), of equal
+/// width unless `widths_twips` gives the width of each.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ColumnsParams {
+    pub num: u16,
+    /// 0-based section; the final one when absent.
+    #[serde(default)]
+    pub section_index: Option<usize>,
+    #[serde(default)]
+    pub space_twips: Option<u32>,
+    /// Draw a line between the columns.
+    #[serde(default)]
+    pub sep: bool,
+    #[serde(default)]
+    pub widths_twips: Option<Vec<u32>>,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// Sets the text columns of a section and saves to `output` (default: in place).
+pub fn set_columns(
+    path: &Path,
+    output: Option<&Path>,
+    params: ColumnsParams,
+) -> Result<EditResult> {
+    let widths = params.widths_twips.unwrap_or_default();
+    let space = params.space_twips.unwrap_or(720);
+    if !widths.is_empty() && widths.len() != usize::from(params.num) {
+        let (listed, num) = (widths.len(), params.num);
+        bail!("{listed} widths are listed for {num} columns");
+    }
+    let col = |(i, &width_twips): (usize, &u32)| ColumnSpec {
+        width_twips,
+        space_twips: if i + 1 < widths.len() { space } else { 0 },
+    };
+    let edit = DocEdit::SetSectionColumns {
+        section_index: params.section_index,
+        columns: SectionColumns {
+            num: params.num,
+            equal_width: widths.is_empty(),
+            space_twips: space,
+            sep: params.sep,
+            cols: widths.iter().enumerate().map(col).collect(),
+        },
+    };
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    save_edit(path, output, vec![edit], None, strip, force, false)
+}
+
+/// The text boxes of the main part, in document order.
+#[derive(Debug, Serialize)]
+pub struct TextboxListResult {
+    pub textboxes: Vec<TextboxItem>,
+}
+
+pub fn textboxes(path: &Path) -> Result<TextboxListResult> {
+    Ok(TextboxListResult {
+        textboxes: open(path)?.textboxes().to_vec(),
+    })
+}
+
+/// The new text of the text box at `target`, one string per paragraph.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TextboxSetParams {
+    pub target: String,
+    pub paragraphs: Vec<String>,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// Replaces the text of one text box, in each branch it is written in, and saves to `output`
+/// (default: in place).
+pub fn set_textbox(
+    path: &Path,
+    output: Option<&Path>,
+    params: TextboxSetParams,
+) -> Result<EditResult> {
+    let edit = DocEdit::SetTextboxText {
+        target: params.target,
+        paragraphs: params.paragraphs,
     };
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
     save_edit(path, output, vec![edit], None, strip, force, false)

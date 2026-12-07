@@ -35,7 +35,7 @@ use crate::canvas::layout::{
 };
 use crate::canvas::paginate::{
     paginate, PageLayout, PageSheet, PageSliceKind, PaginatedTable, ResolvedStoryPara,
-    CELL_PAD_X_PX, FOOTNOTE_RULE_GAP_PX,
+    CELL_PAD_X_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
 };
 use crate::canvas::table::TableBlock;
 
@@ -652,6 +652,42 @@ impl Painter<'_> {
         Ok(())
     }
 
+    /// Draws the floating drawings of `sheet` that lie `behind` the text or over it: a picture,
+    /// or a text box with its fill, outline and text.
+    fn floats(&mut self, surface: &mut Surface<'_>, sheet: &PageSheet, behind: bool) -> Result<()> {
+        let pt = |v: i32| v as f32 * PX_TO_PT;
+        for float in sheet.floats.iter().filter(|f| f.behind_doc == behind) {
+            let (x, y, w, h) = float.rect_px;
+            if let Some(image) = &float.image {
+                let raw = image.source.as_ref();
+                let raw = raw.map(|(bytes, ext)| (bytes.as_slice(), ext.as_str()));
+                let pixels = image.pixels.as_ref();
+                let pixels = pixels.map(|p| (p.rgba.as_slice(), p.width, p.height));
+                if let Ok(image) = krilla_image(raw, pixels) {
+                    draw_image_pt(surface, image, pt(x), pt(y), pt(w), pt(h));
+                }
+            }
+            if !float.textbox {
+                continue;
+            }
+            let [r, g, b] = float.fill_rgb.unwrap_or([0xFF; 3]);
+            fill_rect_pt(surface, pt(x), pt(y), pt(w), pt(h), [r, g, b, 0xFF]);
+            let line = float.border_rgb.unwrap_or(LINE_RGB);
+            let (x0, y0, x1, y1) = (pt(x), pt(y), pt(x + w), pt(y + h));
+            for (ax, ay, bx, by) in [
+                (x0, y0, x1, y0),
+                (x1, y0, x1, y1),
+                (x1, y1, x0, y1),
+                (x0, y1, x0, y0),
+            ] {
+                stroke_line_pt(surface, ax, ay, bx, by, PX_TO_PT, line);
+            }
+            let at = (x + FLOAT_PAD_PX, y + FLOAT_PAD_PX);
+            self.story(surface, &float.textbox_paras, at)?;
+        }
+        Ok(())
+    }
+
     /// Draws what the document prints on `sheet`: header, footer, body and notes.
     fn sheet(
         &mut self,
@@ -662,6 +698,7 @@ impl Painter<'_> {
         first_endnote: Option<i32>,
     ) -> Result<()> {
         self.watermark(surface, sheet)?;
+        self.floats(surface, sheet, true)?;
         for story in sheet.header.iter().chain(&sheet.footer) {
             self.story(
                 surface,
@@ -697,7 +734,9 @@ impl Painter<'_> {
                     let text = (&src.runs[..], &src.inline_anchors[..]);
                     self.text(surface, &para.buffer, text, *line_start..*line_end, (x, y))?;
                     let images = src.images.iter().zip(&para.image_rects);
-                    for (image, rect) in images.take(*image_end).skip(*image_start) {
+                    // A floating drawing is drawn with the floats of its page.
+                    let images = images.take(*image_end).skip(*image_start);
+                    for (image, rect) in images.filter(|(_, rect)| rect.2 > 0) {
                         let raw = image.source.as_ref();
                         let raw = raw.map(|(bytes, ext)| (bytes.as_slice(), ext.as_str()));
                         let pixels = image.pixels.as_ref();
@@ -734,6 +773,15 @@ impl Painter<'_> {
                 }
             }
         }
+        for &(x, y0, y1) in &sheet.column_separators {
+            let (x, y0, y1) = (
+                x as f32 * PX_TO_PT,
+                y0 as f32 * PX_TO_PT,
+                y1 as f32 * PX_TO_PT,
+            );
+            stroke_line_pt(surface, x, y0, x, y1, 0.5, LINE_RGB);
+        }
+        self.floats(surface, sheet, false)?;
         // The rule above the notes is a third of the text width, as Word draws it.
         let (left, _, content_w, _) = sheet.content_rect_px;
         let mut rule = |y: i32| {

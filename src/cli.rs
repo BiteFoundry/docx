@@ -120,7 +120,7 @@ pub enum TocAction {
     Update(TocUpdateArgs),
 }
 
-/// Where `watermark` and `sdt` save their edit.
+/// Where `watermark`, `sdt`, `columns` and `textbox` save their edit.
 #[derive(Debug, Args)]
 pub struct EditSaveArgs {
     /// Output document (default: save in place)
@@ -220,6 +220,57 @@ pub enum SdtAction {
     },
     /// Set the value of one content control
     Set(SdtSetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ColumnsArgs {
+    pub file: PathBuf,
+    /// Number of text columns, 1 to 12
+    #[arg(long)]
+    pub num: u16,
+    /// 0-based section (default: the final one)
+    #[arg(long)]
+    pub section: Option<usize>,
+    /// Gap between the columns (default: 12.7 mm)
+    #[arg(long)]
+    pub space_mm: Option<f32>,
+    /// Draw a line between the columns
+    #[arg(long)]
+    pub sep: bool,
+    /// Width of each column, for columns of unequal width: --widths-mm 50,100
+    #[arg(long, value_delimiter = ',')]
+    pub widths_mm: Vec<f32>,
+    #[command(flatten)]
+    pub save: EditSaveArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct TextboxSetArgs {
+    /// Target from "textbox list", e.g. /body/p[2]/txbx[1]
+    pub target: String,
+    /// Text of one paragraph of the text box; repeat for more paragraphs
+    #[arg(long = "text", required = true)]
+    pub text: Vec<String>,
+    #[command(flatten)]
+    pub save: EditSaveArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TextboxAction {
+    /// List the text boxes with their target, branches, text and colors
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace the text of one text box, in its DrawingML and its VML copy alike
+    Set(TextboxSetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TextboxArgs {
+    pub file: PathBuf,
+    #[command(subcommand)]
+    pub action: TextboxAction,
 }
 
 #[derive(Debug, Args)]
@@ -948,6 +999,10 @@ pub enum Command {
     /// Content controls (checkbox, drop-down list, date picker, text): docx sdt <FILE> list | set
     /// <SELECTOR>
     Sdt(Box<SdtArgs>),
+    /// Text columns of a section: docx columns <FILE> --num <N>
+    Columns(Box<ColumnsArgs>),
+    /// Text boxes: docx textbox <FILE> list | set <TARGET> --text <PARAGRAPH>...
+    Textbox(Box<TextboxArgs>),
     /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf>
     Export(Box<ExportArgs>),
     /// Create a document from a Markdown file: docx import-md <FILE> -o <OUT>
@@ -981,7 +1036,7 @@ pub enum Command {
         /// docx_table_edit, docx_image_insert, docx_compare, docx_revisions_review,
         /// docx_comments_edit, docx_page_setup, docx_header_footer, docx_notes_edit,
         /// docx_export_pdf, docx_sanitize, docx_merge, docx_toc_update, docx_sdt_set,
-        /// docx_watermark_set)
+        /// docx_watermark_set, docx_columns_set, docx_textbox_set)
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
@@ -992,7 +1047,8 @@ pub enum Command {
     /// /api/comments, /api/fill, /api/new, /api/set, /api/table, /api/image, /api/compare,
     /// /api/revisions/review, /api/comments/edit, /api/notes, /api/notes/edit, /api/page-setup,
     /// /api/header-footer, /api/export/pdf, /api/styles, /api/sanitize, /api/fields, /api/merge,
-    /// /api/toc/update, /api/sdt, /api/watermark, /mcp)
+    /// /api/toc/update, /api/sdt, /api/watermark, /api/columns, /api/textboxes, /api/textbox,
+    /// /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -1042,6 +1098,11 @@ impl Cli {
             Some(Command::Sdt(args)) => match &args.action {
                 SdtAction::List { json } => *json,
                 SdtAction::Set(a) => a.save.json,
+            },
+            Some(Command::Columns(args)) => args.save.json,
+            Some(Command::Textbox(args)) => match &args.action {
+                TextboxAction::List { json } => *json,
+                TextboxAction::Set(a) => a.save.json,
             },
             Some(Command::ImportMd(args)) => args.json,
             Some(Command::ExportMd(args)) => args.json,
@@ -1735,6 +1796,8 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Command::Watermark(args) => watermark(*args),
         Command::Sdt(args) => sdt(*args),
+        Command::Columns(args) => columns(*args),
+        Command::Textbox(args) => textbox(*args),
         Command::Mcp { read_only, root } => mcp::run(read_only, root.as_deref()).await,
         Command::Serve {
             host,
@@ -1795,6 +1858,56 @@ fn watermark(args: WatermarkArgs) -> Result<()> {
     };
     let result = ops::set_watermark(&args.file, save.output.as_deref(), params)?;
     print_updated(&result, save.json)
+}
+
+fn columns(args: ColumnsArgs) -> Result<()> {
+    let twips = |mm: f32| match mm.is_finite() && mm >= 0.0 {
+        true => Ok((mm * 1440.0 / 25.4).round() as u32),
+        false => bail!("{mm} mm is not a length"),
+    };
+    let widths = args.widths_mm.iter().map(|&mm| twips(mm));
+    let widths = widths.collect::<Result<Vec<u32>>>()?;
+    let params = ops::ColumnsParams {
+        num: args.num,
+        section_index: args.section,
+        space_twips: args.space_mm.map(twips).transpose()?,
+        sep: args.sep,
+        widths_twips: Some(widths).filter(|w| !w.is_empty()),
+        strip_signatures: args.save.strip_signatures,
+        force_unprotect: args.save.force_unprotect,
+    };
+    let result = ops::set_columns(&args.file, args.save.output.as_deref(), params)?;
+    print_updated(&result, args.save.json)
+}
+
+fn textbox(args: TextboxArgs) -> Result<()> {
+    let a = match args.action {
+        TextboxAction::List { json } => {
+            let result = ops::textboxes(&args.file)?;
+            if json {
+                return print_json(&result);
+            }
+            for b in &result.textboxes {
+                let branches = match (b.has_choice, b.has_fallback) {
+                    (true, true) => "drawingml+vml",
+                    (true, false) => "drawingml",
+                    _ => "vml",
+                };
+                let text = b.paragraphs.join(" / ");
+                println!("{}\t{branches}\t{}", clean(&b.target), clean(&text));
+            }
+            return Ok(());
+        }
+        TextboxAction::Set(a) => a,
+    };
+    let params = ops::TextboxSetParams {
+        target: a.target,
+        paragraphs: a.text,
+        strip_signatures: a.save.strip_signatures,
+        force_unprotect: a.save.force_unprotect,
+    };
+    let result = ops::set_textbox(&args.file, a.save.output.as_deref(), params)?;
+    print_updated(&result, a.save.json)
 }
 
 fn sdt(args: SdtArgs) -> Result<()> {

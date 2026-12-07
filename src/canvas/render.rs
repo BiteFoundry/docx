@@ -24,7 +24,7 @@ use super::layout::{
     DEFAULT_FONT, INK, META_BOLD, META_TAB, PAGE_BREAK_H,
 };
 use super::paginate::{
-    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, CELL_PAD_X_PX,
+    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, CELL_PAD_X_PX, FLOAT_PAD_PX,
     FOOTNOTE_RULE_GAP_PX,
 };
 use super::table::{TableBlock, TableCellBlock};
@@ -835,6 +835,37 @@ impl Painter<'_> {
         }
     }
 
+    /// Paints the floating drawings of `page`, whose sheet is at `(left, top)`, that lie
+    /// `behind` the text or over it: a picture, or a text box with its fill, outline and text.
+    fn floats(&mut self, page: &PageSheet, (left, top): (i32, i32), behind: bool) {
+        for float in page.floats.iter().filter(|f| f.behind_doc == behind) {
+            let (x, y, w, h) = float.rect_px;
+            let rect = (left + x, top + y, w, h);
+            match float.image.as_ref().map(|image| (image, &image.pixels)) {
+                Some((_, Some(pixels))) => blit(self.rgba, self.size.0, self.size.1, rect, pixels),
+                Some((image, None)) => self.placeholder(rect, image),
+                None => {}
+            }
+            if !float.textbox {
+                continue;
+            }
+            let rgba = |[r, g, b]: [u8; 3]| [r, g, b, 0xFF];
+            let fill = float.fill_rgb.map_or(self.pal.paper, rgba);
+            self.fill(rect, fill);
+            let line = float.border_rgb.map_or(self.pal.border, rgba);
+            stroke_rect(self.rgba, self.size, rect, 1, line);
+            let paper_ink = std::mem::replace(&mut self.ink, self.pal.ink_on(Some(fill)));
+            for para in &float.textbox_paras {
+                let at = (
+                    rect.0 + FLOAT_PAD_PX,
+                    rect.1 + FLOAT_PAD_PX + para.y_offset_px,
+                );
+                self.text(&para.buffer, at, 0..usize::MAX, None);
+            }
+            self.ink = paper_ink;
+        }
+    }
+
     fn fill(&mut self, rect: (i32, i32, i32, i32), color: [u8; 4]) {
         let (w, h) = self.size;
         fill_rect(self.rgba, w, h, clip_rect(rect, self.clip), color);
@@ -1045,6 +1076,10 @@ impl Painter<'_> {
         }
         for idx in *image_start..*image_end {
             let ((ix, iy, iw, ih), image) = (shaped.image_rects[idx], &src.images[idx]);
+            // A floating drawing is painted with the floats of its page.
+            if iw == 0 {
+                continue;
+            }
             let rect = (x + ix, top + iy, iw, ih);
             match &image.pixels {
                 Some(pixels) => blit(self.rgba, self.size.0, self.size.1, rect, pixels),
@@ -1363,6 +1398,7 @@ pub fn paint_paginated_canvas(
         if let Some(mark) = marks.watermark.filter(|m| !m.text.trim().is_empty()) {
             painter.watermark(mark, (left, top, pw, ph));
         }
+        painter.floats(page, (left, top), true);
         for story in page.header.iter().chain(&page.footer) {
             let (x, y) = (left + story.rect_px.0, top + story.rect_px.1);
             for para in &story.paragraphs {
@@ -1382,6 +1418,10 @@ pub fn paint_paginated_canvas(
             painter.page_para(&cx, slice);
             painter.page_table(&cx, slice);
         }
+        for &(x, y0, y1) in &page.column_separators {
+            painter.fill((left + x, top + y0, 1, y1 - y0), pal.border);
+        }
+        painter.floats(page, (left, top), false);
         if let Some(rule_y) = page.footnote_rule_y_px {
             let (content_left, _, content_w, _) = page.content_rect_px;
             let y = top + rule_y + FOOTNOTE_RULE_GAP_PX / 2;

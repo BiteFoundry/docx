@@ -3,7 +3,8 @@
 //! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes`,
 //! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`, `/api/styles`,
 //! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/fields`,
-//! `/api/merge`, `/api/toc/update`, `/api/sdt`, `/api/watermark`) plus Streamable HTTP `/mcp`.
+//! `/api/merge`, `/api/toc/update`, `/api/sdt`, `/api/watermark`, `/api/columns`,
+//! `/api/textboxes`, `/api/textbox`) plus Streamable HTTP `/mcp`.
 
 use std::{
     collections::BTreeMap,
@@ -33,11 +34,12 @@ use crate::{
     mcp::{DocxMcp, SERVER_NAME},
     merge_cli::{MergeBatchResult, MergeParams},
     ops::{
-        self, CommentEditParams, CompareResult, EditResult, ExportTextResult, FieldsResult,
-        FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams, NewResult,
-        NoteEditParams, OutsideRoot, PageSetupParams, PathScope, ResizeImageParams,
+        self, ColumnsParams, CommentEditParams, CompareResult, EditResult, ExportTextResult,
+        FieldsResult, FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams,
+        NewResult, NoteEditParams, OutsideRoot, PageSetupParams, PathScope, ResizeImageParams,
         ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtListResult, SdtSetParams,
-        SetParagraphParams, TableEditParams, WatermarkParams, WatermarkResult,
+        SetParagraphParams, TableEditParams, TextboxListResult, TextboxSetParams, WatermarkParams,
+        WatermarkResult,
     },
     pdf::PdfExportOutcome,
     toc_update::TocUpdateResult,
@@ -286,6 +288,9 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
             "/api/watermark",
             get(http_watermark).post(http_watermark_set),
         )
+        .route("/api/columns", post(http_columns_set))
+        .route("/api/textboxes", get(http_textboxes))
+        .route("/api/textbox", post(http_textbox_set))
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -708,6 +713,28 @@ async fn http_watermark_set(
     body: Result<Json<EditBody<WatermarkParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
     http_edit(&state, body, ops::set_watermark)
+}
+
+async fn http_columns_set(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ColumnsParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::set_columns)
+}
+
+async fn http_textboxes(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<TextboxListResult>, ApiError> {
+    let path = document(&state, &q.path)?;
+    Ok(Json(ops::textboxes(&path).map_err(op_error)?))
+}
+
+async fn http_textbox_set(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<TextboxSetParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::set_textbox)
 }
 
 pub async fn run(host: String, port: u16, read_only: bool, root: Option<&Path>) -> Result<()> {
