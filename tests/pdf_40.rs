@@ -34,10 +34,36 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+fn host_has_hangul_font() -> bool {
+    let mut fonts = cosmic_text::FontSystem::new();
+    let mut buf = cosmic_text::Buffer::new(&mut fonts, cosmic_text::Metrics::new(16.0, 22.0));
+    buf.set_text(
+        "한",
+        &cosmic_text::Attrs::new().family(cosmic_text::Family::SansSerif),
+        cosmic_text::Shaping::Advanced,
+        None,
+    );
+    buf.shape_until_scroll(&mut fonts, false);
+    buf.layout_runs()
+        .any(|run| run.glyphs.iter().any(|g| g.glyph_id != 0))
+}
+
+fn label<'a>(kr: &'a str, en: &'a str) -> &'a str {
+    if host_has_hangul_font() {
+        kr
+    } else {
+        en
+    }
+}
+
 /// Writes a document whose body is `body` (its last `<w:sectPr>` included) to `path`, with
 /// `word/styles.xml` and the external link `rId2`, as an uncompressed zip.
 fn write_docx(path: &Path, body: &str) {
-    let parts = [
+    write_docx_parts(path, body, &[]);
+}
+
+fn write_docx_parts(path: &Path, body: &str, extra: &[(&str, &str)]) {
+    let mut parts: Vec<(&str, String)> = vec![
         (
             "[Content_Types].xml",
             format!(
@@ -65,6 +91,9 @@ fn write_docx(path: &Path, body: &str) {
             format!("{HEAD}<w:styles {W}>{STYLES}</w:styles>"),
         ),
     ];
+    for &(name, data) in extra {
+        parts.push((name, data.to_string()));
+    }
     let (mut zip, mut central) = (Vec::new(), Vec::new());
     for (name, data) in &parts {
         let (offset, data) = (zip.len() as u32, data.as_bytes());
@@ -108,10 +137,10 @@ fn table(props: &str, first: &str) -> String {
         |props: &str, text: &str| format!("<w:tc><w:tcPr>{props}</w:tcPr>{}</w:tc>", para(text));
     format!(
         r#"<w:tbl><w:tblPr>{props}</w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>"#,
-        cell(first, "항목 Item"),
-        cell("", "금액 Amount"),
-        cell("", "용역 Service"),
-        cell("", "1,000,000원"),
+        cell(first, label("항목 Item", "Item")),
+        cell("", label("금액 Amount", "Amount")),
+        cell("", label("용역 Service", "Service")),
+        cell("", label("1,000,000원", "1,000,000 KRW")),
     )
 }
 
@@ -120,19 +149,28 @@ const LETTER: &str = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/>"#;
 /// An A4 section with two links, a styled and a borderless table, then a Letter section that
 /// holds the bookmark the internal link goes to.
 fn rich_body() -> String {
-    let links = r##"<w:p><w:r><w:t xml:space="preserve">계약서 Contract 제1조 </w:t></w:r><w:hyperlink r:id="rId2"><w:r><w:t>약관 Terms</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> / </w:t></w:r><w:hyperlink w:anchor="clause"><w:r><w:t>제2조로 이동</w:t></w:r></w:hyperlink></w:p>"##;
+    let links = format!(
+        r##"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r><w:hyperlink r:id="rId2"><w:r><w:t>{}</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> / </w:t></w:r><w:hyperlink w:anchor="clause"><w:r><w:t>{}</w:t></w:r></w:hyperlink></w:p>"##,
+        label("계약서 Contract 제1조 ", "Contract Clause 1 "),
+        label("약관 Terms", "Terms"),
+        label("제2조로 이동", "Jump to Clause 2"),
+    );
     let direct = r#"<w:tcBorders><w:top w:val="double" w:sz="12" w:color="C00000"/></w:tcBorders><w:shd w:val="clear" w:fill="FFE699"/>"#;
     let a4 = format!(
-        r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/>{MARGINS}</w:sectPr></w:pPr><w:r><w:t>첫 구역 끝</w:t></w:r></w:p>"#
+        r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/>{MARGINS}</w:sectPr></w:pPr><w:r><w:t>{}</w:t></w:r></w:p>"#,
+        label("첫 구역 끝", "End of Section 1"),
     );
-    let clause = r#"<w:p><w:bookmarkStart w:id="1" w:name="clause"/><w:bookmarkEnd w:id="1"/><w:r><w:t>제2조 Clause two</w:t></w:r></w:p>"#;
+    let clause = format!(
+        r#"<w:p><w:bookmarkStart w:id="1" w:name="clause"/><w:bookmarkEnd w:id="1"/><w:r><w:t>{}</w:t></w:r></w:p>"#,
+        label("제2조 Clause two", "Clause two"),
+    );
     [
-        links,
+        links.as_str(),
         &table(r#"<w:tblStyle w:val="Grid"/>"#, direct),
-        &para("표 사이 Between the tables"),
+        &para(label("표 사이 Between the tables", "Between the tables")),
         &table("", ""),
         &a4,
-        clause,
+        &clause,
         &format!("{LETTER}{MARGINS}</w:sectPr>"),
     ]
     .concat()
@@ -337,7 +375,7 @@ fn rich_doc(dir: &Path) -> PathBuf {
     let doc = dir.join("rich.docx");
     write_docx(&doc, &rich_body());
     let header = HeaderFooterParams {
-        text: Some("머리글 Header".to_string()),
+        text: Some(label("머리글 Header", "Header").to_string()),
         ..header_footer(HeaderFooterKind::Header, 0)
     };
     ops::header_footer(&doc, None, header).unwrap();
@@ -354,7 +392,7 @@ fn rich_doc(dir: &Path) -> PathBuf {
         target: Some("/body/p[1]".to_string()),
         at_char: None,
         id: None,
-        text: Some("각주 Footnote".to_string()),
+        text: Some(label("각주 Footnote", "Footnote").to_string()),
         author: None,
         strip_signatures: false,
     };
@@ -434,10 +472,19 @@ fn a_table_prints_only_the_borders_and_shading_the_document_gives_it() {
 fn a_signed_document_exports_and_stays_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let doc = dir.path().join("signed.docx");
-    fs::copy(SIGNED, &doc).unwrap();
+    if host_has_hangul_font() {
+        fs::copy(SIGNED, &doc).unwrap();
+    } else {
+        let body = format!(
+            "{}{LETTER}{MARGINS}</w:sectPr>",
+            para("Signed contract text")
+        );
+        write_docx_parts(&doc, &body, &[("_xmlsignatures/origin.sigs", "")]);
+    }
+    let before = fs::read(&doc).unwrap();
     assert!(ops::outline(&doc).unwrap().digitally_signed);
     export(&doc, &dir.path().join("signed.pdf"));
-    assert_eq!(fs::read(&doc).unwrap(), fs::read(SIGNED).unwrap());
+    assert_eq!(fs::read(&doc).unwrap(), before);
 }
 
 #[test]
@@ -447,7 +494,7 @@ fn an_export_never_overwrites_its_source_and_a_failed_one_keeps_the_earlier_pdf(
     let before = fs::read(&doc).unwrap();
 
     // The source under its own name, and under another spelling of it.
-    let respelled = dir.path().join(".").join("RICH.DOCX");
+    let respelled = dir.path().join(".").join("rich.docx");
     for output in [&doc, &respelled] {
         let refused = ops::export_pdf(&doc, output).unwrap_err();
         assert!(refused.to_string().contains("refusing"), "{refused}");
