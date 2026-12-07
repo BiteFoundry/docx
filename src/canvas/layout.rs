@@ -8,7 +8,7 @@ use bitefoundry_docx::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, DocEdit, DocStats, DocTarget, DocxDocument,
     InlineSegment, ListKind, ListMarker, ListSpec, ParagraphAlign, ParagraphBorders, ParagraphData,
     ParagraphIndent, ParagraphSpacing, PropChange, StyledRunInput, TabAlign, TabLeader, TabStop,
-    TableCellData, TableCellResolvedStyle, TableData, TableRowData, VertAlign,
+    TableCellData, TableCellResolvedStyle, TableData, TableRowData, VertAlign, WatermarkSpec,
 };
 use cosmic_text::{
     Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family,
@@ -1407,6 +1407,35 @@ impl From<usize> for Focus {
     fn from(block: usize) -> Self {
         Self::Paragraph(block)
     }
+}
+
+/// The text of watermark `mark` shaped on one line for a page of `page` px, with its width and
+/// height in px: as large as fits 70% of the page's diagonal, or of its width when the text lies
+/// level, between 28 and 72 pt. The canvas and the PDF both draw it from this.
+pub fn watermark_buffer(
+    fonts: &mut FontSystem,
+    mark: &WatermarkSpec,
+    (page_w, page_h): (f32, f32),
+) -> (Buffer, f32, f32) {
+    let attrs = Attrs::new().family(Family::Name(mark.font.as_deref().unwrap_or(DEFAULT_FONT)));
+    let mut shape = |size: f32| {
+        let mut buffer = Buffer::new(fonts, Metrics::new(size, size * 1.2));
+        buffer.set_text(mark.text.trim(), &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(fonts, false);
+        let width = buffer.layout_runs().next().map_or(0.0, |run| run.line_w);
+        (buffer, width)
+    };
+    let room = 0.7
+        * if mark.diagonal {
+            page_w.hypot(page_h)
+        } else {
+            page_w
+        };
+    let (_, at_100) = shape(100.0);
+    // 96 px are 72 pt.
+    let size = (100.0 * room / at_100.max(1.0)).clamp(28.0 * 96.0 / 72.0, 96.0);
+    let (buffer, width) = shape(size);
+    (buffer, width, size * 1.2)
 }
 
 /// The table cell that `at` is in.

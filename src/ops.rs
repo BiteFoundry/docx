@@ -15,8 +15,9 @@ use bitefoundry_docx::{
     DocxDocument, EditOptions, EditOutcome, FieldItem, FillOutcome, GetContent, HeaderFooterAction,
     HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind, ListSpec, MarkdownRevisionView,
     NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphIndent,
-    ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome, StyleSummary,
-    StyledRunInput, TabStop, TableData, TocInfo, VertAlign,
+    ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome, SdtControl,
+    SdtValue, StyleSummary, StyledRunInput, TabStop, TableData, TocInfo, VertAlign,
+    WatermarkAction, WatermarkSpec,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
@@ -1436,6 +1437,140 @@ pub fn toc_update(
         ..EditOptions::default()
     };
     toc_update::update_toc(path, output.unwrap_or(path), &opts)
+}
+
+/// The text watermark of the document, or `null` without one.
+#[derive(Debug, Serialize)]
+pub struct WatermarkResult {
+    pub watermark: Option<WatermarkSpec>,
+}
+
+pub fn watermark(path: &Path) -> Result<WatermarkResult> {
+    Ok(WatermarkResult {
+        watermark: open(path)?.watermark().cloned(),
+    })
+}
+
+/// Sets the text watermark (`text`) or removes it (`clear`): exactly one of the two.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WatermarkParams {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub font: Option<String>,
+    /// `RRGGBB`, with or without a leading `#`.
+    #[serde(default)]
+    pub color: Option<String>,
+    /// `false` lays the text level instead of across the page.
+    #[serde(default)]
+    pub diagonal: Option<bool>,
+    #[serde(default)]
+    pub semitransparent: Option<bool>,
+    /// 0-based section; every section when absent.
+    #[serde(default)]
+    pub section_index: Option<usize>,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// `RRGGBB` in capitals from `RRGGBB` or `#RRGGBB`.
+pub fn hex_rgb(raw: &str) -> Result<String> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("color {raw:?} is not RRGGBB");
+    }
+    Ok(hex.to_ascii_uppercase())
+}
+
+/// Sets or clears the text watermark and saves to `output` (default: in place).
+pub fn set_watermark(
+    path: &Path,
+    output: Option<&Path>,
+    params: WatermarkParams,
+) -> Result<EditResult> {
+    let action = match (params.text, params.clear) {
+        (Some(_), true) => bail!("pass text or clear, not both"),
+        (None, false) => bail!("pass text to set the watermark, or clear to remove it"),
+        (None, true) => WatermarkAction::Clear,
+        (Some(text), false) if text.trim().is_empty() => bail!("watermark text is empty"),
+        (Some(text), false) => WatermarkAction::Set(WatermarkSpec {
+            text,
+            font: params.font,
+            color: params.color.as_deref().map(hex_rgb).transpose()?,
+            diagonal: params.diagonal.unwrap_or(true),
+            semitransparent: params.semitransparent.unwrap_or(true),
+        }),
+    };
+    let edit = DocEdit::SetWatermark {
+        section_index: params.section_index,
+        action,
+    };
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    save_edit(path, output, vec![edit], None, strip, force, false)
+}
+
+/// The content controls of the main part, in document order.
+#[derive(Debug, Serialize)]
+pub struct SdtListResult {
+    pub sdts: Vec<SdtControl>,
+}
+
+pub fn sdts(path: &Path) -> Result<SdtListResult> {
+    Ok(SdtListResult {
+        sdts: open(path)?.sdts().to_vec(),
+    })
+}
+
+/// The new value of one content control: exactly one of `checked`, `dropdown`, `date` and
+/// `text`, by the kind of the control.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SdtSetParams {
+    /// The control's path (`/body/sdt[1]`), `id:<w:id>` or `tag:<w:tag>`.
+    pub selector: String,
+    #[serde(default)]
+    pub checked: Option<bool>,
+    #[serde(default)]
+    pub dropdown: Option<String>,
+    /// `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`.
+    #[serde(default)]
+    pub date: Option<String>,
+    /// Text a date control shows instead of the date in its own format.
+    #[serde(default)]
+    pub display_text: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// Sets the value of one content control and saves to `output` (default: in place).
+pub fn set_sdt(path: &Path, output: Option<&Path>, params: SdtSetParams) -> Result<EditResult> {
+    let display_text = params.display_text;
+    if display_text.is_some() && params.date.is_none() {
+        bail!("display_text goes with date");
+    }
+    let value = match (params.checked, params.dropdown, params.date, params.text) {
+        (Some(checked), None, None, None) => SdtValue::Checkbox(checked),
+        (None, Some(item), None, None) => SdtValue::Dropdown(item),
+        (None, None, Some(full_date), None) => SdtValue::Date {
+            full_date,
+            display_text,
+        },
+        (None, None, None, Some(text)) => SdtValue::Text(text),
+        _ => bail!("pass exactly one of checked, dropdown, date and text"),
+    };
+    let edit = DocEdit::SetSdtValue {
+        selector: params.selector,
+        value,
+    };
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    save_edit(path, output, vec![edit], None, strip, force, false)
 }
 
 /// Reads `--data`: a UTF-8 JSON object whose values are all strings.

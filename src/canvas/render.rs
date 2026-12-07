@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use bitefoundry_docx::{BorderSpec, CellBorders, CellFootprint};
+use bitefoundry_docx::{BorderSpec, CellBorders, CellFootprint, WatermarkSpec};
 use bitefoundry_media::{
     compute_sixel_safe_pixel_height, decode_and_render_for_protocol, encode_sixel_rgba, FitBox,
     TerminalGraphicsCaps,
@@ -19,8 +19,8 @@ use unicode_width::UnicodeWidthChar;
 
 use super::image::{blit, ImageItem};
 use super::layout::{
-    glyph_highlight, glyph_shading, leader_spans, parse_hex_color, run_leaders, BoxPaint,
-    CanvasBlock, CanvasDoc, Focus, InlineAnchorKind, LeaderSpan, MarkupView, ParaBlock,
+    glyph_highlight, glyph_shading, leader_spans, parse_hex_color, run_leaders, watermark_buffer,
+    BoxPaint, CanvasBlock, CanvasDoc, Focus, InlineAnchorKind, LeaderSpan, MarkupView, ParaBlock,
     DEFAULT_FONT, INK, META_BOLD, META_TAB, PAGE_BREAK_H,
 };
 use super::paginate::{
@@ -119,6 +119,18 @@ pub struct CanvasLook {
     /// `F8`: marks for spaces, tabs, line breaks and paragraph ends.
     pub show_invisibles: bool,
 }
+
+/// What the print view paints that is neither body text nor look.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageMarks<'a> {
+    /// Text watermark behind every page.
+    pub watermark: Option<&'a WatermarkSpec>,
+    /// A content control has the keyboard: its paragraph gets a bar in place of the caret.
+    pub control: bool,
+}
+
+/// Width of the bar beside the paragraph of the content control that has the keyboard.
+const CONTROL_BAR_W: i32 = 4;
 
 fn luma(c: Color) -> u32 {
     (u32::from(c.r()) * 299 + u32::from(c.g()) * 587 + u32::from(c.b()) * 114) / 1000
@@ -767,6 +779,62 @@ impl Painter<'_> {
         }
     }
 
+    /// Paints watermark `mark` on the paper of the sheet at `(left, top)`, `pw` x `ph` px: its
+    /// text is drawn into a mask, and each pixel of the sheet takes the colour of the mark by
+    /// what the mask holds where the pixel lies in the turned text.
+    fn watermark(&mut self, mark: &WatermarkSpec, (left, top, pw, ph): (i32, i32, i32, i32)) {
+        let (mut buffer, tw, th) = watermark_buffer(self.fonts, mark, (pw as f32, ph as f32));
+        let (mw, mh) = (tw.ceil() as i32 + 2, th.ceil() as i32 + 2);
+        let mut mask = vec![0u8; (mw * mh) as usize];
+        buffer.draw(self.fonts, self.swash, INK, |x, y, w, h, color| {
+            for (px, py) in
+                (y..y + h as i32).flat_map(|py| (x..x + w as i32).map(move |px| (px, py)))
+            {
+                if (0..mw).contains(&px) && (0..mh).contains(&py) {
+                    let at = (py * mw + px) as usize;
+                    mask[at] = mask[at].max(color.a());
+                }
+            }
+        });
+        let covered = |x: i32, y: i32| {
+            let inside = (0..mw).contains(&x) && (0..mh).contains(&y);
+            f32::from(if inside {
+                mask[(y * mw + x) as usize]
+            } else {
+                0
+            })
+        };
+        let silver = Color::rgb(0xC0, 0xC0, 0xC0);
+        let color = mark.color.as_deref().and_then(parse_hex_color);
+        let (r, g, b, _) = color.unwrap_or(silver).as_rgba_tuple();
+        let strength = if mark.semitransparent { 0.35 } else { 0.85 };
+        let turn: f32 = if mark.diagonal { -45.0 } else { 0.0 };
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let (cx, cy) = (pw as f32 / 2.0, ph as f32 / 2.0);
+        // Half the box that the turned text takes on the sheet.
+        let half_w = (tw * cos.abs() + th * sin.abs()) / 2.0 + 1.0;
+        let half_h = (tw * sin.abs() + th * cos.abs()) / 2.0 + 1.0;
+        let rows = ((cy - half_h) as i32).max(0)..((cy + half_h) as i32 + 1).min(ph);
+        let cols = ((cx - half_w) as i32).max(0)..((cx + half_w) as i32 + 1).min(pw);
+        for (sx, sy) in rows.flat_map(|sy| cols.clone().map(move |sx| (sx, sy))) {
+            let (dx, dy) = (sx as f32 - cx, sy as f32 - cy);
+            // The point of the level text that the turn brings to this pixel.
+            let (u, v) = (
+                dx * cos + dy * sin + tw / 2.0,
+                dy * cos - dx * sin + th / 2.0,
+            );
+            let (x0, y0) = (u.floor(), v.floor());
+            let (fx, fy) = (u - x0, v - y0);
+            let (x0, y0) = (x0 as i32, y0 as i32);
+            let top_row = covered(x0, y0) * (1.0 - fx) + covered(x0 + 1, y0) * fx;
+            let bottom_row = covered(x0, y0 + 1) * (1.0 - fx) + covered(x0 + 1, y0 + 1) * fx;
+            let alpha = ((top_row * (1.0 - fy) + bottom_row * fy) * strength) as u8;
+            if alpha > 0 {
+                self.blend((left + sx, top + sy, 1, 1), Color::rgba(r, g, b, alpha));
+            }
+        }
+    }
+
     fn fill(&mut self, rect: (i32, i32, i32, i32), color: [u8; 4]) {
         let (w, h) = self.size;
         fill_rect(self.rgba, w, h, clip_rect(rect, self.clip), color);
@@ -1229,8 +1297,18 @@ pub fn paint_canvas_as(
     }
 }
 
+/// Marks the paragraph at `focus`, which holds the content control that has the keyboard, on a
+/// canvas that [`paint_canvas_as`] painted: a bar left of the line the caret is on.
+pub fn paint_control_mark(doc: &CanvasDoc, vt: &ViewportTransform, focus: Focus, rgba: &mut [u8]) {
+    let Some(p) = doc.para_at(focus) else { return };
+    let (cx, cy, line_h) = p.caret_rect();
+    let (x, y) = vt.doc_to_canvas(p.x_left + cx, p.y_top + cy);
+    let bar = (x - CONTROL_BAR_W - 2, y, CONTROL_BAR_W, line_h);
+    fill_rect(rgba, vt.px_w as i32, vt.px_h as i32, bar, FOCUS_BORDER);
+}
+
 /// Paints the print view: the desk and every page of `layout` that `view` shows, with its
-/// header, footer, body slices and notes, then the caret. The pages are painted unzoomed and
+/// watermark, header, footer, body slices and notes, then the caret or the bar of `marks`. The pages are painted unzoomed and
 /// the canvas is scaled once at the end, so at 100% no pixel is resampled.
 pub fn paint_paginated_canvas(
     layout: &PageLayout,
@@ -1238,7 +1316,7 @@ pub fn paint_paginated_canvas(
     swash: &mut SwashCache,
     view: &PageView,
     (focus, show_caret): (Focus, bool),
-    look: CanvasLook,
+    (look, marks): (CanvasLook, PageMarks<'_>),
     rgba: &mut Vec<u8>,
 ) {
     let pal = PaperPalette::of(look.dark_paper);
@@ -1282,6 +1360,9 @@ pub fn paint_paginated_canvas(
         painter.fill((left + 5, top + 5, pw, ph), pal.shadow);
         painter.fill((left - 1, top - 1, pw + 2, ph + 2), pal.border);
         painter.fill((left, top, pw, ph), pal.paper);
+        if let Some(mark) = marks.watermark.filter(|m| !m.text.trim().is_empty()) {
+            painter.watermark(mark, (left, top, pw, ph));
+        }
         for story in page.header.iter().chain(&page.footer) {
             let (x, y) = (left + story.rect_px.0, top + story.rect_px.1);
             for para in &story.paragraphs {
@@ -1315,8 +1396,15 @@ pub fn paint_paginated_canvas(
     }
     if let Some(c) = caret {
         let (left, top) = origin(&layout.pages[c.page_index]);
-        let rect = (left + c.sheet_x_px, top + c.sheet_y_px, 2, c.height_px);
-        painter.blend(rect, pal.cursor);
+        let (x, y) = (left + c.sheet_x_px, top + c.sheet_y_px);
+        if marks.control {
+            painter.fill(
+                (x - CONTROL_BAR_W - 2, y, CONTROL_BAR_W, c.height_px),
+                FOCUS_BORDER,
+            );
+        } else {
+            painter.blend((x, y, 2, c.height_px), pal.cursor);
+        }
     }
     *rgba = match RgbaImage::from_raw(w as u32, h as u32, canvas) {
         Some(pages) if zoomed => {

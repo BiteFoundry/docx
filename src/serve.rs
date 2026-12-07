@@ -3,7 +3,7 @@
 //! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes`,
 //! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`, `/api/styles`,
 //! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/fields`,
-//! `/api/merge`, `/api/toc/update`) plus Streamable HTTP `/mcp`.
+//! `/api/merge`, `/api/toc/update`, `/api/sdt`, `/api/watermark`) plus Streamable HTTP `/mcp`.
 
 use std::{
     collections::BTreeMap,
@@ -36,7 +36,8 @@ use crate::{
         self, CommentEditParams, CompareResult, EditResult, ExportTextResult, FieldsResult,
         FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams, NewResult,
         NoteEditParams, OutsideRoot, PageSetupParams, PathScope, ResizeImageParams,
-        ReviewRevisionsParams, SanitizeParams, SanitizeResult, SetParagraphParams, TableEditParams,
+        ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtListResult, SdtSetParams,
+        SetParagraphParams, TableEditParams, WatermarkParams, WatermarkResult,
     },
     pdf::PdfExportOutcome,
     toc_update::TocUpdateResult,
@@ -280,6 +281,11 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/fields", get(http_fields))
         .route("/api/merge", post(http_merge))
         .route("/api/toc/update", post(http_toc_update))
+        .route("/api/sdt", get(http_sdts).post(http_sdt_set))
+        .route(
+            "/api/watermark",
+            get(http_watermark).post(http_watermark_set),
+        )
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -672,6 +678,36 @@ async fn http_toc_update(
     Ok(Json(
         ops::toc_update(&path, output.as_deref(), force, strip).map_err(op_error)?,
     ))
+}
+
+async fn http_sdts(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<SdtListResult>, ApiError> {
+    let path = document(&state, &q.path)?;
+    Ok(Json(ops::sdts(&path).map_err(op_error)?))
+}
+
+async fn http_sdt_set(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<SdtSetParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::set_sdt)
+}
+
+async fn http_watermark(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<WatermarkResult>, ApiError> {
+    let path = document(&state, &q.path)?;
+    Ok(Json(ops::watermark(&path).map_err(op_error)?))
+}
+
+async fn http_watermark_set(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<WatermarkParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::set_watermark)
 }
 
 pub async fn run(host: String, port: u16, read_only: bool, root: Option<&Path>) -> Result<()> {

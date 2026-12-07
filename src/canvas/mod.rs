@@ -20,7 +20,8 @@ use bitefoundry_docx::{
     BorderSpec, CellVAlign, CommentItem, DocEdit, DocxDocument, EditOptions, EditOutcome,
     HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, ListKind, NoteKind, OpcConfig,
     PageNumberStyle, ParagraphAlign, ParagraphBorders, PropChange, ProtectionKind, RevisionKind,
-    StyledRunInput, TabAlign, TabLeader, TabStop, VertAlign,
+    SdtKind, SdtValue, StyledRunInput, TabAlign, TabLeader, TabStop, VertAlign, WatermarkAction,
+    WatermarkSpec,
 };
 use bitefoundry_media::{
     flush_kitty_cleanup_if_used, kitty_cleanup_sequence, ActivePixelGraphic, PixelLayerTracker,
@@ -44,7 +45,7 @@ use layout::{
 pub use layout::{Focus, MarkupView};
 use paginate::PageLayout;
 use picker::{filter_families, font_families, FontPicker, StylePicker};
-use render::{CanvasLook, PageView, PaperPalette, ViewportTransform};
+use render::{CanvasLook, PageMarks, PageView, PaperPalette, ViewportTransform};
 use undo::{UndoSnapshot, UndoStack};
 
 /// Canvas viewing mode: scrolling continuous sheet (`Continuous`, launch default) or physical
@@ -152,7 +153,7 @@ const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 /// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
 const ZOOM_STOPS: [u16; 6] = [75, 90, 100, 125, 150, 200];
 
-const KEYMAP: [&str; 56] = [
+const KEYMAP: [&str; 59] = [
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
     "Ctrl+Z / Y    undo / redo",
@@ -202,6 +203,9 @@ const KEYMAP: [&str; 56] = [
     "Alt+G         page setup",
     "Alt+E         header / footer",
     "Click header  edit it (print view)",
+    "Alt+2         watermark",
+    "Alt+4         content controls (Tab next)",
+    "Space / Enter (control) toggle, pick, edit",
     "Alt+N / S-N   footnote / notes panel",
     "Ctrl+P        export PDF",
     "F2 / S-Space  Hangul 2-beolsik",
@@ -276,6 +280,14 @@ pub enum Prompt {
     ExportPdf(String),
     /// Box of the active paragraph: `box 1F4E79`, `shade F1F5F9`, `tab 120 right dot`, `clear`.
     ParagraphBox(String),
+    /// Text of the watermark, then `#RRGGBB`, `horizontal` or `opaque`; empty or `clear`
+    /// removes it.
+    Watermark(String),
+    /// New text or date of the content control `selector`.
+    SdtValue {
+        selector: String,
+        value: String,
+    },
 }
 
 /// What an action changes, which decides whether an enforced `<w:documentProtection>` lets it
@@ -385,6 +397,9 @@ pub struct CanvasApp {
     rev_selected: usize,
     comment_selected: usize,
     note_selected: usize,
+    /// The content control that has the keyboard instead of the text, as an index into
+    /// `docx.sdts()`: `Alt+4` gives it, `Esc` or a click takes it back.
+    sdt: Option<usize>,
     /// Path of the paragraph, and character in it, where the open note prompt adds its note.
     note_anchor: (String, usize),
     /// Start path, start, end path and end of the text that the open comment prompt is about.
@@ -453,6 +468,7 @@ impl CanvasApp {
             rev_selected: 0,
             comment_selected: 0,
             note_selected: 0,
+            sdt: None,
             note_anchor: Default::default(),
             comment_anchor: Default::default(),
             clipboard: RichClipboard::new_headless(),
@@ -753,6 +769,7 @@ impl CanvasApp {
         let last = |len: usize| len.saturating_sub(1);
         self.rev_selected = self.rev_selected.min(last(self.docx.revisions().len()));
         self.note_selected = self.note_selected.min(last(self.docx.notes().len()));
+        self.sdt = self.sdt.filter(|idx| *idx < self.docx.sdts().len());
         self.comment_selected = self.comment_selected.min(last(self.docx.comments().len()));
     }
 
@@ -2142,6 +2159,210 @@ impl CanvasApp {
         self.review_edit(edit, "Page setup updated".to_string(), "Page setup");
     }
 
+    // ---- watermark and content controls -------------------------------------------------------
+
+    /// `Alt+2`: asks for the watermark, starting from the one the document has.
+    fn begin_watermark(&mut self) {
+        if self.locked(Change::Structure) {
+            return;
+        }
+        self.end_composition();
+        let now = self.docx.watermark().map_or_else(String::new, |mark| {
+            let mut spec = mark.text.clone();
+            let color = mark.color.as_deref();
+            if let Some(color) = color.filter(|c| !c.eq_ignore_ascii_case("C0C0C0")) {
+                spec.push_str(&format!(" #{color}"));
+            }
+            if !mark.diagonal {
+                spec.push_str(" horizontal");
+            }
+            if !mark.semitransparent {
+                spec.push_str(" opaque");
+            }
+            spec
+        });
+        self.prompt = Some(Prompt::Watermark(now));
+    }
+
+    fn set_watermark(&mut self, spec: &str) {
+        let action = parse_watermark(spec);
+        let done = match &action {
+            WatermarkAction::Set(mark) => format!("Watermark set: {}", mark.text),
+            WatermarkAction::Clear if self.docx.watermark().is_none() => {
+                self.status = "No watermark to clear".into();
+                return;
+            }
+            WatermarkAction::Clear => "Watermark cleared".to_string(),
+        };
+        let edit = DocEdit::SetWatermark {
+            section_index: None,
+            action,
+        };
+        self.review_edit(edit, done, "Watermark");
+    }
+
+    /// The content control that has the keyboard, as an index into `docx().sdts()`; `None`
+    /// while the text has it.
+    pub fn control_focus(&self) -> Option<usize> {
+        self.sdt
+    }
+
+    /// The paragraph that holds content control `idx`, for a control inside one.
+    fn sdt_host(&self, idx: usize) -> Option<Focus> {
+        let (host, _) = self.docx.sdts().get(idx)?.target.split_once("/sdt[")?;
+        self.focus_of_orig_path(host)
+    }
+
+    /// What the status bar says of content control `idx`.
+    fn sdt_label(&self, idx: usize) -> String {
+        let all = self.docx.sdts();
+        let Some(control) = all.get(idx) else {
+            return String::new();
+        };
+        let (kind, keys) = match &control.kind {
+            SdtKind::Checkbox { .. } => ("checkbox", "Space toggles"),
+            SdtKind::Dropdown { .. } => ("list", "Space picks the next item"),
+            SdtKind::Date { .. } => ("date", "Enter edits"),
+            SdtKind::PlainText | SdtKind::RichText => ("text", "Enter edits"),
+            SdtKind::Other(_) => ("control", "cannot be changed here"),
+        };
+        let name = control.alias.as_ref().or(control.tag.as_ref());
+        let name = name.map_or_else(String::new, |name| format!(" \"{name}\""));
+        let (nth, text) = (idx + 1, &control.text);
+        let count = all.len();
+        format!("Control {nth}/{count}: {kind}{name} [{text}] ({keys} · Tab next · Esc back)")
+    }
+
+    /// Gives content control `idx` the keyboard and brings its paragraph into view.
+    fn focus_sdt(&mut self, idx: usize) {
+        self.end_composition();
+        self.sdt = Some(idx);
+        if let Some(host) = self.sdt_host(idx) {
+            self.jump_to_focus(host);
+        }
+        self.status = self.sdt_label(idx);
+    }
+
+    /// `Alt+4`: the first content control, or from one the next.
+    fn next_sdt(&mut self, step: usize) {
+        let count = self.docx.sdts().len();
+        if count == 0 {
+            self.status = "No content controls in document".into();
+            return;
+        }
+        self.focus_sdt(self.sdt.map_or(0, |idx| (idx + step) % count));
+    }
+
+    /// A key while content control `idx` has the keyboard. `false` for a key that is not the
+    /// control's: saving, undoing, panels and the other `Alt` and function keys work as ever.
+    /// No other key reaches the text.
+    fn sdt_key(&mut self, idx: usize, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let count = self.docx.sdts().len();
+        match key.code {
+            _ if key.modifiers.contains(KeyModifiers::ALT) => return false,
+            KeyCode::F(_) => return false,
+            KeyCode::Char(ch) if ctrl => {
+                return !matches!(ch.to_ascii_lowercase(), 's' | 'z' | 'y' | 'q' | 'p');
+            }
+            KeyCode::Esc => {
+                self.sdt = None;
+                self.status = "Back in the text".into();
+            }
+            KeyCode::Up | KeyCode::BackTab => self.next_sdt(count - 1),
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.next_sdt(count - 1);
+            }
+            KeyCode::Down | KeyCode::Tab => self.next_sdt(1),
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                self.activate_sdt(idx, key.code == KeyCode::Enter);
+            }
+            _ => self.status = self.sdt_label(idx),
+        }
+        true
+    }
+
+    /// `Space` or `Enter` on content control `idx`: a checkbox turns, a list goes to its next
+    /// item, and `Enter` asks for the text or the date of the others.
+    fn activate_sdt(&mut self, idx: usize, enter: bool) {
+        let Some(control) = self.docx.sdts().get(idx).cloned() else {
+            return;
+        };
+        let shown = || match control.showing_placeholder {
+            true => String::new(),
+            false => control.text.clone(),
+        };
+        let value = match &control.kind {
+            SdtKind::Checkbox { checked, .. } => SdtValue::Checkbox(!checked),
+            SdtKind::Dropdown {
+                options,
+                selected_value,
+            } => {
+                let picked = |o: &bitefoundry_docx::SdtOption| match selected_value {
+                    Some(value) => o.value == *value,
+                    None => o.display_text == control.text,
+                };
+                let next = options.iter().position(picked).map_or(0, |at| at + 1);
+                match options.get(next % options.len().max(1)) {
+                    Some(item) => SdtValue::Dropdown(item.value.clone()),
+                    None => {
+                        self.status = "The list has no items".into();
+                        return;
+                    }
+                }
+            }
+            SdtKind::Date { full_date, .. } if enter => {
+                let day = full_date.as_deref().and_then(|date| date.get(..10));
+                self.prompt = Some(Prompt::SdtValue {
+                    selector: control.target,
+                    value: day.unwrap_or_default().to_string(),
+                });
+                return;
+            }
+            SdtKind::PlainText | SdtKind::RichText if enter => {
+                self.prompt = Some(Prompt::SdtValue {
+                    value: shown(),
+                    selector: control.target,
+                });
+                return;
+            }
+            _ => {
+                self.status = self.sdt_label(idx);
+                return;
+            }
+        };
+        self.set_sdt_value(control.target, value);
+    }
+
+    /// Sets the value of content control `selector` as one undo step. A document protected for
+    /// forms lets this through, and nothing else.
+    fn set_sdt_value(&mut self, selector: String, value: SdtValue) {
+        let forms = matches!(self.lock(), Some((ProtectionKind::Forms, ..)));
+        if !forms && self.locked(Change::Structure) {
+            return;
+        }
+        let edit = DocEdit::SetSdtValue { selector, value };
+        if self
+            .review_edit(edit, String::new(), "Content control")
+            .is_some()
+        {
+            self.status = self.sdt.map_or_else(String::new, |idx| self.sdt_label(idx));
+        }
+    }
+
+    /// `Enter` in the prompt of a text or date control.
+    fn set_sdt_text(&mut self, selector: String, text: String) {
+        let control = self.docx.sdts().iter().find(|c| c.target == selector);
+        let value = match control.map(|c| &c.kind) {
+            Some(SdtKind::Date { .. }) => SdtValue::Date {
+                full_date: text.trim().to_string(),
+                display_text: None,
+            },
+            _ => SdtValue::Text(text),
+        };
+        self.set_sdt_value(selector, value);
+    }
+
     /// `Alt+E`: `header` or `footer` (a header when neither), then `first` or `even` for that
     /// slot, then the text, or `page`, `page-of-total`, `clear` or `inherit`.
     fn set_header_footer(&mut self, spec: &str) {
@@ -2716,6 +2937,10 @@ impl CanvasApp {
             }
             (Some(Prompt::ExportPdf(path)), KeyCode::Enter) => self.export_pdf(&path),
             (Some(Prompt::ParagraphBox(spec)), KeyCode::Enter) => self.set_para_box(&spec),
+            (Some(Prompt::Watermark(spec)), KeyCode::Enter) => self.set_watermark(&spec),
+            (Some(Prompt::SdtValue { selector, value }), KeyCode::Enter) => {
+                self.set_sdt_text(selector, value);
+            }
             (Some(Prompt::TableAction), KeyCode::Char(ch)) => {
                 self.table_action(ch.to_ascii_lowercase());
             }
@@ -2765,7 +2990,9 @@ impl CanvasApp {
                     | Prompt::Endnote(text)
                     | Prompt::EditNote { text, .. }
                     | Prompt::ExportPdf(text)
-                    | Prompt::ParagraphBox(text) => Some(text),
+                    | Prompt::ParagraphBox(text)
+                    | Prompt::Watermark(text)
+                    | Prompt::SdtValue { value: text, .. } => Some(text),
                     Prompt::Replace {
                         replace,
                         editing_replace: true,
@@ -3168,6 +3395,12 @@ impl CanvasApp {
         if matches!(self.panel, Some(Panel::Fonts(_) | Panel::Styles(_))) {
             return self.picker_key(key);
         }
+        // A content control that has the keyboard takes Space and Enter before the text does.
+        if let Some(idx) = self.sdt {
+            if self.sdt_key(idx, key) {
+                return;
+            }
+        }
         if let Some(ch) = printable_text_char(key) {
             if self.locked(Change::Text) {
                 return;
@@ -3244,6 +3477,8 @@ impl CanvasApp {
             KeyCode::Char('l' | 'L') if alt => self.cycle_line_spacing(),
             KeyCode::Char('u' | 'U') if alt => self.toggle_bullets(),
             KeyCode::Char('1') if alt => self.cycle_numbering(),
+            KeyCode::Char('2') if alt => self.begin_watermark(),
+            KeyCode::Char('4') if alt => self.next_sdt(1),
             KeyCode::Char('p' | 'P') if alt => self.toggle_page_break(),
             KeyCode::Char('w' | 'W') if alt => self.toggle_panel(Panel::Stats),
             KeyCode::Char('b' | 'B') if alt => {
@@ -3540,6 +3775,7 @@ impl CanvasApp {
                     });
                     self.last_click = Some((Instant::now(), mouse.column, mouse.row));
                     self.dragging = true;
+                    self.sdt = None;
                     self.point_at(x, y, true, double);
                     if self.format_painter.is_some() && self.image.is_some() {
                         // The painter formats text: on an image it lets go and changes nothing.
@@ -3678,6 +3914,13 @@ impl CanvasApp {
                 " Paragraph (box [RRGGBB] | shade RRGGBB | tab MM [right] [dot] | clear \
                  [borders|shade|tabs]): {spec}_   (Enter set · Esc)"
             ),
+            Some(Prompt::Watermark(spec)) => format!(
+                " Watermark (text [#RRGGBB] [horizontal] [opaque] | clear): {spec}_   (Enter set \
+                 · Esc)"
+            ),
+            Some(Prompt::SdtValue { value, .. }) => {
+                format!(" Control value: {value}_   (Enter set · Esc cancel)")
+            }
             None => {
                 let stats = self.doc.stats();
                 // The page in the middle of the print view, and its zoom.
@@ -3716,25 +3959,42 @@ impl CanvasApp {
             dark_paper: self.dark_paper,
             show_invisibles: self.show_invisibles,
         };
+        // The paragraph with the focus holds the content control that has the keyboard.
+        let control = self
+            .sdt
+            .is_some_and(|idx| self.sdt_host(idx) == Some(focus));
+        let caret = show_caret && self.sdt.is_none();
         match (self.print_view(), &self.paginated) {
             (Some(view), Some(layout)) => render::paint_paginated_canvas(
                 layout,
                 &mut self.doc,
                 &mut self.swash,
                 &view,
-                (focus, show_caret),
-                look,
+                (focus, caret || control),
+                (
+                    look,
+                    PageMarks {
+                        watermark: self.docx.watermark(),
+                        control,
+                    },
+                ),
                 &mut self.cur_rgba,
             ),
-            _ => render::paint_canvas_as(
-                &mut self.doc,
-                &mut self.swash,
-                &vt,
-                focus,
-                show_caret,
-                look,
-                &mut self.cur_rgba,
-            ),
+            _ => {
+                let rgba = &mut self.cur_rgba;
+                render::paint_canvas_as(
+                    &mut self.doc,
+                    &mut self.swash,
+                    &vt,
+                    focus,
+                    caret,
+                    look,
+                    rgba,
+                );
+                if control {
+                    render::paint_control_mark(&self.doc, &vt, focus, rgba);
+                }
+            }
         }
         &self.cur_rgba
     }
@@ -3916,6 +4176,29 @@ fn parse_para_box(spec: &str, mut tabs: Vec<TabStop>) -> Option<BoxChange> {
         ["clear", "tabs" | "tab"] => (None, None, Some(Vec::new())),
         _ => return None,
     })
+}
+
+/// What the `Alt+2` prompt asks for: the text of the watermark, then any of `#RRGGBB`,
+/// `horizontal` and `opaque`. Nothing, or `clear`, removes the watermark.
+fn parse_watermark(spec: &str) -> WatermarkAction {
+    let mut mark = WatermarkSpec::default();
+    let mut words: Vec<&str> = spec.split_whitespace().collect();
+    while let [_, .., last] = words[..] {
+        let hex = last.strip_prefix('#');
+        let hex = hex.filter(|h| h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()));
+        match (last.to_ascii_lowercase().as_str(), hex) {
+            ("horizontal", _) => mark.diagonal = false,
+            ("opaque", _) => mark.semitransparent = false,
+            (_, Some(hex)) => mark.color = Some(hex.to_ascii_uppercase()),
+            _ => break,
+        }
+        words.pop();
+    }
+    mark.text = words.join(" ");
+    if mark.text.is_empty() || mark.text.eq_ignore_ascii_case("clear") {
+        return WatermarkAction::Clear;
+    }
+    WatermarkAction::Set(mark)
 }
 
 fn on_off(on: bool) -> &'static str {
