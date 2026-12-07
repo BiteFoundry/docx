@@ -4,7 +4,8 @@
 //! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`, `/api/styles`,
 //! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/fields`,
 //! `/api/merge`, `/api/toc/update`, `/api/sdt`, `/api/watermark`, `/api/columns`,
-//! `/api/textboxes`, `/api/textbox`) plus Streamable HTTP `/mcp`.
+//! `/api/textboxes`, `/api/textbox`, `/api/equations`, `/api/equation`) plus Streamable HTTP
+//! `/mcp`.
 
 use std::{
     collections::BTreeMap,
@@ -34,12 +35,12 @@ use crate::{
     mcp::{DocxMcp, SERVER_NAME},
     merge_cli::{MergeBatchResult, MergeParams},
     ops::{
-        self, ColumnsParams, CommentEditParams, CompareResult, EditResult, ExportTextResult,
-        FieldsResult, FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams,
-        NewResult, NoteEditParams, OutsideRoot, PageSetupParams, PathScope, ResizeImageParams,
-        ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtListResult, SdtSetParams,
-        SetParagraphParams, TableEditParams, TextboxListResult, TextboxSetParams, WatermarkParams,
-        WatermarkResult,
+        self, ColumnsParams, CommentEditParams, CompareResult, EditResult, EquationEditParams,
+        EquationsResult, ExportTextResult, FieldsResult, FillResult, Forced, HeaderFooterParams,
+        ImportMdResult, InsertImageParams, NewResult, NoteEditParams, OutsideRoot, PageSetupParams,
+        PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SanitizeResult,
+        SdtListResult, SdtSetParams, SetParagraphParams, TableEditParams, TextboxListResult,
+        TextboxSetParams, WatermarkParams, WatermarkResult,
     },
     pdf::PdfExportOutcome,
     toc_update::TocUpdateResult,
@@ -291,6 +292,8 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/columns", post(http_columns_set))
         .route("/api/textboxes", get(http_textboxes))
         .route("/api/textbox", post(http_textbox_set))
+        .route("/api/equations", get(http_equations))
+        .route("/api/equation", post(http_equation_edit))
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -735,6 +738,21 @@ async fn http_textbox_set(
     body: Result<Json<EditBody<TextboxSetParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
     http_edit(&state, body, ops::set_textbox)
+}
+
+async fn http_equations(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<EquationsResult>, ApiError> {
+    let path = document(&state, &q.path)?;
+    Ok(Json(ops::equations(&path).map_err(op_error)?))
+}
+
+async fn http_equation_edit(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<EquationEditParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::edit_equation)
 }
 
 pub async fn run(host: String, port: u16, read_only: bool, root: Option<&Path>) -> Result<()> {

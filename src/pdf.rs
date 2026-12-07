@@ -33,9 +33,10 @@ use crate::canvas::layout::{
     glyph_highlight, glyph_shading, run_leaders, shown_text, watermark_buffer, BoxPaint,
     CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind, MarkupView, DEFAULT_FONT, INK,
 };
+use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
     paginate, PageLayout, PageSheet, PageSliceKind, PaginatedTable, ResolvedStoryPara,
-    CELL_PAD_X_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
+    CELL_PAD_X_PX, EQUATION_PAD_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
 };
 use crate::canvas::table::TableBlock;
 
@@ -772,6 +773,10 @@ impl Painter<'_> {
                     }
                 }
             }
+        }
+        for eq in &sheet.equations {
+            let at = (eq.rect_px.0 as f32, (eq.rect_px.1 + EQUATION_PAD_PX) as f32);
+            paint_math_box_pdf(surface, self.fonts, &mut self.cache, &eq.math_box, at, INK)?;
         }
         for &(x, y0, y1) in &sheet.column_separators {
             let (x, y0, y1) = (

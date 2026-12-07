@@ -14,10 +14,10 @@ use bitefoundry_docx::{
     CompareOutcome, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
     DocxDocument, EditOptions, EditOutcome, FieldItem, FillOutcome, GetContent, HeaderFooterAction,
     HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind, ListSpec, MarkdownRevisionView,
-    NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphIndent,
-    ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome, SdtControl,
-    SdtValue, SectionColumns, StyleSummary, StyledRunInput, TabStop, TableData, TextboxItem,
-    TocInfo, VertAlign, WatermarkAction, WatermarkSpec,
+    MathEquation, NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders,
+    ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome,
+    SdtControl, SdtValue, SectionColumns, StyleSummary, StyledRunInput, TabStop, TableData,
+    TextboxItem, TocInfo, VertAlign, WatermarkAction, WatermarkSpec,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
@@ -1597,6 +1597,65 @@ pub fn set_textbox(
     let edit = DocEdit::SetTextboxText {
         target: params.target,
         paragraphs: params.paragraphs,
+    };
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    save_edit(path, output, vec![edit], None, strip, force, false)
+}
+
+/// The equations of the body and its tables, in document order.
+#[derive(Debug, Serialize)]
+pub struct EquationsResult {
+    pub equations: Vec<MathEquation>,
+}
+
+pub fn equations(path: &Path) -> Result<EquationsResult> {
+    Ok(EquationsResult {
+        equations: open(path)?.equations().to_vec(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EquationAction {
+    /// Adds an equation at the end of the paragraph at `target`.
+    #[default]
+    Insert,
+    /// Replaces the equation at `target`.
+    Set,
+}
+
+/// An equation edit: `latex` added to the paragraph at `target` (`/body/p[2]`), with `display`
+/// on a line of its own, or put in place of the equation at `target` (`/body/p[2]/math[1]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EquationEditParams {
+    pub action: EquationAction,
+    pub target: String,
+    pub latex: String,
+    #[serde(default)]
+    pub display: bool,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// Inserts or replaces one equation and saves to `output` (default: in place).
+pub fn edit_equation(
+    path: &Path,
+    output: Option<&Path>,
+    params: EquationEditParams,
+) -> Result<EditResult> {
+    let (target, latex) = (params.target, params.latex);
+    let edit = match (params.action, params.display) {
+        (EquationAction::Insert, display) => DocEdit::InsertEquation {
+            path: target,
+            latex,
+            display,
+        },
+        (EquationAction::Set, false) => DocEdit::SetEquation { target, latex },
+        (EquationAction::Set, true) => {
+            bail!("display is for insert: set keeps the equation where it is")
+        }
     };
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
     save_edit(path, output, vec![edit], None, strip, force, false)

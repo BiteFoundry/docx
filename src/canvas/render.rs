@@ -23,9 +23,10 @@ use super::layout::{
     BoxPaint, CanvasBlock, CanvasDoc, Focus, InlineAnchorKind, LeaderSpan, MarkupView, ParaBlock,
     DEFAULT_FONT, INK, META_BOLD, META_TAB, PAGE_BREAK_H,
 };
+use super::math_layout::paint_math_box_rgba;
 use super::paginate::{
-    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, CELL_PAD_X_PX, FLOAT_PAD_PX,
-    FOOTNOTE_RULE_GAP_PX,
+    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, CELL_PAD_X_PX,
+    EQUATION_PAD_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
 };
 use super::table::{TableBlock, TableCellBlock};
 
@@ -866,6 +867,20 @@ impl Painter<'_> {
         }
     }
 
+    /// Paints the equations of `page`, whose sheet is at `(left, top)`, in the ink of the paper.
+    fn equations(&mut self, page: &PageSheet, (left, top): (i32, i32)) {
+        let ((w, h), clip, ink) = (self.size, self.clip, self.ink);
+        for eq in &page.equations {
+            let (x, y) = (left + eq.rect_px.0, top + eq.rect_px.1 + EQUATION_PAD_PX);
+            let rgba = &mut *self.rgba;
+            let mut put = |x: i32, y: i32, rw: i32, rh: i32, color: Color| {
+                blend_rect(rgba, w, h, clip_rect((x, y, rw, rh), clip), color);
+            };
+            let at = (x as f32, y as f32);
+            paint_math_box_rgba(self.fonts, self.swash, &eq.math_box, at, ink, &mut put);
+        }
+    }
+
     fn fill(&mut self, rect: (i32, i32, i32, i32), color: [u8; 4]) {
         let (w, h) = self.size;
         fill_rect(self.rgba, w, h, clip_rect(rect, self.clip), color);
@@ -1418,6 +1433,7 @@ pub fn paint_paginated_canvas(
             painter.page_para(&cx, slice);
             painter.page_table(&cx, slice);
         }
+        painter.equations(page, (left, top));
         for &(x, y0, y1) in &page.column_separators {
             painter.fill((left + x, top + y0, 1, y1 - y0), pal.border);
         }

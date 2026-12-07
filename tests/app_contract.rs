@@ -119,7 +119,7 @@ fn tool_failed(reply: &Value) -> bool {
     reply["error"].is_object() || reply["result"]["isError"] == true
 }
 
-const READ_TOOLS: [&str; 14] = [
+const READ_TOOLS: [&str; 15] = [
     "docx_outline",
     "docx_get",
     "docx_revisions_list",
@@ -134,6 +134,7 @@ const READ_TOOLS: [&str; 14] = [
     "docx_sdt_list",
     "docx_watermark_get",
     "docx_textboxes_list",
+    "docx_equations_list",
 ];
 
 // ---------------------------------------------------------------- CLI parsing
@@ -571,12 +572,12 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_thirty_six_tools_and_read_only_hides_and_refuses_writes() {
+async fn mcp_exposes_thirty_eight_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names[..14], READ_TOOLS);
+    assert_eq!(names[..15], READ_TOOLS);
     assert_eq!(
-        names[14..],
+        names[15..],
         [
             "docx_fill",
             "docx_new",
@@ -599,7 +600,8 @@ async fn mcp_exposes_thirty_six_tools_and_read_only_hides_and_refuses_writes() {
             "docx_sdt_set",
             "docx_watermark_set",
             "docx_columns_set",
-            "docx_textbox_set"
+            "docx_textbox_set",
+            "docx_equation_edit"
         ]
     );
     for tool in handler.tools() {
@@ -613,8 +615,8 @@ async fn mcp_exposes_thirty_six_tools_and_read_only_hides_and_refuses_writes() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 36);
-    assert_eq!(tool_names(&rw)[14..].len(), 22);
+    assert_eq!(tool_names(&rw).len(), 38);
+    assert_eq!(tool_names(&rw)[15..].len(), 23);
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
             .await
@@ -943,7 +945,7 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 36);
+    assert_eq!(tool_names(&body).len(), 38);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),

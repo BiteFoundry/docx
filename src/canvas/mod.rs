@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod hangul;
 pub mod image;
 pub mod layout;
+pub mod math_layout;
 pub mod paginate;
 pub mod picker;
 pub mod render;
@@ -153,7 +154,7 @@ const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 /// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
 const ZOOM_STOPS: [u16; 6] = [75, 90, 100, 125, 150, 200];
 
-const KEYMAP: [&str; 59] = [
+const KEYMAP: [&str; 60] = [
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
     "Ctrl+Z / Y    undo / redo",
@@ -204,6 +205,7 @@ const KEYMAP: [&str; 59] = [
     "Alt+E         header / footer",
     "Click header  edit it (print view)",
     "Alt+2         watermark",
+    "Alt+Q         insert equation (LaTeX)",
     "Alt+4         content controls (Tab next)",
     "Space / Enter (control) toggle, pick, edit",
     "Alt+N / S-N   footnote / notes panel",
@@ -283,6 +285,9 @@ pub enum Prompt {
     /// Text of the watermark, then `#RRGGBB`, `horizontal` or `opaque`; empty or `clear`
     /// removes it.
     Watermark(String),
+    /// LaTeX of an equation to add to the active paragraph; a leading `display ` sets it on a
+    /// line of its own.
+    Equation(String),
     /// New text or date of the content control `selector`.
     SdtValue {
         selector: String,
@@ -2201,6 +2206,35 @@ impl CanvasApp {
         self.review_edit(edit, done, "Watermark");
     }
 
+    /// `Alt+Q`: asks for the LaTeX of an equation to add to the active paragraph.
+    fn begin_equation(&mut self) {
+        if self.locked(Change::Structure) {
+            return;
+        }
+        self.end_composition();
+        self.prompt = Some(Prompt::Equation(String::new()));
+    }
+
+    /// Adds the equation `spec` to the paragraph that has the focus: in line with its text, or
+    /// after a leading `display ` on a line of its own.
+    fn insert_equation(&mut self, spec: &str) {
+        let spec = spec.trim();
+        let rest = spec.get(..8).filter(|p| p.eq_ignore_ascii_case("display "));
+        let (latex, display) = match rest {
+            Some(_) => (spec[8..].trim(), true),
+            None => (spec, false),
+        };
+        if latex.is_empty() {
+            return;
+        }
+        let edit = DocEdit::InsertEquation {
+            path: self.live_path(self.focus()),
+            latex: latex.to_string(),
+            display,
+        };
+        self.review_edit(edit, format!("Equation added: {latex}"), "Equation");
+    }
+
     /// The content control that has the keyboard, as an index into `docx().sdts()`; `None`
     /// while the text has it.
     pub fn control_focus(&self) -> Option<usize> {
@@ -2938,6 +2972,7 @@ impl CanvasApp {
             (Some(Prompt::ExportPdf(path)), KeyCode::Enter) => self.export_pdf(&path),
             (Some(Prompt::ParagraphBox(spec)), KeyCode::Enter) => self.set_para_box(&spec),
             (Some(Prompt::Watermark(spec)), KeyCode::Enter) => self.set_watermark(&spec),
+            (Some(Prompt::Equation(spec)), KeyCode::Enter) => self.insert_equation(&spec),
             (Some(Prompt::SdtValue { selector, value }), KeyCode::Enter) => {
                 self.set_sdt_text(selector, value);
             }
@@ -2974,6 +3009,7 @@ impl CanvasApp {
                         | Prompt::Hyperlink(_)
                         | Prompt::PageSetup(_)
                         | Prompt::ParagraphBox(_)
+                        | Prompt::Equation(_)
                 );
                 let hangul = self.hangul_mode && !latin;
                 let text = match &mut prompt {
@@ -2992,6 +3028,7 @@ impl CanvasApp {
                     | Prompt::ExportPdf(text)
                     | Prompt::ParagraphBox(text)
                     | Prompt::Watermark(text)
+                    | Prompt::Equation(text)
                     | Prompt::SdtValue { value: text, .. } => Some(text),
                     Prompt::Replace {
                         replace,
@@ -3478,6 +3515,7 @@ impl CanvasApp {
             KeyCode::Char('u' | 'U') if alt => self.toggle_bullets(),
             KeyCode::Char('1') if alt => self.cycle_numbering(),
             KeyCode::Char('2') if alt => self.begin_watermark(),
+            KeyCode::Char('q' | 'Q') if alt => self.begin_equation(),
             KeyCode::Char('4') if alt => self.next_sdt(1),
             KeyCode::Char('p' | 'P') if alt => self.toggle_page_break(),
             KeyCode::Char('w' | 'W') if alt => self.toggle_panel(Panel::Stats),
@@ -3918,6 +3956,9 @@ impl CanvasApp {
                 " Watermark (text [#RRGGBB] [horizontal] [opaque] | clear): {spec}_   (Enter set \
                  · Esc)"
             ),
+            Some(Prompt::Equation(spec)) => {
+                format!(" Equation ([display] LaTeX): {spec}_   (Enter add · Esc cancel)")
+            }
             Some(Prompt::SdtValue { value, .. }) => {
                 format!(" Control value: {value}_   (Enter set · Esc cancel)")
             }

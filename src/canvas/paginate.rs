@@ -17,6 +17,7 @@ use super::layout::{
     normalize_runs, runs_from_segments, twips_to_px, BlockId, BoxJoin, BoxPaint, CanvasBlock,
     Focus, InlineAnchorKind, MarkupView, ParaBlock,
 };
+use super::math_layout::{layout_equation, MathBox};
 use super::table::{TableBlock, TableCellBlock, TableRowBlock};
 
 /// Vertical gap between two sheets in the stacked page view.
@@ -28,6 +29,8 @@ pub const CELL_PAD_Y_PX: i32 = 5;
 pub const CELL_PARA_GAP_PX: i32 = 4;
 /// Room between the edge of a floating text box and its text.
 pub const FLOAT_PAD_PX: i32 = 6;
+/// Room above and below an equation.
+pub const EQUATION_PAD_PX: i32 = 4;
 /// Narrowest strip beside a floating drawing that text still flows in.
 const MIN_WRAP_W_PX: i32 = 48;
 
@@ -185,6 +188,18 @@ pub struct PageFloat {
     pub border_rgb: Option<[u8; 3]>,
 }
 
+/// An equation of a body paragraph on its page, below the text of that paragraph; one alone
+/// in its paragraph takes the line of the paragraph.
+pub struct PageEquation {
+    /// `(x, y, w, h)` in logical 96 dpi px relative to sheet top-left; the equation is painted
+    /// [`EQUATION_PAD_PX`] below the top.
+    pub rect_px: (i32, i32, i32, i32),
+    pub math_box: MathBox,
+    /// Set on a line of its own, centred in its column.
+    pub display: bool,
+    pub latex: String,
+}
+
 /// One physical printed/rendered page sheet.
 pub struct PageSheet {
     pub page_index: usize,
@@ -216,6 +231,8 @@ pub struct PageSheet {
     pub column_separators: Vec<(i32, i32, i32)>,
     /// Floating drawings anchored to a paragraph that starts on this page.
     pub floats: Vec<PageFloat>,
+    /// Equations of the body paragraphs on this page.
+    pub equations: Vec<PageEquation>,
 }
 
 /// Result of hit-testing a stacked Paginated Canvas logical coordinate against body content.
@@ -1173,7 +1190,7 @@ impl Flow<'_> {
     /// Nothing is on the page yet.
     fn blank(&self) -> bool {
         let page = self.out.pages.last();
-        page.is_none_or(|p| p.slices.is_empty() && p.footnotes.is_empty())
+        page.is_none_or(|p| p.slices.is_empty() && p.footnotes.is_empty() && p.equations.is_empty())
     }
 
     /// Nothing is in the column yet.
@@ -1201,15 +1218,33 @@ impl Flow<'_> {
         (self.col_used, self.col_break) = (false, false);
     }
 
+    /// The equations of the section on the last page.
+    fn section_equations(&self) -> impl Iterator<Item = &PageEquation> {
+        let page = self.out.pages.last();
+        let equations = page.map_or(&[][..], |p| &p.equations);
+        equations.iter().filter(|e| e.rect_px.1 >= self.col_top)
+    }
+
+    /// Bottom of what the section has on the last page: its slices and its equations.
+    fn placed_bottom(&self) -> Option<i32> {
+        let slices = self.out.pages.last().map_or(&[][..], |p| &p.slices);
+        let placed = slices.get(self.sec_from..).unwrap_or(&[]);
+        let equations = self.section_equations().map(|e| e.rect_px.1 + e.rect_px.3);
+        placed
+            .iter()
+            .map(|s| s.y_px + s.h_px)
+            .chain(equations)
+            .max()
+    }
+
     /// Records the columns the section has on the last page, and the lines between them.
     fn seal(&mut self) {
-        let (top, from) = (self.col_top, self.sec_from);
+        let top = self.col_top;
         let sep = self.secs[self.sec].columns.sep;
+        let bottom = self.placed_bottom();
         let Some(page) = self.out.pages.last_mut() else {
             return;
         };
-        let placed = page.slices.get(from..).unwrap_or(&[]);
-        let bottom = placed.iter().map(|s| s.y_px + s.h_px).max();
         self.sec_from = page.slices.len();
         let Some(bottom) = bottom.filter(|_| self.cols.len() > 1) else {
             return;
@@ -1228,10 +1263,7 @@ impl Flow<'_> {
     fn end_section(&mut self) {
         if self.cols.len() > 1 {
             let balanced = self.balance();
-            let slices = self.out.pages.last().map_or(&[][..], |p| &p.slices);
-            let placed = slices.get(self.sec_from..).unwrap_or(&[]);
-            let bottom = placed.iter().map(|s| s.y_px + s.h_px).max();
-            self.y = match bottom {
+            self.y = match self.placed_bottom() {
                 Some(bottom) if balanced => bottom,
                 Some(bottom) => bottom.max(self.y),
                 None => self.y,
@@ -1243,7 +1275,7 @@ impl Flow<'_> {
 
     /// Evens out the columns of the section on the last page: its lines and rows are dealt out
     /// again over columns of the lowest height that holds them all. Columns of unequal width,
-    /// a column break or a drawing that text flows around leave the page as it was filled, as
+    /// a column break, an equation or a drawing that text flows around leave the page as it was filled, as
     /// `<w:noColumnBalance/>` does. Returns whether the columns were evened out.
     fn balance(&mut self) -> bool {
         /// One line, image or table part: its slice, its place and top in its paragraph, the
@@ -1260,7 +1292,7 @@ impl Flow<'_> {
         let (n, top) = (self.cols.len(), self.col_top);
         let even = self.cols.iter().all(|c| c.1 == self.cols[0].1);
         let kept = self.col_break || !self.excl.is_empty() || self.docx.no_column_balance();
-        if n < 2 || !even || kept {
+        if n < 2 || !even || kept || self.section_equations().next().is_some() {
             return false;
         }
         let last = self.out.pages.len() - 1;
@@ -1482,6 +1514,7 @@ impl Flow<'_> {
             column_bands: Vec::new(),
             column_separators: Vec::new(),
             floats: Vec::new(),
+            equations: Vec::new(),
         });
         self.y = g.top;
         self.begin_columns();
@@ -1732,6 +1765,42 @@ impl Flow<'_> {
             }
             self.y += h;
             self.place_notes(notes);
+        }
+        // The equations of the paragraph go below its text, each on a line of its own; one alone
+        // in a paragraph with no text takes the line of the paragraph.
+        let equations = docx.equations().iter();
+        let equations = equations.filter(|e| Some(e.para_path.as_str()) == path);
+        let size = para.buffer.metrics().font_size;
+        let line_h = units.first().map_or(0, |u| u.1);
+        let bare = text.is_empty() && units.len() == 1;
+        for (nth, eq) in equations.enumerate() {
+            let math_box = layout_equation(self.fonts, &eq.nodes, size);
+            let w = math_box.width_px.ceil() as i32;
+            let h = math_box.height_px().ceil() as i32 + 2 * EQUATION_PAD_PX;
+            let mut floor = self.y;
+            let on_line = nth == 0 && bare && h - line_h <= self.avail();
+            if on_line {
+                self.y -= line_h;
+            } else if h > self.avail() && !self.fresh() {
+                close(self, open, units.len(), left);
+                self.advance();
+                left = self.cols[self.col].0;
+                (open, floor) = ((units.len(), self.y), self.y);
+                self.col_used = true;
+            }
+            let x = match eq.display {
+                true => left + ((width - w) / 2).max(0),
+                // Right of the caret of the line it shares.
+                false => left + indent + if on_line { EQUATION_PAD_PX } else { 0 },
+            };
+            let rect_px = (x, self.y, w, h);
+            self.page().equations.push(PageEquation {
+                rect_px,
+                math_box,
+                display: eq.display,
+                latex: eq.latex.clone(),
+            });
+            self.y = (self.y + h).max(floor);
         }
         close(self, open, units.len(), left);
         self.y += px(spacing.and_then(|s| s.after_twips));
