@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
     CellVAlign, DiffKind, EditOutcome, FillOutcome, HeaderFooterKind, HeaderFooterSlot, NoteKind,
-    PageNumberStyle, ParagraphAlign, RevisionKind, VertAlign,
+    PageNumberStyle, ParagraphAlign, RevisionKind, TabAlign, TabLeader, TabStop, VertAlign,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
 use clap::{Args, Parser, Subcommand};
@@ -48,6 +48,25 @@ fn parse_choice<T: DeserializeOwned>(raw: &str) -> Result<T, serde_json::Error> 
 /// `plain-center` or `page-of-total`.
 fn parse_page_numbers(raw: &str) -> Result<PageNumberStyle, serde_json::Error> {
     parse_choice(&raw.replace('-', "_"))
+}
+
+/// `POS_MM:ALIGN[:LEADER]`, e.g. `80:right:dot`.
+fn parse_tab(raw: &str) -> Result<TabStop> {
+    let mut parts = raw.splitn(3, ':');
+    let pos = parts.next().unwrap_or_default();
+    let mm: f32 = pos
+        .parse()
+        .with_context(|| format!("tab position {pos:?} is not a number of millimetres"))?;
+    let align = parts.next().context("expected POS_MM:ALIGN[:LEADER]")?;
+    let leader = parts.next().map(parse_choice::<TabLeader>).transpose();
+    Ok(TabStop {
+        pos_twips: (mm * 1440.0 / 25.4).round() as i32,
+        align: parse_choice::<TabAlign>(align)
+            .context("tab alignment is left, center, right, decimal or clear")?,
+        leader: leader
+            .context("tab leader is none, dot, hyphen or underscore")?
+            .unwrap_or_default(),
+    })
 }
 
 #[derive(Debug, Args)]
@@ -103,6 +122,9 @@ pub struct PageSetupArgs {
     /// Remove digital signatures instead of refusing to edit a signed document
     #[arg(long)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output
+    #[arg(long)]
+    pub force_unprotect: bool,
     /// Output document (default: save in place)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
@@ -137,6 +159,9 @@ pub struct HeaderFooterArgs {
     /// Remove digital signatures instead of refusing to edit a signed document
     #[arg(long)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output
+    #[arg(long)]
+    pub force_unprotect: bool,
     /// Output document (default: save in place)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
@@ -282,6 +307,9 @@ pub struct SaveArgs {
     /// Remove digital signatures instead of refusing to edit a signed document
     #[arg(long, global = true)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output
+    #[arg(long, global = true)]
+    pub force_unprotect: bool,
     /// Output document (default: save in place)
     #[arg(short, long, global = true)]
     pub output: Option<PathBuf>,
@@ -345,6 +373,102 @@ pub struct ParagraphArgs {
     pub hyperlink: Option<String>,
 }
 
+/// `docx set` paragraph style, fill, borders and tab stops, and the display case of new text.
+#[derive(Debug, Args)]
+pub struct LookArgs {
+    /// Paragraph style: a style id or name from "docx styles", or a built-in such as Quote
+    #[arg(long)]
+    pub style: Option<String>,
+    /// Paragraph fill as RRGGBB; "clear" removes it
+    #[arg(long)]
+    pub shading: Option<String>,
+    /// Border on all four sides as STYLE[:EIGHTHS_OF_A_POINT[:RRGGBB]], e.g. single:6:1F4E79;
+    /// "clear" removes the borders
+    #[arg(long)]
+    pub border_box: Option<String>,
+    /// Tab stop as POS_MM:ALIGN[:LEADER], e.g. 80:right:dot; repeat for more stops. ALIGN is
+    /// left, center, right, decimal or clear; LEADER is none, dot, hyphen or underscore
+    #[arg(long, value_parser = parse_tab)]
+    pub tab: Vec<TabStop>,
+    /// Remove the paragraph's own tab stops
+    #[arg(long, conflicts_with = "tab")]
+    pub clear_tabs: bool,
+    /// Background fill of the new text as RRGGBB
+    #[arg(long)]
+    pub run_shading: Option<String>,
+    /// Show the new text in capitals
+    #[arg(long)]
+    pub caps: bool,
+    /// Show the new text in small capitals
+    #[arg(long, conflicts_with = "caps")]
+    pub small_caps: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct NewArgs {
+    pub file: Option<PathBuf>,
+    /// Template (.dotx / .dotm) to make the document from; a .docm output keeps its macros
+    #[arg(long)]
+    pub from: Option<PathBuf>,
+    /// Create the file without opening the editor
+    #[arg(long)]
+    pub no_open: bool,
+    /// Use the text viewer even when the terminal can draw the WYSIWYG canvas
+    #[arg(long)]
+    pub text_ui: bool,
+    /// Author name recorded on tracked changes (default: OS user name)
+    #[arg(long)]
+    pub author: Option<String>,
+    /// Start the canvas in Hangul (2-beolsik) input mode
+    #[arg(long)]
+    pub ko: bool,
+    /// --from: remove digital signatures instead of refusing a signed template
+    #[arg(long, requires = "from")]
+    pub strip_signatures: bool,
+    /// --from: leave the template's document protection out of the new document
+    #[arg(long, requires = "from")]
+    pub force_unprotect: bool,
+    /// Create the file and print the result as JSON without opening the editor
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SanitizeArgs {
+    pub file: PathBuf,
+    /// Sanitized copy to write (must differ from the document)
+    #[arg(short, long)]
+    pub output: PathBuf,
+    /// Keep the document properties (author, company, custom properties)
+    #[arg(long)]
+    pub keep_properties: bool,
+    /// Remove the package thumbnail too
+    #[arg(long)]
+    pub remove_thumbnail: bool,
+    /// Keep the revision save ids (rsid)
+    #[arg(long)]
+    pub keep_rsids: bool,
+    /// Keep hidden text
+    #[arg(long)]
+    pub keep_hidden: bool,
+    /// Remove web-hidden text too; it is printed, so this changes the printed document
+    #[arg(long)]
+    pub remove_web_hidden: bool,
+    #[arg(long)]
+    pub keep_comments: bool,
+    /// Keep tracked changes instead of accepting them
+    #[arg(long)]
+    pub keep_revisions: bool,
+    /// Sanitize a protected document anyway and remove its protection from the copy
+    #[arg(long)]
+    pub force_unprotect: bool,
+    /// Remove digital signatures instead of refusing a signed document
+    #[arg(long)]
+    pub strip_signatures: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct DiffArgs {
     pub old: PathBuf,
@@ -366,6 +490,9 @@ pub struct CompareArgs {
     /// Remove digital signatures instead of refusing a signed document
     #[arg(long)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output
+    #[arg(long)]
+    pub force_unprotect: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -395,6 +522,8 @@ pub struct SetArgs {
     pub underline: bool,
     #[command(flatten)]
     pub paragraph: ParagraphArgs,
+    #[command(flatten)]
+    pub look: LookArgs,
     /// Highlight color name: yellow, green, cyan, magenta, ...
     #[arg(long)]
     pub highlight: Option<String>,
@@ -422,6 +551,9 @@ pub struct SetArgs {
     /// Remove digital signatures instead of refusing to edit a signed document
     #[arg(long)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output
+    #[arg(long)]
+    pub force_unprotect: bool,
     /// Output document (default: save in place)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
@@ -442,6 +574,9 @@ pub struct TableArgs {
     /// Remove digital signatures instead of refusing to edit a signed document
     #[arg(long, global = true)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output
+    #[arg(long, global = true)]
+    pub force_unprotect: bool,
     /// Output document (default: save in place)
     #[arg(short, long, global = true)]
     pub output: Option<PathBuf>,
@@ -493,27 +628,12 @@ pub enum Command {
         #[arg(long)]
         ko: bool,
     },
-    /// Create a blank document and open it; without a file, open an untitled blank document
-    New {
-        file: Option<PathBuf>,
-        /// Create the file without opening the editor
-        #[arg(long)]
-        no_open: bool,
-        /// Use the text viewer even when the terminal can draw the WYSIWYG canvas
-        #[arg(long)]
-        text_ui: bool,
-        /// Author name recorded on tracked changes (default: OS user name)
-        #[arg(long)]
-        author: Option<String>,
-        /// Start the canvas in Hangul (2-beolsik) input mode
-        #[arg(long)]
-        ko: bool,
-        /// Create the file and print the result as JSON without opening the editor
-        #[arg(long)]
-        json: bool,
-    },
-    /// Replace one paragraph's text and style, or without --text change only its alignment,
-    /// spacing, indent and list: "/body/p[2]", "/body/tbl[1]/tr[1]/tc[2]/p[1]"
+    /// Create a blank document, or one made from a template with --from, and open it; without a
+    /// file, open an untitled blank document
+    New(Box<NewArgs>),
+    /// Replace one paragraph's text and style, or without --text change only its style, alignment,
+    /// spacing, indent, fill, borders, tab stops and list: "/body/p[2]",
+    /// "/body/tbl[1]/tr[1]/tc[2]/p[1]"
     Set(Box<SetArgs>),
     /// Insert a table ("insert"), style one cell ("style-cell"), or change the table at
     /// <TABLE_PATH> such as "/body/tbl[1]" ("add-row", "del-row", "add-col", "del-col", "merge",
@@ -531,6 +651,9 @@ pub enum Command {
         /// Remove digital signatures instead of refusing to edit a signed document
         #[arg(long, global = true)]
         strip_signatures: bool,
+        /// Edit a protected document anyway and remove its protection from the output
+        #[arg(long, global = true)]
+        force_unprotect: bool,
         /// Output document (default: save in place)
         #[arg(short, long, global = true)]
         output: Option<PathBuf>,
@@ -543,6 +666,15 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List the paragraph styles with their heading level, font, size and color
+    Styles {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save a copy without properties, comments, hidden text and revision ids, with every tracked
+    /// change accepted: docx sanitize <FILE> -o <OUT>
+    Sanitize(Box<SanitizeArgs>),
     /// Count paragraphs, words, characters, Hangul characters and tables
     Stats {
         file: PathBuf,
@@ -598,6 +730,9 @@ pub enum Command {
         /// Output document (must differ from the template)
         #[arg(short, long)]
         output: PathBuf,
+        /// Fill a protected document anyway and remove its protection from the output
+        #[arg(long)]
+        force_unprotect: bool,
         #[arg(long)]
         json: bool,
     },
@@ -627,7 +762,7 @@ pub enum Command {
         /// Hide and refuse the write tools (docx_fill, docx_new, docx_set_paragraph,
         /// docx_table_edit, docx_image_insert, docx_compare, docx_revisions_review,
         /// docx_comments_edit, docx_page_setup, docx_header_footer, docx_notes_edit,
-        /// docx_export_pdf)
+        /// docx_export_pdf, docx_sanitize)
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
@@ -637,7 +772,7 @@ pub enum Command {
     /// Run the HTTP API (/api/outline, /api/stats, /api/get, /api/diff, /api/revisions,
     /// /api/comments, /api/fill, /api/new, /api/set, /api/table, /api/image, /api/compare,
     /// /api/revisions/review, /api/comments/edit, /api/notes, /api/notes/edit, /api/page-setup,
-    /// /api/header-footer, /api/export/pdf, /mcp)
+    /// /api/header-footer, /api/export/pdf, /api/styles, /api/sanitize, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -665,11 +800,13 @@ impl Cli {
                 | Command::Revisions { json: true, .. }
                 | Command::Comments { json: true, .. }
                 | Command::Fill { json: true, .. }
-                | Command::New { json: true, .. }
+                | Command::Styles { json: true, .. }
                 | Command::Image { json: true, .. }
                 | Command::Notes { json: true, .. },
             ) => true,
             Some(Command::Set(args)) => args.json,
+            Some(Command::New(args)) => args.json,
+            Some(Command::Sanitize(args)) => args.json,
             Some(Command::Table(args)) => args.json,
             Some(Command::Export(args)) => args.json,
             Some(Command::PageSetup(args)) => args.json,
@@ -691,24 +828,39 @@ pub async fn run(cli: Cli) -> Result<()> {
             author: name,
             ko,
         } => tui::run_interactive(Some(&file), text_ui, author(name), ko),
-        Command::New {
-            file,
-            no_open,
-            text_ui,
-            author: name,
-            ko,
-            json,
-        } => {
+        Command::New(args) => {
+            let NewArgs {
+                file,
+                from,
+                no_open,
+                text_ui,
+                author: name,
+                ko,
+                strip_signatures,
+                force_unprotect,
+                json,
+            } = *args;
+            let create = |file: &Path| match &from {
+                Some(template) => {
+                    ops::create_from_template(template, file, strip_signatures, force_unprotect)
+                }
+                None => ops::create_new(file),
+            };
             if !(no_open || json) {
-                if let Some(file) = file.as_deref().filter(|f| !f.exists()) {
-                    ops::create_new(file)?;
+                match file.as_deref() {
+                    // A template never replaces a file, so with --from an existing one is refused.
+                    Some(file) if from.is_some() || !file.exists() => {
+                        create(file)?;
+                    }
+                    None if from.is_some() => bail!("`docx new --from` needs an output file"),
+                    _ => {}
                 }
                 return tui::run_interactive(file.as_deref(), text_ui, author(name), ko);
             }
             let Some(file) = file else {
                 bail!("`docx new --no-open` and `docx new --json` need an output file");
             };
-            let result = ops::create_new(&file)?;
+            let result = create(&file)?;
             if json {
                 return print_json(&result);
             }
@@ -736,6 +888,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                         strike,
                         hyperlink,
                     },
+                look,
                 highlight,
                 vert_align,
                 space_before_pt,
@@ -745,6 +898,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 track_changes,
                 author,
                 strip_signatures,
+                force_unprotect,
                 output,
                 json,
             } = *args;
@@ -773,6 +927,16 @@ pub async fn run(cli: Cli) -> Result<()> {
                 track_changes,
                 author,
                 strip_signatures,
+                style: look.style,
+                shading: look.shading,
+                border_box: look.border_box,
+                tabs: (!look.tab.is_empty()).then_some(look.tab),
+                clear_tabs: look.clear_tabs,
+                run_shading: look.run_shading,
+                caps: look.caps,
+                small_caps: look.small_caps,
+                force_unprotect,
+                ..ops::SetParagraphParams::default()
             };
             let shown_target = clean(&params.target);
             let result = ops::set_paragraph(&file, output.as_deref(), params)?;
@@ -789,6 +953,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 action,
                 author,
                 strip_signatures,
+                force_unprotect,
                 output,
                 json,
             } = *args;
@@ -797,6 +962,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 target: table_path,
                 author,
                 strip_signatures,
+                force_unprotect,
                 ..ops::TableEditParams::default()
             };
             let on = |action| ops::TableEditParams {
@@ -862,6 +1028,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             action,
             author,
             strip_signatures,
+            force_unprotect,
             output,
             json,
         } => {
@@ -879,6 +1046,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                         alt_name: alt,
                         author,
                         strip_signatures,
+                        force_unprotect,
                     };
                     ops::insert_image(&file, &image, output, params)?
                 }
@@ -895,6 +1063,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                         height_mm,
                         author,
                         strip_signatures,
+                        force_unprotect,
                     };
                     ops::resize_image(&file, output, params)?
                 }
@@ -936,6 +1105,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 clear_page_num_start: a.clear_page_num_start,
                 page_num_fmt: a.page_num_fmt,
                 strip_signatures: a.strip_signatures,
+                force_unprotect: a.force_unprotect,
                 ..ops::PageSetupParams::default()
             };
             print_updated(
@@ -986,10 +1156,8 @@ pub async fn run(cli: Cli) -> Result<()> {
                 author: save.author,
                 strip_signatures: save.strip_signatures,
             };
-            print_updated(
-                &ops::notes_edit(&file, save.output.as_deref(), params)?,
-                json,
-            )
+            let (output, force) = (save.output.as_deref(), save.force_unprotect);
+            print_updated(&ops::notes_edit_with(&file, output, params, force)?, json)
         }
         Command::Outline { file, json } => {
             let outline = ops::outline(&file)?;
@@ -1011,6 +1179,66 @@ pub async fn run(cli: Cli) -> Result<()> {
                 } else {
                     "no"
                 }
+            );
+            if let Some(protection) = &outline.protection {
+                println!("protection: {}", ops::protection_label(protection));
+            }
+            Ok(())
+        }
+        Command::Styles { file, json } => {
+            let styles = ops::styles_list(&file)?;
+            if json {
+                return print_json(&styles);
+            }
+            for s in &styles {
+                let heading = s.heading_level.map(|level| format!("h{level}"));
+                let size = s
+                    .font_size_half_pt
+                    .map(|h| format!("{}pt", f32::from(h) / 2.0));
+                let marks = [
+                    (s.bold, "bold"),
+                    (s.italic, "italic"),
+                    (s.is_default, "default"),
+                ];
+                let marks: Vec<&str> = marks.iter().filter(|m| m.0).map(|m| m.1).collect();
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    clean(&s.id),
+                    clean(&s.name),
+                    opt(&heading),
+                    opt(&s.font),
+                    opt(&size),
+                    opt(&s.color),
+                    marks.join(" ")
+                );
+            }
+            Ok(())
+        }
+        Command::Sanitize(args) => {
+            let a = *args;
+            let params = ops::SanitizeParams {
+                remove_properties: !a.keep_properties,
+                remove_thumbnail: a.remove_thumbnail,
+                remove_rsids: !a.keep_rsids,
+                remove_hidden_text: !a.keep_hidden,
+                remove_web_hidden: a.remove_web_hidden,
+                remove_comments: !a.keep_comments,
+                accept_revisions: !a.keep_revisions,
+                force_unprotect: a.force_unprotect,
+                strip_signatures: a.strip_signatures,
+            };
+            let result = ops::sanitize(&a.file, &a.output, params)?;
+            if a.json {
+                return print_json(&result);
+            }
+            let o = &result.outcome;
+            println!(
+                "sanitized: {} part(s) removed, {} comment(s) removed, {} tracked change(s) accepted, {} hidden run(s) removed  (saved {})",
+                o.removed_parts.len(),
+                o.removed_comments,
+                o.accepted_revisions,
+                o.removed_hidden_runs,
+                clean(&result.output)
             );
             Ok(())
         }
@@ -1073,9 +1301,17 @@ pub async fn run(cli: Cli) -> Result<()> {
             output,
             author,
             strip_signatures,
+            force_unprotect,
             json,
         }) => {
-            let result = ops::compare(&old, &new, &output, author, strip_signatures)?;
+            let result = ops::compare(
+                &old,
+                &new,
+                &output,
+                author,
+                strip_signatures,
+                force_unprotect,
+            )?;
             if json {
                 return print_json(&result);
             }
@@ -1114,6 +1350,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 id,
                 author: save.author,
                 strip_signatures: save.strip_signatures,
+                force_unprotect: save.force_unprotect,
             };
             print_updated(
                 &ops::review_revisions(&file, save.output.as_deref(), params)?,
@@ -1139,6 +1376,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 resolved: None,
                 author: save.author,
                 strip_signatures: save.strip_signatures,
+                force_unprotect: save.force_unprotect,
             };
             let params = match action {
                 CommentsAction::List => return print_comments(&file, json),
@@ -1177,10 +1415,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             template,
             data,
             output,
+            force_unprotect,
             json,
         } => {
             let vars = ops::load_vars_file(&data)?;
-            let result = ops::fill(&template, &output, &vars)?;
+            let result = ops::fill_with_options(&template, &output, &vars, force_unprotect)?;
             if json {
                 return print_json(&result);
             }
@@ -1210,8 +1449,9 @@ fn header_footer(kind: HeaderFooterKind, a: HeaderFooterArgs) -> Result<()> {
         author: None,
         strip_signatures: a.strip_signatures,
     };
+    let (output, force) = (a.output.as_deref(), a.force_unprotect);
     print_updated(
-        &ops::header_footer(&a.file, a.output.as_deref(), params)?,
+        &ops::header_footer_with(&a.file, output, params, force)?,
         a.json,
     )
 }
@@ -1231,6 +1471,12 @@ fn print_revisions(file: &Path, json: bool) -> Result<()> {
             RevisionKind::MoveTo => ("->", clean(&r.text)),
             RevisionKind::RunPropsChange => ("~", clean(&r.text)),
             RevisionKind::ParagraphPropsChange => ("¶~", clean(&r.text)),
+            RevisionKind::TableRowInsert => ("tr+", clean(&r.text)),
+            RevisionKind::TableRowDelete => ("tr-", clean(&r.text)),
+            RevisionKind::TablePropsChange => ("tbl~", clean(&r.text)),
+            RevisionKind::TableRowPropsChange => ("tr~", clean(&r.text)),
+            RevisionKind::TableCellPropsChange => ("tc~", clean(&r.text)),
+            RevisionKind::SectionPropsChange => ("sect~", clean(&r.text)),
         };
         println!(
             "#{}\t{sign}\t{}\t{}\t{}\t{text}",

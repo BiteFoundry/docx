@@ -6,7 +6,7 @@ use bitefoundry_docx::{
 };
 use cosmic_text::FontSystem;
 
-use super::layout::{BlockId, CanvasBlock, CanvasDoc, MarkupView, ParaBlock};
+use super::layout::{join_boxes, BlockId, CanvasBlock, CanvasDoc, MarkupView, ParaBlock};
 
 pub const CELL_PAD_X: i32 = 8;
 pub const CELL_PAD_Y: i32 = 5;
@@ -257,6 +257,7 @@ impl TableBlock {
                 para.y_top = y;
                 y += para.height + CELL_PARA_GAP;
             }
+            join_boxes(cell.paras.iter_mut().map(Some));
         }
         // One more pixel for the bottom border.
         self.height = y + 1;

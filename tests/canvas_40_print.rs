@@ -55,6 +55,7 @@ fn edited(doc: &DocxDocument, edits: &[DocEdit]) -> DocxDocument {
         author: "tester".to_string(),
         timestamp_utc: None,
         strip_signatures: true,
+        force_unprotect: false,
         track_all_changes: false,
     };
     let (bytes, _) = doc.apply_edits_bytes(edits, &opts).unwrap();
@@ -96,6 +97,9 @@ fn two_pages() -> DocxDocument {
             spacing: None,
             indent: None,
             page_break_before: Some(true),
+            tabs: bitefoundry_docx::PropChange::Keep,
+            borders: bitefoundry_docx::PropChange::Keep,
+            shading: bitefoundry_docx::PropChange::Keep,
         },
         story(HeaderFooterKind::Header, header),
         story(HeaderFooterKind::Footer, footer),

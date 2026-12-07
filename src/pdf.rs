@@ -28,8 +28,8 @@ use krilla::{Data, Document};
 use serde::Serialize;
 
 use crate::canvas::layout::{
-    runs_text, CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind, MarkupView, DEFAULT_FONT,
-    HIGHLIGHTS, INK,
+    glyph_highlight, glyph_shading, run_leaders, shown_text, BoxPaint, CanvasBlock, CanvasDoc,
+    InlineAnchor, InlineAnchorKind, MarkupView, DEFAULT_FONT, INK,
 };
 use crate::canvas::paginate::{
     paginate, PageLayout, PageSheet, PageSliceKind, PaginatedTable, ResolvedStoryPara,
@@ -303,6 +303,20 @@ fn hex_rgb(hex: &str) -> Option<[u8; 3]> {
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
+/// Paints the box of a paragraph, as the canvas does: its shading, then its border lines.
+fn draw_box(surface: &mut Surface<'_>, paint: &BoxPaint) {
+    let (ink_r, ink_g, ink_b, ink_a) = INK.as_rgba_tuple();
+    let fill = paint.fill.iter().copied();
+    let lines = paint
+        .lines
+        .iter()
+        .map(|(rect, color)| (*rect, color.unwrap_or([ink_r, ink_g, ink_b, ink_a])));
+    for ((x, y, w, h), color) in fill.chain(lines) {
+        let pt = |v: i32| v as f32 * PX_TO_PT;
+        fill_rect_pt(surface, pt(x), pt(y), pt(w), pt(h), color);
+    }
+}
+
 /// What one export paints with, and the links of the page being painted.
 struct Painter<'a> {
     fonts: &'a mut FontSystem,
@@ -344,8 +358,9 @@ impl Painter<'_> {
         lines: Range<usize>,
         (ox, oy): (f32, f32),
     ) -> Result<()> {
-        // The buffer's text is that of the runs with a line break more at each page break.
-        let (src, mut shaped, mut starts) = (runs_text(runs), String::new(), Vec::new());
+        // The buffer's text is what is drawn for the runs, with a line break more at each page
+        // break.
+        let (src, mut shaped, mut starts) = (shown_text(runs), String::new(), Vec::new());
         for line in &buffer.lines {
             starts.push(shaped.len());
             shaped.push_str(line.text());
@@ -381,14 +396,22 @@ impl Painter<'_> {
             }
             let (top, line_h) = (oy + run.line_top, run.line_height);
             for g in run.glyphs {
-                let highlight = (g.metadata >> 2 & 0x1F).checked_sub(1);
-                if let Some((_, color)) = highlight.and_then(|i| HIGHLIGHTS.get(i)) {
+                // The highlight of a run lies over its shading.
+                let backs = [glyph_shading(g.metadata), glyph_highlight(g.metadata)];
+                for color in backs.into_iter().flatten() {
                     // Half a pixel wider, so neighbouring boxes leave no seam.
                     let (x, w) = ((ox + g.x) * PX_TO_PT, (g.w + 0.5) * PX_TO_PT);
-                    fill_rect_pt(surface, x, top * PX_TO_PT, w, line_h * PX_TO_PT, *color);
+                    fill_rect_pt(surface, x, top * PX_TO_PT, w, line_h * PX_TO_PT, color);
                 }
             }
             draw_layout_run(surface, self.fonts, &mut self.cache, &run, ox, oy, INK)?;
+            for span in run_leaders(&run, i) {
+                let (r, g, b, a) = span.color.unwrap_or(INK).as_rgba_tuple();
+                for (x, y, w, h) in span.marks() {
+                    let (x, y) = ((ox + x) * PX_TO_PT, (oy + y) * PX_TO_PT);
+                    fill_rect_pt(surface, x, y, w * PX_TO_PT, h * PX_TO_PT, [r, g, b, a]);
+                }
+            }
             // Left and right end in px of the glyphs that `keep` picks.
             let extent = |keep: &dyn Fn(usize) -> bool| {
                 let picked = run.glyphs.iter().enumerate().filter(|(i, _)| keep(*i));
@@ -504,8 +527,14 @@ impl Painter<'_> {
             let first_link = self.links.len();
             let paras = t.cells[f.physical_row][f.physical_col].iter();
             for (para, p) in paras.zip(&cell.paras) {
-                let x = (edge(f.col_start) + CELL_PAD_X_PX + para.left_indent_px) as f32;
-                let y = (table_top + para.y_offset_px) as f32;
+                let (x, y) = (
+                    edge(f.col_start) + CELL_PAD_X_PX + para.left_indent_px,
+                    table_top + para.y_offset_px,
+                );
+                let width = edge(right) - CELL_PAD_X_PX - x;
+                let rect = (x, y, width, para.height_px);
+                draw_box(surface, &p.box_paint(rect, (true, true), p.join));
+                let (x, y) = (x as f32, y as f32);
                 if let Some(list) = &p.list {
                     let metrics = para.buffer.metrics();
                     self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
@@ -584,7 +613,7 @@ impl Painter<'_> {
                 (story.rect_px.0, story.rect_px.1),
             )?;
         }
-        for slice in &sheet.slices {
+        for (nth, slice) in sheet.slices.iter().enumerate() {
             match &slice.kind {
                 PageSliceKind::Paragraph {
                     block_idx,
@@ -602,6 +631,9 @@ impl Painter<'_> {
                         continue;
                     };
                     let (x, y) = (slice.x_px as f32, (slice.y_px - src_y_px) as f32);
+                    if let Some(paint) = layout.para_box(sheet, nth, blocks) {
+                        draw_box(surface, &paint);
+                    }
                     if let Some(list) = src.list.as_ref().filter(|_| *is_first) {
                         let metrics = para.buffer.metrics();
                         self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;

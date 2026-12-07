@@ -65,6 +65,7 @@ fn opts(track_all_changes: bool) -> EditOptions {
         author: "tester".to_string(),
         timestamp_utc: None,
         strip_signatures: true,
+        force_unprotect: false,
         track_all_changes,
     }
 }

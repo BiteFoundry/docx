@@ -114,6 +114,7 @@ fn edited(doc: &DocxDocument, edits: &[DocEdit]) -> DocxDocument {
         author: "tester".to_string(),
         timestamp_utc: None,
         strip_signatures: true,
+        force_unprotect: false,
         track_all_changes: false,
     };
     let (bytes, _) = doc.apply_edits_bytes(edits, &opts).unwrap();

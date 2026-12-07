@@ -19,8 +19,9 @@ use unicode_width::UnicodeWidthChar;
 
 use super::image::{blit, ImageItem};
 use super::layout::{
-    parse_hex_color, CanvasBlock, CanvasDoc, Focus, InlineAnchorKind, MarkupView, ParaBlock,
-    DEFAULT_FONT, HIGHLIGHTS, INK, META_BOLD, PAGE_BREAK_H,
+    glyph_highlight, glyph_shading, leader_spans, parse_hex_color, run_leaders, BoxPaint,
+    CanvasBlock, CanvasDoc, Focus, InlineAnchorKind, LeaderSpan, MarkupView, ParaBlock,
+    DEFAULT_FONT, INK, META_BOLD, META_TAB, PAGE_BREAK_H,
 };
 use super::paginate::{
     PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, CELL_PAD_X_PX,
@@ -510,11 +511,35 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
+    /// Paints the box of a paragraph, `paint` moved by `(dx, dy)`: its shading, then its
+    /// borders. Returns the ink of the text on it.
+    fn boxed(&mut self, paint: &BoxPaint, (dx, dy): (i32, i32)) -> Color {
+        let moved = |(x, y, w, h): (i32, i32, i32, i32)| (x + dx, y + dy, w, h);
+        if let Some((rect, color)) = paint.fill {
+            self.fill(moved(rect), color);
+        }
+        for (rect, color) in &paint.lines {
+            self.fill(moved(*rect), color.unwrap_or(self.ink.as_rgba()));
+        }
+        paint
+            .fill
+            .map_or(self.ink, |fill| self.pal.ink_on(Some(fill.1)))
+    }
+
+    /// The dots, dashes or rule of tab leader `span`, as `(x, y, w, h)` in whole pixels.
+    fn leader_marks(span: &LeaderSpan) -> impl Iterator<Item = (i32, i32, i32, i32)> {
+        let px = |v: f32| v.round() as i32;
+        let marks = span.marks().into_iter();
+        marks.map(move |(x, y, w, h)| (px(x), px(y), px(w).max(1), px(h).max(1)))
+    }
+
     /// Draws the text of `p` and the images below it. `selected` is the index of the image
     /// that has the focus.
     fn para(&mut self, p: &mut ParaBlock, caret: bool, selected: Option<usize>) {
         let (w, h) = self.size;
         let (ox, oy) = self.vt.doc_to_canvas(p.x_left, p.y_top);
+        let paper_ink = self.ink;
+        self.ink = self.boxed(&p.doc_box(), self.vt.doc_to_canvas(0, 0));
         let rgba = &mut *self.rgba;
         let db = self.fonts.db();
         let (pal, ink) = (self.pal, self.ink);
@@ -529,12 +554,14 @@ impl Painter<'_> {
                 let (top, line_h) = (run.line_top as i32, run.line_height as i32);
                 for glyph in run.glyphs {
                     let (x, gw) = (glyph.x as i32, glyph.w.ceil() as i32 + 1);
-                    let highlight = (glyph.metadata >> 2 & 0x1F).checked_sub(1);
-                    let highlight = highlight.and_then(|i| HIGHLIGHTS.get(i)).map(|h| h.1);
-                    if let Some(color) = highlight {
+                    // The highlight of a run lies over its shading.
+                    let shade = glyph_shading(glyph.metadata);
+                    let highlight = glyph_highlight(glyph.metadata);
+                    for color in [shade, highlight].into_iter().flatten() {
                         fill_rect(rgba, w, h, (ox + x, oy + top, gw, line_h), color);
                     }
-                    let on_light = highlight.is_some() && pal.ink_on(highlight) != ink;
+                    let back = highlight.or(shade);
+                    let on_light = back.is_some() && pal.ink_on(back) != ink;
                     let dy = match glyph.metadata & 3 {
                         1 => -(run.line_height * 0.22),
                         2 => run.line_height * 0.16,
@@ -597,6 +624,16 @@ impl Painter<'_> {
                     .draw(fonts, swash, ink, pal.cursor, select_bg, select_fg, put);
             }
         }
+        let leaders = match p.shown_markup() {
+            Some(markup) => leader_spans(&markup.buffer),
+            None => p.editor.with_buffer(leader_spans),
+        };
+        for span in &leaders {
+            let color = span.color.map_or(ink, |c| legible(ink, c));
+            for (x, y, mw, mh) in Self::leader_marks(span) {
+                blend_rect(self.rgba, w, h, (ox + x, oy + y, mw, mh), color);
+            }
+        }
         if self.show_invisibles {
             match p.shown_markup() {
                 Some(markup) => self.invisibles(&markup.buffer, (ox, oy), 0..usize::MAX),
@@ -617,6 +654,7 @@ impl Painter<'_> {
                 stroke_rect(self.rgba, self.size, outline, 2, FOCUS_BORDER);
             }
         }
+        self.ink = paper_ink;
     }
 
     /// Draws one line of `text` with its top at `y`. `anchor` says which point of the line is
@@ -756,14 +794,17 @@ impl Painter<'_> {
             let rect = clip_rect((ox + x, oy + y, pw as i32, ph as i32), clip);
             blend_rect(rgba, w, h, rect, color);
         };
-        let highlight_of = |glyph: &cosmic_text::LayoutGlyph| {
-            let highlight = (glyph.metadata >> 2 & 0x1F).checked_sub(1);
-            highlight.and_then(|i| HIGHLIGHTS.get(i)).map(|h| h.1)
+        // What is behind a glyph: the shading of its run, and over it the highlight.
+        let backs = |glyph: &cosmic_text::LayoutGlyph| {
+            [
+                glyph_shading(glyph.metadata),
+                glyph_highlight(glyph.metadata),
+            ]
         };
         for run in buffer.layout_runs().skip(lines.start).take(lines.len()) {
             let (top, line_h) = (run.line_top as i32, run.line_height as u32);
             for glyph in run.glyphs {
-                if let Some([r, g, b, a]) = highlight_of(glyph) {
+                for [r, g, b, a] in backs(glyph).into_iter().flatten() {
                     let mark = Color::rgba(r, g, b, a);
                     put(glyph.x as i32, top, glyph.w.ceil() as u32 + 1, line_h, mark);
                 }
@@ -781,7 +822,8 @@ impl Painter<'_> {
                     glyph.metadata & META_BOLD != 0 && face.is_some_and(|f| f.weight.0 < 600);
                 let at = glyph.physical((0.0, run.line_y), 1.0);
                 // Ink on the paper or the cell's fill, dark ink on a light highlight.
-                let glyph_ink = match highlight_of(glyph) {
+                let [shade, highlight] = backs(glyph);
+                let glyph_ink = match highlight.or(shade) {
                     Some(mark) => pal.ink_on(Some(mark)),
                     None => paper_ink,
                 };
@@ -803,6 +845,12 @@ impl Painter<'_> {
                 callback: &mut |x, y, pw, ph, color| put(x, y, pw, ph, legible(paper_ink, color)),
             };
             render_decoration(&mut lines, &run, paper_ink);
+            for span in run_leaders(&run, 0) {
+                let color = span.color.map_or(paper_ink, |c| legible(paper_ink, c));
+                for (x, y, mw, mh) in Self::leader_marks(&span) {
+                    put(x, y, mw as u32, mh as u32, color);
+                }
+            }
         }
     }
 
@@ -833,6 +881,10 @@ impl Painter<'_> {
             for glyph in run.glyphs {
                 end = end.max(glyph.x + glyph.w);
                 match run.text.get(glyph.start..glyph.end) {
+                    // A tab is shaped as a space as wide as the way to its tab stop.
+                    _ if glyph.metadata & META_TAB != 0 => {
+                        self.mark(TAB_MARK, (ox + glyph.x as i32 + 2, mid));
+                    }
                     Some(" " | "\u{a0}") => {
                         let centre = ox + (glyph.x + glyph.w / 2.0) as i32;
                         self.fill((centre - 1, mid - 1, 2, 2), self.pal.invisible);
@@ -891,8 +943,15 @@ impl Painter<'_> {
         let top = y - src_y_px;
         let at = Focus::Paragraph(*block_idx);
         let text_box = (slice.x_px, slice.y_px, slice.w_px, slice.h_px);
+        let sheet = &cx.layout.pages[cx.page];
+        let nth = sheet.slices.iter().position(|s| std::ptr::eq(s, slice));
+        let paper_ink = self.ink;
+        if let Some(paint) = nth.and_then(|i| cx.layout.para_box(sheet, i, cx.blocks)) {
+            self.ink = self.boxed(&paint, cx.origin);
+        }
         self.page_selection(cx, at, src.selection(), text_box);
         self.text(&shaped.buffer, (x, top), *line_start..*line_end, None);
+        self.ink = paper_ink;
         if self.show_invisibles {
             self.invisibles(&shaped.buffer, (x, top), *line_start..*line_end);
         }
@@ -1019,6 +1078,11 @@ impl Painter<'_> {
                         col: at.1,
                         para,
                     };
+                    let width = text_box.2 - shaped.left_indent_px;
+                    let paint =
+                        p.box_paint((px, py, width, shaped.height_px), (true, true), p.join);
+                    let cell_ink = self.ink;
+                    self.ink = self.boxed(&paint, (0, 0));
                     self.page_selection(cx, at, p.selection(), text_box);
                     if let Some(list) = &p.list {
                         self.label(&list.marker, shaped.buffer.metrics(), (px - 6, py), 1.0);
@@ -1032,6 +1096,7 @@ impl Painter<'_> {
                         self.fill((rect.0 + rect.2 - 7, py + 4, 4, 8), COMMENT_MARK);
                     }
                     self.text(&shaped.buffer, (px, py), 0..usize::MAX, None);
+                    self.ink = cell_ink;
                     if self.show_invisibles {
                         self.invisibles(&shaped.buffer, (px, py), 0..usize::MAX);
                     }

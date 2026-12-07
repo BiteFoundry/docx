@@ -1,8 +1,8 @@
 //! MCP tools (`docx_outline`, `docx_stats`, `docx_get`, `docx_diff`, `docx_revisions_list`,
 //! `docx_comments_list`, `docx_fill`, `docx_new`, `docx_set_paragraph`, `docx_table_edit`,
 //! `docx_image_insert`, `docx_compare`, `docx_revisions_review`, `docx_comments_edit`,
-//! `docx_notes_list`, `docx_page_setup`, `docx_header_footer`, `docx_notes_edit`,
-//! `docx_export_pdf`) over stdio and HTTP `/mcp`.
+//! `docx_notes_list`, `docx_styles_list`, `docx_page_setup`, `docx_header_footer`,
+//! `docx_notes_edit`, `docx_export_pdf`, `docx_sanitize`) over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
@@ -14,9 +14,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::ops::{
-    self, CommentEditParams, HeaderFooterParams, InsertImageParams, NoteEditParams,
-    PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams, SetParagraphParams,
-    TableEditParams,
+    self, CommentEditParams, Forced, HeaderFooterParams, InsertImageParams, NoteEditParams,
+    PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams,
+    SetParagraphParams, TableEditParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
@@ -35,6 +35,14 @@ fn schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
+/// `first` with the properties of `second` added.
+fn merged(mut first: Value, second: Value) -> Value {
+    if let (Value::Object(into), Value::Object(from)) = (&mut first, second) {
+        into.extend(from);
+    }
+    first
+}
+
 impl DocxMcp {
     pub fn new(scope: PathScope) -> Self {
         let path = json!({ "type": "string", "description": "Path to a .docx or .docm document" });
@@ -46,11 +54,60 @@ impl DocxMcp {
             "default": false,
             "description": "Remove digital signatures instead of refusing a signed document"
         });
+        let force_unprotect = json!({
+            "type": "boolean",
+            "default": false,
+            "description": "Edit a protected document anyway and remove its protection from the output"
+        });
+        let border = json!({
+            "type": "object",
+            "properties": {
+                "style": { "type": "string", "description": "single, double, dashed, dotted, none, ..." },
+                "size_eighths_pt": { "type": "integer", "minimum": 0, "description": "Width in eighths of a point" },
+                "color": { "type": "string", "description": "RRGGBB or auto" }
+            },
+            "required": ["style"],
+            "additionalProperties": false
+        });
         let path_only = || schema(json!({ "path": path }), &["path"]);
+        // The look properties of docx_set_paragraph, apart from the rest: one `json!` object with
+        // all of them is past the macro recursion limit.
+        let set_look = json!({
+            "style": { "type": "string", "description": "Paragraph style: an id or name from docx_styles_list, or a built-in such as Quote" },
+            "shading": { "type": "string", "description": "Paragraph fill as RRGGBB; clear removes it" },
+            "clear_shading": { "type": "boolean", "default": false },
+            "border_box": { "type": "string", "description": "The same border on all four sides as STYLE[:EIGHTHS_OF_A_POINT[:RRGGBB]], e.g. single:6:1F4E79; clear removes the borders" },
+            "borders": {
+                "type": "object",
+                "properties": { "top": border, "bottom": border, "left": border, "right": border, "between": border },
+                "additionalProperties": false,
+                "description": "Borders side by side, instead of border_box"
+            },
+            "clear_borders": { "type": "boolean", "default": false },
+            "tabs": {
+                "type": "array",
+                "description": "Custom tab stops, replacing the paragraph's own",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "pos_twips": { "type": "integer", "description": "Distance from the text margin in twips (567 = 1 cm)" },
+                        "align": { "type": "string", "enum": ["left", "center", "right", "decimal", "clear"] },
+                        "leader": { "type": "string", "enum": ["none", "dot", "hyphen", "underscore"], "default": "none" }
+                    },
+                    "required": ["pos_twips", "align"],
+                    "additionalProperties": false
+                }
+            },
+            "clear_tabs": { "type": "boolean", "default": false },
+            "run_shading": { "type": "string", "description": "Background fill of the new text as RRGGBB" },
+            "caps": { "type": "boolean", "default": false, "description": "Show the new text in capitals" },
+            "small_caps": { "type": "boolean", "default": false, "description": "Show the new text in small capitals" },
+            "force_unprotect": force_unprotect
+        });
         let tools = vec![
             McpToolDef::read_only(
                 "docx_outline",
-                "Document summary: headings with paths, paragraph/table/revision/comment counts and digital-signature flag",
+                "Document summary: headings with paths, paragraph/table/revision/comment counts, digital-signature flag and, on a protected document, protection (kind, enforced, formatting)",
                 path_only(),
             ),
             McpToolDef::read_only(
@@ -100,6 +157,11 @@ impl DocxMcp {
                 "Footnotes and endnotes: kind, id, display mark, text and the paragraph path each is referred to from",
                 path_only(),
             ),
+            McpToolDef::read_only(
+                "docx_styles_list",
+                "Paragraph styles: id (the value docx_set_paragraph style takes), name, heading level, resolved font, size, color, bold, italic, alignment and which one is the default",
+                path_only(),
+            ),
             McpToolDef::write(
                 "docx_fill",
                 "Replace {{key}} placeholders (including ones split across runs) and save to output_path, which must differ from path. Fails without writing if a placeholder crosses a tracked change, field, hyperlink or similar boundary. Returns each replacement's path and keys with no placeholder",
@@ -111,26 +173,30 @@ impl DocxMcp {
                             "type": "object",
                             "additionalProperties": { "type": "string" },
                             "description": "Placeholder values, e.g. {\"회사명\": \"바이트파운드리\"}"
-                        }
+                        },
+                        "force_unprotect": force_unprotect
                     }),
                     &["path", "output_path", "vars"],
                 ),
             ),
             McpToolDef::write(
                 "docx_new",
-                "Create a blank A4 document at output_path. Fails if a file already exists there",
+                "Create a blank A4 document at output_path, or with from_template a document made from that .dotx / .dotm template (a .docm output_path keeps its macros, any other loses them). Fails if a file already exists there",
                 schema(
                     json!({
-                        "output_path": { "type": "string", "description": "Where to create the .docx" }
+                        "output_path": { "type": "string", "description": "Where to create the .docx" },
+                        "from_template": { "type": "string", "description": "Template (.dotx / .dotm) to make the document from" },
+                        "strip_signatures": strip_signatures,
+                        "force_unprotect": { "type": "boolean", "default": false, "description": "Leave the template's document protection out of the new document" }
                     }),
                     &["output_path"],
                 ),
             ),
             McpToolDef::write(
                 "docx_set_paragraph",
-                "Replace one paragraph's text with a single styled run, or without text change only its paragraph properties (align, spacing, indent, page_break_before) and list while keeping the existing runs, and save in place, or to output_path when given. A paragraph that already has tracked changes, or any paragraph when track_changes is true, records the edit as a tracked change by author. Fails without writing on a digitally signed document unless strip_signatures is true",
+                "Replace one paragraph's text with a single styled run, or without text change only its style and paragraph properties (align, spacing, indent, page_break_before, shading, borders, tabs) and list while keeping the existing runs, and save in place, or to output_path when given. style alone changes nothing but the paragraph style. A paragraph that already has tracked changes, or any paragraph when track_changes is true, records the edit as a tracked change by author. Fails without writing on a digitally signed document unless strip_signatures is true",
                 schema(
-                    json!({
+                    merged(json!({
                         "path": path,
                         "target": {
                             "type": "string",
@@ -158,13 +224,9 @@ impl DocxMcp {
                         "line_spacing": { "type": "number", "minimum": 0.5, "maximum": 10, "description": "Line spacing as a multiple of single spacing, e.g. 1.5" },
                         "indent_left_pt": { "type": "number", "minimum": -720, "maximum": 720, "description": "Left indent in points" },
                         "track_changes": { "type": "boolean", "default": false, "description": "Record the edit as a tracked change even when the paragraph has no tracked changes yet" },
-                        "author": { "type": "string", "description": "Tracked-change author (default: OS user name)" },
-                        "strip_signatures": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "Remove digital signatures instead of refusing a signed document"
-                        }
-                    }),
+                        "author": author,
+                        "strip_signatures": strip_signatures
+                    }), set_look),
                     &["path", "target"],
                 ),
             ),
@@ -213,6 +275,7 @@ impl DocxMcp {
                         },
                         "author": author,
                         "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
                         "output_path": output_path
                     }),
                     &["path", "action"],
@@ -240,6 +303,7 @@ impl DocxMcp {
                         "alt_name": { "type": "string", "description": "Alternative text (default: the image file name)" },
                         "author": author,
                         "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
                         "output_path": output_path
                     }),
                     &["path"],
@@ -267,6 +331,7 @@ impl DocxMcp {
                         "page_num_fmt": { "type": "string", "description": "decimal, lowerRoman, upperRoman, lowerLetter or upperLetter" },
                         "clear_page_num_fmt": { "type": "boolean", "default": false },
                         "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
                         "output_path": output_path
                     }),
                     &["path"],
@@ -287,6 +352,7 @@ impl DocxMcp {
                         "clear": { "type": "boolean", "default": false },
                         "inherit": { "type": "boolean", "default": false },
                         "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
                         "output_path": output_path
                     }),
                     &["path", "kind"],
@@ -305,6 +371,7 @@ impl DocxMcp {
                         "id": { "type": "integer", "description": "edit / delete: note id from docx_notes_list" },
                         "text": { "type": "string", "description": "add / edit: note text" },
                         "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
                         "output_path": output_path
                     }),
                     &["path", "action"],
@@ -330,7 +397,8 @@ impl DocxMcp {
                         "new_path": { "type": "string", "description": "Revised document" },
                         "output_path": { "type": "string", "description": "Where to save the redline document" },
                         "author": author,
-                        "strip_signatures": strip_signatures
+                        "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect
                     }),
                     &["old_path", "new_path", "output_path"],
                 ),
@@ -344,6 +412,7 @@ impl DocxMcp {
                         "action": { "type": "string", "enum": ["accept", "reject", "accept_all", "reject_all"] },
                         "id": { "type": "string", "description": "Tracked change to accept or reject" },
                         "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
                         "output_path": output_path
                     }),
                     &["path", "action"],
@@ -366,9 +435,30 @@ impl DocxMcp {
                         "resolved": { "type": "boolean", "default": true, "description": "resolve: false reopens the comment" },
                         "author": author,
                         "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
                         "output_path": output_path
                     }),
                     &["path", "action"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_sanitize",
+                "Save a copy to output_path, which must differ from path, without document properties, comments, hidden text and revision save ids and with every tracked change accepted. Returns what was removed. Fails without writing on a digitally signed document unless strip_signatures is true, on a protected one unless force_unprotect is true, and on a tracked change it cannot accept",
+                schema(
+                    json!({
+                        "path": path,
+                        "output_path": { "type": "string", "description": "Where to save the sanitized copy" },
+                        "remove_properties": { "type": "boolean", "default": true, "description": "Core, extended and custom document properties" },
+                        "remove_thumbnail": { "type": "boolean", "default": false },
+                        "remove_rsids": { "type": "boolean", "default": true, "description": "Revision save ids" },
+                        "remove_hidden_text": { "type": "boolean", "default": true },
+                        "remove_web_hidden": { "type": "boolean", "default": false, "description": "Web-hidden text is printed, so removing it changes the printed document" },
+                        "remove_comments": { "type": "boolean", "default": true },
+                        "accept_revisions": { "type": "boolean", "default": true },
+                        "force_unprotect": { "type": "boolean", "default": false, "description": "Sanitize a protected document anyway and remove its protection from the copy" },
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path", "output_path"],
                 ),
             ),
         ];
@@ -414,7 +504,8 @@ impl McpHandler for DocxMcp {
                 | "docx_stats"
                 | "docx_revisions_list"
                 | "docx_comments_list"
-                | "docx_notes_list" => {
+                | "docx_notes_list"
+                | "docx_styles_list" => {
                     args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     match name {
@@ -431,6 +522,10 @@ impl McpHandler for DocxMcp {
                         "docx_notes_list" => {
                             let notes = ops::notes_list(&path).map_err(op_error)?;
                             ToolCallOutput::json_structured(&json!({ "notes": notes }))
+                        }
+                        "docx_styles_list" => {
+                            let styles = ops::styles_list(&path).map_err(op_error)?;
+                            ToolCallOutput::json_structured(&json!({ "styles": styles }))
                         }
                         _ => {
                             let comments = ops::comments(&path).map_err(op_error)?;
@@ -468,14 +563,17 @@ impl McpHandler for DocxMcp {
                         "output_path",
                         "author",
                         "strip_signatures",
+                        "force_unprotect",
                     ])?;
                     let old = self.path(&args.required_str("old_path")?)?;
                     let new = self.path(&args.required_str("new_path")?)?;
                     let output = self.path(&args.required_str("output_path")?)?;
                     let author = args.optional_str("author")?;
                     let strip = args.optional_bool("strip_signatures")?.unwrap_or(false);
+                    let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
                     ToolCallOutput::json_structured(
-                        &ops::compare(&old, &new, &output, author, strip).map_err(op_error)?,
+                        &ops::compare(&old, &new, &output, author, strip, force)
+                            .map_err(op_error)?,
                     )
                 }
                 "docx_revisions_review" => {
@@ -484,6 +582,7 @@ impl McpHandler for DocxMcp {
                         "action",
                         "id",
                         "strip_signatures",
+                        "force_unprotect",
                         "output_path",
                     ])?;
                     let path = self.path(&args.required_str("path")?)?;
@@ -509,6 +608,7 @@ impl McpHandler for DocxMcp {
                         "resolved",
                         "author",
                         "strip_signatures",
+                        "force_unprotect",
                         "output_path",
                     ])?;
                     let path = self.path(&args.required_str("path")?)?;
@@ -520,21 +620,36 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_fill" => {
-                    args.reject_unknown(&["path", "output_path", "vars"])?;
+                    args.reject_unknown(&["path", "output_path", "vars", "force_unprotect"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.path(&args.required_str("output_path")?)?;
                     let vars = args.get("vars").ok_or_else(|| {
                         McpError::invalid_params("missing required argument: 'vars'")
                     })?;
                     let vars = ops::vars_from_json(vars).map_err(op_error)?;
+                    let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
                     ToolCallOutput::json_structured(
-                        &ops::fill(&path, &output, &vars).map_err(op_error)?,
+                        &ops::fill_with_options(&path, &output, &vars, force).map_err(op_error)?,
                     )
                 }
                 "docx_new" => {
-                    args.reject_unknown(&["output_path"])?;
+                    args.reject_unknown(&[
+                        "output_path",
+                        "from_template",
+                        "strip_signatures",
+                        "force_unprotect",
+                    ])?;
                     let output = self.path(&args.required_str("output_path")?)?;
-                    ToolCallOutput::json_structured(&ops::create_new(&output).map_err(op_error)?)
+                    let result = match args.optional_str("from_template")? {
+                        Some(template) => ops::create_from_template(
+                            &self.path(&template)?,
+                            &output,
+                            args.optional_bool("strip_signatures")?.unwrap_or(false),
+                            args.optional_bool("force_unprotect")?.unwrap_or(false),
+                        ),
+                        None => ops::create_new(&output),
+                    };
+                    ToolCallOutput::json_structured(&result.map_err(op_error)?)
                 }
                 "docx_set_paragraph" => {
                     args.reject_unknown(&[
@@ -564,6 +679,18 @@ impl McpHandler for DocxMcp {
                         "track_changes",
                         "author",
                         "strip_signatures",
+                        "style",
+                        "shading",
+                        "clear_shading",
+                        "border_box",
+                        "borders",
+                        "clear_borders",
+                        "tabs",
+                        "clear_tabs",
+                        "run_shading",
+                        "caps",
+                        "small_caps",
+                        "force_unprotect",
                     ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = match args.optional_str("output_path")? {
@@ -601,6 +728,7 @@ impl McpHandler for DocxMcp {
                         "cells",
                         "author",
                         "strip_signatures",
+                        "force_unprotect",
                         "output_path",
                     ])?;
                     let path = self.path(&args.required_str("path")?)?;
@@ -624,6 +752,7 @@ impl McpHandler for DocxMcp {
                         "alt_name",
                         "author",
                         "strip_signatures",
+                        "force_unprotect",
                         "output_path",
                     ])?;
                     let path = self.path(&args.required_str("path")?)?;
@@ -675,7 +804,7 @@ impl McpHandler for DocxMcp {
                         ],
                         _ => &["action", "kind", "target", "at_char", "id", "text"],
                     };
-                    let shared = ["path", "output_path", "strip_signatures"];
+                    let shared = ["path", "output_path", "strip_signatures", "force_unprotect"];
                     args.reject_unknown(&[known, &shared[..]].concat())?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
@@ -685,9 +814,19 @@ impl McpHandler for DocxMcp {
                             ops::page_setup(&path, output, params::<PageSetupParams>(&raw)?)
                         }
                         "docx_header_footer" => {
-                            ops::header_footer(&path, output, params::<HeaderFooterParams>(&raw)?)
+                            let Forced::<HeaderFooterParams> {
+                                params,
+                                force_unprotect,
+                            } = params(&raw)?;
+                            ops::header_footer_with(&path, output, params, force_unprotect)
                         }
-                        _ => ops::notes_edit(&path, output, params::<NoteEditParams>(&raw)?),
+                        _ => {
+                            let Forced::<NoteEditParams> {
+                                params,
+                                force_unprotect,
+                            } = params(&raw)?;
+                            ops::notes_edit_with(&path, output, params, force_unprotect)
+                        }
                     };
                     ToolCallOutput::json_structured(&result.map_err(op_error)?)
                 }
@@ -697,6 +836,27 @@ impl McpHandler for DocxMcp {
                     let output = self.path(&args.required_str("output_path")?)?;
                     ToolCallOutput::json_structured(
                         &ops::export_pdf(&path, &output).map_err(op_error)?,
+                    )
+                }
+                "docx_sanitize" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "output_path",
+                        "remove_properties",
+                        "remove_thumbnail",
+                        "remove_rsids",
+                        "remove_hidden_text",
+                        "remove_web_hidden",
+                        "remove_comments",
+                        "accept_revisions",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.path(&args.required_str("output_path")?)?;
+                    let params = params::<SanitizeParams>(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::sanitize(&path, &output, params).map_err(op_error)?,
                     )
                 }
                 other => Err(McpError::unknown_tool(other)),

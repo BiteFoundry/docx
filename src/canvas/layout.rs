@@ -5,10 +5,10 @@ use std::collections::HashMap;
 
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
-    BodyBlock, CellBorders, CellVAlign, DocEdit, DocStats, DocTarget, DocxDocument, InlineSegment,
-    ListKind, ListMarker, ListSpec, ParagraphAlign, ParagraphData, ParagraphIndent,
-    ParagraphSpacing, StyledRunInput, TableCellData, TableCellResolvedStyle, TableData,
-    TableRowData, VertAlign,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, DocEdit, DocStats, DocTarget, DocxDocument,
+    InlineSegment, ListKind, ListMarker, ListSpec, ParagraphAlign, ParagraphBorders, ParagraphData,
+    ParagraphIndent, ParagraphSpacing, PropChange, StyledRunInput, TabAlign, TabLeader, TabStop,
+    TableCellData, TableCellResolvedStyle, TableData, TableRowData, VertAlign,
 };
 use cosmic_text::{
     Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family,
@@ -18,7 +18,7 @@ use cosmic_text::{
 
 use super::image::{ImageItem, IMAGE_GAP};
 use super::table::{TableBlock, TableCellBlock, TableRowBlock};
-use super::undo::{UndoBlockData, UndoCell, UndoCellPara, UndoRow};
+use super::undo::{UndoBlockData, UndoCell, UndoCellPara, UndoPara, UndoRow};
 
 /// Identity of a block that survives edits, undo and saves; paths are derived from it at save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -73,6 +73,302 @@ pub enum MarkupView {
 }
 /// Glyph tag bit of bold text, which the painter thickens when the font has no bold face.
 pub const META_BOLD: usize = 1 << 9;
+/// Glyph tag bit of a tab. A tab is shaped as a space whose advance is the way to its tab stop,
+/// so painting, hit-testing and the PDF all read the same glyph positions.
+pub const META_TAB: usize = 1 << 7;
+/// Glyph tag bits 10-11: the leader that fills a tab. Bit 12 marks run shading, whose RGB is in
+/// bits 13-36 (the tag is 64 bits wide on every platform the app ships for).
+const LEADER_SHIFT: u32 = 10;
+const META_SHADE: usize = 1 << 12;
+const SHADE_SHIFT: u32 = 13;
+
+/// The leader of the tab a glyph with tag `metadata` stands for.
+pub fn glyph_leader(metadata: usize) -> TabLeader {
+    match (metadata >> LEADER_SHIFT) & 3 {
+        _ if metadata & META_TAB == 0 => TabLeader::None,
+        1 => TabLeader::Dot,
+        2 => TabLeader::Hyphen,
+        3 => TabLeader::Underscore,
+        _ => TabLeader::None,
+    }
+}
+
+/// The run shading (`w:rPr/w:shd`) behind a glyph with tag `metadata`.
+pub fn glyph_shading(metadata: usize) -> Option<[u8; 4]> {
+    let rgb = metadata >> SHADE_SHIFT;
+    let byte = |shift: u32| (rgb >> shift) as u8;
+    (metadata & META_SHADE != 0).then(|| [byte(16), byte(8), byte(0), 0xFF])
+}
+
+/// The `w:highlight` pastel behind a glyph with tag `metadata`.
+pub fn glyph_highlight(metadata: usize) -> Option<[u8; 4]> {
+    let index = (metadata >> 2 & 0x1F).checked_sub(1)?;
+    HIGHLIGHTS.get(index).map(|h| h.1)
+}
+
+/// Where the look of a paragraph's text comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StyleLook {
+    /// Made on the canvas: a heading is bold, in the size of its level where a run sets none.
+    #[default]
+    Fresh,
+    /// As loaded: the runs carry what the paragraph style resolves to, bold or not.
+    File,
+    /// Given another style since it was loaded: a heading is bold and in the size of its level,
+    /// until a save loads what the style really resolves to.
+    Restyled,
+}
+
+/// What shapes the runs of one paragraph, beyond the runs themselves.
+#[derive(Clone, Copy)]
+struct ParaCx<'a> {
+    heading: Option<u8>,
+    spacing: Option<&'a ParagraphSpacing>,
+    cell: CellText<'a>,
+    look: StyleLook,
+}
+
+/// `ch` as capitals show it. A letter whose capital takes another number of bytes stays as it
+/// is, so an offset in the text that is drawn is the same offset in the text that is edited.
+fn capital(ch: char) -> char {
+    let mut upper = ch.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(up), None) if up.len_utf8() == ch.len_utf8() => up,
+        _ => ch,
+    }
+}
+
+/// The text that is drawn for `runs`: capitals for `caps` and `smallCaps` and a space for each
+/// tab, byte for byte as long as the text of the runs, which keeps the characters as typed.
+pub fn shown_text(runs: &[StyledRunInput]) -> String {
+    let mut out = String::new();
+    for run in runs {
+        let upper = run.caps || run.small_caps;
+        out.extend(run.text.chars().map(|ch| match ch {
+            '\t' => ' ',
+            ch if upper => capital(ch),
+            ch => ch,
+        }));
+    }
+    out
+}
+
+/// Adds to `spans` what is drawn for `text`, a part of `run` shaped with `attrs`. Capitals
+/// replace the letters of `caps` and `smallCaps`, the small ones at four fifths of the size. With
+/// `tabs`, each tab becomes a space that takes its advance (as letter spacing, in em) and its
+/// leader from there; without, a tab stays a tab.
+fn push_spans<'a>(
+    spans: &mut Vec<(String, Attrs<'a>)>,
+    text: &str,
+    run: &StyledRunInput,
+    attrs: &Attrs<'a>,
+    mut tabs: Option<&mut dyn Iterator<Item = (f32, TabLeader)>>,
+) {
+    let small = |ch: char| run.small_caps && ch.is_lowercase() && capital(ch) != ch;
+    let mut last = None;
+    for ch in text.chars() {
+        let tab = ch == '\t' && tabs.is_some();
+        let class = (tab, small(ch));
+        if tab || last != Some(class) {
+            let mut attrs = attrs.clone();
+            if let Some(tabs) = tabs.as_mut().filter(|_| tab) {
+                let (em, leader) = tabs.next().unwrap_or((0.0, TabLeader::None));
+                attrs.metadata |= META_TAB | (leader as usize) << LEADER_SHIFT;
+                attrs = attrs.letter_spacing(em);
+            } else if let Some(metrics) = attrs.metrics_opt.filter(|_| class.1) {
+                let metrics = Metrics::from(metrics);
+                attrs = attrs.metrics(Metrics::new(metrics.font_size * 0.8, metrics.line_height));
+            }
+            spans.push((String::new(), attrs));
+        }
+        last = Some(class);
+        let shown = match ch {
+            _ if tab => ' ',
+            ch if run.caps || run.small_caps => capital(ch),
+            ch => ch,
+        };
+        if let Some((text, _)) = spans.last_mut() {
+            text.push(shown);
+        }
+    }
+}
+
+/// The tab stops a paragraph's tabs go to, in pixels from its leading text margin.
+struct TabGrid<'a> {
+    stops: &'a [TabStop],
+    /// Where the text of the paragraph starts, right of its indent.
+    origin: f32,
+    /// A hanging indent makes `origin` a stop of its own.
+    hanging: bool,
+    /// Distance between the automatic stops that follow the last custom one.
+    default_px: f32,
+}
+
+impl TabGrid<'_> {
+    /// The first stop right of `x`: its position, alignment and leader.
+    fn next(&self, x: f32) -> (f32, TabAlign, TabLeader) {
+        let custom = self.stops.iter().filter(|s| s.align != TabAlign::Clear);
+        let custom = custom.map(|s| (s.pos_twips as f32 / 15.0, s.align, s.leader));
+        let hanging = (self.origin, TabAlign::Left, TabLeader::None);
+        let stops = custom.chain(self.hanging.then_some(hanging));
+        let next = stops
+            .filter(|s| s.0 > x + 0.5)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        next.unwrap_or_else(|| {
+            let at = (((x + 0.5) / self.default_px).floor() + 1.0) * self.default_px;
+            (at, TabAlign::Left, TabLeader::None)
+        })
+    }
+}
+
+/// The letter spacing (in em) and the leader of every tab of `text`, in text order, that puts
+/// what follows each tab on its stop of `grid`: starting at a left stop, centred on a centre
+/// stop, ending at a right stop, with its first `.` (or its end) at a decimal stop, and never
+/// left of where the tab begins. `buffer` is `text` shaped with the spacing `now`.
+fn fit_tabs(
+    buffer: &Buffer,
+    text: &str,
+    now: &[(f32, TabLeader)],
+    grid: &TabGrid<'_>,
+) -> Vec<(f32, TabLeader)> {
+    let is_tab = |b: &u8| *b == b'\t';
+    let total = text.bytes().filter(|b| is_tab(b)).count();
+    let mut fit: Vec<(f32, TabLeader)> = (0..total)
+        .map(|k| now.get(k).copied().unwrap_or((0.0, TabLeader::None)))
+        .collect();
+    let mut line_starts = vec![0];
+    line_starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    for run in buffer.layout_runs() {
+        let glyphs = run.glyphs;
+        let line_x = glyphs.first().map_or(0.0, |g| g.x);
+        let line_start = line_starts.get(run.line_i).copied().unwrap_or(text.len());
+        // How far the tabs before this one on the line move what follows them.
+        let mut shift = 0.0;
+        for (i, tab) in glyphs.iter().enumerate() {
+            if tab.metadata & META_TAB == 0 {
+                continue;
+            }
+            let at = (line_start + tab.start).min(text.len());
+            let k = text.as_bytes()[..at].iter().filter(|b| is_tab(b)).count();
+            let rest = &glyphs[i + 1..];
+            let end = rest.iter().position(|g| g.metadata & META_TAB != 0);
+            let segment = &rest[..end.unwrap_or(rest.len())];
+            let width = |glyphs: &[cosmic_text::LayoutGlyph]| glyphs.iter().map(|g| g.w).sum();
+            let is_dot = |g: &cosmic_text::LayoutGlyph| run.text.get(g.start..g.end) == Some(".");
+            let dot = segment.iter().position(is_dot).unwrap_or(segment.len());
+            let start = grid.origin + tab.x - line_x + shift;
+            let (stop, align, leader) = grid.next(start);
+            let lead: f32 = match align {
+                TabAlign::Left | TabAlign::Clear => 0.0,
+                TabAlign::Center => width(segment) / 2.0,
+                TabAlign::Right => width(segment),
+                TabAlign::Decimal => width(&segment[..dot]),
+            };
+            let advance = (stop - lead - start).max(0.0);
+            shift += advance - tab.w;
+            // The space as its font draws it, without the spacing it was shaped with.
+            let applied = now.get(k).map_or(0.0, |f| f.0);
+            let space = tab.w - applied * tab.font_size;
+            if let Some(slot) = fit.get_mut(k).filter(|_| tab.font_size > 0.0) {
+                *slot = ((advance - space) / tab.font_size, leader);
+            }
+        }
+    }
+    fit
+}
+
+/// One tab leader of a shaped paragraph: where it runs on its visual line, in pixels from the
+/// top-left of the text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeaderSpan {
+    /// Index of the visual line among the layout runs of the buffer.
+    pub line_idx: usize,
+    pub x0_px: f32,
+    pub x1_px: f32,
+    pub baseline_y_px: f32,
+    pub leader: TabLeader,
+    /// Colour of the tab's run; `None` for the ink of what shows it.
+    pub color: Option<Color>,
+    pub font_size_px: f32,
+}
+
+impl LeaderSpan {
+    /// The dots, dashes or rule of the leader as `(x, y, width, height)` in pixels. The canvas
+    /// and the PDF both paint these, and dots line up from one line to the next.
+    pub fn marks(&self) -> Vec<(f32, f32, f32, f32)> {
+        let size = self.font_size_px;
+        let thick = (size / 12.0).max(1.0);
+        let (x0, x1) = (self.x0_px + size * 0.1, self.x1_px - size * 0.1);
+        let (w, period, y) = match self.leader {
+            TabLeader::None => return Vec::new(),
+            TabLeader::Underscore => {
+                let rule = (x0, self.baseline_y_px + 1.0, x1 - x0, thick);
+                return if x1 > x0 { vec![rule] } else { Vec::new() };
+            }
+            TabLeader::Dot => (thick, size * 0.3, self.baseline_y_px - thick),
+            TabLeader::Hyphen => (size * 0.25, size * 0.45, self.baseline_y_px - size * 0.3),
+        };
+        let mut marks = Vec::new();
+        let mut x = (x0 / period).ceil() * period;
+        while x + w <= x1 {
+            marks.push((x, y, w, thick));
+            x += period;
+        }
+        marks
+    }
+}
+
+/// The tab leaders of visual line `line_idx`, the layout run `run`, in text order.
+pub fn run_leaders(run: &cosmic_text::LayoutRun<'_>, line_idx: usize) -> Vec<LeaderSpan> {
+    let leaders = run.glyphs.iter().map(|g| (g, glyph_leader(g.metadata)));
+    let spans = leaders.filter(|(_, leader)| *leader != TabLeader::None);
+    let span = |(glyph, leader): (&cosmic_text::LayoutGlyph, TabLeader)| LeaderSpan {
+        line_idx,
+        x0_px: glyph.x,
+        x1_px: glyph.x + glyph.w,
+        baseline_y_px: run.line_y,
+        leader,
+        color: glyph.color_opt,
+        font_size_px: glyph.font_size,
+    };
+    spans.map(span).collect()
+}
+
+/// The tab leaders of the shaped `buffer`, in line and text order.
+pub fn leader_spans(buffer: &Buffer) -> Vec<LeaderSpan> {
+    let runs = buffer.layout_runs().enumerate();
+    runs.flat_map(|(i, run)| run_leaders(&run, i)).collect()
+}
+
+/// How the box of a paragraph (its shading and borders) meets its neighbours. Two paragraphs
+/// one after the other with the same complete set of borders share one box: the upper one
+/// draws no bottom border and the lower one no top border, and the `between` border, when the
+/// set has one, is the single line between them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoxJoin {
+    /// The paragraph above has the same borders.
+    pub above: bool,
+    /// The paragraph below has the same borders; the gap down to its box, in pixels.
+    pub below: Option<i32>,
+}
+
+/// Sets how the box of each paragraph joins its neighbours'. `None` stands for whatever else is
+/// between two paragraphs, a table for one.
+pub(super) fn join_boxes<'a>(paras: impl Iterator<Item = Option<&'a mut ParaBlock>>) {
+    let mut above: Option<&mut ParaBlock> = None;
+    for p in paras {
+        let Some(p) = p else {
+            above = None;
+            continue;
+        };
+        p.join = BoxJoin::default();
+        if let Some(up) = above.filter(|up| up.joins(p)) {
+            up.join.below = Some(p.y_top - up.y_top - up.height);
+            p.join.above = true;
+        }
+        above = Some(p);
+    }
+}
 
 /// Twips to pixels at 96 dpi (1440 twips = 96 px).
 pub fn twips_to_px(twips: i32) -> i32 {
@@ -88,7 +384,10 @@ fn same_style(a: &StyledRunInput, b: &StyledRunInput) -> bool {
         && a.font_size_half_pt == b.font_size_half_pt
         && a.color == b.color
         && a.highlight == b.highlight
+        && a.shading == b.shading
         && a.vert_align == b.vert_align
+        && a.caps == b.caps
+        && a.small_caps == b.small_caps
         && a.hyperlink == b.hyperlink
 }
 
@@ -159,7 +458,10 @@ pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
                 font_size_half_pt,
                 color,
                 highlight,
+                shading,
                 vert_align,
+                caps,
+                small_caps,
                 hyperlink,
             } => runs.push(StyledRunInput {
                 text: text.clone(),
@@ -171,7 +473,10 @@ pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
                 font_size_half_pt: *font_size_half_pt,
                 color: color.clone(),
                 highlight: highlight.clone(),
+                shading: shading.clone(),
                 vert_align: *vert_align,
+                caps: *caps,
+                small_caps: *small_caps,
                 hyperlink: hyperlink.clone(),
             }),
             InlineSegment::Inserted { text, .. } => runs.push(StyledRunInput {
@@ -195,29 +500,33 @@ pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
 /// and only in what is drawn.
 type CellText<'a> = Option<&'a TableCellResolvedStyle>;
 
-fn run_px(run: &StyledRunInput, heading: Option<u8>, cell: CellText<'_>) -> f32 {
+fn run_px(run: &StyledRunInput, cx: ParaCx<'_>) -> f32 {
     let half_pt = run.font_size_half_pt;
-    match (half_pt.or(cell.and_then(|c| c.font_size_half_pt)), heading) {
-        // Half-points to CSS pixels at 96 dpi.
-        (Some(half_pt), _) => f32::from(half_pt) * 2.0 / 3.0,
-        (None, Some(1)) => 26.0,
-        (None, Some(2)) => 22.0,
-        (None, Some(3)) => 19.0,
-        (None, _) => f32::from(DEFAULT_HALF_PT) * 2.0 / 3.0,
-    }
+    let half_pt = half_pt.or(cx.cell.and_then(|c| c.font_size_half_pt));
+    // Half-points to CSS pixels at 96 dpi.
+    let own = half_pt.map(|half_pt| f32::from(half_pt) * 2.0 / 3.0);
+    let level = match cx.heading {
+        Some(1) => Some(26.0),
+        Some(2) => Some(22.0),
+        Some(3) => Some(19.0),
+        _ => None,
+    };
+    let px = match cx.look {
+        StyleLook::Restyled => level.or(own),
+        StyleLook::Fresh | StyleLook::File => own.or(level),
+    };
+    px.unwrap_or(f32::from(DEFAULT_HALF_PT) * 2.0 / 3.0)
 }
 
 /// Font size and line height of `run`: super- and subscript are set smaller, and the
 /// paragraph's line spacing (a multiple of the natural height, or exact twips) sets the height.
-fn run_metrics(
-    run: &StyledRunInput,
-    heading: Option<u8>,
-    spacing: Option<&ParagraphSpacing>,
-    cell: CellText<'_>,
-) -> Metrics {
-    let px = run_px(run, heading, cell);
+fn run_metrics(run: &StyledRunInput, cx: ParaCx<'_>) -> Metrics {
+    let px = run_px(run, cx);
     let natural = (px * 1.55).round();
-    let line_height = match spacing.and_then(|s| Some((s.line?, s.line_rule.as_deref()))) {
+    let line_height = match cx
+        .spacing
+        .and_then(|s| Some((s.line?, s.line_rule.as_deref())))
+    {
         Some((line, None | Some("auto"))) => {
             (natural * (line as f32 / 240.0).clamp(0.8, 3.0)).round()
         }
@@ -239,14 +548,11 @@ pub(super) fn parse_hex_color(hex: &str) -> Option<Color> {
     })
 }
 
-fn run_attrs<'a>(
-    run: &'a StyledRunInput,
-    heading: Option<u8>,
-    spacing: Option<&ParagraphSpacing>,
-    cell: CellText<'a>,
-) -> Attrs<'a> {
+fn run_attrs<'a>(run: &'a StyledRunInput, cx: ParaCx<'a>) -> Attrs<'a> {
+    let cell = cx.cell;
     // Glyph tag read back when painting: bits 0-1 are 1 for superscript and 2 for subscript,
-    // bits 2-6 the 1-based index into `HIGHLIGHTS`, and `META_BOLD` marks bold text.
+    // bits 2-6 the 1-based index into `HIGHLIGHTS`, `META_BOLD` marks bold text and
+    // `META_SHADE` run shading, with its colour above it.
     let highlight = run.highlight.as_deref().filter(|name| *name != "none");
     let highlight = highlight.map_or(0, |name| {
         1 + HIGHLIGHTS.iter().position(|h| h.0 == name).unwrap_or(0)
@@ -256,7 +562,15 @@ fn run_attrs<'a>(
         Some(VertAlign::Subscript) => 2,
         _ => 0,
     };
-    let bold = run.bold || heading.is_some() || cell.and_then(|c| c.bold) == Some(true);
+    let shade = run.shading.as_deref().and_then(parse_hex_color);
+    let shade = shade.map_or(0, |c| {
+        let rgb = usize::from(c.r()) << 16 | usize::from(c.g()) << 8 | usize::from(c.b());
+        META_SHADE | rgb << SHADE_SHIFT
+    });
+    // A paragraph as loaded carries the bold of its style in its runs; a heading that the
+    // canvas made, or gave its style, is bold.
+    let heading_bold = cx.heading.is_some() && cx.look != StyleLook::File;
+    let bold = run.bold || heading_bold || cell.and_then(|c| c.bold) == Some(true);
     let italic = run.italic || cell.and_then(|c| c.italic) == Some(true);
     let font = run.font.as_deref().or(cell.and_then(|c| c.font.as_deref()));
     let color = run
@@ -267,8 +581,8 @@ fn run_attrs<'a>(
     let color = color.or(run.hyperlink.is_some().then_some(LINK_COLOR));
     let mut attrs = Attrs::new()
         .family(Family::Name(font.unwrap_or(DEFAULT_FONT)))
-        .metrics(run_metrics(run, heading, spacing, cell))
-        .metadata(highlight << 2 | vert | if bold { META_BOLD } else { 0 })
+        .metrics(run_metrics(run, cx))
+        .metadata(highlight << 2 | vert | shade | if bold { META_BOLD } else { 0 })
         .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
         .style(if italic { Style::Italic } else { Style::Normal });
     // Text with no colour of its own is drawn in the ink of what shows it: the paper of the
@@ -537,9 +851,121 @@ pub struct ParaBlock {
     pub y_top: i32,
     /// Height of the text and the images below it.
     pub height: i32,
+    /// The paragraph style (`w:pStyle`), when the paragraph names one.
+    pub style_id: Option<String>,
+    /// Custom tab stops, shading (6-hex RGB) and borders of the paragraph, style included.
+    pub tabs: Vec<TabStop>,
+    pub borders: Option<ParagraphBorders>,
+    pub shading: Option<String>,
+    pub look: StyleLook,
+    /// How the box meets the paragraphs around it; the layout of the document sets it.
+    pub join: BoxJoin,
+    /// Distance between the automatic tab stops, in pixels.
+    pub(super) tab_px: f32,
+    /// Letter spacing (in em) and leader of each tab, as last fitted to the tab stops.
+    tab_fit: Vec<(f32, TabLeader)>,
+}
+
+/// What the box of a paragraph paints, as `(x, y, w, h)` rectangles in pixels: its shading,
+/// then its border lines. A line without a colour takes the ink of what shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoxPaint {
+    pub fill: Option<(PxRect, [u8; 4])>,
+    pub lines: Vec<(PxRect, Option<[u8; 4]>)>,
+}
+
+/// A rectangle `(x, y, w, h)` in pixels.
+pub type PxRect = (i32, i32, i32, i32);
+
+/// How far the box of a paragraph reaches left and right of its text.
+pub const BOX_PAD: i32 = 4;
+
+/// Width in pixels and colour of a border line; `None` for a border that draws nothing.
+fn border_px(spec: &BorderSpec) -> Option<(i32, Option<[u8; 4]>)> {
+    if matches!(spec.style.as_str(), "none" | "nil") {
+        return None;
+    }
+    // Eighths of a point to pixels at 96 dpi.
+    let px = (spec.size_eighths_pt.unwrap_or(4) as f32 / 6.0).round() as i32;
+    let color = spec.color.as_deref().and_then(parse_hex_color);
+    Some((px.clamp(1, 3), color.map(|c| c.as_rgba())))
 }
 
 impl ParaBlock {
+    /// The paragraph style and box, as undo and the saved baseline keep them.
+    pub fn props(&self) -> UndoPara {
+        UndoPara {
+            style_id: self.style_id.clone(),
+            tabs: self.tabs.clone(),
+            borders: self.borders.clone(),
+            shading: self.shading.clone(),
+            look: self.look,
+        }
+    }
+
+    /// Takes the paragraph style and box of `props`; the caller lays the paragraph out again.
+    pub(super) fn set_props(&mut self, props: &UndoPara) {
+        self.style_id.clone_from(&props.style_id);
+        self.tabs.clone_from(&props.tabs);
+        self.borders.clone_from(&props.borders);
+        self.shading.clone_from(&props.shading);
+        self.look = props.look;
+    }
+
+    /// Whether `below`, the next paragraph, shares the box of this one.
+    pub(super) fn joins(&self, below: &ParaBlock) -> bool {
+        self.borders.is_some() && self.borders == below.borders && !below.page_break_before
+    }
+
+    /// Width the text is laid out in, in pixels.
+    pub fn text_width(&self) -> i32 {
+        self.editor.with_buffer(|b| b.size().0.unwrap_or(0.0)) as i32
+    }
+
+    /// The box of the paragraph where its text takes `rect`. `first` and `last` say whether
+    /// `rect` holds the top and the bottom of the paragraph, which a page may cut; `join` how
+    /// the box meets its neighbours there.
+    pub fn box_paint(
+        &self,
+        (x, y, w, h): (i32, i32, i32, i32),
+        (first, last): (bool, bool),
+        join: BoxJoin,
+    ) -> BoxPaint {
+        let (x, w) = (x - BOX_PAD, w + 2 * BOX_PAD);
+        let shade = self.shading.as_deref().and_then(parse_hex_color);
+        let mut paint = BoxPaint {
+            fill: shade.map(|c| ((x, y, w, h), c.as_rgba())),
+            lines: Vec::new(),
+        };
+        let Some(borders) = &self.borders else {
+            return paint;
+        };
+        let gap = join.below.filter(|_| last);
+        let side_h = h + gap.unwrap_or(0);
+        let mut line = |spec: &Option<BorderSpec>, at: &dyn Fn(i32) -> (i32, i32, i32, i32)| {
+            if let Some((px, color)) = spec.as_ref().and_then(border_px) {
+                paint.lines.push((at(px), color));
+            }
+        };
+        if first && !join.above {
+            line(&borders.top, &|px| (x, y, w, px));
+        }
+        match gap {
+            Some(gap) => line(&borders.between, &|px| (x, y + h + (gap - px) / 2, w, px)),
+            None if last => line(&borders.bottom, &|px| (x, y + h - px, w, px)),
+            None => {}
+        }
+        line(&borders.left, &|px| (x, y, px, side_h));
+        line(&borders.right, &|px| (x + w - px, y, px, side_h));
+        paint
+    }
+
+    /// The box of the paragraph on the continuous canvas, in document pixels.
+    pub fn doc_box(&self) -> BoxPaint {
+        let rect = (self.x_left, self.y_top, self.text_width(), self.height);
+        self.box_paint(rect, (true, true), self.join)
+    }
+
     pub(super) fn new(
         fonts: &mut FontSystem,
         id: BlockId,
@@ -575,6 +1001,14 @@ impl ParaBlock {
             x_left: 0,
             y_top: 0,
             height: 0,
+            style_id: None,
+            tabs: Vec::new(),
+            borders: None,
+            shading: None,
+            look: StyleLook::Fresh,
+            join: BoxJoin::default(),
+            tab_px: 48.0,
+            tab_fit: Vec::new(),
         };
         block.rebuild(fonts);
         block
@@ -621,13 +1055,17 @@ impl ParaBlock {
             };
             shown.push((run, Some(deleted)));
         }
-        let (heading, spacing) = (self.heading_level, self.spacing.as_ref());
-        let cell = self.cell_style.as_ref();
+        let cx = ParaCx {
+            heading: self.heading_level,
+            spacing: self.spacing.as_ref(),
+            cell: self.cell_style.as_ref(),
+            look: self.look,
+        };
         let base = self.runs.first().unwrap_or(&self.empty_style);
         let (mut text, mut deleted) = (String::new(), Vec::new());
         let mut spans = Vec::with_capacity(shown.len());
         for (run, mark) in &shown {
-            let mut attrs = run_attrs(run, heading, spacing, cell);
+            let mut attrs = run_attrs(run, cx);
             match mark {
                 Some(true) => {
                     attrs = attrs.color(DELETED_COLOR);
@@ -641,12 +1079,15 @@ impl ParaBlock {
                 None => {}
             }
             text.push_str(&run.text);
-            spans.push((run.text.as_str(), attrs));
+            push_spans(&mut spans, &run.text, run, &attrs, None);
         }
-        let mut buffer = Buffer::new(fonts, run_metrics(base, heading, spacing, cell));
+        let mut buffer = Buffer::new(fonts, run_metrics(base, cx));
         buffer.set_size(self.editor.with_buffer(Buffer::size).0, None);
-        let base = run_attrs(base, heading, spacing, cell);
+        let base = run_attrs(base, cx);
         let align = cosmic_align(self.align);
+        let spans = spans
+            .iter()
+            .map(|(text, attrs)| (text.as_str(), attrs.clone()));
         buffer.set_rich_text(spans, &base, Shaping::Advanced, Some(align));
         buffer.shape_until_scroll(fonts, false);
         let extra = (buffer_height(&buffer) - self.text_height()).max(0);
@@ -695,6 +1136,8 @@ impl ParaBlock {
         self.editor
             .with_buffer_mut(|buffer| buffer.set_size(Some(width), None));
         self.editor.shape_as_needed(fonts, false);
+        let hanging = indent.and_then(|i| i.hanging_twips).is_some_and(|h| h > 0);
+        self.settle_tabs(fonts, left as f32, hanging);
         (self.x_left, self.y_top) = (x_left + left, y_top);
         self.height = self.text_height();
         for image in &mut self.images {
@@ -793,18 +1236,66 @@ impl ParaBlock {
         }
     }
 
+    /// Puts every tab of the text on its tab stop, `origin` pixels right of the text margin.
+    /// The tabs are shaped again with what the last shaping measured until they stay put.
+    fn settle_tabs(&mut self, fonts: &mut FontSystem, origin: f32, hanging: bool) {
+        if !self.runs.iter().any(|run| run.text.contains('\t')) {
+            self.tab_fit.clear();
+            return;
+        }
+        let text = self.text();
+        for _ in 0..3 {
+            let grid = TabGrid {
+                stops: &self.tabs,
+                origin,
+                hanging,
+                default_px: self.tab_px.max(1.0),
+            };
+            let now = &self.tab_fit;
+            let fit = self.editor.with_buffer(|b| fit_tabs(b, &text, now, &grid));
+            let same = |(a, b): (&(f32, TabLeader), &(f32, TabLeader))| {
+                (a.0 - b.0).abs() < 0.005 && a.1 == b.1
+            };
+            if fit.len() == now.len() && fit.iter().zip(now).all(same) {
+                break;
+            }
+            self.tab_fit = fit;
+            self.set_text();
+            self.editor.shape_as_needed(fonts, false);
+        }
+    }
+
     /// Re-lays the paragraph out from `runs`; the caller places the caret afterwards.
     pub(super) fn rebuild(&mut self, fonts: &mut FontSystem) {
-        let (heading, spacing) = (self.heading_level, self.spacing.as_ref());
-        let cell = self.cell_style.as_ref();
+        self.set_text();
+        self.editor.set_selection(Selection::None);
+        self.editor.set_cursor(Cursor::new(0, 0));
+        self.editor.shape_as_needed(fonts, false);
+    }
+
+    /// Gives the editor what is drawn for `runs`: the same bytes line for line, in capitals
+    /// where a run shows capitals and with each tab as wide as `tab_fit` has it.
+    fn set_text(&mut self) {
+        // A paragraph as loaded has the look of its style in its runs; one without runs has not.
+        let look = match self.look {
+            StyleLook::File if self.runs.is_empty() => StyleLook::Fresh,
+            look => look,
+        };
+        let cx = ParaCx {
+            heading: self.heading_level,
+            spacing: self.spacing.as_ref(),
+            cell: self.cell_style.as_ref(),
+            look,
+        };
         let base = self.runs.first().unwrap_or(&self.empty_style);
-        let base_attrs = run_attrs(base, heading, spacing, cell);
+        let base_attrs = run_attrs(base, cx);
         let (pre_start, pre_end) = self.preedit.unwrap_or((usize::MAX, usize::MAX));
-        let mut spans: Vec<(&str, Attrs<'_>)> = Vec::with_capacity(self.runs.len() + 2);
+        let mut spans: Vec<(String, Attrs<'_>)> = Vec::with_capacity(self.runs.len() + 2);
+        let mut tabs = self.tab_fit.iter().copied();
         let mut start = 0;
         for run in &self.runs {
             let end = start + run.text.len();
-            let attrs = run_attrs(run, heading, spacing, cell);
+            let attrs = run_attrs(run, cx);
             // Cut the run where the composing syllable begins and ends.
             let cut_a = pre_start.clamp(start, end) - start;
             let cut_b = pre_end.clamp(start, end) - start;
@@ -814,17 +1305,24 @@ impl ParaBlock {
                 underline_color_opt: Some(PREEDIT_COLOR),
                 ..TextDecoration::new()
             };
-            spans.push((&run.text[..cut_a], attrs.clone()));
-            spans.push((&run.text[cut_a..cut_b], composing));
-            spans.push((&run.text[cut_b..], attrs));
+            let parts = [
+                (&run.text[..cut_a], &attrs),
+                (&run.text[cut_a..cut_b], &composing),
+                (&run.text[cut_b..], &attrs),
+            ];
+            for (text, attrs) in parts {
+                push_spans(&mut spans, text, run, attrs, Some(&mut tabs));
+            }
             start = end;
         }
-        spans.retain(|(text, _)| !text.is_empty());
         if spans.is_empty() {
-            spans.push(("", base_attrs.clone()));
+            spans.push((String::new(), base_attrs.clone()));
         }
+        let spans = spans
+            .iter()
+            .map(|(text, attrs)| (text.as_str(), attrs.clone()));
         let align = cosmic_align(self.align);
-        let metrics = run_metrics(base, heading, spacing, cell);
+        let metrics = run_metrics(base, cx);
         let newlines = |r: &StyledRunInput| r.text.matches('\n').count();
         let line_count = self.runs.iter().map(newlines).sum::<usize>() + 1;
         self.editor.with_buffer_mut(|buffer| {
@@ -840,9 +1338,6 @@ impl ParaBlock {
                 ));
             }
         });
-        self.editor.set_selection(Selection::None);
-        self.editor.set_cursor(Cursor::new(0, 0));
-        self.editor.shape_as_needed(fonts, false);
     }
 }
 
@@ -948,6 +1443,8 @@ pub struct BaselinePara {
     pub comment_ids: Vec<String>,
     /// Each image with its 0-based `<w:drawing>` index, in document order.
     pub images: Vec<(BlockId, usize)>,
+    /// The paragraph style and box (`style_id`, `tabs`, `borders`, `shading`).
+    pub props: UndoPara,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -965,6 +1462,7 @@ pub struct BaselineCellPara {
     pub align: ParagraphAlign,
     pub has_revisions: bool,
     pub comment_ids: Vec<String>,
+    pub props: UndoPara,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -996,11 +1494,12 @@ pub struct SavedBaseline {
     pub blocks: Vec<BaselineBlock>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CellParaView<'a> {
     pub id: BlockId,
     pub runs: &'a [StyledRunInput],
     pub align: ParagraphAlign,
+    pub props: UndoPara,
 }
 
 #[derive(Debug, Clone)]
@@ -1030,6 +1529,7 @@ pub enum BlockView<'a> {
         list: Option<Option<ListSpec>>,
         /// The page break to save, when it is not the one in the file.
         page_break_before: Option<bool>,
+        props: Box<UndoPara>,
     },
     Table {
         id: BlockId,
@@ -1059,7 +1559,9 @@ impl<'a> From<&'a UndoBlockData> for BlockView<'a> {
                 images,
                 list,
                 page_break_before,
+                props,
             } => Self::Paragraph {
+                props: props.clone(),
                 id: *id,
                 runs,
                 align: *align,
@@ -1078,6 +1580,7 @@ impl<'a> From<&'a UndoBlockData> for BlockView<'a> {
                     id: p.id,
                     runs: &p.runs,
                     align: p.align,
+                    props: p.props.clone(),
                 };
                 Self::Table {
                     id: *id,
@@ -1113,6 +1616,44 @@ fn live_path(live: &[(BlockId, bool)], idx: usize) -> String {
     }
 }
 
+/// The edits that give the paragraph at `path`, which has the style and box of `old`, those of
+/// `now`: its runs stay as they are in the file.
+fn prop_edits(edits: &mut Vec<DocEdit>, path: &str, old: &UndoPara, now: &UndoPara) {
+    if old.style_id != now.style_id {
+        // A paragraph without a style of its own has the default one.
+        let style_id = now.style_id.clone().unwrap_or_else(|| "Normal".to_string());
+        let path = path.to_string();
+        edits.push(DocEdit::SetParagraphStyle { path, style_id });
+    }
+    let tabs = match &now.tabs {
+        tabs if *tabs == old.tabs => PropChange::Keep,
+        tabs if tabs.is_empty() => PropChange::Clear,
+        tabs => PropChange::Set(tabs.clone()),
+    };
+    let borders = match &now.borders {
+        borders if *borders == old.borders => PropChange::Keep,
+        Some(borders) => PropChange::Set(Box::new(borders.clone())),
+        None => PropChange::Clear,
+    };
+    let shading = match &now.shading {
+        shading if *shading == old.shading => PropChange::Keep,
+        Some(shading) => PropChange::Set(shading.clone()),
+        None => PropChange::Clear,
+    };
+    if !(tabs.is_keep() && borders.is_keep() && shading.is_keep()) {
+        edits.push(DocEdit::SetParagraphProps {
+            path: path.to_string(),
+            align: None,
+            spacing: None,
+            indent: None,
+            page_break_before: None,
+            tabs,
+            borders,
+            shading,
+        });
+    }
+}
+
 /// Edits for the paragraphs of the cells of the table at `path` that differ from `old` (every
 /// cell with text when the table is new). Cell paths are the current positions, so these run
 /// after the table's rows and columns are in place; each paragraph path is its position in the
@@ -1128,19 +1669,20 @@ fn diff_cells(
         .flat_map(|t| t.rows.iter().flat_map(|row| &row.cells))
         .map(|cell| (cell.id, cell))
         .collect();
+    let blank = UndoPara::default();
     for (r, row) in rows.iter().enumerate() {
         for (c, cell) in row.cells.iter().enumerate() {
             let p_path = |n: usize| format!("{path}/tr[{}]/tc[{}]/p[{}]", r + 1, c + 1, n + 1);
             let now = |id: BlockId| cell.paras.iter().find(|p| p.id == id);
             // The cell's paragraphs in the file; a new cell has one empty paragraph.
-            let mut live: Vec<(BlockId, &[StyledRunInput], ParagraphAlign)> =
+            let mut live: Vec<(BlockId, &[StyledRunInput], ParagraphAlign, &UndoPara)> =
                 match saved.get(&cell.id) {
                     Some(old) => old
                         .paras
                         .iter()
-                        .map(|p| (p.id, &p.runs[..], p.align))
+                        .map(|p| (p.id, &p.runs[..], p.align, &p.props))
                         .collect(),
-                    None => vec![(BlockId(0), &[], ParagraphAlign::Left)],
+                    None => vec![(BlockId(0), &[], ParagraphAlign::Left, &blank)],
                 };
             // The file's first paragraph is rewritten in place when the cell now starts with
             // one the file does not have, so a cell never loses its last paragraph on the way.
@@ -1158,20 +1700,21 @@ fn diff_cells(
                 }
                 stays
             });
-            for (idx, (id, runs, align)) in live.iter().enumerate() {
-                let Some(para) = now(*id).filter(|p| p.runs != *runs || p.align != *align) else {
-                    continue;
-                };
-                edits.push(DocEdit::SetParagraph {
-                    path: p_path(idx),
-                    runs: para.runs.to_vec(),
-                    align: (*align != para.align).then_some(para.align),
-                    spacing: None,
-                    indent: None,
-                    page_break_before: None,
-                    preserve_base_style: true,
-                    edit_hyperlinks: false,
-                });
+            for (idx, (id, runs, align, props)) in live.iter().enumerate() {
+                let Some(para) = now(*id) else { continue };
+                if para.runs != *runs || para.align != *align {
+                    edits.push(DocEdit::SetParagraph {
+                        path: p_path(idx),
+                        runs: para.runs.to_vec(),
+                        align: (*align != para.align).then_some(para.align),
+                        spacing: None,
+                        indent: None,
+                        page_break_before: None,
+                        preserve_base_style: true,
+                        edit_hyperlinks: false,
+                    });
+                }
+                prop_edits(edits, &p_path(idx), props, &para.props);
             }
             let mut at = 0;
             for para in &cell.paras {
@@ -1184,7 +1727,8 @@ fn diff_cells(
                             heading_level: None,
                             align: (para.align != ParagraphAlign::Left).then_some(para.align),
                         });
-                        live.insert(at, (para.id, para.runs, para.align));
+                        prop_edits(edits, &p_path(at), &blank, &para.props);
+                        live.insert(at, (para.id, para.runs, para.align, &para.props));
                         at += 1;
                     }
                 }
@@ -1299,6 +1843,7 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                     images,
                     list,
                     page_break_before,
+                    props,
                     ..
                 },
                 Some(old),
@@ -1337,6 +1882,7 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                         edit_hyperlinks: has_link(&old.runs) || has_link(runs),
                     });
                 }
+                prop_edits(&mut edits, &path, &old.props, props);
                 if let Some(list) = list {
                     edits.push(DocEdit::SetParagraphList {
                         path,
@@ -1385,6 +1931,7 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                 images,
                 list,
                 page_break_before,
+                props,
             } => {
                 live.insert(cursor, (*id, false));
                 let align = (*align != ParagraphAlign::Left).then_some(*align);
@@ -1419,6 +1966,12 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                         edit_hyperlinks: links,
                     });
                 }
+                // A new heading has the style of its level already.
+                let base = UndoPara {
+                    style_id: props.style_id.clone().filter(|_| heading_level.is_some()),
+                    ..UndoPara::default()
+                };
+                prop_edits(&mut edits, &live_path(&live, cursor), &base, props);
                 if let Some(list @ Some(_)) = list {
                     edits.push(DocEdit::SetParagraphList {
                         path: live_path(&live, cursor),
@@ -1463,6 +2016,7 @@ pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> 
                     list: (list != old_list).then_some(list),
                     page_break_before: (p.page_break_before != old_break)
                         .then_some(p.page_break_before),
+                    props: Box::new(p.props()),
                 }
             }
             CanvasBlock::Table(t) => BlockView::Table {
@@ -1485,6 +2039,7 @@ pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> 
                                         id: p.id,
                                         runs: &p.runs,
                                         align: p.align,
+                                        props: p.props(),
                                     })
                                     .collect(),
                             })
@@ -1538,6 +2093,12 @@ pub struct CanvasDoc {
     pub height: i32,
     /// How tracked changes are drawn; [`Self::set_markup`] changes it.
     pub markup: MarkupView,
+    /// Distance between the automatic tab stops (`w:defaultTabStop`).
+    pub default_tab_stop_twips: u32,
+    /// The paragraph the keyboard acts on, which [`Self::set_active_style_id`] and
+    /// [`Self::set_active_para_box`] change. Caret actions and typing set it; whatever else
+    /// moves the focus sets it too.
+    pub active: Focus,
     next_id: u64,
     saved: SavedProps,
 }
@@ -1551,6 +2112,8 @@ impl CanvasDoc {
             text_w,
             height: 0,
             markup: MarkupView::default(),
+            default_tab_stop_twips: 720,
+            active: Focus::Paragraph(0),
             next_id: 1,
             saved: SavedProps::default(),
         };
@@ -1562,6 +2125,7 @@ impl CanvasDoc {
     /// pixels of its images, from the block of `old` at the same position.
     fn load(&mut self, docx: &DocxDocument, old: Vec<CanvasBlock>) -> SavedBaseline {
         let mut baseline = SavedBaseline::default();
+        self.default_tab_stop_twips = docx.default_tab_stop_twips();
         self.blocks.clear();
         for (i, body) in docx.blocks().iter().enumerate() {
             let id = match old.get(i) {
@@ -1624,6 +2188,7 @@ impl CanvasDoc {
                                 .iter()
                                 .map(|i| (i.id, i.drawing_index))
                                 .collect(),
+                            props: block.props(),
                         }),
                         table: None,
                     });
@@ -1656,7 +2221,13 @@ impl CanvasDoc {
         let mut block = ParaBlock::new(&mut self.fonts, id, runs, p.align, heading, text_w);
         block.orig_path = Some(p.path.clone());
         block.indent.clone_from(&p.indent);
-        if p.spacing.is_some() {
+        block.style_id.clone_from(&p.style);
+        block.tabs.clone_from(&p.tabs);
+        block.borders.clone_from(&p.borders);
+        block.shading.clone_from(&p.shading);
+        // The runs of the file carry what the paragraph style resolves to.
+        block.look = StyleLook::File;
+        if p.spacing.is_some() || heading.is_some() {
             block.spacing.clone_from(&p.spacing);
             block.rebuild(&mut self.fonts);
         }
@@ -1761,6 +2332,7 @@ impl CanvasDoc {
                         align: p.align,
                         has_revisions: p.has_revisions,
                         comment_ids: p.comment_ids.clone(),
+                        props: para.props(),
                     });
                     paras.push(para);
                 }
@@ -1781,6 +2353,7 @@ impl CanvasDoc {
                         align,
                         has_revisions: false,
                         comment_ids: Vec::new(),
+                        props: UndoPara::default(),
                     });
                 }
                 saved_cells.push(BaselineCell {
@@ -1864,7 +2437,17 @@ impl CanvasDoc {
     pub fn layout(&mut self) {
         // Item counts per level of each list; a deeper level starts again under a new parent.
         let mut counts: HashMap<(Option<i32>, ListKind), [i32; 9]> = HashMap::new();
+        let tab_px = self.default_tab_stop_twips as f32 / 15.0;
         for block in &mut self.blocks {
+            match block {
+                CanvasBlock::Paragraph(p) => p.tab_px = tab_px,
+                CanvasBlock::Table(t) => {
+                    let cells = t.rows.iter_mut().flat_map(|row| &mut row.cells);
+                    cells
+                        .flat_map(|cell| &mut cell.paras)
+                        .for_each(|p| p.tab_px = tab_px);
+                }
+            }
             if let CanvasBlock::Paragraph(ParaBlock {
                 list: Some(list), ..
             }) = block
@@ -1898,6 +2481,62 @@ impl CanvasDoc {
             y += block.height() + BLOCK_GAP;
         }
         self.height = (y - BLOCK_GAP).max(0);
+        join_boxes(self.blocks.iter_mut().map(|block| match block {
+            CanvasBlock::Paragraph(p) => Some(p),
+            CanvasBlock::Table(_) => None,
+        }));
+    }
+
+    /// The paragraph style of the active paragraph, when it names one.
+    pub fn active_style_id(&self) -> Option<&str> {
+        self.para_at(self.active)?.style_id.as_deref()
+    }
+
+    /// Gives the active paragraph the paragraph style `style_id`, a heading of `heading_level`
+    /// when the style is one. Its runs stay as they are, so saving writes the style alone.
+    /// `false` when nothing changed.
+    pub fn set_active_style_id(&mut self, style_id: String, heading_level: Option<u8>) -> bool {
+        let same = |p: &ParaBlock| {
+            p.style_id.as_deref() == Some(&style_id) && p.heading_level == heading_level
+        };
+        if self.para_at(self.active).is_none_or(same) {
+            return false;
+        }
+        self.edit_para(self.active, |p| {
+            p.style_id = Some(style_id);
+            p.heading_level = heading_level;
+            p.look = StyleLook::Restyled;
+            p.caret()
+        });
+        true
+    }
+
+    /// Changes the box of the active paragraph: each of `borders`, `shading` and `tabs` that
+    /// is given replaces what the paragraph has (`Some(None)` takes it off). `false` when
+    /// nothing changed.
+    pub fn set_active_para_box(
+        &mut self,
+        borders: Option<Option<ParagraphBorders>>,
+        shading: Option<Option<String>>,
+        tabs: Option<Vec<TabStop>>,
+    ) -> bool {
+        let Some(old) = self.para_at(self.active).map(ParaBlock::props) else {
+            return false;
+        };
+        let new = UndoPara {
+            borders: borders.unwrap_or_else(|| old.borders.clone()),
+            shading: shading.unwrap_or_else(|| old.shading.clone()),
+            tabs: tabs.unwrap_or_else(|| old.tabs.clone()),
+            ..old.clone()
+        };
+        if new == old {
+            return false;
+        }
+        self.edit_para(self.active, |p| {
+            p.set_props(&new);
+            p.caret()
+        });
+        true
     }
 
     pub fn set_markup(&mut self, markup: MarkupView) {
@@ -2096,6 +2735,7 @@ impl CanvasDoc {
 
     /// Runs a caret or selection `action` (in paragraph coordinates) on the paragraph at `at`.
     pub fn act(&mut self, at: Focus, action: Action) {
+        self.active = at;
         if let Some(p) = para_in(&mut self.blocks, at) {
             // A point of the tracked-change layout is one of the text that the editor holds.
             let action = match action {
@@ -2119,6 +2759,7 @@ impl CanvasDoc {
     }
 
     pub fn insert(&mut self, at: Focus, offset: usize, text: &str, style: &StyledRunInput) {
+        self.active = at;
         self.edit_para(at, |p| {
             p.insert(offset, text, style);
             offset + text.len()
@@ -2126,6 +2767,7 @@ impl CanvasDoc {
     }
 
     pub fn delete(&mut self, at: Focus, start: usize, end: usize) {
+        self.active = at;
         self.edit_para(at, |p| {
             p.delete(start, end);
             start
@@ -2191,10 +2833,14 @@ impl CanvasDoc {
         let mut new = ParaBlock::new(&mut self.fonts, id, tail, p.align, heading, text_w);
         // Enter in a list item starts the next item.
         new.list.clone_from(&p.list);
+        // The new paragraph is of the same style and box, but body text after a heading.
+        if heading.is_some() || p.heading_level.is_none() {
+            new.set_props(&p.props());
+        }
         if new.runs.is_empty() {
             new.empty_style = style;
-            new.rebuild(&mut self.fonts);
         }
+        new.rebuild(&mut self.fonts);
         match (cell_in(&mut self.blocks, at), at) {
             (Some(cell), Focus::Cell { para, .. }) => cell.paras.insert(para + 1, new),
             _ => self
@@ -2300,6 +2946,7 @@ impl CanvasDoc {
             id: p.id,
             runs: p.runs.clone(),
             align: p.align,
+            props: p.props(),
         };
         let cell_data = |cell: &TableCellBlock| UndoCell {
             id: cell.id,
@@ -2320,6 +2967,7 @@ impl CanvasDoc {
                     images: p.images.clone(),
                     list: p.list.as_ref().map(CanvasList::spec),
                     page_break_before: p.page_break_before,
+                    props: Box::new(p.props()),
                 },
                 CanvasBlock::Table(t) => UndoBlockData::Table {
                     id: t.id,
@@ -2347,6 +2995,7 @@ impl CanvasDoc {
         runs: &[StyledRunInput],
         align: ParagraphAlign,
         heading_level: Option<u8>,
+        props: &UndoPara,
     ) -> ParaBlock {
         let text_w = self.text_w;
         let mut block = match existing {
@@ -2364,7 +3013,9 @@ impl CanvasDoc {
             || block.align != align
             || block.heading_level != heading_level
             || block.preedit.is_some()
+            || block.props() != *props
         {
+            block.set_props(props);
             block.runs = runs.to_vec();
             block.align = align;
             block.heading_level = heading_level;
@@ -2425,8 +3076,9 @@ impl CanvasDoc {
                             let mut cell_paras = Vec::with_capacity(cell.paras.len());
                             for p in &cell.paras {
                                 let existing = paras.remove(&p.id);
-                                let mut para =
-                                    self.restored_para(existing, p.id, &p.runs, p.align, None);
+                                let mut para = self.restored_para(
+                                    existing, p.id, &p.runs, p.align, None, &p.props,
+                                );
                                 if let Some(saved) = saved_paras.get(&p.id) {
                                     let (revised, comments) =
                                         (saved.has_revisions, &saved.comment_ids);
@@ -2484,12 +3136,14 @@ impl CanvasDoc {
                     images,
                     list,
                     page_break_before,
+                    props,
                 } => {
                     let existing = match old.remove(id) {
                         Some(CanvasBlock::Paragraph(p)) => Some(p),
                         _ => None,
                     };
-                    let mut block = self.restored_para(existing, *id, runs, *align, *heading_level);
+                    let mut block =
+                        self.restored_para(existing, *id, runs, *align, *heading_level, props);
                     // Undoing a review or comment step also puts the file's own marks back.
                     let saved = baseline.blocks.iter().find(|b| b.id == *id);
                     if let Some((saved, para)) = saved.and_then(|b| Some((b, b.para.as_ref()?))) {
@@ -2586,6 +3240,55 @@ impl CanvasDoc {
                             p.spacing = spacing.clone().or(p.spacing.take());
                             p.indent = indent.clone().or(p.indent.take());
                             p.settle();
+                            0
+                        });
+                    }
+                }
+                DocEdit::SetParagraphStyle { path, style_id } => {
+                    if let Some(at) = self.focus_of_path(path) {
+                        // The canvas knows the styles by their ids alone: `Heading1` to
+                        // `Heading9` are the headings until a save loads the document again.
+                        let id = style_id.to_ascii_lowercase().replace(' ', "");
+                        let level = id.strip_prefix("heading").and_then(|n| n.parse().ok());
+                        self.edit_para(at, |p| {
+                            p.style_id = Some(style_id.clone());
+                            p.heading_level = level.filter(|n| (1..=9).contains(n));
+                            p.look = StyleLook::Restyled;
+                            0
+                        });
+                    }
+                }
+                DocEdit::SetParagraphProps {
+                    path,
+                    align,
+                    spacing,
+                    indent,
+                    page_break_before,
+                    tabs,
+                    borders,
+                    shading,
+                } => {
+                    if let Some(at) = self.focus_of_path(path) {
+                        self.edit_para(at, |p| {
+                            p.align = align.unwrap_or(p.align);
+                            p.spacing = spacing.clone().or(p.spacing.take());
+                            p.indent = indent.clone().or(p.indent.take());
+                            p.page_break_before = page_break_before.unwrap_or(p.page_break_before);
+                            match tabs {
+                                PropChange::Keep => {}
+                                PropChange::Set(tabs) => p.tabs.clone_from(tabs),
+                                PropChange::Clear => p.tabs.clear(),
+                            }
+                            match borders {
+                                PropChange::Keep => {}
+                                PropChange::Set(borders) => p.borders = Some((**borders).clone()),
+                                PropChange::Clear => p.borders = None,
+                            }
+                            match shading {
+                                PropChange::Keep => {}
+                                PropChange::Set(shading) => p.shading = Some(shading.clone()),
+                                PropChange::Clear => p.shading = None,
+                            }
                             0
                         });
                     }

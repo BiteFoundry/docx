@@ -5,13 +5,24 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bitefoundry_docx::{
-    ListSpec, ParagraphAlign, ParagraphIndent, ParagraphSpacing, StyledRunInput, VMerge,
+    ListSpec, ParagraphAlign, ParagraphBorders, ParagraphIndent, ParagraphSpacing, StyledRunInput,
+    TabStop, VMerge,
 };
 
 use super::image::ImageItem;
-use super::layout::{BlockId, SavedBaseline};
+use super::layout::{BlockId, SavedBaseline, StyleLook};
 
 pub const UNDO_LIMIT: usize = 200;
+
+/// The paragraph style and the box of one paragraph, in the body or in a table cell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UndoPara {
+    pub style_id: Option<String>,
+    pub tabs: Vec<TabStop>,
+    pub borders: Option<ParagraphBorders>,
+    pub shading: Option<String>,
+    pub look: StyleLook,
+}
 
 /// Editable data of one block, enough to rebuild it without its `cosmic-text` buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +38,7 @@ pub enum UndoBlockData {
         images: Vec<ImageItem>,
         list: Option<ListSpec>,
         page_break_before: bool,
+        props: Box<UndoPara>,
     },
     Table {
         id: BlockId,
@@ -57,6 +69,7 @@ pub struct UndoCellPara {
     pub id: BlockId,
     pub runs: Vec<StyledRunInput>,
     pub align: ParagraphAlign,
+    pub props: UndoPara,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

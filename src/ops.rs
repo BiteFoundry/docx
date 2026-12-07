@@ -7,12 +7,15 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+/// What `sanitize` removes: the engine's options, as sent by `docx sanitize`, MCP and HTTP.
+pub use bitefoundry_docx::SanitizeOptions as SanitizeParams;
 use bitefoundry_docx::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DocDiff, DocEdit,
-    DocOutline, DocStats, DocTarget, DocxDocument, EditOptions, EditOutcome, FillOutcome,
-    GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind,
-    ListSpec, NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphIndent,
-    ParagraphSpacing, PropChange, RevisionItem, StyledRunInput, TableData, VertAlign,
+    DocOutline, DocStats, DocTarget, DocumentProtection, DocxDocument, EditOptions, EditOutcome,
+    FillOutcome, GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, InlineSegment,
+    ListKind, ListSpec, NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders,
+    ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome,
+    StyleSummary, StyledRunInput, TabStop, TableData, VertAlign,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,22 @@ pub struct FillResult {
 #[derive(Debug, Serialize)]
 pub struct NewResult {
     pub output: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SanitizeResult {
+    pub output: String,
+    #[serde(flatten)]
+    pub outcome: SanitizeOutcome,
+}
+
+/// `P` with the protection override, for the params that carry no `force_unprotect` of their own.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Forced<P> {
+    #[serde(flatten)]
+    pub params: P,
+    #[serde(default)]
+    pub force_unprotect: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,6 +132,77 @@ pub struct SetParagraphParams {
     /// Remove digital signatures instead of refusing to edit a signed document.
     #[serde(default)]
     pub strip_signatures: bool,
+    /// Paragraph style: a style id or name of the document, or a built-in such as `Quote`.
+    #[serde(default)]
+    pub style: Option<String>,
+    /// Paragraph fill as `RRGGBB`; `clear` removes it.
+    #[serde(default)]
+    pub shading: Option<String>,
+    #[serde(default)]
+    pub clear_shading: bool,
+    /// The same border on all four sides as `STYLE[:EIGHTHS_OF_A_POINT[:RRGGBB]]`, e.g.
+    /// `single:6:1F4E79`; `clear` removes the paragraph's borders.
+    #[serde(default)]
+    pub border_box: Option<String>,
+    /// Borders side by side, instead of `border_box`.
+    #[serde(default)]
+    pub borders: Option<ParagraphBorders>,
+    #[serde(default)]
+    pub clear_borders: bool,
+    /// The paragraph's custom tab stops, replacing the ones it has.
+    #[serde(default)]
+    pub tabs: Option<Vec<TabStop>>,
+    #[serde(default)]
+    pub clear_tabs: bool,
+    /// Background fill of the new text as `RRGGBB`.
+    #[serde(default)]
+    pub run_shading: Option<String>,
+    /// Show the new text in capitals / small capitals.
+    #[serde(default)]
+    pub caps: bool,
+    #[serde(default)]
+    pub small_caps: bool,
+    /// Edit a protected document anyway and remove its protection from the output.
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// `STYLE[:SIZE[:COLOR]]` as that border on the four sides of a paragraph.
+fn border_box(raw: &str) -> Result<ParagraphBorders> {
+    let mut parts = raw.splitn(3, ':');
+    let style = parts.next().filter(|s| !s.is_empty());
+    let size = parts.next().map(str::parse::<u32>).transpose();
+    let edge = Some(BorderSpec {
+        style: style
+            .context("border_box needs a style, e.g. single:6:1F4E79")?
+            .to_string(),
+        size_eighths_pt: size.context("border_box size is eighths of a point, e.g. 6")?,
+        color: parts.next().map(str::to_string),
+    });
+    Ok(ParagraphBorders {
+        top: edge.clone(),
+        bottom: edge.clone(),
+        left: edge.clone(),
+        right: edge,
+        between: None,
+    })
+}
+
+/// `comments only`, `read-only (not enforced)`, ...: the protection as `docx outline` and the
+/// text viewer show it.
+pub fn protection_label(protection: &DocumentProtection) -> String {
+    let kind = match protection.kind {
+        ProtectionKind::None if protection.formatting => "formatting restricted",
+        ProtectionKind::None => "no editing restriction",
+        ProtectionKind::ReadOnly => "read-only",
+        ProtectionKind::Comments => "comments only",
+        ProtectionKind::TrackedChanges => "tracked changes only",
+        ProtectionKind::Forms => "form fields only",
+    };
+    match protection.enforced {
+        true => kind.to_string(),
+        false => format!("{kind} (not enforced)"),
+    }
 }
 
 /// `value * scale`, rounded, when `value` is inside `min..=max`.
@@ -165,6 +255,11 @@ pub fn comments(path: &Path) -> Result<Vec<CommentItem>> {
     Ok(open(path)?.comments().to_vec())
 }
 
+/// Paragraph styles of the document with their resolved look.
+pub fn styles_list(path: &Path) -> Result<Vec<StyleSummary>> {
+    Ok(open(path)?.styles().to_vec())
+}
+
 /// `get` as compact Markdown annotated with target paths, tracked changes and comments.
 pub fn get_annotated_markdown(path: &Path, target: Option<&str>) -> Result<String> {
     let target = DocTarget::parse(target.unwrap_or(DEFAULT_TARGET))?;
@@ -184,10 +279,12 @@ pub fn compare(
     output: &Path,
     author: Option<String>,
     strip_signatures: bool,
+    force_unprotect: bool,
 ) -> Result<CompareResult> {
     let opts = EditOptions {
         author: author.unwrap_or_else(default_author),
         strip_signatures,
+        force_unprotect,
         ..EditOptions::default()
     };
     let outcome = open(old_path)?.compare_save(&open(new_path)?, output, &opts)?;
@@ -232,6 +329,9 @@ pub struct ReviewRevisionsParams {
     /// Remove digital signatures instead of refusing to edit a signed document.
     #[serde(default)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output.
+    #[serde(default)]
+    pub force_unprotect: bool,
 }
 
 /// Accepts or rejects one tracked change, or all of them, and saves to `output` (default: in
@@ -257,6 +357,7 @@ pub fn review_revisions(
         vec![edit],
         params.author,
         params.strip_signatures,
+        params.force_unprotect,
         false,
     )
 }
@@ -304,6 +405,9 @@ pub struct CommentEditParams {
     /// Remove digital signatures instead of refusing to edit a signed document.
     #[serde(default)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output.
+    #[serde(default)]
+    pub force_unprotect: bool,
 }
 
 /// Adds, replies to, resolves or deletes one comment and saves to `output` (default: in place).
@@ -338,6 +442,7 @@ pub fn edit_comments(
         vec![edit],
         params.author,
         params.strip_signatures,
+        params.force_unprotect,
         false,
     )
 }
@@ -345,7 +450,22 @@ pub fn edit_comments(
 /// Replaces `{{key}}` placeholders and writes the result to `output`. The engine refuses an
 /// `output` that is the template itself and writes nothing when any token cannot be filled.
 pub fn fill(path: &Path, output: &Path, vars: &BTreeMap<String, String>) -> Result<FillResult> {
-    let outcome = open(path)?.fill_save(output, vars)?;
+    fill_with_options(path, output, vars, false)
+}
+
+/// [`fill`] that, with `force_unprotect`, fills a protected document anyway and removes its
+/// protection from the output.
+pub fn fill_with_options(
+    path: &Path,
+    output: &Path,
+    vars: &BTreeMap<String, String>,
+    force_unprotect: bool,
+) -> Result<FillResult> {
+    let opts = EditOptions {
+        force_unprotect,
+        ..EditOptions::default()
+    };
+    let outcome = open(path)?.fill_save_with_options(output, vars, &opts)?;
     Ok(FillResult {
         output: shown(output),
         outcome,
@@ -360,6 +480,36 @@ pub fn create_new(output: &Path) -> Result<NewResult> {
     DocxDocument::create_blank()?.apply_edits_save(output, &[], &EditOptions::default())?;
     Ok(NewResult {
         output: shown(output),
+    })
+}
+
+/// Writes a new document made from the template (`.dotx` / `.dotm`) to `output`, which must not
+/// exist yet. A `.docm` output keeps the template's macros; any other loses them.
+pub fn create_from_template(
+    template: &Path,
+    output: &Path,
+    strip_signatures: bool,
+    force_unprotect: bool,
+) -> Result<NewResult> {
+    let opts = EditOptions {
+        strip_signatures,
+        force_unprotect,
+        ..EditOptions::default()
+    };
+    open(template)?.instantiate_template_save(output, &opts)?;
+    Ok(NewResult {
+        output: shown(output),
+    })
+}
+
+/// Writes a copy without properties, comments, hidden text and revision save ids and with every
+/// tracked change accepted, as `params` asks, to `output`. The engine refuses an `output` that
+/// is the document itself.
+pub fn sanitize(path: &Path, output: &Path, params: SanitizeParams) -> Result<SanitizeResult> {
+    let outcome = open(path)?.sanitize_save(output, &params)?;
+    Ok(SanitizeResult {
+        output: shown(output),
+        outcome,
     })
 }
 
@@ -404,8 +554,21 @@ pub fn set_paragraph(
         ..ParagraphIndent::default()
     });
     let path_string = target.to_path_string();
-    let (align, page_break_before) = (params.align, params.page_break_before);
+    let cleared = |value: &Option<String>, flag: bool| flag || value.as_deref() == Some("clear");
+    let clear_shading = cleared(&params.shading, params.clear_shading);
+    let shading = prop_change(params.shading, clear_shading);
+    let borders = match (params.borders, params.border_box) {
+        (_, raw) if cleared(&raw, params.clear_borders) => PropChange::Clear,
+        (Some(_), Some(_)) => bail!("pass borders or border_box, not both"),
+        (Some(sides), None) => PropChange::Set(Box::new(sides)),
+        (None, Some(raw)) => PropChange::Set(Box::new(border_box(&raw)?)),
+        (None, None) => PropChange::Keep,
+    };
+    let tabs = prop_change(params.tabs, params.clear_tabs);
+    let mut props = (params.align, spacing, indent, params.page_break_before);
     let styles_run = params.bold
+        || params.caps
+        || params.small_caps
         || params.italic
         || params.underline
         || params.strike
@@ -416,48 +579,68 @@ pub fn set_paragraph(
             &params.color,
             &params.highlight,
             &params.hyperlink,
+            &params.run_shading,
         ]
         .iter()
         .any(|v| v.is_some());
     let mut edits = Vec::new();
     match params.text {
-        Some(text) => edits.push(DocEdit::SetParagraph {
-            path: path_string.clone(),
-            edit_hyperlinks: params.hyperlink.is_some(),
-            runs: vec![StyledRunInput {
-                text,
-                bold: params.bold,
-                italic: params.italic,
-                underline: params.underline,
-                strike: params.strike,
-                font: params.font,
-                font_size_half_pt,
-                color: params.color,
-                highlight: params.highlight,
-                vert_align: params.vert_align,
-                hyperlink: params.hyperlink,
-            }],
-            align,
-            spacing,
-            indent,
-            page_break_before,
-            preserve_base_style: false,
-        }),
-        None if styles_run => bail!("font, color and other text formatting need text"),
-        None if align.is_some()
-            || spacing.is_some()
-            || indent.is_some()
-            || page_break_before.is_some() =>
-        {
-            edits.push(DocEdit::SetParagraphProps {
+        Some(text) => {
+            let (align, spacing, indent, page_break_before) = std::mem::take(&mut props);
+            edits.push(DocEdit::SetParagraph {
                 path: path_string.clone(),
+                edit_hyperlinks: params.hyperlink.is_some(),
+                runs: vec![StyledRunInput {
+                    text,
+                    bold: params.bold,
+                    italic: params.italic,
+                    underline: params.underline,
+                    strike: params.strike,
+                    font: params.font,
+                    font_size_half_pt,
+                    color: params.color,
+                    highlight: params.highlight,
+                    vert_align: params.vert_align,
+                    hyperlink: params.hyperlink,
+                    shading: params.run_shading,
+                    caps: params.caps,
+                    small_caps: params.small_caps,
+                }],
                 align,
                 spacing,
                 indent,
                 page_break_before,
+                preserve_base_style: false,
             })
         }
+        None if styles_run => bail!("font, color and other text formatting need text"),
         None => {}
+    }
+    // What `SetParagraph` did not take: everything without text, the box properties with it.
+    let (align, spacing, indent, page_break_before) = props;
+    let keeps_box = tabs.is_keep() && borders.is_keep() && shading.is_keep();
+    if !keeps_box
+        || align.is_some()
+        || spacing.is_some()
+        || indent.is_some()
+        || page_break_before.is_some()
+    {
+        edits.push(DocEdit::SetParagraphProps {
+            path: path_string.clone(),
+            align,
+            spacing,
+            indent,
+            page_break_before,
+            tabs,
+            borders,
+            shading,
+        })
+    }
+    if let Some(style_id) = params.style {
+        edits.push(DocEdit::SetParagraphStyle {
+            path: path_string.clone(),
+            style_id,
+        });
     }
     let list = match params.list.as_deref() {
         Some("none") => Some(None),
@@ -479,7 +662,7 @@ pub fn set_paragraph(
         });
     }
     if edits.is_empty() {
-        bail!("nothing to set: pass text, a paragraph property or list");
+        bail!("nothing to set: pass text, a style, a paragraph property or list");
     }
     save_edit(
         path,
@@ -487,6 +670,7 @@ pub fn set_paragraph(
         edits,
         params.author,
         params.strip_signatures,
+        params.force_unprotect,
         params.track_changes,
     )
 }
@@ -565,6 +749,9 @@ pub struct TableEditParams {
     /// Remove digital signatures instead of refusing to edit a signed document.
     #[serde(default)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output.
+    #[serde(default)]
+    pub force_unprotect: bool,
 }
 
 /// One image insertion, as sent by `docx image`, MCP and HTTP.
@@ -585,6 +772,9 @@ pub struct InsertImageParams {
     /// Remove digital signatures instead of refusing to edit a signed document.
     #[serde(default)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output.
+    #[serde(default)]
+    pub force_unprotect: bool,
 }
 
 fn after_path(after: Option<&str>) -> Result<Option<String>> {
@@ -600,12 +790,14 @@ fn save_edit(
     edits: Vec<DocEdit>,
     author: Option<String>,
     strip_signatures: bool,
+    force_unprotect: bool,
     track_all_changes: bool,
 ) -> Result<EditResult> {
     let opts = EditOptions {
         author: author.unwrap_or_else(default_author),
         timestamp_utc: None,
         strip_signatures,
+        force_unprotect,
         track_all_changes,
     };
     let output = output.unwrap_or(path);
@@ -709,6 +901,7 @@ pub fn table_edit(
         vec![edit],
         params.author,
         params.strip_signatures,
+        params.force_unprotect,
         false,
     )
 }
@@ -747,6 +940,7 @@ pub fn insert_image(
         vec![edit],
         params.author,
         params.strip_signatures,
+        params.force_unprotect,
         false,
     )
 }
@@ -784,6 +978,8 @@ pub struct PageSetupParams {
     pub author: Option<String>,
     /// Remove digital signatures instead of refusing to edit a signed document.
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output.
+    pub force_unprotect: bool,
 }
 
 /// Millimetres as twips. Only the top and bottom margin may be negative.
@@ -833,7 +1029,8 @@ pub fn page_setup(
         page_num_fmt: prop_change(params.page_num_fmt, params.clear_page_num_fmt),
     };
     let (author, strip) = (params.author, params.strip_signatures);
-    save_edit(path, output, vec![edit], author, strip, false)
+    let force = params.force_unprotect;
+    save_edit(path, output, vec![edit], author, strip, force, false)
 }
 
 /// One header or footer change, as sent by `docx header`, `docx footer`, MCP and HTTP: exactly
@@ -872,6 +1069,17 @@ pub fn header_footer(
     output: Option<&Path>,
     params: HeaderFooterParams,
 ) -> Result<EditResult> {
+    header_footer_with(path, output, params, false)
+}
+
+/// [`header_footer`] that, with `force_unprotect`, edits a protected document anyway and removes
+/// its protection from the output.
+pub fn header_footer_with(
+    path: &Path,
+    output: Option<&Path>,
+    params: HeaderFooterParams,
+    force_unprotect: bool,
+) -> Result<EditResult> {
     let sets = params.text.is_some() || params.page_numbers.is_some();
     let action = match (sets, params.clear, params.inherit) {
         (true, false, false) => HeaderFooterAction::Set {
@@ -893,7 +1101,15 @@ pub fn header_footer(
         action,
     };
     let (author, strip) = (params.author, params.strip_signatures);
-    save_edit(path, output, vec![edit], author, strip, false)
+    save_edit(
+        path,
+        output,
+        vec![edit],
+        author,
+        strip,
+        force_unprotect,
+        false,
+    )
 }
 
 /// Footnotes and endnotes with their marks, text and the paragraph each is referred to from.
@@ -937,6 +1153,17 @@ pub fn notes_edit(
     output: Option<&Path>,
     params: NoteEditParams,
 ) -> Result<EditResult> {
+    notes_edit_with(path, output, params, false)
+}
+
+/// [`notes_edit`] that, with `force_unprotect`, edits a protected document anyway and removes its
+/// protection from the output.
+pub fn notes_edit_with(
+    path: &Path,
+    output: Option<&Path>,
+    params: NoteEditParams,
+    force_unprotect: bool,
+) -> Result<EditResult> {
     let kind = params.kind;
     let edit = match params.action.as_str() {
         "add" => DocEdit::AddNote {
@@ -957,7 +1184,15 @@ pub fn notes_edit(
         other => bail!("action {other:?} is not add, edit or delete"),
     };
     let (author, strip) = (params.author, params.strip_signatures);
-    save_edit(path, output, vec![edit], author, strip, false)
+    save_edit(
+        path,
+        output,
+        vec![edit],
+        author,
+        strip,
+        force_unprotect,
+        false,
+    )
 }
 
 /// One image resize, as sent by `docx image resize`, MCP and HTTP.
@@ -978,6 +1213,9 @@ pub struct ResizeImageParams {
     /// Remove digital signatures instead of refusing to edit a signed document.
     #[serde(default)]
     pub strip_signatures: bool,
+    /// Edit a protected document anyway and remove its protection from the output.
+    #[serde(default)]
+    pub force_unprotect: bool,
 }
 
 /// Resizes one inline image and saves to `output` (default: in place).
@@ -1029,7 +1267,8 @@ pub fn resize_image(
         height_emu: height,
     };
     let (author, strip) = (params.author, params.strip_signatures);
-    save_edit(path, output, vec![edit], author, strip, false)
+    let force = params.force_unprotect;
+    save_edit(path, output, vec![edit], author, strip, force, false)
 }
 
 /// Reads `--data`: a UTF-8 JSON object whose values are all strings.
