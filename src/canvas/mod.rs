@@ -43,7 +43,7 @@ use layout::{
 pub use layout::{Focus, MarkupView};
 use paginate::PageLayout;
 use picker::{filter_families, font_families, FontPicker};
-use render::{PageView, ViewportTransform};
+use render::{CanvasLook, PageView, PaperPalette, ViewportTransform};
 use undo::{UndoSnapshot, UndoStack};
 
 /// Canvas viewing mode: scrolling continuous sheet (`Continuous`, launch default) or physical
@@ -64,6 +64,9 @@ pub struct CanvasViewState {
     pub zoom_pct: u16,
     pub scroll_x_px: i32,
     pub scroll_y_px: i32,
+    /// `Alt+D` and `F8`.
+    pub dark_paper: bool,
+    pub show_invisibles: bool,
 }
 
 impl Default for CanvasViewState {
@@ -75,7 +78,33 @@ impl Default for CanvasViewState {
             zoom_pct: 100,
             scroll_x_px: 0,
             scroll_y_px: 0,
+            dark_paper: false,
+            show_invisibles: false,
         }
+    }
+}
+
+/// The character formatting that `Alt+F` picked up. It holds no text and no link, so painting
+/// it changes how text looks and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatSample(StyledRunInput);
+
+impl FormatSample {
+    fn of(run: &StyledRunInput) -> Self {
+        Self(StyledRunInput {
+            text: String::new(),
+            hyperlink: None,
+            ..run.clone()
+        })
+    }
+
+    /// Formats `run` as the sample; its text and its link stay its own.
+    fn apply(&self, run: &mut StyledRunInput) {
+        *run = StyledRunInput {
+            text: std::mem::take(&mut run.text),
+            hyperlink: run.hyperlink.take(),
+            ..self.0.clone()
+        };
     }
 }
 
@@ -122,18 +151,21 @@ const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 /// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
 const ZOOM_STOPS: [u16; 6] = [75, 90, 100, 125, 150, 200];
 
-const KEYMAP: [&str; 48] = [
+const KEYMAP: [&str; 54] = [
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
     "Ctrl+Z / Y    undo / redo",
     "Ctrl+B I U    bold italic underline",
-    "Ctrl+Shift+X  strikethrough",
+    "Ctrl+Shift+X  strikethrough (Alt+S)",
     "Ctrl+L E R J  align / justify",
     "Ctrl+] / [    larger / smaller",
     "Ctrl+= / +    subscript / superscript",
+    "Alt+, / .     subscript / superscript",
     "Ctrl+Space    clear formatting",
     "F5            font picker",
     "Alt+K         text colour",
+    "Ctrl+Shift+C  text colour",
+    "Alt+F         format painter",
     "Alt+H         highlight",
     "Alt+[ / ]     indent less / more",
     "Alt+L         line spacing",
@@ -162,8 +194,11 @@ const KEYMAP: [&str; 48] = [
     "Alt+M         markup: simple, all, none",
     "Alt+V         print view (pages)",
     "Alt+= / - / 0 zoom in / out / 100%",
+    "Alt+D         dark paper",
+    "F8            show invisibles",
     "Alt+G         page setup",
     "Alt+E         header / footer",
+    "Click header  edit it (print view)",
     "Alt+N / S-N   footnote / notes panel",
     "Ctrl+P        export PDF",
     "F2 / S-Space  Hangul 2-beolsik",
@@ -175,7 +210,6 @@ const KEYMAP: [&str; 48] = [
 
 const TOOLBAR: ((u8, u8, u8), (u8, u8, u8)) = ((15, 23, 42), (241, 245, 249));
 const STATUS: ((u8, u8, u8), (u8, u8, u8)) = ((30, 41, 59), (203, 213, 225));
-const SIDEBAR: ((u8, u8, u8), (u8, u8, u8)) = ((241, 245, 249), (30, 41, 59));
 const SIDEBAR_PICK: ((u8, u8, u8), (u8, u8, u8)) = ((29, 78, 216), (255, 255, 255));
 /// Buttons on the first row of the revisions and the comments panel.
 const REVISION_BAR: &str = "[Acc] [Rej] [All✓] [All✗]";
@@ -297,6 +331,15 @@ pub struct CanvasApp {
     pub view_mode: ViewMode,
     pub zoom_pct: u16,
     pub scroll_x_px: i32,
+    /// `Alt+D`: the canvas shows light ink on dark paper. Only the canvas: a PDF prints as ever.
+    pub dark_paper: bool,
+    /// `F8`: spaces, tabs, line breaks and paragraph ends are marked on the canvas.
+    pub show_invisibles: bool,
+    /// The formatting that `Alt+F` picked up, until the next click or drag paints it.
+    pub format_painter: Option<FormatSample>,
+    /// Section of the header or footer that was clicked to open the header and footer prompt;
+    /// `None` for `Alt+E`, which sets those of the last section.
+    story_section: Option<usize>,
     /// The pages of the print view; `None` until it is next shown after a change.
     paginated: Option<PageLayout>,
     pub panel: Option<Panel>,
@@ -363,6 +406,10 @@ impl CanvasApp {
             view_mode: ViewMode::Continuous,
             zoom_pct: 100,
             scroll_x_px: 0,
+            dark_paper: false,
+            show_invisibles: false,
+            format_painter: None,
+            story_section: None,
             paginated: None,
             panel: None,
             prompt: None,
@@ -389,6 +436,7 @@ impl CanvasApp {
             app.view_mode = vs.view_mode;
             app.zoom_pct = vs.zoom_pct.clamp(75, 200);
             app.scroll_x_px = vs.scroll_x_px.max(0);
+            (app.dark_paper, app.show_invisibles) = (vs.dark_paper, vs.show_invisibles);
             app.place(vs.focus);
             app.clamp_focus();
             if let Some(p) = app.para_mut() {
@@ -414,6 +462,8 @@ impl CanvasApp {
                     zoom_pct: self.zoom_pct,
                     scroll_x_px: self.scroll_x_px,
                     scroll_y_px: self.vt.scroll_y_px,
+                    dark_paper: self.dark_paper,
+                    show_invisibles: self.show_invisibles,
                 };
                 CanvasExit::SwitchToText {
                     doc: self.docx,
@@ -1041,6 +1091,57 @@ impl CanvasApp {
             .position(|h| Some(*h) == self.style.highlight.as_deref());
         let next = HIGHLIGHT_CYCLE.get(at.map_or(0, |i| i + 1));
         self.apply_style(|run| run.highlight = next.map(|h| (*h).to_string()));
+    }
+
+    /// `Alt+F`: picks up the character formatting at the caret, or at the start of the
+    /// selection, for the next click or drag to paint. Pressed again it lets go.
+    fn toggle_format_painter(&mut self) {
+        self.end_composition();
+        if self.format_painter.take().is_some() {
+            self.status = "Format painter off".into();
+            return;
+        }
+        let picked = self.selected_slices().first().and_then(|&(at, start, _)| {
+            let p = self.doc.para_at(at)?;
+            Some(p.style_at(start + 1))
+        });
+        let picked = picked.unwrap_or_else(|| self.style.clone());
+        self.format_painter = Some(FormatSample::of(&picked));
+        self.status = "Format painter: click a word or drag over text (Esc cancels)".into();
+    }
+
+    /// The end of a click or a drag while `Alt+F` is armed: the dragged selection, or else the
+    /// word that was clicked, gets the picked-up formatting as one undo step, and the painter
+    /// lets go.
+    fn paint_format(&mut self) {
+        let Some(sample) = self.format_painter.take() else {
+            return;
+        };
+        let caret = self.caret();
+        let mut slices = self.selected_slices();
+        let word = slices.is_empty();
+        if word {
+            let span = self.para().and_then(|p| word_span(&p.text(), caret));
+            slices.extend(span.map(|(start, end)| (self.focus(), start, end)));
+        }
+        if slices.is_empty() {
+            self.status = "Format painter: no text there".into();
+            return;
+        }
+        self.begin_edit(false);
+        for (at, start, end) in slices {
+            self.doc.restyle(at, start, end, |run| sample.apply(run));
+        }
+        if word {
+            if let Some(p) = self.para_mut() {
+                p.editor.set_selection(Selection::None);
+                p.set_caret(caret);
+            }
+        } else if self.doc_anchor.is_some() {
+            self.reselect(caret, None);
+        }
+        self.sync_style();
+        self.status = "Format painted".into();
     }
 
     fn toggle_vert_align(&mut self, align: VertAlign) {
@@ -1737,8 +1838,9 @@ impl CanvasApp {
         ))
     }
 
-    /// The pages as last laid out and how the print view shows them.
-    fn page_view(&self) -> Option<(&PageLayout, PageView)> {
+    /// The pages as last laid out and how the print view shows them; `None` in the continuous
+    /// view, and after an edit until the next frame lays the pages out again.
+    pub fn page_view(&self) -> Option<(&PageLayout, PageView)> {
         let shown = self.view_mode == ViewMode::Paginated;
         let layout = self.paginated.as_ref().filter(|_| shown)?;
         let view = PageView::new(&self.vt, layout, self.zoom_pct, self.scroll_x_px);
@@ -1931,12 +2033,29 @@ impl CanvasApp {
             text => set(text, None),
         };
         let edit = DocEdit::SetHeaderFooter {
-            section_index: None,
+            section_index: self.story_section.take(),
             kind,
             slot,
             action,
         };
         self.review_edit(edit, format!("{name} updated"), name);
+    }
+
+    /// A click on a header or footer of the print view: opens the header and footer prompt for
+    /// that story of section `section`, with its kind and slot filled in.
+    fn begin_story(&mut self, section: usize, kind: HeaderFooterKind, slot: HeaderFooterSlot) {
+        self.end_composition();
+        let kind = match kind {
+            HeaderFooterKind::Header => "header",
+            HeaderFooterKind::Footer => "footer",
+        };
+        let slot = match slot {
+            HeaderFooterSlot::First => " first",
+            HeaderFooterSlot::Even => " even",
+            HeaderFooterSlot::Default => "",
+        };
+        self.story_section = Some(section);
+        self.prompt = Some(Prompt::HeaderFooter(format!("{kind}{slot} ")));
     }
 
     /// `Alt+N`, `[+Fn]` or `[+En]`: asks for the text of a note at the caret. The file counts
@@ -2834,8 +2953,20 @@ impl CanvasApp {
             }
             KeyCode::Char('e' | 'E') if alt => {
                 self.end_composition();
+                self.story_section = None;
                 self.prompt = Some(Prompt::HeaderFooter(String::new()));
             }
+            KeyCode::Char('d' | 'D') if alt => {
+                self.dark_paper = !self.dark_paper;
+                self.repaint_all();
+                self.status = format!("Dark paper: {}", on_off(self.dark_paper));
+            }
+            KeyCode::F(8) => {
+                self.show_invisibles = !self.show_invisibles;
+                self.repaint_all();
+                self.status = format!("Invisibles: {}", on_off(self.show_invisibles));
+            }
+            KeyCode::Char('f' | 'F') if alt => self.toggle_format_painter(),
             KeyCode::Char('k' | 'K') if alt => self.cycle_color(),
             KeyCode::Char('h' | 'H') if alt => self.cycle_highlight(),
             KeyCode::Char('s' | 'S') if alt => self.ctrl_key('x', true),
@@ -2865,7 +2996,11 @@ impl CanvasApp {
             KeyCode::F(5) => self.toggle_panel(Panel::Fonts(FontPicker::default())),
             KeyCode::F(6) => {
                 self.end_composition();
+                self.format_painter = None;
                 self.exit = Some(ExitRequest::SwitchToText);
+            }
+            KeyCode::Esc if self.format_painter.take().is_some() => {
+                self.status = "Format painter off".into();
             }
             KeyCode::Esc => {
                 self.end_composition();
@@ -3092,6 +3227,17 @@ impl CanvasApp {
                     return self.sidebar_click(mouse.row, mouse.column);
                 }
                 if let Some((x, y)) = self.cell_point(mouse.column, mouse.row) {
+                    // A header or footer of the print view is edited in its prompt; the caret
+                    // and the selection of the body stay as they are.
+                    let pages = self.page_view().map(|(layout, _)| layout);
+                    let story = pages.and_then(|layout| layout.hit_test_header_footer(x, y));
+                    if let Some((section, kind, slot)) = story {
+                        return self.begin_story(section, kind, slot);
+                    }
+                    let on_text = match pages {
+                        Some(layout) => layout.hit_test_body(x, y, &self.doc.blocks).is_some(),
+                        None => self.doc.block_at_y(y).is_some(),
+                    };
                     let double = self.last_click.is_some_and(|(at, col, row)| {
                         at.elapsed() < Duration::from_millis(380)
                             && (col, row) == (mouse.column, mouse.row)
@@ -3099,6 +3245,14 @@ impl CanvasApp {
                     self.last_click = Some((Instant::now(), mouse.column, mouse.row));
                     self.dragging = true;
                     self.point_at(x, y, true, double);
+                    if self.format_painter.is_some() && self.image.is_some() {
+                        // The painter formats text: on an image it lets go and changes nothing.
+                        self.format_painter = None;
+                        self.status = "Format painter off".into();
+                    } else if self.format_painter.is_some() && !on_text {
+                        // A press beside the text paints nothing and keeps the painter armed.
+                        self.dragging = false;
+                    }
                     if mouse.modifiers.contains(KeyModifiers::CONTROL) {
                         self.follow_link();
                     }
@@ -3109,7 +3263,9 @@ impl CanvasApp {
                     self.point_at(x, y, false, false);
                 }
             }
-            MouseEventKind::Up(MouseButton::Left) => self.dragging = false,
+            MouseEventKind::Up(MouseButton::Left) if std::mem::take(&mut self.dragging) => {
+                self.paint_format();
+            }
             _ => {}
         }
     }
@@ -3133,7 +3289,7 @@ impl CanvasApp {
     pub fn toolbar_text(&self) -> String {
         let flag = |on: bool, ch: char| if on { ch } else { '·' };
         format!(
-            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ F6:Text │ F1 Help",
+            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ {}F6:Text │ F1 Help",
             self.toolbar_head(),
             flag(self.style.bold, 'B'),
             flag(self.style.italic, 'I'),
@@ -3151,6 +3307,11 @@ impl CanvasApp {
                 "TRK ON"
             } else {
                 "TRK"
+            },
+            if self.format_painter.is_some() {
+                "PAINT │ "
+            } else {
+                ""
             },
         )
     }
@@ -3238,6 +3399,44 @@ impl CanvasApp {
         }
     }
 
+    /// Forgets the pixels the terminal shows, so that the next frame sends the whole canvas.
+    fn repaint_all(&mut self) {
+        self.prev_rgba.clear();
+    }
+
+    /// Paints the canvas as it is now, in the view and on the paper that are on, and returns
+    /// its pixels: `vt.px_w` x `vt.px_h` of RGBA.
+    pub fn paint(&mut self) -> &[u8] {
+        let vt = self.vt;
+        let show_caret = !self.modal();
+        let focus = self.focus();
+        let look = CanvasLook {
+            dark_paper: self.dark_paper,
+            show_invisibles: self.show_invisibles,
+        };
+        match (self.print_view(), &self.paginated) {
+            (Some(view), Some(layout)) => render::paint_paginated_canvas(
+                layout,
+                &mut self.doc,
+                &mut self.swash,
+                &view,
+                (focus, show_caret),
+                look,
+                &mut self.cur_rgba,
+            ),
+            _ => render::paint_canvas_as(
+                &mut self.doc,
+                &mut self.swash,
+                &vt,
+                focus,
+                show_caret,
+                look,
+                &mut self.cur_rgba,
+            ),
+        }
+        &self.cur_rgba
+    }
+
     /// Paints one frame: native toolbar, status bar and sidebar cells, then the changed canvas
     /// pixels, then the hardware cursor at the caret.
     pub fn emit_frame<W: Write>(&mut self, out: &mut W) -> Result<()> {
@@ -3252,26 +3451,8 @@ impl CanvasApp {
         }
         let started = Instant::now();
         let show_caret = !self.modal();
-        let focus = self.focus();
-        match (self.print_view(), &self.paginated) {
-            (Some(view), Some(layout)) => render::paint_paginated_canvas(
-                layout,
-                &mut self.doc,
-                &mut self.swash,
-                &view,
-                focus,
-                show_caret,
-                &mut self.cur_rgba,
-            ),
-            _ => render::paint_canvas(
-                &mut self.doc,
-                &mut self.swash,
-                &vt,
-                focus,
-                show_caret,
-                &mut self.cur_rgba,
-            ),
-        }
+        self.paint();
+        let palette = PaperPalette::of(self.dark_paper);
         self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.0;
 
         render::write_cells(out, (0, 0), vt.term_w, TOOLBAR, &self.toolbar_text())?;
@@ -3287,7 +3468,7 @@ impl CanvasApp {
                 let colors = if selected == Some(item) && item < items.len() {
                     SIDEBAR_PICK
                 } else {
-                    SIDEBAR
+                    palette.sidebar
                 };
                 render::write_cells(out, (0, row), vt.sidebar_w, colors, &format!(" {label}"))?;
             }
@@ -3307,7 +3488,8 @@ impl CanvasApp {
                 render::emit_sixel_strip(out, &self.cur_rgba, &mut self.prev_rgba, &vt, strip)?;
             }
         } else if self.cur_rgba != self.prev_rgba {
-            let payload = render::pixel_frame_payload(&self.cur_rgba, &vt, self.caps)?;
+            let payload =
+                render::pixel_frame_payload_on(&self.cur_rgba, &vt, self.caps, palette.desk)?;
             write!(out, "\x1b[2;{}H{payload}", vt.canvas_col0 + 1)?;
             self.prev_rgba.clone_from(&self.cur_rgba);
             self.stats.dirty_rows = vt.canvas_rows;
@@ -3370,6 +3552,27 @@ fn edit_line(text: &mut String, key: KeyEvent, composer: &mut HangulComposer, ha
 
 /// Terminal columns of the indicator that starts at the last `label` in a toolbar or status
 /// `line` and runs up to the next separator.
+fn on_off(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// Byte range of the word of `text` that `caret` is in or at an end of.
+fn word_span(text: &str, caret: usize) -> Option<(usize, usize)> {
+    let caret = caret.min(text.len());
+    let before = text[..caret].char_indices().rev();
+    let start = before
+        .take_while(|(_, ch)| !ch.is_whitespace())
+        .last()
+        .map_or(caret, |(at, _)| at);
+    let end = text[caret..].find(char::is_whitespace);
+    let end = end.map_or(text.len(), |at| caret + at);
+    (start < end).then_some((start, end))
+}
+
 pub fn label_span(line: &str, label: &str) -> std::ops::Range<usize> {
     let at = line.rfind(label).unwrap_or(line.len());
     let end = line[at..].find(" │").map_or(line.len(), |n| at + n);
