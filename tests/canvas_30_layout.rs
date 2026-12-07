@@ -33,6 +33,7 @@ fn launch(doc: DocxDocument, path: Option<PathBuf>, pending_edits: Vec<DocEdit>)
         pending_edits,
         hangul_mode: false,
         dirty: false,
+        view_state: None,
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -464,9 +465,9 @@ fn a_loaded_table_paints_shading_and_merged_cells_and_aligns_text_vertically() {
         );
     }
     // Its text is centred in the merged height, and the red cell's sits at the bottom.
-    let m = &t.rows[0].cells[0].para;
+    let m = &t.rows[0].cells[0].paras[0];
     assert_eq!(m.y_top - t.y_top - y, (h - m.height) / 2);
-    let b1 = &t.rows[0].cells[1].para;
+    let b1 = &t.rows[0].cells[1].paras[0];
     assert!(t.row_hs[0] > b1.height + 20, "c1 makes the first row tall");
     assert_eq!(b1.y_top + b1.height + 5, t.y_top + t.row_hs[0]);
     let (bx, bw) = t.cell_span(0, 1);
@@ -496,7 +497,8 @@ fn a_loaded_table_paints_shading_and_merged_cells_and_aligns_text_vertically() {
         Focus::Cell {
             block: 1,
             row: 0,
-            col: 0
+            col: 0,
+            para: 0
         }
     );
 }
@@ -504,7 +506,12 @@ fn a_loaded_table_paints_shading_and_merged_cells_and_aligns_text_vertically() {
 #[test]
 fn tab_and_the_arrows_pass_over_the_cells_a_merge_continues_into() {
     let mut app = launch(rich_table(), None, Vec::new());
-    let cell = |row, col| Focus::Cell { block: 1, row, col };
+    let cell = |row, col| Focus::Cell {
+        block: 1,
+        row,
+        col,
+        para: 0,
+    };
     press(&mut app, KeyCode::Down, NONE);
     assert_eq!(app.focus(), cell(0, 0));
 
@@ -544,6 +551,7 @@ fn alt_t_shades_aligns_merges_and_splits_cells_with_undo_redo_and_save() {
         block: 1,
         row: 1,
         col: 1,
+        para: 0,
     };
     press(&mut app, KeyCode::Down, NONE);
     for _ in 0..3 {
@@ -564,7 +572,10 @@ fn alt_t_shades_aligns_merges_and_splits_cells_with_undo_redo_and_save() {
     table_key(&mut app, 'h');
     assert_eq!(shading(&app).0.as_deref(), Some("E2E8F0"));
     assert_eq!(app.focus(), b2);
-    assert_eq!(app.doc.table(1).unwrap().rows[1].cells[1].para.text(), "b2");
+    assert_eq!(
+        app.doc.table(1).unwrap().rows[1].cells[1].paras[0].text(),
+        "b2"
+    );
     let rgba = paint(&mut app);
     let t = app.doc.table(1).unwrap();
     let (x, y, w, _) = t.cell_rect(&t.footprint(1, 1));
@@ -628,7 +639,8 @@ fn alt_t_shades_aligns_merges_and_splits_cells_with_undo_redo_and_save() {
         Focus::Cell {
             block: 1,
             row: 0,
-            col: 0
+            col: 0,
+            para: 0
         }
     );
     table_key(&mut app, 'p');

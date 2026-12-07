@@ -1,24 +1,32 @@
 //! Viewport geometry, pixel painting and terminal graphics encoding for the canvas.
 
 use std::io::{self, Write};
+use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use bitefoundry_docx::{BorderSpec, CellBorders};
+use bitefoundry_docx::{BorderSpec, CellBorders, CellFootprint};
 use bitefoundry_media::{
     compute_sixel_safe_pixel_height, decode_and_render_for_protocol, encode_sixel_rgba, FitBox,
     TerminalGraphicsCaps,
 };
-use cosmic_text::{Attrs, Buffer, Color, Edit, Family, FontSystem, Metrics, Shaping, SwashCache};
-use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+use cosmic_text::{
+    render_decoration, Attrs, Buffer, Color, Edit, Family, FontSystem, LegacyRenderer, Metrics,
+    Shaping, SwashCache,
+};
+use image::{codecs::png::PngEncoder, imageops, ExtendedColorType, ImageEncoder, RgbaImage};
 use unicode_width::UnicodeWidthChar;
 
 use super::image::{blit, ImageItem};
 use super::layout::{
-    parse_hex_color, CanvasBlock, CanvasDoc, Focus, MarkupView, ParaBlock, DEFAULT_FONT,
-    HIGHLIGHTS, INK, META_BOLD, PAGE_BREAK_H,
+    parse_hex_color, CanvasBlock, CanvasDoc, Focus, InlineAnchorKind, MarkupView, ParaBlock,
+    DEFAULT_FONT, HIGHLIGHTS, INK, META_BOLD, PAGE_BREAK_H,
 };
-use super::table::TableBlock;
+use super::paginate::{
+    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, CELL_PAD_X_PX,
+    FOOTNOTE_RULE_GAP_PX,
+};
+use super::table::{TableBlock, TableCellBlock};
 
 pub const DESK_BG: [u8; 4] = [0xE2, 0xE8, 0xF0, 0xFF];
 const SHADOW_BG: [u8; 4] = [0xCB, 0xD5, 0xE1, 0xFF];
@@ -33,6 +41,10 @@ const COMMENT_MARK: [u8; 4] = [0xF5, 0x9E, 0x0B, 0xFF];
 const CURSOR_COLOR: Color = Color::rgb(0x1D, 0x4E, 0xD8);
 const SELECT_BG: Color = Color::rgb(0xBF, 0xDB, 0xFE);
 const SELECT_FG: Color = Color::rgb(0x0F, 0x17, 0x2A);
+/// Ink of the headers and footers in the print view.
+const MUTED_INK: Color = Color::rgb(0x64, 0x74, 0x8B);
+/// Gap between the edge of the canvas and the pages of the print view, in canvas pixels.
+const PAGE_PAD: i32 = 16;
 
 /// Gap between the top of the canvas and the paper, and between the paper edge and the text.
 const PAPER_TOP: i32 = 14;
@@ -111,21 +123,32 @@ impl ViewportTransform {
         (px - self.text_x, py - PAPER_TOP - PAD_Y + self.scroll_y_px)
     }
 
-    /// Document point under the centre of terminal cell `(col, row)`; `None` on the toolbar,
-    /// the status bar or the sidebar.
-    pub fn cell_to_doc(&self, col: u16, row: u16) -> Option<(i32, i32)> {
+    /// Canvas pixel at the centre of terminal cell `(col, row)`; `None` on the toolbar, the
+    /// status bar or the sidebar.
+    pub fn cell_to_canvas(&self, col: u16, row: u16) -> Option<(i32, i32)> {
         let on_canvas =
             row >= 1 && row <= self.canvas_rows && col >= self.canvas_col0 && col < self.term_w;
         on_canvas.then(|| {
             let px = u32::from(col - self.canvas_col0) * self.cell_w + self.cell_w / 2;
             let py = u32::from(row - 1) * self.cell_h + self.cell_h / 2;
-            self.canvas_to_doc(px as i32, py as i32)
+            (px as i32, py as i32)
         })
+    }
+
+    /// Document point under the centre of terminal cell `(col, row)`; `None` off the canvas.
+    pub fn cell_to_doc(&self, col: u16, row: u16) -> Option<(i32, i32)> {
+        let (px, py) = self.cell_to_canvas(col, row)?;
+        Some(self.canvas_to_doc(px, py))
     }
 
     /// Terminal cell showing document point `(x, y)`; `None` when it is scrolled out of view.
     pub fn doc_to_cell(&self, x: i32, y: i32) -> Option<(u16, u16)> {
         let (px, py) = self.doc_to_canvas(x, y);
+        self.canvas_to_cell(px, py)
+    }
+
+    /// Terminal cell showing canvas pixel `(px, py)`; `None` when it is outside the canvas.
+    pub fn canvas_to_cell(&self, px: i32, py: i32) -> Option<(u16, u16)> {
         let visible = px >= 0 && py >= 0 && (px as u32) < self.px_w && (py as u32) < self.px_h;
         visible.then(|| {
             (
@@ -139,6 +162,174 @@ impl ViewportTransform {
     pub fn max_scroll(&self, doc_h: i32) -> i32 {
         (doc_h + 2 * (PAPER_TOP + PAD_Y) - self.px_h as i32).max(0)
     }
+}
+
+/// How the print view shows the stacked pages: zoomed, panned and scrolled. Page coordinates
+/// are unzoomed pixels, `x` from the left edge of the widest page and `y` down the stack.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageView {
+    pub vt: ViewportTransform,
+    pub scale: f32,
+    /// Page coordinates of the top-left pixel of the canvas.
+    pub x0: i32,
+    pub y0: i32,
+    /// Largest horizontal pan and vertical scroll, in canvas pixels.
+    pub max_scroll_x: i32,
+    pub max_scroll_y: i32,
+}
+
+impl PageView {
+    /// Pages narrower than the canvas are centred; wider ones pan by `scroll_x_px`.
+    pub fn new(
+        vt: &ViewportTransform,
+        layout: &PageLayout,
+        zoom_pct: u16,
+        scroll_x_px: i32,
+    ) -> Self {
+        let scale = f32::from(zoom_pct) / 100.0;
+        let scaled = |px: i32| (px as f32 * scale).round() as i32;
+        let (pages_w, view_w) = (scaled(layout.max_page_w_px), vt.px_w as i32);
+        let max_scroll_x = if pages_w <= view_w {
+            0
+        } else {
+            pages_w + 2 * PAGE_PAD - view_w
+        };
+        let origin_x = if pages_w <= view_w {
+            (view_w - pages_w) / 2
+        } else {
+            PAGE_PAD - scroll_x_px.clamp(0, max_scroll_x)
+        };
+        let pages_h = scaled(layout.total_height_px) + 2 * PAGE_PAD;
+        Self {
+            vt: *vt,
+            scale,
+            x0: (-origin_x as f32 / scale).round() as i32,
+            y0: ((vt.scroll_y_px - PAGE_PAD) as f32 / scale).round() as i32,
+            max_scroll_x,
+            max_scroll_y: (pages_h - vt.px_h as i32).max(0),
+        }
+    }
+
+    /// Page point shown at canvas pixel `(px, py)`.
+    pub fn to_doc(&self, px: i32, py: i32) -> (i32, i32) {
+        let unscaled = |v: i32| (v as f32 / self.scale) as i32;
+        (self.x0 + unscaled(px), self.y0 + unscaled(py))
+    }
+
+    /// Canvas pixel showing page point `(x, y)`.
+    pub fn to_canvas(&self, x: i32, y: i32) -> (i32, i32) {
+        let scaled = |v: i32| (v as f32 * self.scale) as i32;
+        (scaled(x - self.x0), scaled(y - self.y0))
+    }
+}
+
+/// `(x, y, width, height)` in canvas pixels.
+type Rect = (i32, i32, i32, i32);
+
+/// The part of `rect` between canvas rows `clip.0` and `clip.1`.
+fn clip_rect((x, y, w, h): (i32, i32, i32, i32), clip: (i32, i32)) -> (i32, i32, i32, i32) {
+    let top = y.max(clip.0);
+    (x, top, w, (y + h).min(clip.1) - top)
+}
+
+/// Fill of `cell`: its own shading, else its table style's, else the header tint in the first
+/// row.
+fn cell_fill(cell: &TableCellBlock, first_row: bool) -> Option<[u8; 4]> {
+    let styled = cell.resolved_style.as_ref();
+    let shading = cell.shading.as_deref();
+    let shading = shading.or_else(|| styled.and_then(|s| s.shading.as_deref()));
+    let fill = shading.and_then(parse_hex_color).map(|c| c.as_rgba());
+    fill.or(first_row.then_some(HEADER_BG))
+}
+
+/// The border lines, inside `rect`, of the cell of `t` with footprint `f`: the cell's own
+/// border, else its style's, else the table's: its outer one on the table's edge and its inside
+/// one between cells.
+fn cell_borders(
+    t: &TableBlock,
+    f: &CellFootprint,
+    (x, y, cw, ch): (i32, i32, i32, i32),
+) -> Vec<(Rect, [u8; 4])> {
+    type Edge = fn(&CellBorders) -> &Option<BorderSpec>;
+    let cell = &t.rows[f.physical_row].cells[f.physical_col];
+    let stroke = |own: Edge, inside: Edge, outer: bool| {
+        let styled = cell.resolved_style.as_ref();
+        let of_cell = cell.borders.as_ref();
+        let of_cell = of_cell.or_else(|| styled.and_then(|s| s.borders.as_ref()));
+        let of_cell = of_cell.and_then(|b| own(b).as_ref());
+        let of_table = t.borders.as_ref();
+        let of_table = of_table.and_then(|b| if outer { own(b) } else { inside(b) }.as_ref());
+        border_stroke(of_cell.or(of_table))
+    };
+    let (bottom, right) = (f.row_start + f.row_span, f.col_start + f.col_span);
+    let edges = [
+        stroke(|b| &b.top, |b| &b.inside_h, f.row_start == 0),
+        stroke(|b| &b.bottom, |b| &b.inside_h, bottom == t.rows.len()),
+        stroke(|b| &b.left, |b| &b.inside_v, f.col_start == 0),
+        stroke(|b| &b.right, |b| &b.inside_v, right == t.col_ids.len()),
+    ];
+    let line = |(side, edge): (usize, Option<(i32, [u8; 4])>)| {
+        let (px, color) = edge?;
+        let line = match side {
+            0 => (x, y, cw, px),
+            1 => (x, y + ch - px, cw, px),
+            2 => (x, y, px, ch),
+            _ => (x + cw - px, y, px, ch),
+        };
+        Some((line, color))
+    };
+    edges.into_iter().enumerate().filter_map(line).collect()
+}
+
+/// The rectangles, in sheet coordinates, that a selection from caret `a` to caret `b` covers on
+/// page `page` inside the text box `(x, y, w, h)`: its first line, its last line and the lines
+/// between.
+fn selection_rects(
+    a: PaginatedCaret,
+    b: PaginatedCaret,
+    page: usize,
+    (x, y, w, h): (i32, i32, i32, i32),
+) -> [(i32, i32, i32, i32); 3] {
+    let mut out = [(0, 0, 0, 0); 3];
+    if a.page_index > page || b.page_index < page {
+        return out;
+    }
+    if (a.page_index, a.sheet_y_px) == (b.page_index, b.sheet_y_px) {
+        out[0] = (
+            a.sheet_x_px,
+            a.sheet_y_px,
+            b.sheet_x_px - a.sheet_x_px,
+            a.height_px,
+        );
+        return out;
+    }
+    let (mut top, mut bottom) = (y, y + h);
+    if a.page_index == page {
+        out[0] = (
+            a.sheet_x_px,
+            a.sheet_y_px,
+            x + w - a.sheet_x_px,
+            a.height_px,
+        );
+        top = a.sheet_y_px + a.height_px;
+    }
+    if b.page_index == page {
+        out[1] = (x, b.sheet_y_px, b.sheet_x_px - x, b.height_px);
+        bottom = b.sheet_y_px;
+    }
+    out[2] = (x, top, w, bottom - top);
+    out
+}
+
+/// What the slices of one page of the print view are painted from.
+struct PageCx<'a> {
+    layout: &'a PageLayout,
+    blocks: &'a [CanvasBlock],
+    markup: MarkupView,
+    focus: Focus,
+    page: usize,
+    /// Canvas pixel of the sheet's top-left corner.
+    origin: (i32, i32),
 }
 
 fn fill_rect(rgba: &mut [u8], w: i32, h: i32, rect: (i32, i32, i32, i32), color: [u8; 4]) {
@@ -209,6 +400,8 @@ struct Painter<'a> {
     fonts: &'a mut FontSystem,
     swash: &'a mut SwashCache,
     vt: &'a ViewportTransform,
+    /// Canvas rows that the print view paints in: a table row cut by a page shows only its part.
+    clip: (i32, i32),
 }
 
 impl Painter<'_> {
@@ -310,9 +503,10 @@ impl Painter<'_> {
         label.shape_until_scroll(self.fonts, false);
         let width = label.layout_runs().next().map_or(0.0, |run| run.line_w);
         let x = x - (width * anchor) as i32;
-        let rgba = &mut *self.rgba;
+        let (rgba, clip) = (&mut *self.rgba, self.clip);
         label.draw(self.fonts, self.swash, INK, |rx, ry, rw, rh, color| {
-            blend_rect(rgba, w, h, (x + rx, y + ry, rw as i32, rh as i32), color);
+            let rect = clip_rect((x + rx, y + ry, rw as i32, rh as i32), clip);
+            blend_rect(rgba, w, h, rect, color);
         });
     }
 
@@ -348,62 +542,318 @@ impl Painter<'_> {
         });
     }
 
-    /// Draws every cell of `t` with its fill, borders and text; `active` is the focused cell.
-    /// A merged cell is drawn once, over all the rows and columns it spans.
-    fn table(&mut self, t: &mut TableBlock, active: Option<(usize, usize)>, show_caret: bool) {
-        type Edge = fn(&CellBorders) -> &Option<BorderSpec>;
+    /// Draws every cell of `t` with its fill, borders and text; `active` is the focused cell
+    /// and paragraph, which gets the caret when `show_caret` is set. A merged cell is drawn
+    /// once, over all the rows and columns it spans. What the cell does not set itself comes
+    /// from its table style.
+    fn table(
+        &mut self,
+        t: &mut TableBlock,
+        active: Option<(usize, usize, usize)>,
+        show_caret: bool,
+        markup: MarkupView,
+    ) {
         let (w, h) = self.size;
         let (ox, oy) = self.vt.doc_to_canvas(0, t.y_top);
-        let (rows, cols) = (t.rows.len(), t.col_ids.len());
-        let focused = active.filter(|&(r, c)| t.rows.get(r).is_some_and(|row| c < row.cells.len()));
-        let focused = focused.map(|(r, c)| t.master(r, c));
+        let focused =
+            active.filter(|&(r, c, _)| t.rows.get(r).is_some_and(|row| c < row.cells.len()));
+        let focused = focused.map(|(r, c, _)| t.master(r, c));
         let mut focus_rect = None;
         for f in t.footprints.clone() {
             let (x, y, cw, ch) = t.cell_rect(&f);
             // One pixel wider and taller, so neighbouring cells share their border line.
             let (x, y, cw, ch) = (ox + x, oy + y, cw + 1, ch + 1);
             let at = (f.physical_row, f.physical_col);
-            let cell = &t.rows[at.0].cells[at.1];
-            let shading = cell.shading.as_deref().and_then(parse_hex_color);
-            let fill = shading.map(|c| c.as_rgba());
-            if let Some(fill) = fill.or((at.0 == 0).then_some(HEADER_BG)) {
+            if let Some(fill) = cell_fill(&t.rows[at.0].cells[at.1], at.0 == 0) {
                 fill_rect(self.rgba, w, h, (x, y, cw, ch), fill);
             }
-            // The cell's own border, else the table's: its outer one on the table's edge and
-            // its inside one between cells.
-            let stroke = |own: Edge, inside: Edge, outer: bool| {
-                let of_cell = cell.borders.as_ref().and_then(|b| own(b).as_ref());
-                let of_table = t.borders.as_ref();
-                let of_table =
-                    of_table.and_then(|b| if outer { own(b) } else { inside(b) }.as_ref());
-                border_stroke(of_cell.or(of_table))
-            };
-            let (bottom, right) = (f.row_start + f.row_span, f.col_start + f.col_span);
-            let edges = [
-                stroke(|b| &b.top, |b| &b.inside_h, f.row_start == 0),
-                stroke(|b| &b.bottom, |b| &b.inside_h, bottom == rows),
-                stroke(|b| &b.left, |b| &b.inside_v, f.col_start == 0),
-                stroke(|b| &b.right, |b| &b.inside_v, right == cols),
-            ];
-            for (side, edge) in edges.into_iter().enumerate() {
-                let Some((px, color)) = edge else { continue };
-                let line = match side {
-                    0 => (x, y, cw, px),
-                    1 => (x, y + ch - px, cw, px),
-                    2 => (x, y, px, ch),
-                    _ => (x + cw - px, y, px, ch),
-                };
+            for (line, color) in cell_borders(t, &f, (x, y, cw, ch)) {
                 fill_rect(self.rgba, w, h, line, color);
             }
             if focused == Some(at) {
                 focus_rect = Some((x, y, cw, ch));
             }
-            let caret = show_caret && focused == Some(at);
-            self.para(&mut t.rows[at.0].cells[at.1].para, caret, None);
+            let caret = active.filter(|_| show_caret && focused == Some(at));
+            for (idx, p) in t.rows[at.0].cells[at.1].paras.iter_mut().enumerate() {
+                let (px, py) = self.vt.doc_to_canvas(p.x_left, p.y_top);
+                if let Some(list) = &p.list {
+                    let metrics = p.editor.with_buffer(Buffer::metrics);
+                    self.label(&list.marker, metrics, (px - 6, py), 1.0);
+                }
+                // The marks of the paragraph sit inside the cell: revisions left, comments right.
+                if p.has_revisions && markup != MarkupView::NoMarkup {
+                    fill_rect(self.rgba, w, h, (x + 3, py, 3, p.height), REVISION_BAR);
+                }
+                if !p.comment_ids.is_empty() {
+                    fill_rect(self.rgba, w, h, (x + cw - 7, py + 4, 4, 8), COMMENT_MARK);
+                }
+                self.para(p, caret.is_some_and(|a| a.2 == idx), None);
+            }
         }
         if let Some(rect) = focus_rect {
             stroke_rect(self.rgba, self.size, rect, 2, FOCUS_BORDER);
         }
+    }
+
+    fn fill(&mut self, rect: (i32, i32, i32, i32), color: [u8; 4]) {
+        let (w, h) = self.size;
+        fill_rect(self.rgba, w, h, clip_rect(rect, self.clip), color);
+    }
+
+    fn blend(&mut self, rect: (i32, i32, i32, i32), color: Color) {
+        let (w, h) = self.size;
+        blend_rect(self.rgba, w, h, clip_rect(rect, self.clip), color);
+    }
+
+    /// Draws the visual lines `lines` of the shaped `buffer`, whose top-left is at `(ox, oy)`.
+    /// `ink` replaces the colour of the text.
+    fn text(
+        &mut self,
+        buffer: &Buffer,
+        (ox, oy): (i32, i32),
+        lines: Range<usize>,
+        ink: Option<Color>,
+    ) {
+        let ((w, h), clip) = (self.size, self.clip);
+        let rgba = &mut *self.rgba;
+        let mut put = |x: i32, y: i32, pw: u32, ph: u32, color: Color| {
+            let color = ink.map_or(color, |i| Color::rgba(i.r(), i.g(), i.b(), color.a()));
+            let rect = clip_rect((ox + x, oy + y, pw as i32, ph as i32), clip);
+            blend_rect(rgba, w, h, rect, color);
+        };
+        for run in buffer.layout_runs().skip(lines.start).take(lines.len()) {
+            let (top, line_h) = (run.line_top as i32, run.line_height as u32);
+            for glyph in run.glyphs {
+                let highlight = (glyph.metadata >> 2 & 0x1F).checked_sub(1);
+                if let Some((_, [r, g, b, a])) = highlight.and_then(|i| HIGHLIGHTS.get(i)) {
+                    let mark = Color::rgba(*r, *g, *b, *a);
+                    put(glyph.x as i32, top, glyph.w.ceil() as u32 + 1, line_h, mark);
+                }
+            }
+            for glyph in run.glyphs {
+                // Super- and subscript move, and bold text in a font without a bold face is
+                // drawn twice, a pixel apart: as on the continuous canvas.
+                let dy = match glyph.metadata & 3 {
+                    1 => -(run.line_height * 0.22),
+                    2 => run.line_height * 0.16,
+                    _ => 0.0,
+                } as i32;
+                let face = self.fonts.db().face(glyph.font_id);
+                let faux_bold =
+                    glyph.metadata & META_BOLD != 0 && face.is_some_and(|f| f.weight.0 < 600);
+                let at = glyph.physical((0.0, run.line_y), 1.0);
+                let color = glyph.color_opt.unwrap_or(INK);
+                let key = at.cache_key;
+                self.swash
+                    .with_pixels(self.fonts, key, color, |x, y, color| {
+                        put(at.x + x, at.y + y + dy, 1, 1, color);
+                        if faux_bold {
+                            let (r, g, b, a) = color.as_rgba_tuple();
+                            let soft = Color::rgba(r, g, b, (u16::from(a) * 3 / 4) as u8);
+                            put(at.x + x + 1, at.y + y + dy, 1, 1, soft);
+                        }
+                    });
+            }
+            let mut lines = LegacyRenderer {
+                font_system: &mut *self.fonts,
+                cache: &mut *self.swash,
+                callback: &mut put,
+            };
+            render_decoration(&mut lines, &run, INK);
+        }
+    }
+
+    /// Highlights the selection `range` of the paragraph `at` where it is on this page, inside
+    /// the text box `text_box` of the sheet.
+    fn page_selection(
+        &mut self,
+        cx: &PageCx,
+        at: Focus,
+        range: Option<(usize, usize)>,
+        text_box: (i32, i32, i32, i32),
+    ) {
+        let caret = |byte| cx.layout.caret_in_pages(at, byte, cx.blocks);
+        let Some((a, b)) = range.and_then(|(start, end)| caret(start).zip(caret(end))) else {
+            return;
+        };
+        for (x, y, w, h) in selection_rects(a, b, cx.page, text_box) {
+            self.blend((cx.origin.0 + x, cx.origin.1 + y, w, h), SELECT_BG);
+        }
+    }
+
+    /// The part of a body paragraph that `slice` puts on this page.
+    fn page_para(&mut self, cx: &PageCx, slice: &PageSlice) {
+        let PageSliceKind::Paragraph {
+            block_idx,
+            line_start,
+            line_end,
+            image_start,
+            image_end,
+            src_y_px,
+            is_first,
+        } = &slice.kind
+        else {
+            return;
+        };
+        let Some(CanvasBlock::Paragraph(src)) = cx.blocks.get(*block_idx) else {
+            return;
+        };
+        let shaped = &cx.layout.paras[block_idx];
+        let (x, y) = (cx.origin.0 + slice.x_px, cx.origin.1 + slice.y_px);
+        // Canvas row of the top of the whole paragraph.
+        let top = y - src_y_px;
+        let at = Focus::Paragraph(*block_idx);
+        let text_box = (slice.x_px, slice.y_px, slice.w_px, slice.h_px);
+        self.page_selection(cx, at, src.selection(), text_box);
+        self.text(&shaped.buffer, (x, top), *line_start..*line_end, None);
+        if let Some(list) = src.list.as_ref().filter(|_| *is_first) {
+            self.label(&list.marker, shaped.buffer.metrics(), (x - 6, y), 1.0);
+        }
+        for anchor in &src.inline_anchors {
+            let InlineAnchorKind::NoteRef { display_mark, .. } = &anchor.kind else {
+                continue;
+            };
+            let mark = cx.layout.caret_in_pages(at, anchor.byte_offset, cx.blocks);
+            if let Some(c) = mark.filter(|c| c.page_index == cx.page) {
+                let at = (cx.origin.0 + c.sheet_x_px, cx.origin.1 + c.sheet_y_px - 2);
+                self.label(display_mark, Metrics::new(9.0, 11.0), at, 0.0);
+            }
+        }
+        if src.has_revisions && cx.markup != MarkupView::NoMarkup {
+            let bar = (x - shaped.left_indent_px - 12, y, 3, slice.h_px);
+            self.fill(bar, REVISION_BAR);
+        }
+        if !src.comment_ids.is_empty() && *is_first {
+            self.fill((x + slice.w_px + 6, y + 4, 8, 8), COMMENT_MARK);
+        }
+        for idx in *image_start..*image_end {
+            let ((ix, iy, iw, ih), image) = (shaped.image_rects[idx], &src.images[idx]);
+            let rect = (x + ix, top + iy, iw, ih);
+            match &image.pixels {
+                Some(pixels) => blit(self.rgba, self.size.0, self.size.1, rect, pixels),
+                None => self.placeholder(rect, image),
+            }
+            let selected = Focus::Image {
+                block: *block_idx,
+                image_idx: idx,
+            };
+            if cx.focus == selected {
+                let outline = (rect.0 - 2, rect.1 - 2, iw + 4, ih + 4);
+                stroke_rect(self.rgba, self.size, outline, 2, FOCUS_BORDER);
+            }
+        }
+    }
+
+    /// The rows of a table that `slice` puts on this page, each in its own clip band: a row
+    /// that a page cuts shows only its part, and a merged cell shows in every row it spans.
+    fn page_table(&mut self, cx: &PageCx, slice: &PageSlice) {
+        let PageSliceKind::Table {
+            block_idx,
+            repeated_header_rows,
+            rows,
+        } = &slice.kind
+        else {
+            return;
+        };
+        let Some(CanvasBlock::Table(src)) = cx.blocks.get(*block_idx) else {
+            return;
+        };
+        let t = &cx.layout.tables[block_idx];
+        let (x, y) = (cx.origin.0 + slice.x_px, cx.origin.1 + slice.y_px);
+        let right_end = t.col_xs.last().zip(t.col_ws.last());
+        let right_end = right_end.map_or(0, |(x, w)| x + w);
+        let edge = |g: usize| t.col_xs.get(g).copied().unwrap_or(right_end);
+        let focused = match cx.focus {
+            Focus::Cell {
+                block, row, col, ..
+            } if block == *block_idx => Some(src.master(row, col)),
+            _ => None,
+        };
+        // Row, the part of its height on this page, and where that part starts in the slice.
+        // The header rows repeated from an earlier page come first.
+        let mut head_h = 0;
+        let heads = repeated_header_rows.iter().map(|&r| {
+            head_h += t.row_hs[r];
+            (r, 0, t.row_hs[r], head_h - t.row_hs[r])
+        });
+        let parts = rows
+            .iter()
+            .map(|r| (r.row_idx, r.clip_y_start, r.clip_y_end, r.slice_y_offset));
+        let bands: Vec<(usize, i32, i32, i32)> = heads.chain(parts).collect();
+        for (row, from, to, offset) in bands {
+            // A row that ends here also shows its bottom border, one pixel below it.
+            let border = i32::from(to == t.row_hs[row]);
+            let band_top = y + offset;
+            self.clip = (
+                band_top.max(0),
+                (band_top + to - from + border).min(self.size.1),
+            );
+            let table_top = y + offset - from - t.row_ys[row];
+            let mut focus_rect = None;
+            let in_row =
+                |f: &&CellFootprint| (f.row_start..f.row_start + f.row_span).contains(&row);
+            for f in t.footprints.iter().filter(in_row) {
+                let at = (f.physical_row, f.physical_col);
+                let cell = &src.rows[at.0].cells[at.1];
+                let (left, right) = (edge(f.col_start), edge(f.col_start + f.col_span));
+                let height: i32 = t.row_hs[f.row_start..f.row_start + f.row_span].iter().sum();
+                // One pixel wider and taller, so neighbouring cells share their border line.
+                let cell_top = table_top + t.row_ys[f.row_start];
+                let rect = (x + left, cell_top, right - left + 1, height + 1);
+                if let Some(fill) = cell_fill(cell, at.0 == 0) {
+                    self.fill(rect, fill);
+                }
+                for (line, color) in cell_borders(src, f, rect) {
+                    self.fill(line, color);
+                }
+                if focused == Some(at) {
+                    focus_rect = Some(rect);
+                }
+                let text_x = left + CELL_PAD_X_PX;
+                let text_box = (
+                    slice.x_px + text_x,
+                    slice.y_px,
+                    right - text_x - CELL_PAD_X_PX,
+                    slice.h_px,
+                );
+                for (para, (shaped, p)) in t.cells[at.0][at.1].iter().zip(&cell.paras).enumerate() {
+                    let (px, py) = (
+                        x + text_x + shaped.left_indent_px,
+                        table_top + shaped.y_offset_px,
+                    );
+                    let at = Focus::Cell {
+                        block: *block_idx,
+                        row: at.0,
+                        col: at.1,
+                        para,
+                    };
+                    self.page_selection(cx, at, p.selection(), text_box);
+                    if let Some(list) = &p.list {
+                        self.label(&list.marker, shaped.buffer.metrics(), (px - 6, py), 1.0);
+                    }
+                    // The marks of the paragraph sit inside the cell, as on the continuous
+                    // canvas: revisions left, comments right.
+                    if p.has_revisions && cx.markup != MarkupView::NoMarkup {
+                        self.fill((rect.0 + 3, py, 3, shaped.height_px), REVISION_BAR);
+                    }
+                    if !p.comment_ids.is_empty() {
+                        self.fill((rect.0 + rect.2 - 7, py + 4, 4, 8), COMMENT_MARK);
+                    }
+                    self.text(&shaped.buffer, (px, py), 0..usize::MAX, None);
+                }
+            }
+            if let Some((fx, fy, fw, fh)) = focus_rect {
+                for side in [
+                    (fx, fy, fw, 2),
+                    (fx, fy + fh - 2, fw, 2),
+                    (fx, fy, 2, fh),
+                    (fx + fw - 2, fy, 2, fh),
+                ] {
+                    self.fill(side, FOCUS_BORDER);
+                }
+            }
+        }
+        self.clip = (0, self.size.1);
     }
 }
 
@@ -455,6 +905,7 @@ pub fn paint_canvas(
         fonts,
         swash,
         vt,
+        clip: (0, h),
     };
     for (idx, block) in blocks.iter_mut().enumerate() {
         let (ox, oy) = vt.doc_to_canvas(0, block.y_top());
@@ -486,13 +937,112 @@ pub fn paint_canvas(
             }
             CanvasBlock::Table(t) => {
                 let active = match focus {
-                    Focus::Cell { block, row, col } if block == idx => Some((row, col)),
+                    Focus::Cell {
+                        block,
+                        row,
+                        col,
+                        para,
+                    } if block == idx => Some((row, col, para)),
                     _ => None,
                 };
-                painter.table(t, active, show_caret);
+                painter.table(t, active, show_caret, *markup);
             }
         }
     }
+}
+
+/// Paints the print view: the desk and every page of `layout` that `view` shows, with its
+/// header, footer, body slices and notes, then the caret. The pages are painted unzoomed and
+/// the canvas is scaled once at the end, so at 100% no pixel is resampled.
+pub fn paint_paginated_canvas(
+    layout: &PageLayout,
+    doc: &mut CanvasDoc,
+    swash: &mut SwashCache,
+    view: &PageView,
+    focus: Focus,
+    show_caret: bool,
+    rgba: &mut Vec<u8>,
+) {
+    let (px_w, px_h) = (view.vt.px_w, view.vt.px_h);
+    let zoomed = view.scale != 1.0;
+    let unscaled = |px: u32| (px as f32 / view.scale).ceil() as i32;
+    let (w, h) = (unscaled(px_w), unscaled(px_h));
+    let mut canvas = if zoomed {
+        Vec::new()
+    } else {
+        std::mem::take(rgba)
+    };
+    canvas.resize((w as usize) * (h as usize) * 4, 0);
+    for px in canvas.as_chunks_mut::<4>().0 {
+        *px = DESK_BG;
+    }
+    let caret = doc.para_at(focus).map(ParaBlock::caret);
+    let caret = caret.filter(|_| show_caret && !matches!(focus, Focus::Image { .. }));
+    let caret = caret.and_then(|byte| layout.caret_in_pages(focus, byte, &doc.blocks));
+    let origin = |page: &PageSheet| {
+        let centred = (layout.max_page_w_px - page.width_px) / 2;
+        (centred - view.x0, page.sheet_y_px - view.y0)
+    };
+    let mut painter = Painter {
+        rgba: &mut canvas,
+        size: (w, h),
+        fonts: &mut doc.fonts,
+        swash,
+        vt: &view.vt,
+        clip: (0, h),
+    };
+    for page in &layout.pages {
+        let (left, top) = origin(page);
+        if top + page.height_px + 5 < 0 || top > h {
+            continue;
+        }
+        let (pw, ph) = (page.width_px, page.height_px);
+        painter.fill((left + 5, top + 5, pw, ph), SHADOW_BG);
+        painter.fill((left - 1, top - 1, pw + 2, ph + 2), BORDER_BG);
+        painter.fill((left, top, pw, ph), PAPER_BG);
+        for story in page.header.iter().chain(&page.footer) {
+            let (x, y) = (left + story.rect_px.0, top + story.rect_px.1);
+            for para in &story.paragraphs {
+                let at = (x, y + para.y_offset_px);
+                painter.text(&para.buffer, at, 0..usize::MAX, Some(MUTED_INK));
+            }
+        }
+        let cx = PageCx {
+            layout,
+            blocks: &doc.blocks,
+            markup: doc.markup,
+            focus,
+            page: page.page_index,
+            origin: (left, top),
+        };
+        for slice in &page.slices {
+            painter.page_para(&cx, slice);
+            painter.page_table(&cx, slice);
+        }
+        if let Some(rule_y) = page.footnote_rule_y_px {
+            let (content_left, _, content_w, _) = page.content_rect_px;
+            let y = top + rule_y + FOOTNOTE_RULE_GAP_PX / 2;
+            painter.fill((left + content_left, y, content_w / 3, 1), BORDER_BG);
+        }
+        for note in &page.footnotes {
+            let (x, y) = (left + note.rect_px.0, top + note.rect_px.1);
+            for para in &note.paragraphs {
+                painter.text(&para.buffer, (x, y + para.y_offset_px), 0..usize::MAX, None);
+            }
+        }
+    }
+    if let Some(c) = caret {
+        let (left, top) = origin(&layout.pages[c.page_index]);
+        let rect = (left + c.sheet_x_px, top + c.sheet_y_px, 2, c.height_px);
+        painter.blend(rect, CURSOR_COLOR);
+    }
+    *rgba = match RgbaImage::from_raw(w as u32, h as u32, canvas) {
+        Some(pages) if zoomed => {
+            imageops::resize(&pages, px_w, px_h, imageops::FilterType::Triangle).into_raw()
+        }
+        Some(pages) => pages.into_raw(),
+        None => Vec::new(),
+    };
 }
 
 fn gcd(mut a: u32, mut b: u32) -> u32 {

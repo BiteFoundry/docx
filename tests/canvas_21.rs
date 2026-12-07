@@ -28,6 +28,7 @@ fn launch(hangul_mode: bool) -> CanvasApp {
         pending_edits: Vec::new(),
         hangul_mode,
         dirty: false,
+        view_state: None,
     };
     CanvasApp::new(DocxDocument::create_blank().unwrap(), launch, (110, 32))
 }
@@ -85,6 +86,7 @@ fn body_and_cell() -> (CanvasApp, Focus) {
         block: 1,
         row: 0,
         col: 0,
+        para: 0,
     };
     assert_eq!(app.focus(), cell);
     (app, cell)

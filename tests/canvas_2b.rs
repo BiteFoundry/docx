@@ -12,11 +12,11 @@ use cosmic_text::SwashCache;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use docx_cli::canvas::image::{blit, decode, ImageItem, EMU_PER_PX};
 use docx_cli::canvas::layout::{
-    diff_blocks, diff_to_edits, BaselineBlock, BaselineCell, BaselinePara, BaselineRow,
-    BaselineTable, BlockId, BlockView, SavedBaseline,
+    diff_blocks, diff_to_edits, BaselineBlock, BaselineCell, BaselineCellPara, BaselinePara,
+    BaselineRow, BaselineTable, BlockId, BlockView, SavedBaseline,
 };
 use docx_cli::canvas::render::paint_canvas;
-use docx_cli::canvas::undo::{UndoBlockData, UndoCell, UndoRow};
+use docx_cli::canvas::undo::{UndoBlockData, UndoCell, UndoCellPara, UndoRow};
 use docx_cli::canvas::{CanvasApp, CanvasExit, CanvasLaunch, Focus, Prompt};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
@@ -49,6 +49,7 @@ fn launch(doc: DocxDocument, path: Option<PathBuf>, pending_edits: Vec<DocEdit>)
         pending_edits,
         hangul_mode: false,
         dirty: false,
+        view_state: None,
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -147,13 +148,16 @@ fn shape(app: &CanvasApp, block: usize) -> (usize, usize) {
 }
 
 fn cell_text(app: &CanvasApp, block: usize, row: usize, col: usize) -> String {
-    app.doc.table(block).unwrap().rows[row].cells[col]
-        .para
-        .text()
+    app.doc.table(block).unwrap().rows[row].cells[col].paras[0].text()
 }
 
 fn cell(block: usize, row: usize, col: usize) -> Focus {
-    Focus::Cell { block, row, col }
+    Focus::Cell {
+        block,
+        row,
+        col,
+        para: 0,
+    }
 }
 
 fn run(text: &str) -> StyledRunInput {
@@ -323,7 +327,7 @@ fn cells_take_text_and_formatting_and_tab_walks_them_adding_a_row_at_the_end() {
     press(&mut app, KeyCode::Char('u'), CTRL);
     press(&mut app, KeyCode::F(4), NONE);
     alt(&mut app, 'k');
-    let styled = &app.doc.table(1).unwrap().rows[0].cells[0].para.runs[0];
+    let styled = &app.doc.table(1).unwrap().rows[0].cells[0].paras[0].runs[0];
     assert!(styled.bold && styled.italic && styled.underline);
     assert_eq!(styled.font_size_half_pt, Some(24));
     assert!(styled.color.is_some());
@@ -337,10 +341,12 @@ fn cells_take_text_and_formatting_and_tab_walks_them_adding_a_row_at_the_end() {
     type_str(&mut app, "gks");
     assert_eq!(cell_text(&app, 1, 0, 1), "한");
     press(&mut app, KeyCode::F(2), NONE);
-    // Enter stays inside the cell.
+    // Enter stays inside the cell, where it starts a second paragraph.
     press(&mut app, KeyCode::Enter, NONE);
     type_str(&mut app, "x");
-    assert_eq!(cell_text(&app, 1, 0, 1), "한\nx");
+    assert_eq!(cell_text(&app, 1, 0, 1), "한");
+    let second = &app.doc.table(1).unwrap().rows[0].cells[1].paras[1];
+    assert_eq!(second.text(), "x");
     assert_eq!(app.doc.blocks.len(), 2);
 
     press(&mut app, KeyCode::Tab, NONE);
@@ -382,6 +388,11 @@ fn cells_take_text_and_formatting_and_tab_walks_them_adding_a_row_at_the_end() {
         .iter()
         .map(|edit| match edit {
             DocEdit::SetParagraph { path, .. } => path.as_str(),
+            // The second paragraph of a cell goes in after its first.
+            DocEdit::InsertParagraphAfter {
+                after_path: Some(path),
+                ..
+            } => path.as_str(),
             other => panic!("{other:?}"),
         })
         .collect();
@@ -389,6 +400,7 @@ fn cells_take_text_and_formatting_and_tab_walks_them_adding_a_row_at_the_end() {
         paths,
         [
             "/body/tbl[1]/tr[1]/tc[1]/p[1]",
+            "/body/tbl[1]/tr[1]/tc[2]/p[1]",
             "/body/tbl[1]/tr[1]/tc[2]/p[1]",
             "/body/tbl[1]/tr[2]/tc[3]/p[1]",
             "/body/tbl[1]/tr[3]/tc[1]/p[1]",
@@ -401,8 +413,14 @@ fn row_inserted_above_an_edited_cell_shifts_the_cell_path_in_the_diff() {
     let id = BlockId;
     let saved_cell = |n: u64, text: &str| BaselineCell {
         id: id(n),
-        runs: vec![run(text)],
-        align: ParagraphAlign::Left,
+        paras: vec![BaselineCellPara {
+            id: id(n + 100),
+            path: String::new(),
+            runs: vec![run(text)],
+            align: ParagraphAlign::Left,
+            has_revisions: false,
+            comment_ids: Vec::new(),
+        }],
     };
     let baseline = SavedBaseline {
         blocks: vec![BaselineBlock {
@@ -428,12 +446,15 @@ fn row_inserted_above_an_edited_cell_shifts_the_cell_path_in_the_diff() {
         id: id(n),
         grid_span: 1,
         v_merge: None,
-        runs: if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![run(text)]
-        },
-        align: ParagraphAlign::Left,
+        paras: vec![UndoCellPara {
+            id: id(n + 100),
+            runs: if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![run(text)]
+            },
+            align: ParagraphAlign::Left,
+        }],
     };
     let table = |rows: Vec<UndoRow>, col_ids: Vec<BlockId>| UndoBlockData::Table {
         id: id(1),
@@ -764,6 +785,7 @@ fn unsaved_table_and_image_edits_survive_the_text_viewer_round_trip() {
         path,
         pending_edits,
         dirty,
+        ..
     } = app.into_exit()
     else {
         panic!("F6 switches to the text viewer");

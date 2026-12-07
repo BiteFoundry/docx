@@ -512,6 +512,7 @@ pub fn run_interactive(
     let mut in_canvas = can_canvas;
     let mut pending_edits = Vec::new();
     let mut dirty = false;
+    let mut view_state = None;
     loop {
         if in_canvas {
             let launch = CanvasLaunch {
@@ -521,6 +522,7 @@ pub fn run_interactive(
                 pending_edits,
                 hangul_mode,
                 dirty,
+                view_state: view_state.take(),
             };
             match canvas::run_canvas(doc, launch)? {
                 CanvasExit::Quit => return Ok(()),
@@ -529,11 +531,13 @@ pub fn run_interactive(
                     path: saved_path,
                     pending_edits: edits,
                     dirty: unsaved,
+                    view_state: saved_view,
                 } => {
                     doc = returned;
                     path = saved_path;
                     pending_edits = edits;
                     dirty = unsaved;
+                    view_state = Some(saved_view);
                     in_canvas = false;
                 }
             }

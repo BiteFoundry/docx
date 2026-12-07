@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
-    CellVAlign, DiffKind, EditOutcome, FillOutcome, ParagraphAlign, RevisionKind, VertAlign,
+    CellVAlign, DiffKind, EditOutcome, FillOutcome, HeaderFooterKind, HeaderFooterSlot, NoteKind,
+    PageNumberStyle, ParagraphAlign, RevisionKind, VertAlign,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
 use clap::{Args, Parser, Subcommand};
@@ -42,6 +43,123 @@ fn parse_vert_align(raw: &str) -> Result<VertAlign> {
 /// A lowercase choice such as `center`, parsed the way MCP and HTTP parse it.
 fn parse_choice<T: DeserializeOwned>(raw: &str) -> Result<T, serde_json::Error> {
     serde_json::from_value(raw.into())
+}
+
+/// `plain-center` or `page-of-total`.
+fn parse_page_numbers(raw: &str) -> Result<PageNumberStyle, serde_json::Error> {
+    parse_choice(&raw.replace('-', "_"))
+}
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    pub file: PathBuf,
+    /// PDF to write (must differ from the document)
+    #[arg(short, long)]
+    pub output: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PageSetupArgs {
+    pub file: PathBuf,
+    /// 0-based section (default: the last one)
+    #[arg(long)]
+    pub section: Option<usize>,
+    /// a4, letter, a5 or legal
+    #[arg(long)]
+    pub paper: Option<String>,
+    #[arg(long)]
+    pub landscape: bool,
+    #[arg(long, conflicts_with = "landscape")]
+    pub portrait: bool,
+    #[arg(long, allow_hyphen_values = true)]
+    pub margin_top_mm: Option<f32>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub margin_bottom_mm: Option<f32>,
+    #[arg(long)]
+    pub margin_left_mm: Option<f32>,
+    #[arg(long)]
+    pub margin_right_mm: Option<f32>,
+    /// Distance of the header from the top edge of the paper
+    #[arg(long)]
+    pub margin_header_mm: Option<f32>,
+    /// Distance of the footer from the bottom edge of the paper
+    #[arg(long)]
+    pub margin_footer_mm: Option<f32>,
+    #[arg(long)]
+    pub margin_gutter_mm: Option<f32>,
+    /// Give the first page of the section its own header and footer
+    #[arg(long)]
+    pub different_first_page: Option<bool>,
+    /// Number of the section's first page
+    #[arg(long)]
+    pub page_num_start: Option<u32>,
+    #[arg(long, conflicts_with = "page_num_start")]
+    pub clear_page_num_start: bool,
+    /// decimal, lowerRoman, upperRoman, lowerLetter or upperLetter
+    #[arg(long)]
+    pub page_num_fmt: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document
+    #[arg(long)]
+    pub strip_signatures: bool,
+    /// Output document (default: save in place)
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `docx header` and `docx footer`: one of --text / --page-numbers, --clear and --inherit.
+#[derive(Debug, Args)]
+pub struct HeaderFooterArgs {
+    pub file: PathBuf,
+    /// 0-based section (default: the last one)
+    #[arg(long)]
+    pub section: Option<usize>,
+    /// default, first or even
+    #[arg(long, value_parser = parse_choice::<HeaderFooterSlot>, default_value = "default")]
+    pub slot: HeaderFooterSlot,
+    #[arg(long)]
+    pub text: Option<String>,
+    /// left, center, right or justify
+    #[arg(long, value_parser = parse_choice::<ParagraphAlign>)]
+    pub align: Option<ParagraphAlign>,
+    /// plain-center for a centred page number, page-of-total for "Page 1 of 2"
+    #[arg(long, value_parser = parse_page_numbers)]
+    pub page_numbers: Option<PageNumberStyle>,
+    /// Leave it blank
+    #[arg(long)]
+    pub clear: bool,
+    /// Show what the section before shows
+    #[arg(long)]
+    pub inherit: bool,
+    /// Remove digital signatures instead of refusing to edit a signed document
+    #[arg(long)]
+    pub strip_signatures: bool,
+    /// Output document (default: save in place)
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotesAction {
+    /// List footnotes and endnotes
+    List,
+    /// Add a note referred to from a paragraph such as "/body/p[2]"
+    Add {
+        target: String,
+        text: String,
+        /// 0-based character the reference goes before (default: paragraph end)
+        #[arg(long)]
+        at_char: Option<usize>,
+    },
+    /// Replace the text of the note with the id shown by "list"
+    Edit { id: i32, text: String },
+    /// Delete a note and its reference
+    Delete { id: i32 },
 }
 
 #[derive(Debug, Subcommand)]
@@ -252,6 +370,85 @@ pub struct CompareArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct SetArgs {
+    pub file: PathBuf,
+    /// Paragraph to change
+    pub target: String,
+    /// New paragraph text; without it the existing text and its formatting are kept
+    #[arg(long)]
+    pub text: Option<String>,
+    /// Font family name, e.g. "Batang"
+    #[arg(long)]
+    pub font: Option<String>,
+    /// Font size in points
+    #[arg(long)]
+    pub size: Option<f32>,
+    /// Text color as RRGGBB
+    #[arg(long)]
+    pub color: Option<String>,
+    #[arg(long)]
+    pub bold: bool,
+    #[arg(long)]
+    pub italic: bool,
+    #[arg(long)]
+    pub underline: bool,
+    #[command(flatten)]
+    pub paragraph: ParagraphArgs,
+    /// Highlight color name: yellow, green, cyan, magenta, ...
+    #[arg(long)]
+    pub highlight: Option<String>,
+    /// baseline, superscript or subscript
+    #[arg(long, value_parser = parse_vert_align)]
+    pub vert_align: Option<VertAlign>,
+    /// Space before the paragraph in points
+    #[arg(long)]
+    pub space_before_pt: Option<f32>,
+    /// Space after the paragraph in points
+    #[arg(long)]
+    pub space_after_pt: Option<f32>,
+    /// Line spacing as a multiple of single spacing, e.g. 1.5
+    #[arg(long)]
+    pub line_spacing: Option<f32>,
+    /// Left indent in points
+    #[arg(long, allow_hyphen_values = true)]
+    pub indent_left_pt: Option<f32>,
+    /// Record the edit as a tracked change even when the paragraph has none yet
+    #[arg(long)]
+    pub track_changes: bool,
+    /// Author name recorded on tracked changes (default: OS user name)
+    #[arg(long)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document
+    #[arg(long)]
+    pub strip_signatures: bool,
+    /// Output document (default: save in place)
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TableArgs {
+    pub file: PathBuf,
+    /// Table to change; not used by "insert" and "style-cell"
+    pub table_path: Option<String>,
+    #[command(subcommand)]
+    pub action: TableAction,
+    /// Author name recorded on tracked changes (default: OS user name)
+    #[arg(long, global = true)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document
+    #[arg(long, global = true)]
+    pub strip_signatures: bool,
+    /// Output document (default: save in place)
+    #[arg(short, long, global = true)]
+    pub output: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ImageAction {
     /// Insert an image file as an inline picture
@@ -266,6 +463,18 @@ pub enum ImageAction {
         /// Alternative text (default: the image file name)
         #[arg(long)]
         alt: Option<String>,
+    },
+    /// Resize the image in paragraph <TARGET>; with one of --width-mm and --height-mm the other
+    /// keeps the aspect ratio
+    Resize {
+        target: String,
+        /// 0-based image in the paragraph
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        #[arg(long)]
+        width_mm: Option<f32>,
+        #[arg(long)]
+        height_mm: Option<f32>,
     },
 }
 
@@ -305,85 +514,13 @@ pub enum Command {
     },
     /// Replace one paragraph's text and style, or without --text change only its alignment,
     /// spacing, indent and list: "/body/p[2]", "/body/tbl[1]/tr[1]/tc[2]/p[1]"
-    Set {
-        file: PathBuf,
-        /// Paragraph to change
-        target: String,
-        /// New paragraph text; without it the existing text and its formatting are kept
-        #[arg(long)]
-        text: Option<String>,
-        /// Font family name, e.g. "Batang"
-        #[arg(long)]
-        font: Option<String>,
-        /// Font size in points
-        #[arg(long)]
-        size: Option<f32>,
-        /// Text color as RRGGBB
-        #[arg(long)]
-        color: Option<String>,
-        #[arg(long)]
-        bold: bool,
-        #[arg(long)]
-        italic: bool,
-        #[arg(long)]
-        underline: bool,
-        #[command(flatten)]
-        paragraph: ParagraphArgs,
-        /// Highlight color name: yellow, green, cyan, magenta, ...
-        #[arg(long)]
-        highlight: Option<String>,
-        /// baseline, superscript or subscript
-        #[arg(long, value_parser = parse_vert_align)]
-        vert_align: Option<VertAlign>,
-        /// Space before the paragraph in points
-        #[arg(long)]
-        space_before_pt: Option<f32>,
-        /// Space after the paragraph in points
-        #[arg(long)]
-        space_after_pt: Option<f32>,
-        /// Line spacing as a multiple of single spacing, e.g. 1.5
-        #[arg(long)]
-        line_spacing: Option<f32>,
-        /// Left indent in points
-        #[arg(long, allow_hyphen_values = true)]
-        indent_left_pt: Option<f32>,
-        /// Record the edit as a tracked change even when the paragraph has none yet
-        #[arg(long)]
-        track_changes: bool,
-        /// Author name recorded on tracked changes (default: OS user name)
-        #[arg(long)]
-        author: Option<String>,
-        /// Remove digital signatures instead of refusing to edit a signed document
-        #[arg(long)]
-        strip_signatures: bool,
-        /// Output document (default: save in place)
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
+    Set(Box<SetArgs>),
     /// Insert a table ("insert"), style one cell ("style-cell"), or change the table at
     /// <TABLE_PATH> such as "/body/tbl[1]" ("add-row", "del-row", "add-col", "del-col", "merge",
     /// "split")
-    Table {
-        file: PathBuf,
-        /// Table to change; not used by "insert" and "style-cell"
-        table_path: Option<String>,
-        #[command(subcommand)]
-        action: TableAction,
-        /// Author name recorded on tracked changes (default: OS user name)
-        #[arg(long, global = true)]
-        author: Option<String>,
-        /// Remove digital signatures instead of refusing to edit a signed document
-        #[arg(long, global = true)]
-        strip_signatures: bool,
-        /// Output document (default: save in place)
-        #[arg(short, long, global = true)]
-        output: Option<PathBuf>,
-        #[arg(long, global = true)]
-        json: bool,
-    },
-    /// Insert an image: docx image <FILE> insert <IMAGE>
+    Table(Box<TableArgs>),
+    /// Insert an image: docx image <FILE> insert <IMAGE>; resize one: docx image <FILE> resize
+    /// <TARGET>
     Image {
         file: PathBuf,
         #[command(subcommand)]
@@ -464,11 +601,33 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf>
+    Export(Box<ExportArgs>),
+    /// Change the paper, margins and page numbering of a section
+    PageSetup(Box<PageSetupArgs>),
+    /// Set, clear or inherit a section's header
+    Header(Box<HeaderFooterArgs>),
+    /// Set, clear or inherit a section's footer
+    Footer(Box<HeaderFooterArgs>),
+    /// List footnotes and endnotes ("list"), or "add", "edit", "delete" one
+    Notes {
+        file: PathBuf,
+        #[command(subcommand)]
+        action: NotesAction,
+        /// footnote or endnote
+        #[arg(long, global = true, value_parser = parse_choice::<NoteKind>, default_value = "footnote")]
+        kind: NoteKind,
+        #[command(flatten)]
+        save: SaveArgs,
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Run the MCP server on stdio
     Mcp {
         /// Hide and refuse the write tools (docx_fill, docx_new, docx_set_paragraph,
         /// docx_table_edit, docx_image_insert, docx_compare, docx_revisions_review,
-        /// docx_comments_edit)
+        /// docx_comments_edit, docx_page_setup, docx_header_footer, docx_notes_edit,
+        /// docx_export_pdf)
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
@@ -477,7 +636,8 @@ pub enum Command {
     },
     /// Run the HTTP API (/api/outline, /api/stats, /api/get, /api/diff, /api/revisions,
     /// /api/comments, /api/fill, /api/new, /api/set, /api/table, /api/image, /api/compare,
-    /// /api/revisions/review, /api/comments/edit, /mcp)
+    /// /api/revisions/review, /api/comments/edit, /api/notes, /api/notes/edit, /api/page-setup,
+    /// /api/header-footer, /api/export/pdf, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -495,23 +655,27 @@ pub enum Command {
 impl Cli {
     /// True when errors should be printed as a JSON envelope on stdout.
     pub fn wants_json(&self) -> bool {
-        matches!(
-            self.command,
+        match &self.command {
             Some(
                 Command::Outline { json: true, .. }
-                    | Command::Stats { json: true, .. }
-                    | Command::Get { json: true, .. }
-                    | Command::Diff(DiffArgs { json: true, .. })
-                    | Command::Compare(CompareArgs { json: true, .. })
-                    | Command::Revisions { json: true, .. }
-                    | Command::Comments { json: true, .. }
-                    | Command::Fill { json: true, .. }
-                    | Command::New { json: true, .. }
-                    | Command::Set { json: true, .. }
-                    | Command::Table { json: true, .. }
-                    | Command::Image { json: true, .. }
-            )
-        )
+                | Command::Stats { json: true, .. }
+                | Command::Get { json: true, .. }
+                | Command::Diff(DiffArgs { json: true, .. })
+                | Command::Compare(CompareArgs { json: true, .. })
+                | Command::Revisions { json: true, .. }
+                | Command::Comments { json: true, .. }
+                | Command::Fill { json: true, .. }
+                | Command::New { json: true, .. }
+                | Command::Image { json: true, .. }
+                | Command::Notes { json: true, .. },
+            ) => true,
+            Some(Command::Set(args)) => args.json,
+            Some(Command::Table(args)) => args.json,
+            Some(Command::Export(args)) => args.json,
+            Some(Command::PageSetup(args)) => args.json,
+            Some(Command::Header(args) | Command::Footer(args)) => args.json,
+            _ => false,
+        }
     }
 }
 
@@ -551,38 +715,39 @@ pub async fn run(cli: Cli) -> Result<()> {
             println!("created {}", clean(&result.output));
             Ok(())
         }
-        Command::Set {
-            file,
-            target,
-            text,
-            font,
-            size,
-            color,
-            bold,
-            italic,
-            underline,
-            paragraph:
-                ParagraphArgs {
-                    align,
-                    page_break_before,
-                    list,
-                    list_level,
-                    list_num_id,
-                    strike,
-                    hyperlink,
-                },
-            highlight,
-            vert_align,
-            space_before_pt,
-            space_after_pt,
-            line_spacing,
-            indent_left_pt,
-            track_changes,
-            author,
-            strip_signatures,
-            output,
-            json,
-        } => {
+        Command::Set(args) => {
+            let SetArgs {
+                file,
+                target,
+                text,
+                font,
+                size,
+                color,
+                bold,
+                italic,
+                underline,
+                paragraph:
+                    ParagraphArgs {
+                        align,
+                        page_break_before,
+                        list,
+                        list_level,
+                        list_num_id,
+                        strike,
+                        hyperlink,
+                    },
+                highlight,
+                vert_align,
+                space_before_pt,
+                space_after_pt,
+                line_spacing,
+                indent_left_pt,
+                track_changes,
+                author,
+                strip_signatures,
+                output,
+                json,
+            } = *args;
             let params = ops::SetParagraphParams {
                 target,
                 text,
@@ -617,15 +782,16 @@ pub async fn run(cli: Cli) -> Result<()> {
             print_edit(&shown_target, &result.output, &result.outcome);
             Ok(())
         }
-        Command::Table {
-            file,
-            table_path,
-            action,
-            author,
-            strip_signatures,
-            output,
-            json,
-        } => {
+        Command::Table(args) => {
+            let TableArgs {
+                file,
+                table_path,
+                action,
+                author,
+                strip_signatures,
+                output,
+                json,
+            } = *args;
             use ops::TableEditAction as A;
             let base = ops::TableEditParams {
                 target: table_path,
@@ -693,27 +859,135 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Command::Image {
             file,
-            action:
-                ImageAction::Insert {
-                    image,
-                    after,
-                    width_mm,
-                    alt,
-                },
+            action,
             author,
             strip_signatures,
             output,
             json,
         } => {
-            let params = ops::InsertImageParams {
-                after,
-                width_mm,
-                alt_name: alt,
-                author,
-                strip_signatures,
+            let output = output.as_deref();
+            let result = match action {
+                ImageAction::Insert {
+                    image,
+                    after,
+                    width_mm,
+                    alt,
+                } => {
+                    let params = ops::InsertImageParams {
+                        after,
+                        width_mm,
+                        alt_name: alt,
+                        author,
+                        strip_signatures,
+                    };
+                    ops::insert_image(&file, &image, output, params)?
+                }
+                ImageAction::Resize {
+                    target,
+                    index,
+                    width_mm,
+                    height_mm,
+                } => {
+                    let params = ops::ResizeImageParams {
+                        target,
+                        drawing_index: index,
+                        width_mm,
+                        height_mm,
+                        author,
+                        strip_signatures,
+                    };
+                    ops::resize_image(&file, output, params)?
+                }
+            };
+            print_updated(&result, json)
+        }
+        Command::Export(args) => {
+            let result = ops::export_pdf(&args.file, &args.output)?;
+            if args.json {
+                return print_json(&result);
+            }
+            println!(
+                "Exported {} ({} page(s), {} bytes)",
+                clean(&result.output),
+                result.pages,
+                result.bytes_written
+            );
+            Ok(())
+        }
+        Command::PageSetup(args) => {
+            let a = *args;
+            let params = ops::PageSetupParams {
+                section_index: a.section,
+                paper: a.paper,
+                landscape: match (a.landscape, a.portrait) {
+                    (true, _) => Some(true),
+                    (_, true) => Some(false),
+                    _ => None,
+                },
+                margin_top_mm: a.margin_top_mm,
+                margin_bottom_mm: a.margin_bottom_mm,
+                margin_left_mm: a.margin_left_mm,
+                margin_right_mm: a.margin_right_mm,
+                margin_header_mm: a.margin_header_mm,
+                margin_footer_mm: a.margin_footer_mm,
+                margin_gutter_mm: a.margin_gutter_mm,
+                different_first_page: a.different_first_page,
+                page_num_start: a.page_num_start,
+                clear_page_num_start: a.clear_page_num_start,
+                page_num_fmt: a.page_num_fmt,
+                strip_signatures: a.strip_signatures,
+                ..ops::PageSetupParams::default()
             };
             print_updated(
-                &ops::insert_image(&file, &image, output.as_deref(), params)?,
+                &ops::page_setup(&a.file, a.output.as_deref(), params)?,
+                a.json,
+            )
+        }
+        Command::Header(args) => header_footer(HeaderFooterKind::Header, *args),
+        Command::Footer(args) => header_footer(HeaderFooterKind::Footer, *args),
+        Command::Notes {
+            file,
+            action,
+            kind,
+            save,
+            json,
+        } => {
+            let (action, target, at_char, id, text) = match action {
+                NotesAction::List => {
+                    let notes = ops::notes_list(&file)?;
+                    if json {
+                        return print_json(&notes);
+                    }
+                    for n in &notes {
+                        let kind = match n.kind {
+                            NoteKind::Footnote => "footnote",
+                            NoteKind::Endnote => "endnote",
+                        };
+                        let anchor = n.anchor_path.as_deref().unwrap_or("-");
+                        println!("#{}\t{kind}\t{anchor}\t{}", n.id, clean(&n.text));
+                    }
+                    return Ok(());
+                }
+                NotesAction::Add {
+                    target,
+                    text,
+                    at_char,
+                } => ("add", Some(target), at_char, None, Some(text)),
+                NotesAction::Edit { id, text } => ("edit", None, None, Some(id), Some(text)),
+                NotesAction::Delete { id } => ("delete", None, None, Some(id), None),
+            };
+            let params = ops::NoteEditParams {
+                action: action.to_string(),
+                kind,
+                target,
+                at_char,
+                id,
+                text,
+                author: save.author,
+                strip_signatures: save.strip_signatures,
+            };
+            print_updated(
+                &ops::notes_edit(&file, save.output.as_deref(), params)?,
                 json,
             )
         }
@@ -923,6 +1197,25 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 }
 
+fn header_footer(kind: HeaderFooterKind, a: HeaderFooterArgs) -> Result<()> {
+    let params = ops::HeaderFooterParams {
+        section_index: a.section,
+        kind,
+        slot: a.slot,
+        text: a.text,
+        align: a.align,
+        page_numbers: a.page_numbers,
+        clear: a.clear,
+        inherit: a.inherit,
+        author: None,
+        strip_signatures: a.strip_signatures,
+    };
+    print_updated(
+        &ops::header_footer(&a.file, a.output.as_deref(), params)?,
+        a.json,
+    )
+}
+
 fn print_revisions(file: &Path, json: bool) -> Result<()> {
     let revisions = ops::revisions(file)?;
     if json {
@@ -934,6 +1227,10 @@ fn print_revisions(file: &Path, json: bool) -> Result<()> {
             RevisionKind::Delete => ("-", clean(&r.text)),
             RevisionKind::ParagraphMarkDelete => ("-", "¶".to_string()),
             RevisionKind::ParagraphMarkInsert => ("+", "¶".to_string()),
+            RevisionKind::MoveFrom => ("<-", clean(&r.text)),
+            RevisionKind::MoveTo => ("->", clean(&r.text)),
+            RevisionKind::RunPropsChange => ("~", clean(&r.text)),
+            RevisionKind::ParagraphPropsChange => ("¶~", clean(&r.text)),
         };
         println!(
             "#{}\t{sign}\t{}\t{}\t{}\t{text}",

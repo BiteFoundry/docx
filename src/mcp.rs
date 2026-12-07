@@ -1,7 +1,8 @@
 //! MCP tools (`docx_outline`, `docx_stats`, `docx_get`, `docx_diff`, `docx_revisions_list`,
 //! `docx_comments_list`, `docx_fill`, `docx_new`, `docx_set_paragraph`, `docx_table_edit`,
-//! `docx_image_insert`, `docx_compare`, `docx_revisions_review`, `docx_comments_edit`) over stdio
-//! and HTTP `/mcp`.
+//! `docx_image_insert`, `docx_compare`, `docx_revisions_review`, `docx_comments_edit`,
+//! `docx_notes_list`, `docx_page_setup`, `docx_header_footer`, `docx_notes_edit`,
+//! `docx_export_pdf`) over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
@@ -9,11 +10,13 @@ use anyhow::Result;
 use bitefoundry_mcp::{
     run_stdio, Args, BoxFuture, McpError, McpHandler, McpServerConfig, McpToolDef, ToolCallOutput,
 };
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::ops::{
-    self, CommentEditParams, InsertImageParams, PathScope, ReviewRevisionsParams,
-    SetParagraphParams, TableEditParams,
+    self, CommentEditParams, HeaderFooterParams, InsertImageParams, NoteEditParams,
+    PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams, SetParagraphParams,
+    TableEditParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
@@ -91,6 +94,11 @@ impl DocxMcp {
                     }),
                     &["old_path", "new_path"],
                 ),
+            ),
+            McpToolDef::read_only(
+                "docx_notes_list",
+                "Footnotes and endnotes: kind, id, display mark, text and the paragraph path each is referred to from",
+                path_only(),
             ),
             McpToolDef::write(
                 "docx_fill",
@@ -212,25 +220,105 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_image_insert",
-                "Insert an image file (PNG, JPEG, ...) as an inline picture and save in place, or to output_path when given. Returns the path it created. Fails without writing on a digitally signed document unless strip_signatures is true",
+                "Insert an image file (PNG, JPEG, ...) as an inline picture, or with action \"resize\" resize the image drawing_index of paragraph target, and save in place, or to output_path when given. Insert returns the path it created. Fails without writing on a digitally signed document unless strip_signatures is true",
                 schema(
                     json!({
                         "path": path,
-                        "image_path": { "type": "string", "description": "Image file to insert" },
+                        "action": { "type": "string", "enum": ["insert", "resize"], "default": "insert" },
+                        "image_path": { "type": "string", "description": "insert: image file to insert (required)" },
+                        "target": { "type": "string", "description": "resize: paragraph that holds the image, e.g. \"/body/p[2]\" (required)" },
+                        "drawing_index": { "type": "integer", "minimum": 0, "default": 0, "description": "resize: 0-based image in target" },
+                        "height_mm": { "type": "number", "description": "resize: new height in millimetres; with only width_mm or height_mm the other keeps the aspect ratio" },
                         "after": {
                             "type": "string",
                             "description": "Block to insert after, e.g. \"/body/p[2]\" (default: start of the body)"
                         },
                         "width_mm": {
                             "type": "number",
-                            "description": "Displayed width in millimetres, up to 500; the height keeps the aspect ratio"
+                            "description": "Displayed width in millimetres (insert: up to 500); the height keeps the aspect ratio"
                         },
                         "alt_name": { "type": "string", "description": "Alternative text (default: the image file name)" },
                         "author": author,
                         "strip_signatures": strip_signatures,
                         "output_path": output_path
                     }),
-                    &["path", "image_path"],
+                    &["path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_page_setup",
+                "Change the paper, orientation, margins, first-page header and page numbering of one section and save in place, or to output_path when given. Only the given properties change",
+                schema(
+                    json!({
+                        "path": path,
+                        "section_index": { "type": "integer", "minimum": 0, "description": "0-based section (default: the last one)" },
+                        "paper": { "type": "string", "enum": ["a4", "letter", "a5", "legal"] },
+                        "landscape": { "type": "boolean" },
+                        "margin_top_mm": { "type": "number" },
+                        "margin_bottom_mm": { "type": "number" },
+                        "margin_left_mm": { "type": "number", "minimum": 0 },
+                        "margin_right_mm": { "type": "number", "minimum": 0 },
+                        "margin_header_mm": { "type": "number", "minimum": 0, "description": "Distance of the header from the top edge of the paper" },
+                        "margin_footer_mm": { "type": "number", "minimum": 0, "description": "Distance of the footer from the bottom edge of the paper" },
+                        "margin_gutter_mm": { "type": "number", "minimum": 0 },
+                        "different_first_page": { "type": "boolean", "description": "Give the first page of the section its own header and footer" },
+                        "page_num_start": { "type": "integer", "minimum": 0, "description": "Number of the section's first page" },
+                        "clear_page_num_start": { "type": "boolean", "default": false },
+                        "page_num_fmt": { "type": "string", "description": "decimal, lowerRoman, upperRoman, lowerLetter or upperLetter" },
+                        "clear_page_num_fmt": { "type": "boolean", "default": false },
+                        "strip_signatures": strip_signatures,
+                        "output_path": output_path
+                    }),
+                    &["path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_header_footer",
+                "Set one header or footer of a section to text and / or page numbers, clear it, or make it inherit the section before, and save in place, or to output_path when given. Pass exactly one of text / page_numbers, clear and inherit",
+                schema(
+                    json!({
+                        "path": path,
+                        "section_index": { "type": "integer", "minimum": 0, "description": "0-based section (default: the last one)" },
+                        "kind": { "type": "string", "enum": ["header", "footer"] },
+                        "slot": { "type": "string", "enum": ["default", "first", "even"], "default": "default" },
+                        "text": { "type": "string" },
+                        "align": { "type": "string", "enum": ["left", "center", "right", "justify"] },
+                        "page_numbers": { "type": "string", "enum": ["plain_center", "page_of_total"], "description": "A centred page number, or \"Page 1 of 2\"" },
+                        "clear": { "type": "boolean", "default": false },
+                        "inherit": { "type": "boolean", "default": false },
+                        "strip_signatures": strip_signatures,
+                        "output_path": output_path
+                    }),
+                    &["path", "kind"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_notes_edit",
+                "Add a footnote or endnote referred to from a paragraph, replace the text of one, or delete one with its reference, and save in place, or to output_path when given",
+                schema(
+                    json!({
+                        "path": path,
+                        "action": { "type": "string", "enum": ["add", "edit", "delete"] },
+                        "kind": { "type": "string", "enum": ["footnote", "endnote"], "default": "footnote" },
+                        "target": { "type": "string", "description": "add: paragraph the note is referred to from, e.g. \"/body/p[2]\"" },
+                        "at_char": { "type": "integer", "minimum": 0, "description": "add: 0-based character the reference goes before (default: paragraph end)" },
+                        "id": { "type": "integer", "description": "edit / delete: note id from docx_notes_list" },
+                        "text": { "type": "string", "description": "add / edit: note text" },
+                        "strip_signatures": strip_signatures,
+                        "output_path": output_path
+                    }),
+                    &["path", "action"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_export_pdf",
+                "Write the document as a searchable PDF to output_path, which must differ from path: its pages, headers, footers, tables, images, notes and links as printed. Returns the page count and bytes written. A digitally signed document exports too",
+                schema(
+                    json!({
+                        "path": path,
+                        "output_path": { "type": "string", "description": "Where to write the PDF" }
+                    }),
+                    &["path", "output_path"],
                 ),
             ),
             McpToolDef::write(
@@ -305,6 +393,10 @@ fn op_error(err: anyhow::Error) -> McpError {
     McpError::invalid_params(format!("{err:#}"))
 }
 
+fn params<T: DeserializeOwned>(raw: &Value) -> Result<T, McpError> {
+    serde_json::from_value(raw.clone()).map_err(|e| McpError::invalid_params(e.to_string()))
+}
+
 impl McpHandler for DocxMcp {
     fn tools(&self) -> &[McpToolDef] {
         &self.tools
@@ -318,7 +410,11 @@ impl McpHandler for DocxMcp {
         Box::pin(async move {
             let args = Args::new(&raw)?;
             match name {
-                "docx_outline" | "docx_stats" | "docx_revisions_list" | "docx_comments_list" => {
+                "docx_outline"
+                | "docx_stats"
+                | "docx_revisions_list"
+                | "docx_comments_list"
+                | "docx_notes_list" => {
                     args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     match name {
@@ -331,6 +427,10 @@ impl McpHandler for DocxMcp {
                         "docx_revisions_list" => {
                             let revisions = ops::revisions(&path).map_err(op_error)?;
                             ToolCallOutput::json_structured(&json!({ "revisions": revisions }))
+                        }
+                        "docx_notes_list" => {
+                            let notes = ops::notes_list(&path).map_err(op_error)?;
+                            ToolCallOutput::json_structured(&json!({ "notes": notes }))
                         }
                         _ => {
                             let comments = ops::comments(&path).map_err(op_error)?;
@@ -514,22 +614,89 @@ impl McpHandler for DocxMcp {
                 "docx_image_insert" => {
                     args.reject_unknown(&[
                         "path",
+                        "action",
                         "image_path",
                         "after",
+                        "target",
+                        "drawing_index",
                         "width_mm",
+                        "height_mm",
                         "alt_name",
                         "author",
                         "strip_signatures",
                         "output_path",
                     ])?;
                     let path = self.path(&args.required_str("path")?)?;
-                    let image = self.path(&args.required_str("image_path")?)?;
                     let output = self.output(&args)?;
-                    let params: InsertImageParams = serde_json::from_value(raw.clone())
-                        .map_err(|e| McpError::invalid_params(e.to_string()))?;
+                    let output = output.as_deref();
+                    let result = match args.optional_str("action")?.as_deref() {
+                        Some("resize") => {
+                            ops::resize_image(&path, output, params::<ResizeImageParams>(&raw)?)
+                        }
+                        None | Some("insert") => {
+                            let image = self.path(&args.required_str("image_path")?)?;
+                            let params = params::<InsertImageParams>(&raw)?;
+                            ops::insert_image(&path, &image, output, params)
+                        }
+                        Some(other) => {
+                            Err(anyhow::anyhow!("action {other:?} is not insert or resize"))
+                        }
+                    };
+                    ToolCallOutput::json_structured(&result.map_err(op_error)?)
+                }
+                "docx_page_setup" | "docx_header_footer" | "docx_notes_edit" => {
+                    let known: &[&str] = match name {
+                        "docx_page_setup" => &[
+                            "section_index",
+                            "paper",
+                            "landscape",
+                            "margin_top_mm",
+                            "margin_bottom_mm",
+                            "margin_left_mm",
+                            "margin_right_mm",
+                            "margin_header_mm",
+                            "margin_footer_mm",
+                            "margin_gutter_mm",
+                            "different_first_page",
+                            "page_num_start",
+                            "clear_page_num_start",
+                            "page_num_fmt",
+                            "clear_page_num_fmt",
+                        ],
+                        "docx_header_footer" => &[
+                            "section_index",
+                            "kind",
+                            "slot",
+                            "text",
+                            "align",
+                            "page_numbers",
+                            "clear",
+                            "inherit",
+                        ],
+                        _ => &["action", "kind", "target", "at_char", "id", "text"],
+                    };
+                    let shared = ["path", "output_path", "strip_signatures"];
+                    args.reject_unknown(&[known, &shared[..]].concat())?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let output = output.as_deref();
+                    let result = match name {
+                        "docx_page_setup" => {
+                            ops::page_setup(&path, output, params::<PageSetupParams>(&raw)?)
+                        }
+                        "docx_header_footer" => {
+                            ops::header_footer(&path, output, params::<HeaderFooterParams>(&raw)?)
+                        }
+                        _ => ops::notes_edit(&path, output, params::<NoteEditParams>(&raw)?),
+                    };
+                    ToolCallOutput::json_structured(&result.map_err(op_error)?)
+                }
+                "docx_export_pdf" => {
+                    args.reject_unknown(&["path", "output_path"])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.path(&args.required_str("output_path")?)?;
                     ToolCallOutput::json_structured(
-                        &ops::insert_image(&path, &image, output.as_deref(), params)
-                            .map_err(op_error)?,
+                        &ops::export_pdf(&path, &output).map_err(op_error)?,
                     )
                 }
                 other => Err(McpError::unknown_tool(other)),

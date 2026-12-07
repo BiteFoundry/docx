@@ -10,12 +10,15 @@ use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DocDiff, DocEdit,
     DocOutline, DocStats, DocTarget, DocxDocument, EditOptions, EditOutcome, FillOutcome,
-    GetContent, ListKind, ListSpec, ParagraphAlign, ParagraphIndent, ParagraphSpacing, PropChange,
-    RevisionItem, StyledRunInput, TableData, VertAlign,
+    GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind,
+    ListSpec, NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphIndent,
+    ParagraphSpacing, PropChange, RevisionItem, StyledRunInput, TableData, VertAlign,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::pdf::{self, PdfExportOutcome};
 
 /// Target read by `get` when none is given.
 pub const DEFAULT_TARGET: &str = "/body";
@@ -746,6 +749,287 @@ pub fn insert_image(
         params.strip_signatures,
         false,
     )
+}
+
+/// Writes the document at `path` as a PDF to `output`. A signed document exports like any
+/// other: it is only read.
+pub fn export_pdf(path: &Path, output: &Path) -> Result<PdfExportOutcome> {
+    let mut outcome = pdf::export_docx_to_pdf(&open(path)?, Some(path), output)?;
+    outcome.output = shown(output);
+    Ok(outcome)
+}
+
+/// Paper, margins and page numbering of one section, as sent by `docx page-setup`, MCP and HTTP.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PageSetupParams {
+    /// 0-based section; the last one without it.
+    pub section_index: Option<usize>,
+    /// `a4`, `letter`, `a5` or `legal`
+    pub paper: Option<String>,
+    pub landscape: Option<bool>,
+    pub margin_top_mm: Option<f32>,
+    pub margin_bottom_mm: Option<f32>,
+    pub margin_left_mm: Option<f32>,
+    pub margin_right_mm: Option<f32>,
+    pub margin_header_mm: Option<f32>,
+    pub margin_footer_mm: Option<f32>,
+    pub margin_gutter_mm: Option<f32>,
+    pub different_first_page: Option<bool>,
+    pub page_num_start: Option<u32>,
+    pub clear_page_num_start: bool,
+    /// `decimal`, `lowerRoman`, `upperRoman`, `lowerLetter` or `upperLetter`
+    pub page_num_fmt: Option<String>,
+    pub clear_page_num_fmt: bool,
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document.
+    pub strip_signatures: bool,
+}
+
+/// Millimetres as twips. Only the top and bottom margin may be negative.
+fn mm_twips(mm: Option<f32>, name: &str, signed: bool) -> Result<Option<i32>> {
+    match mm {
+        Some(v) if v.is_finite() && (signed || v >= 0.0) => {
+            Ok(Some((v * 1440.0 / 25.4).round() as i32))
+        }
+        Some(v) => bail!("{name} margin {v} mm is not a length"),
+        None => Ok(None),
+    }
+}
+
+/// Changes the paper, margins or page numbering of one section and saves to `output` (default:
+/// in place).
+pub fn page_setup(
+    path: &Path,
+    output: Option<&Path>,
+    params: PageSetupParams,
+) -> Result<EditResult> {
+    let portrait = match params.paper.as_deref() {
+        Some("a4") => Some((11906, 16838)),
+        Some("letter") => Some((12240, 15840)),
+        Some("a5") => Some((8391, 11906)),
+        Some("legal") => Some((12240, 20160)),
+        Some(other) => bail!("paper {other:?} is not a4, letter, a5 or legal"),
+        None => None,
+    };
+    // A named paper comes upright; the engine turns the paper it finds in the file itself.
+    let turned = params.landscape == Some(true);
+    let size = portrait.map(|(w, h)| if turned { (h, w) } else { (w, h) });
+    let unsigned = |mm, name| Ok::<_, anyhow::Error>(mm_twips(mm, name, false)?.map(|v| v as u32));
+    let edit = DocEdit::SetPageSetup {
+        section_index: params.section_index,
+        width_twips: size.map(|s| s.0),
+        height_twips: size.map(|s| s.1),
+        landscape: params.landscape,
+        margin_top_twips: mm_twips(params.margin_top_mm, "top", true)?,
+        margin_bottom_twips: mm_twips(params.margin_bottom_mm, "bottom", true)?,
+        margin_left_twips: unsigned(params.margin_left_mm, "left")?,
+        margin_right_twips: unsigned(params.margin_right_mm, "right")?,
+        margin_header_twips: unsigned(params.margin_header_mm, "header")?,
+        margin_footer_twips: unsigned(params.margin_footer_mm, "footer")?,
+        margin_gutter_twips: unsigned(params.margin_gutter_mm, "gutter")?,
+        different_first_page: params.different_first_page,
+        page_num_start: prop_change(params.page_num_start, params.clear_page_num_start),
+        page_num_fmt: prop_change(params.page_num_fmt, params.clear_page_num_fmt),
+    };
+    let (author, strip) = (params.author, params.strip_signatures);
+    save_edit(path, output, vec![edit], author, strip, false)
+}
+
+/// One header or footer change, as sent by `docx header`, `docx footer`, MCP and HTTP: exactly
+/// one of `text` / `page_numbers`, `clear` and `inherit`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HeaderFooterParams {
+    /// 0-based section; the last one without it.
+    #[serde(default)]
+    pub section_index: Option<usize>,
+    pub kind: HeaderFooterKind,
+    #[serde(default)]
+    pub slot: HeaderFooterSlot,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub align: Option<ParagraphAlign>,
+    #[serde(default)]
+    pub page_numbers: Option<PageNumberStyle>,
+    /// Leave the slot blank.
+    #[serde(default)]
+    pub clear: bool,
+    /// Show what the section before shows.
+    #[serde(default)]
+    pub inherit: bool,
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document.
+    #[serde(default)]
+    pub strip_signatures: bool,
+}
+
+/// Sets, clears or un-sets one header or footer of a section and saves to `output` (default: in
+/// place).
+pub fn header_footer(
+    path: &Path,
+    output: Option<&Path>,
+    params: HeaderFooterParams,
+) -> Result<EditResult> {
+    let sets = params.text.is_some() || params.page_numbers.is_some();
+    let action = match (sets, params.clear, params.inherit) {
+        (true, false, false) => HeaderFooterAction::Set {
+            text_runs: Vec::from_iter(params.text.map(|text| StyledRunInput {
+                text,
+                ..StyledRunInput::default()
+            })),
+            align: params.align,
+            page_numbers: params.page_numbers,
+        },
+        (false, true, false) => HeaderFooterAction::Clear,
+        (false, false, true) => HeaderFooterAction::Inherit,
+        _ => bail!("pass exactly one of text / page_numbers, clear and inherit"),
+    };
+    let edit = DocEdit::SetHeaderFooter {
+        section_index: params.section_index,
+        kind: params.kind,
+        slot: params.slot,
+        action,
+    };
+    let (author, strip) = (params.author, params.strip_signatures);
+    save_edit(path, output, vec![edit], author, strip, false)
+}
+
+/// Footnotes and endnotes with their marks, text and the paragraph each is referred to from.
+pub fn notes_list(path: &Path) -> Result<Vec<NoteItem>> {
+    Ok(open(path)?.notes().to_vec())
+}
+
+fn footnote() -> NoteKind {
+    NoteKind::Footnote
+}
+
+/// One footnote or endnote edit, as sent by `docx notes`, MCP and HTTP.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NoteEditParams {
+    /// `add`, `edit` or `delete`
+    pub action: String,
+    #[serde(default = "footnote")]
+    pub kind: NoteKind,
+    /// `add`: paragraph the note is referred to from.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// `add`: 0-based character the reference goes before (default: paragraph end).
+    #[serde(default)]
+    pub at_char: Option<usize>,
+    /// `edit` / `delete`: note to change, as listed by `notes list`.
+    #[serde(default)]
+    pub id: Option<i32>,
+    /// `add` / `edit`: note text.
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document.
+    #[serde(default)]
+    pub strip_signatures: bool,
+}
+
+/// Adds, rewrites or deletes one footnote or endnote and saves to `output` (default: in place).
+pub fn notes_edit(
+    path: &Path,
+    output: Option<&Path>,
+    params: NoteEditParams,
+) -> Result<EditResult> {
+    let kind = params.kind;
+    let edit = match params.action.as_str() {
+        "add" => DocEdit::AddNote {
+            kind,
+            path: need(after_path(params.target.as_deref())?, "target")?,
+            at_char: params.at_char,
+            text: need(params.text, "text")?,
+        },
+        "edit" => DocEdit::EditNote {
+            kind,
+            id: need(params.id, "id")?,
+            text: need(params.text, "text")?,
+        },
+        "delete" => DocEdit::DeleteNote {
+            kind,
+            id: need(params.id, "id")?,
+        },
+        other => bail!("action {other:?} is not add, edit or delete"),
+    };
+    let (author, strip) = (params.author, params.strip_signatures);
+    save_edit(path, output, vec![edit], author, strip, false)
+}
+
+/// One image resize, as sent by `docx image resize`, MCP and HTTP.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ResizeImageParams {
+    /// Paragraph that holds the image.
+    pub target: String,
+    /// 0-based image in that paragraph.
+    #[serde(default)]
+    pub drawing_index: usize,
+    /// New width and height; with only one of them the other keeps the aspect ratio.
+    #[serde(default)]
+    pub width_mm: Option<f32>,
+    #[serde(default)]
+    pub height_mm: Option<f32>,
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Remove digital signatures instead of refusing to edit a signed document.
+    #[serde(default)]
+    pub strip_signatures: bool,
+}
+
+/// Resizes one inline image and saves to `output` (default: in place).
+pub fn resize_image(
+    path: &Path,
+    output: Option<&Path>,
+    params: ResizeImageParams,
+) -> Result<EditResult> {
+    let target = DocTarget::parse(&params.target)?;
+    let emu = |mm: Option<f32>, name: &str| match mm {
+        Some(v) if v.is_finite() && v > 0.0 => Ok(Some((f64::from(v) * 36_000.0).round() as u64)),
+        Some(v) => bail!("image {name} {v} mm must be more than 0"),
+        None => Ok(None),
+    };
+    // The side that was not given follows the image's present aspect ratio: `new * other / of`.
+    let keep_ratio = |new: u64, width_given: bool| -> Result<u64> {
+        let GetContent::Paragraph(p) = open(path)?.get(&target)? else {
+            bail!("{} is not a paragraph", params.target);
+        };
+        let size = p.segments.iter().find_map(|seg| match seg {
+            InlineSegment::Image {
+                drawing_index,
+                width_emu,
+                height_emu,
+                ..
+            } if *drawing_index == params.drawing_index => Some((*width_emu, *height_emu)),
+            _ => None,
+        });
+        let (w, h) = size
+            .with_context(|| format!("{} has no image {}", params.target, params.drawing_index))?;
+        let (of, other) = if width_given { (w, h) } else { (h, w) };
+        let scaled = (u128::from(new) * u128::from(other)).checked_div(u128::from(of));
+        let scaled = scaled.context("the image has no size to keep the aspect ratio of")?;
+        Ok(u64::try_from(scaled).unwrap_or(u64::MAX))
+    };
+    let (width, height) = match (
+        emu(params.width_mm, "width")?,
+        emu(params.height_mm, "height")?,
+    ) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, keep_ratio(w, true)?),
+        (None, Some(h)) => (keep_ratio(h, false)?, h),
+        (None, None) => bail!("pass width_mm, height_mm or both"),
+    };
+    let edit = DocEdit::ResizeImage {
+        path: target.to_path_string(),
+        drawing_index: params.drawing_index,
+        width_emu: width,
+        height_emu: height,
+    };
+    let (author, strip) = (params.author, params.strip_signatures);
+    save_edit(path, output, vec![edit], author, strip, false)
 }
 
 /// Reads `--data`: a UTF-8 JSON object whose values are all strings.
