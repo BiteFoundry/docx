@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
-    CellVAlign, DiffKind, EditOutcome, FillOutcome, HeaderFooterKind, HeaderFooterSlot,
+    CellVAlign, DiffKind, EditOutcome, FieldKind, FillOutcome, HeaderFooterKind, HeaderFooterSlot,
     MarkdownRevisionView, NoteKind, PageNumberStyle, ParagraphAlign, RevisionKind, TabAlign,
     TabLeader, TabStop, VertAlign,
 };
@@ -12,7 +12,7 @@ use bitefoundry_runtime::sanitize_terminal_inline;
 use clap::{Args, Parser, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
 
-use crate::{mcp, ops, serve, tui};
+use crate::{mcp, merge_cli::MergeParams, ops, serve, tui};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -68,6 +68,56 @@ fn parse_tab(raw: &str) -> Result<TabStop> {
             .context("tab leader is none, dot, hyphen or underscore")?
             .unwrap_or_default(),
     })
+}
+
+#[derive(Debug, Args)]
+pub struct MailMergeArgs {
+    pub template: PathBuf,
+    /// Records: a CSV file with a header row, or a .json file holding an array of objects
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Directory the merged documents go to (created when missing)
+    #[arg(long)]
+    pub out_dir: PathBuf,
+    /// Name each document after this column instead of 0001.docx, 0002.docx, ...
+    #[arg(long)]
+    pub name_field: Option<String>,
+    /// Timestamp every DATE field is set to, e.g. 2026-01-31T09:00:00Z
+    #[arg(long)]
+    pub date: Option<String>,
+    /// Merge records that lack a value the template asks for, leaving that field empty
+    #[arg(long)]
+    pub allow_missing: bool,
+    /// Merge a protected template anyway and remove its protection from the outputs
+    #[arg(long)]
+    pub force_unprotect: bool,
+    /// Remove digital signatures instead of refusing a signed template
+    #[arg(long)]
+    pub strip_signatures: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TocUpdateArgs {
+    pub file: PathBuf,
+    /// Save a copy here instead of in place
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    /// Update a protected document anyway and remove its protection from the output
+    #[arg(long)]
+    pub force_unprotect: bool,
+    /// Remove digital signatures instead of refusing a signed document
+    #[arg(long)]
+    pub strip_signatures: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TocAction {
+    /// Rebuild the entries and page numbers of the existing table of contents
+    Update(TocUpdateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -771,6 +821,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List the fields of the body, headers and footers, and the table of contents
+    Fields {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mail merge: one document per record of a CSV or JSON file
+    Merge(Box<MailMergeArgs>),
+    /// Table of contents: docx toc update <FILE>
+    Toc {
+        #[command(subcommand)]
+        action: TocAction,
+    },
     /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf>
     Export(Box<ExportArgs>),
     /// Create a document from a Markdown file: docx import-md <FILE> -o <OUT>
@@ -803,7 +866,7 @@ pub enum Command {
         /// Hide and refuse the write tools (docx_fill, docx_new, docx_set_paragraph,
         /// docx_table_edit, docx_image_insert, docx_compare, docx_revisions_review,
         /// docx_comments_edit, docx_page_setup, docx_header_footer, docx_notes_edit,
-        /// docx_export_pdf, docx_sanitize)
+        /// docx_export_pdf, docx_sanitize, docx_merge, docx_toc_update)
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
@@ -813,7 +876,8 @@ pub enum Command {
     /// Run the HTTP API (/api/outline, /api/stats, /api/get, /api/diff, /api/revisions,
     /// /api/comments, /api/fill, /api/new, /api/set, /api/table, /api/image, /api/compare,
     /// /api/revisions/review, /api/comments/edit, /api/notes, /api/notes/edit, /api/page-setup,
-    /// /api/header-footer, /api/export/pdf, /api/styles, /api/sanitize, /mcp)
+    /// /api/header-footer, /api/export/pdf, /api/styles, /api/sanitize, /api/fields, /api/merge,
+    /// /api/toc/update, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -841,6 +905,7 @@ impl Cli {
                 | Command::Revisions { json: true, .. }
                 | Command::Comments { json: true, .. }
                 | Command::Fill { json: true, .. }
+                | Command::Fields { json: true, .. }
                 | Command::Styles { json: true, .. }
                 | Command::Image { json: true, .. }
                 | Command::Notes { json: true, .. },
@@ -850,6 +915,10 @@ impl Cli {
             Some(Command::Sanitize(args)) => args.json,
             Some(Command::Table(args)) => args.json,
             Some(Command::Export(args)) => args.json,
+            Some(Command::Merge(args)) => args.json,
+            Some(Command::Toc {
+                action: TocAction::Update(args),
+            }) => args.json,
             Some(Command::ImportMd(args)) => args.json,
             Some(Command::ExportMd(args)) => args.json,
             Some(Command::ExportRtf(args)) => args.json,
@@ -1486,6 +1555,60 @@ pub async fn run(cli: Cli) -> Result<()> {
             print_fill(&result.output, &result.outcome);
             Ok(())
         }
+        Command::Fields { file, json } => {
+            let result = ops::fields(&file)?;
+            if json {
+                return print_json(&result);
+            }
+            for f in &result.fields {
+                let (kind, text) = (field_kind(&f.kind), clean(&f.cached_result));
+                println!("{}\t{}\t{kind}\t{text}", clean(&f.story), f.start_path);
+            }
+            if let Some(toc) = &result.toc {
+                let (min, max) = (toc.min_level, toc.max_level);
+                let entries = toc.existing_entries;
+                println!("toc: levels {min}-{max}, {entries} entries");
+            }
+            Ok(())
+        }
+        Command::Merge(args) => {
+            let params = MergeParams {
+                name_field: args.name_field,
+                eval_date_utc: args.date,
+                strict_missing: !args.allow_missing,
+                force_unprotect: args.force_unprotect,
+                strip_signatures: args.strip_signatures,
+            };
+            let result = ops::merge(
+                &args.template,
+                Some(&args.data),
+                None,
+                &args.out_dir,
+                &params,
+            )?;
+            if args.json {
+                return print_json(&result);
+            }
+            for output in &result.outputs {
+                println!("{}", clean(&output.output));
+            }
+            let (count, dir) = (result.outputs.len(), clean(&result.out_dir));
+            println!("Merged {count} documents into {dir}");
+            Ok(())
+        }
+        Command::Toc {
+            action: TocAction::Update(args),
+        } => {
+            let (force, strip) = (args.force_unprotect, args.strip_signatures);
+            let result = ops::toc_update(&args.file, args.output.as_deref(), force, strip)?;
+            if args.json {
+                return print_json(&result);
+            }
+            let (entries, passes) = (result.entries, result.iterations);
+            let output = clean(&result.output);
+            println!("Updated TOC of {output}: {entries} entries in {passes} passes");
+            Ok(())
+        }
         Command::Mcp { read_only, root } => mcp::run(read_only, root.as_deref()).await,
         Command::Serve {
             host,
@@ -1583,6 +1706,22 @@ fn print_export(what: &str, result: &ops::ExportTextResult, json: bool) -> Resul
         (None, None) => {}
     }
     Ok(())
+}
+
+/// The field keyword, e.g. PAGE or MERGEFIELD.
+fn field_kind(kind: &FieldKind) -> String {
+    match kind {
+        FieldKind::Page => "PAGE",
+        FieldKind::NumPages => "NUMPAGES",
+        FieldKind::SectionPages => "SECTIONPAGES",
+        FieldKind::Date { .. } => "DATE",
+        FieldKind::Ref { .. } => "REF",
+        FieldKind::PageRef { .. } => "PAGEREF",
+        FieldKind::Toc { .. } => "TOC",
+        FieldKind::MergeField { .. } => "MERGEFIELD",
+        FieldKind::Other(keyword) => return clean(keyword),
+    }
+    .to_string()
 }
 
 fn clean(text: &str) -> String {

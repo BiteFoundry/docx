@@ -3,7 +3,8 @@
 //! `docx_image_insert`, `docx_compare`, `docx_revisions_review`, `docx_comments_edit`,
 //! `docx_notes_list`, `docx_styles_list`, `docx_page_setup`, `docx_header_footer`,
 //! `docx_notes_edit`, `docx_export_pdf`, `docx_sanitize`, `docx_export_md`, `docx_export_rtf`,
-//! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`) over stdio and HTTP `/mcp`.
+//! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`, `docx_fields_list`,
+//! `docx_merge`, `docx_toc_update`) over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,7 @@ use bitefoundry_mcp::{
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
+use crate::merge_cli::MergeParams;
 use crate::ops::{
     self, CommentEditParams, Forced, HeaderFooterParams, InsertImageParams, NoteEditParams,
     PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams,
@@ -173,6 +175,11 @@ impl DocxMcp {
             McpToolDef::read_only(
                 "docx_export_rtf",
                 "The document as RTF with Korean text as Unicode escapes. Returns rtf and its size in bytes",
+                path_only(),
+            ),
+            McpToolDef::read_only(
+                "docx_fields_list",
+                "Fields of the body, headers and footers (story part, paragraph path, kind such as page / date / ref / merge_field / toc, instruction and cached result) and toc: the switches, heading levels and entry count of the table of contents, or null without one",
                 path_only(),
             ),
             McpToolDef::write(
@@ -507,6 +514,41 @@ impl DocxMcp {
                         "output_path": { "type": "string", "description": "Where to write the RTF" }
                     }),
                     &["path", "output_path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_merge",
+                "Mail merge: write one document per record into out_dir (created when missing), replacing {{key}} placeholders and MERGEFIELD results in the body, tables, headers and footers. Records come from data_path (CSV with a header row, or a .json array of objects) or from records: exactly one of the two. Files are named 0001.docx, 0002.docx, ... or after name_field, made safe as a file name. Writes nothing when any record cannot be merged",
+                schema(
+                    json!({
+                        "path": { "type": "string", "description": "Template document (.docx or .docm)" },
+                        "data_path": { "type": "string", "description": "CSV or .json file of records" },
+                        "records": {
+                            "type": "array",
+                            "items": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean", "null"] } },
+                            "description": "Records given inline, e.g. [{\"name\": \"Kim\"}]"
+                        },
+                        "out_dir": { "type": "string", "description": "Directory the merged documents go to" },
+                        "name_field": { "type": "string", "description": "Column whose value names each document" },
+                        "eval_date_utc": { "type": "string", "description": "Timestamp every DATE field is set to, e.g. 2026-01-31T09:00:00Z" },
+                        "strict_missing": { "type": "boolean", "default": true, "description": "Refuse the batch when a record lacks a value the template asks for; false leaves that field empty" },
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path", "out_dir"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_toc_update",
+                "Rebuild the existing table of contents from the headings its switches list, with the page number each heading is on once the new entries are in place, and save in place, or to output_path when given. Keeps the field's switches and a content control around it. Fails without writing on a document with no table of contents",
+                schema(
+                    json!({
+                        "path": path,
+                        "output_path": output_path,
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path"],
                 ),
             ),
         ];
@@ -935,6 +977,52 @@ impl McpHandler for DocxMcp {
                         (false, true) => ToolCallOutput::json_structured(&result.keyed("markdown")),
                         (false, false) => ToolCallOutput::json_structured(&result.keyed("rtf")),
                     }
+                }
+                "docx_fields_list" => {
+                    args.reject_unknown(&["path"])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    ToolCallOutput::json_structured(&ops::fields(&path).map_err(op_error)?)
+                }
+                "docx_merge" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "data_path",
+                        "records",
+                        "out_dir",
+                        "name_field",
+                        "eval_date_utc",
+                        "strict_missing",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let out_dir = self.path(&args.required_str("out_dir")?)?;
+                    let data = match args.optional_str("data_path")? {
+                        Some(raw) => Some(self.path(&raw)?),
+                        None => None,
+                    };
+                    let merge = params::<MergeParams>(&raw)?;
+                    let records = args.get("records").filter(|v| !v.is_null());
+                    ToolCallOutput::json_structured(
+                        &ops::merge(&path, data.as_deref(), records, &out_dir, &merge)
+                            .map_err(op_error)?,
+                    )
+                }
+                "docx_toc_update" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "output_path",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
+                    let strip = args.optional_bool("strip_signatures")?.unwrap_or(false);
+                    ToolCallOutput::json_structured(
+                        &ops::toc_update(&path, output.as_deref(), force, strip)
+                            .map_err(op_error)?,
+                    )
                 }
                 "docx_import_md" => {
                     args.reject_unknown(&["output_path", "markdown_path", "markdown"])?;
