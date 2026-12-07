@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/docx-linux-arm64",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Prebuilt docx binary for Linux arm64",
   "repository": {
     "type": "git",
