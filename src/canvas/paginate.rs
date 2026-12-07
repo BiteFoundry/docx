@@ -6,13 +6,13 @@ use std::collections::HashMap;
 
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
-    BodyBlock, CellFootprint, DocxDocument, HeaderFooterKind, HeaderFooterSlot, InlineSegment,
-    NoteKind, PageFieldKind, ParagraphAlign, SectionBreakType, SectionSetup, StyledRunInput,
-    VertAlign,
+    BodyBlock, CellFootprint, DocxDocument, FloatingAnchor, FloatingWrap, HeaderFooterKind,
+    HeaderFooterSlot, InlineSegment, NoteKind, PageFieldKind, ParagraphAlign, SectionBreakType,
+    SectionSetup, StyledRunInput, VertAlign, WrapSide,
 };
 use cosmic_text::{Buffer, Cursor, Edit, FontSystem};
 
-use super::image::IMAGE_GAP;
+use super::image::{ImageItem, EMU_PER_PX, IMAGE_GAP};
 use super::layout::{
     normalize_runs, runs_from_segments, twips_to_px, BlockId, BoxJoin, BoxPaint, CanvasBlock,
     Focus, InlineAnchorKind, MarkupView, ParaBlock,
@@ -26,6 +26,10 @@ pub const FOOTNOTE_RULE_GAP_PX: i32 = 14;
 pub const CELL_PAD_X_PX: i32 = 8;
 pub const CELL_PAD_Y_PX: i32 = 5;
 pub const CELL_PARA_GAP_PX: i32 = 4;
+/// Room between the edge of a floating text box and its text.
+pub const FLOAT_PAD_PX: i32 = 6;
+/// Narrowest strip beside a floating drawing that text still flows in.
+const MIN_WRAP_W_PX: i32 = 48;
 
 /// One paragraph inside a header, footer, footnote, or endnote with dynamic fields expanded.
 pub struct ResolvedStoryPara {
@@ -162,6 +166,25 @@ impl PaginatedTable {
     }
 }
 
+/// A floating drawing (`<wp:anchor>`) on its page: a picture or a text box.
+pub struct PageFloat {
+    /// `(x, y, w, h)` in logical 96 dpi px relative to sheet top-left.
+    pub rect_px: (i32, i32, i32, i32),
+    pub behind_doc: bool,
+    pub wrap: FloatingWrap,
+    pub image_part_path: Option<String>,
+    /// The picture, decoded; `None` for a text box.
+    pub image: Option<ImageItem>,
+    /// A text box is painted with its fill and outline even when it holds no text.
+    pub textbox: bool,
+    /// Text of each paragraph of the text box, from the one branch the document shows.
+    pub textbox_lines: Vec<String>,
+    /// `textbox_lines` shaped at the width of the box less its padding.
+    pub textbox_paras: Vec<ResolvedStoryPara>,
+    pub fill_rgb: Option<[u8; 3]>,
+    pub border_rgb: Option<[u8; 3]>,
+}
+
 /// One physical printed/rendered page sheet.
 pub struct PageSheet {
     pub page_index: usize,
@@ -186,6 +209,13 @@ pub struct PageSheet {
     /// Sheet-relative Y of the separator rule above the footnotes; on a page that has only
     /// endnotes, of the rule above those.
     pub footnote_rule_y_px: Option<i32>,
+    /// `(x, w, y0, y1)` of each text column of the sections that have several, down to the
+    /// bottom of the tallest column of its section on this page.
+    pub column_bands: Vec<(i32, i32, i32, i32)>,
+    /// `(x, y0, y1)` of the line between two columns of a section that asks for one.
+    pub column_separators: Vec<(i32, i32, i32)>,
+    /// Floating drawings anchored to a paragraph that starts on this page.
+    pub floats: Vec<PageFloat>,
 }
 
 /// Result of hit-testing a stacked Paginated Canvas logical coordinate against body content.
@@ -266,9 +296,13 @@ impl PageLayout {
             return None;
         }
         let slice = &sheet.slices[at];
-        let up = at.checked_sub(1).and_then(part);
+        // A neighbour in another column shares no box with this one.
+        let bottom = slice.y_px + slice.h_px;
+        let over = |i: &usize| sheet.slices[*i].y_px + sheet.slices[*i].h_px <= slice.y_px;
+        let up = at.checked_sub(1).filter(over).and_then(part);
         let above = first && up.is_some_and(|(i, up, _, ends)| i + 1 == idx && ends && up.joins(p));
         let down = part(at + 1)
+            .filter(|_| sheet.slices[at + 1].y_px >= bottom)
             .filter(|(i, down, starts, _)| last && *i == idx + 1 && *starts && p.joins(down));
         let below = down.map(|_| sheet.slices[at + 1].y_px - slice.y_px - slice.h_px);
         let rect = (slice.x_px, slice.y_px, slice.w_px, slice.h_px);
@@ -287,8 +321,9 @@ impl PageLayout {
     }
 
     /// What body content is at `(x_px, y_px)`: `x_px` from the left edge of the widest page
-    /// (narrower sheets are centred), `y_px` in stacked scroll space. `None` in a page gap, a
-    /// margin, a header, a footer, the notes, or between two blocks.
+    /// (narrower sheets are centred), `y_px` in stacked scroll space: the slice the point is in,
+    /// else the one nearest above or below it in its text column, else the nearest on the page.
+    /// `None` in a page gap, a margin, a header, a footer or the notes.
     pub fn hit_test_body(
         &self,
         x_px: i32,
@@ -302,9 +337,31 @@ impl PageLayout {
         if !(left..left + w).contains(&x) || !(top..top + h).contains(&y) {
             return None;
         }
-        let on_row = |s: &&PageSlice| (s.y_px..s.y_px + s.h_px).contains(&y);
-        let slice = page.slices.iter().find(on_row)?;
-        let (lx, ly) = (x - slice.x_px, y - slice.y_px);
+        if page.footnote_rule_y_px.is_some_and(|rule| y >= rule) {
+            return None;
+        }
+        // How far `at` is outside `from..from + len`.
+        let off = |from: i32, len: i32, at: i32| (from - at).max(at - (from + len - 1)).max(0);
+        let (dx, dy) = (
+            |s: &PageSlice| off(s.x_px, s.w_px, x),
+            |s: &PageSlice| off(s.y_px, s.h_px, y),
+        );
+        let holds =
+            |b: &&(i32, i32, i32, i32)| (b.0..b.0 + b.1).contains(&x) && (b.2..b.3).contains(&y);
+        let band = page.column_bands.iter().find(holds);
+        let (band_x, band_w) = band.map_or((left, w), |b| (b.0, b.1));
+        let in_band = |s: &&PageSlice| (band_x..band_x + band_w).contains(&s.x_px);
+        let slices = &page.slices;
+        let far = |s: &&PageSlice| i64::from(dx(s)).pow(2) + i64::from(dy(s)).pow(2);
+        let slice = slices
+            .iter()
+            .find(|s| dx(s) == 0 && dy(s) == 0)
+            .or_else(|| slices.iter().filter(in_band).min_by_key(|s| dy(s)))
+            .or_else(|| slices.iter().min_by_key(far))?;
+        let (lx, ly) = (
+            x - slice.x_px,
+            (y - slice.y_px).clamp(0, (slice.h_px - 1).max(0)),
+        );
         let hit = |focus, local_x_px, local_y_px, image_idx| PaginatedHit {
             page_index: page.page_index,
             focus,
@@ -923,6 +980,134 @@ impl Geom {
     }
 }
 
+/// The box, with the distance it keeps, of a floating drawing that text does not run over.
+#[derive(Clone, Copy)]
+struct Excl {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    /// Side the text flows past it on; `None` when text is only above and below it.
+    side: Option<WrapSide>,
+}
+
+/// `(x, width)` in sheet px of each text column of `sec`, whose pages have geometry `g`.
+fn columns_px(sec: &SectionSetup, g: &Geom) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    if sec.columns.num > 1 {
+        let mut at = 0;
+        let widths = sec
+            .columns
+            .effective_column_widths_twips(g.content_w as u32 * 15);
+        for (width, gap) in widths {
+            out.push((
+                g.left + twips_to_px(at as i32),
+                twips_to_px(width as i32).max(24),
+            ));
+            at += width + gap;
+        }
+    }
+    if out.len() < 2 {
+        return vec![(g.left, g.content_w)];
+    }
+    out
+}
+
+/// Top and height of each line of `para`, then of each image with the gap above it; a floating
+/// image takes no room.
+fn para_units(para: &PaginatedPara) -> Vec<(i32, i32)> {
+    let lines = para.lines.iter().map(|l| (l.y_top_px, l.height_px));
+    let room = |r: &(i32, i32, i32, i32)| match r.2 {
+        0 => (r.1, 0),
+        _ => (r.1 - IMAGE_GAP, r.3 + IMAGE_GAP),
+    };
+    lines.chain(para.image_rects.iter().map(room)).collect()
+}
+
+/// Floating drawing `a` where it lies on a page of geometry `g`, anchored to a paragraph whose
+/// top is at `para_y` in the column `(left, width)`, with what it keeps text out of. `images`
+/// are the pictures of that paragraph.
+fn page_float(
+    fonts: &mut FontSystem,
+    docx: &DocxDocument,
+    a: &FloatingAnchor,
+    images: &[ImageItem],
+    g: &Geom,
+    (left, width): (i32, i32),
+    para_y: i32,
+) -> (PageFloat, Option<Excl>) {
+    let px = |emu: i64| (emu / EMU_PER_PX as i64) as i32;
+    let (w, h) = (
+        px(a.width_emu as i64).max(1),
+        px(a.height_emu as i64).max(1),
+    );
+    let place = |(from, room): (i32, i32), size: i32, align: Option<&str>, offset: i64| match align
+    {
+        Some("center") => from + (room - size) / 2,
+        Some("right" | "bottom" | "outside") => from + room - size,
+        Some(_) => from,
+        None => from + px(offset),
+    };
+    let across = match a.relative_h.as_str() {
+        "page" => (0, g.width_px),
+        "margin" => (g.left, g.content_w),
+        _ => (left, width),
+    };
+    let down = match a.relative_v.as_str() {
+        "page" => (0, g.height_px),
+        "margin" => (g.top, g.content_h),
+        _ => (para_y, h),
+    };
+    let x = place(across, w, a.align_h.as_deref(), a.pos_h_emu);
+    let y = place(down, h, a.align_v.as_deref(), a.pos_v_emu);
+    let target = a.textbox_target.as_deref();
+    let boxed = target.and_then(|t| docx.textboxes().iter().find(|b| b.target == t));
+    let lines = boxed.map_or_else(Vec::new, |b| b.paragraphs.clone());
+    let (mut paras, mut at) = (Vec::new(), 0);
+    for line in &lines {
+        let run = StyledRunInput {
+            text: line.clone(),
+            ..StyledRunInput::default()
+        };
+        let text_w = (w - 2 * FLOAT_PAD_PX).max(1);
+        let mut para = story_para(fonts, vec![run], ParagraphAlign::Left, text_w);
+        para.y_offset_px = at;
+        at += para.height_px;
+        paras.push(para);
+    }
+    let rgb = |hex: Option<&String>| {
+        let hex = hex.filter(|hex| hex.len() == 6)?;
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+    };
+    let image = images.iter().find(|i| i.drawing_index == a.drawing_index);
+    let side = match &a.wrap {
+        FloatingWrap::TopAndBottom => Some(None),
+        FloatingWrap::Square { side } => Some(Some(*side)),
+        FloatingWrap::None | FloatingWrap::Other(_) => None,
+    };
+    let excl = side.map(|side| Excl {
+        x0: x - px(a.dist_l_emu as i64),
+        y0: y - px(a.dist_t_emu as i64),
+        x1: x + w + px(a.dist_r_emu as i64),
+        y1: y + h + px(a.dist_b_emu as i64),
+        side,
+    });
+    let float = PageFloat {
+        rect_px: (x, y, w, h),
+        behind_doc: a.behind_doc,
+        wrap: a.wrap.clone(),
+        image_part_path: a.image_part_path.clone(),
+        image: image.filter(|_| boxed.is_none()).cloned(),
+        textbox: boxed.is_some(),
+        textbox_lines: lines,
+        textbox_paras: paras,
+        fill_rgb: rgb(boxed.and_then(|b| b.fill_color.as_ref())),
+        border_rgb: rgb(boxed.and_then(|b| b.border_color.as_ref())),
+    };
+    (float, excl)
+}
+
 /// A footnote that is being placed: what is left of it.
 struct Pending {
     kind: NoteKind,
@@ -947,6 +1132,21 @@ struct Flow<'a> {
     y: i32,
     /// Footnotes, or what is left of them, that go on the next page.
     carry: Vec<Pending>,
+    /// `(x, width)` of each text column of the section, and the one being filled.
+    cols: Vec<(i32, i32)>,
+    col: usize,
+    /// Sheet-relative top of the section's columns on the last page.
+    col_top: i32,
+    /// A slice is in the column being filled.
+    col_used: bool,
+    /// A column break moved text on the last page: its columns stay as the break left them.
+    col_break: bool,
+    /// First slice of the section on the last page.
+    sec_from: usize,
+    /// What the floating drawings of the last page keep text out of.
+    excl: Vec<Excl>,
+    /// Targets of the floating drawings that are on a page.
+    placed: Vec<String>,
 }
 
 impl Flow<'_> {
@@ -976,7 +1176,280 @@ impl Flow<'_> {
         page.is_none_or(|p| p.slices.is_empty() && p.footnotes.is_empty())
     }
 
+    /// Nothing is in the column yet.
+    fn fresh(&self) -> bool {
+        match self.col {
+            0 => self.blank(),
+            _ => !self.col_used,
+        }
+    }
+
+    /// Goes on in the next column of the page; after the last one, on a new page.
+    fn advance(&mut self) {
+        if self.col + 1 < self.cols.len() {
+            self.col += 1;
+            self.y = self.col_top;
+            self.col_used = false;
+        } else {
+            self.new_page();
+        }
+    }
+
+    /// The columns of the section start at the flow position.
+    fn begin_columns(&mut self) {
+        (self.col, self.col_top) = (0, self.y);
+        (self.col_used, self.col_break) = (false, false);
+    }
+
+    /// Records the columns the section has on the last page, and the lines between them.
+    fn seal(&mut self) {
+        let (top, from) = (self.col_top, self.sec_from);
+        let sep = self.secs[self.sec].columns.sep;
+        let Some(page) = self.out.pages.last_mut() else {
+            return;
+        };
+        let placed = page.slices.get(from..).unwrap_or(&[]);
+        let bottom = placed.iter().map(|s| s.y_px + s.h_px).max();
+        self.sec_from = page.slices.len();
+        let Some(bottom) = bottom.filter(|_| self.cols.len() > 1) else {
+            return;
+        };
+        for (i, &(x, w)) in self.cols.iter().enumerate() {
+            page.column_bands.push((x, w, top, bottom));
+            if let Some(next) = self.cols.get(i + 1).filter(|_| sep) {
+                let mid = (x + w + next.0) / 2;
+                page.column_separators.push((mid, top, bottom));
+            }
+        }
+    }
+
+    /// Ends the section on the last page: its columns are evened out, and the flow goes on
+    /// below the tallest of them.
+    fn end_section(&mut self) {
+        if self.cols.len() > 1 {
+            let balanced = self.balance();
+            let slices = self.out.pages.last().map_or(&[][..], |p| &p.slices);
+            let placed = slices.get(self.sec_from..).unwrap_or(&[]);
+            let bottom = placed.iter().map(|s| s.y_px + s.h_px).max();
+            self.y = match bottom {
+                Some(bottom) if balanced => bottom,
+                Some(bottom) => bottom.max(self.y),
+                None => self.y,
+            };
+            self.col = 0;
+        }
+        self.seal();
+    }
+
+    /// Evens out the columns of the section on the last page: its lines and rows are dealt out
+    /// again over columns of the lowest height that holds them all. Columns of unequal width,
+    /// a column break or a drawing that text flows around leave the page as it was filled, as
+    /// `<w:noColumnBalance/>` does. Returns whether the columns were evened out.
+    fn balance(&mut self) -> bool {
+        /// One line, image or table part: its slice, its place and top in its paragraph, the
+        /// lines of that paragraph, the gap above it, its height and its indent in the column.
+        struct Unit {
+            slice: usize,
+            at: usize,
+            lines: usize,
+            top: i32,
+            gap: i32,
+            h: i32,
+            dx: i32,
+        }
+        let (n, top) = (self.cols.len(), self.col_top);
+        let even = self.cols.iter().all(|c| c.1 == self.cols[0].1);
+        let kept = self.col_break || !self.excl.is_empty() || self.docx.no_column_balance();
+        if n < 2 || !even || kept {
+            return false;
+        }
+        let last = self.out.pages.len() - 1;
+        let from = self.sec_from.min(self.out.pages[last].slices.len());
+        let old = self.out.pages[last].slices.split_off(from);
+        let col_of = |x: i32| self.cols.iter().rposition(|c| c.0 <= x).unwrap_or(0);
+        let (mut units, mut prev) = (Vec::new(), None);
+        for (slice, s) in old.iter().enumerate() {
+            let col = col_of(s.x_px);
+            let above = match prev {
+                Some((c, bottom)) if c == col => bottom,
+                _ => top,
+            };
+            let gap = (s.y_px - above).max(0);
+            let dx = s.x_px - self.cols[col].0;
+            prev = Some((col, s.y_px + s.h_px));
+            let part = match &s.kind {
+                PageSliceKind::Paragraph {
+                    block_idx,
+                    line_start,
+                    line_end,
+                    image_start,
+                    image_end,
+                    ..
+                } => self
+                    .out
+                    .paras
+                    .get(block_idx)
+                    .map(|para| (para, line_start + image_start..line_end + image_end)),
+                PageSliceKind::Table { .. } => None,
+            };
+            let Some((para, range)) = part else {
+                units.push(Unit {
+                    slice,
+                    at: 0,
+                    lines: 0,
+                    top: 0,
+                    gap,
+                    h: s.h_px,
+                    dx,
+                });
+                continue;
+            };
+            let all = para_units(para);
+            for at in range.clone() {
+                units.push(Unit {
+                    slice,
+                    at,
+                    lines: para.lines.len(),
+                    top: all[at].0,
+                    gap: if at == range.start { gap } else { 0 },
+                    h: all[at].1,
+                    dx,
+                });
+            }
+        }
+        // The units of each column, each with the gap it keeps, and the tallest column, when no
+        // column but the last is filled past `target`.
+        let fill = |target: i32| {
+            let (mut col, mut used, mut tallest) = (0, 0, 0);
+            let mut cols = vec![Vec::new(); n];
+            for (i, u) in units.iter().enumerate() {
+                if used > 0 && used + u.gap + u.h > target && col + 1 < n {
+                    (col, used) = (col + 1, 0);
+                }
+                // The top of a column the text moved to starts without the gap.
+                let gap = if used == 0 && col > 0 { 0 } else { u.gap };
+                cols[col].push((i, gap));
+                used += gap + u.h;
+                tallest = tallest.max(used);
+            }
+            (cols, tallest)
+        };
+        let total: i32 = units.iter().map(|u| u.gap + u.h).sum();
+        let full = old.iter().map(|s| s.y_px + s.h_px).max().unwrap_or(top) - top;
+        let lowest = (total + n as i32 - 1) / n as i32;
+        let fit = (lowest.max(1)..=full).find_map(|target| {
+            let (cols, tallest) = fill(target);
+            (tallest <= target).then_some(cols)
+        });
+        let Some(cols) = fit else {
+            self.out.pages[last].slices.extend(old);
+            return false;
+        };
+        let mut out: Vec<PageSlice> = Vec::new();
+        for (c, placed) in cols.iter().enumerate() {
+            // Block and next unit of the paragraph slice being built in this column.
+            let (mut y, mut open) = (top, None);
+            for &(i, gap) in placed {
+                let (u, s) = (&units[i], &old[units[i].slice]);
+                y += gap;
+                let block = match &s.kind {
+                    PageSliceKind::Paragraph { block_idx, .. } => Some(*block_idx),
+                    PageSliceKind::Table { .. } => None,
+                };
+                let grown = out
+                    .last_mut()
+                    .filter(|_| gap == 0 && block.is_some() && open == block.map(|b| (b, u.at)));
+                match (grown, block) {
+                    (Some(slice), _) => {
+                        slice.h_px += u.h;
+                        if let PageSliceKind::Paragraph {
+                            line_end,
+                            image_end,
+                            ..
+                        } = &mut slice.kind
+                        {
+                            *line_end = (u.at + 1).min(u.lines);
+                            *image_end = (u.at + 1).saturating_sub(u.lines);
+                        }
+                    }
+                    (None, block) => out.push(PageSlice {
+                        kind: match block {
+                            Some(block_idx) => PageSliceKind::Paragraph {
+                                block_idx,
+                                line_start: u.at.min(u.lines),
+                                line_end: (u.at + 1).min(u.lines),
+                                image_start: u.at.saturating_sub(u.lines),
+                                image_end: (u.at + 1).saturating_sub(u.lines),
+                                src_y_px: u.top,
+                                is_first: u.at == 0,
+                            },
+                            None => s.kind.clone(),
+                        },
+                        x_px: self.cols[c].0 + u.dx,
+                        y_px: y,
+                        w_px: s.w_px,
+                        h_px: u.h,
+                    }),
+                }
+                open = block.map(|b| (b, u.at + 1));
+                y += u.h;
+            }
+        }
+        self.out.pages[last].slices.extend(out);
+        true
+    }
+
+    /// Bottom of the drawings with text only above and below them that a line `h` px high at
+    /// the flow position would touch.
+    fn band_end(&self, h: i32) -> Option<i32> {
+        let (left, width) = self.cols[self.col];
+        let (top, bottom) = (self.y, self.y + h.max(1));
+        let touched = |e: &&Excl| {
+            e.side.is_none()
+                && (e.y0 < bottom && top < e.y1)
+                && (e.x0 < left + width && left < e.x1)
+        };
+        self.excl.iter().filter(touched).map(|e| e.y1).max()
+    }
+
+    /// `src` shaped `width` px wide. Its images `floating` are floating drawings: they take no
+    /// room in the paragraph.
+    fn shape(&mut self, src: &ParaBlock, width: i32, floating: &[usize]) -> PaginatedPara {
+        let mut p = copy_para(self.fonts, src, self.markup, true);
+        let mut nth = 0;
+        p.images.retain(|_| {
+            nth += 1;
+            !floating.contains(&(nth - 1))
+        });
+        p.layout(self.fonts, 0, 0, width);
+        if self.markup == MarkupView::All {
+            p.project(self.fonts);
+        }
+        let text_h_px = p.text_height();
+        let buffer = take_buffer(&mut p);
+        let (mut rects, mut inline, mut bottom) = (Vec::new(), p.images.iter(), text_h_px);
+        for i in 0..src.images.len() {
+            let own = match floating.contains(&i) {
+                true => None,
+                false => inline.next(),
+            };
+            let rect = own.map_or((0, bottom, 0, 0), |image| image.rect);
+            bottom = rect.1 + rect.3;
+            rects.push(rect);
+        }
+        PaginatedPara {
+            text: buffer_text(&buffer),
+            left_indent_px: p.x_left,
+            text_h_px,
+            total_h_px: p.height,
+            image_rects: rects,
+            lines: line_metrics(&buffer),
+            buffer,
+        }
+    }
+
     fn new_page(&mut self) {
+        self.seal();
         let (sec, g) = (&self.secs[self.sec], self.geom);
         let prev = self.out.pages.last();
         let mut num = prev.map_or(1, |p| p.display_page_num + 1);
@@ -1006,8 +1479,14 @@ impl Flow<'_> {
             slices: Vec::new(),
             footnotes: Vec::new(),
             footnote_rule_y_px: None,
+            column_bands: Vec::new(),
+            column_separators: Vec::new(),
+            floats: Vec::new(),
         });
         self.y = g.top;
+        self.begin_columns();
+        self.sec_from = 0;
+        self.excl.clear();
         let carried = std::mem::take(&mut self.carry);
         self.place_notes(carried);
     }
@@ -1103,44 +1582,92 @@ impl Flow<'_> {
     }
 
     fn paragraph(&mut self, idx: usize, src: &ParaBlock) {
-        let g = self.geom;
-        let mut p = copy_para(self.fonts, src, self.markup, true);
-        p.layout(self.fonts, 0, 0, g.content_w);
-        if self.markup == MarkupView::All {
-            p.project(self.fonts);
-        }
-        let text_h_px = p.text_height();
-        let buffer = take_buffer(&mut p);
-        let para = PaginatedPara {
-            text: buffer_text(&buffer),
-            left_indent_px: p.x_left,
-            text_h_px,
-            total_h_px: p.height,
-            image_rects: p.images.iter().map(|image| image.rect).collect(),
-            lines: line_metrics(&buffer),
-            buffer,
+        let docx = self.docx;
+        let path = src.orig_path.as_deref();
+        let anchored = |a: &&FloatingAnchor| Some(a.anchor_path.as_str()) == path;
+        let anchors: Vec<&FloatingAnchor> =
+            docx.floating_anchors().iter().filter(anchored).collect();
+        // The images of the paragraph that are floating drawings: they are not in its lines.
+        let floats = |i: &usize| {
+            let drawing = src.images[*i].drawing_index;
+            anchors.iter().any(|a| a.drawing_index == drawing)
         };
-        let extra = extras(src, para.text.len(), true);
-        // Where a line must start a page: right after the line break of a page break.
-        let is_break =
-            |&&(at, len): &&(usize, usize)| len == 1 && para.text[at..].starts_with('\n');
-        let breaks: Vec<usize> = extra.iter().filter(is_break).map(|e| e.0 + 1).collect();
-        // Top and height of each line, then of each image with the gap above it.
-        let mut units: Vec<(i32, i32)> = Vec::new();
-        units.extend(para.lines.iter().map(|l| (l.y_top_px, l.height_px)));
-        let images = para.image_rects.iter();
-        units.extend(images.map(|r| (r.1 - IMAGE_GAP, r.3 + IMAGE_GAP)));
-
+        let floating: Vec<usize> = (0..src.images.len()).filter(floats).collect();
         let px = |twips: Option<u32>| twips.map_or(0, |t| twips_to_px(t as i32));
         let spacing = src.spacing.as_ref();
         if src.page_break_before && !self.blank() {
             self.new_page();
         }
+        let (mut left, mut width) = self.cols[self.col];
+        let mut para = self.shape(src, width, &floating);
         self.y += px(spacing.and_then(|s| s.before_twips));
-        let x = g.left + para.left_indent_px;
-        let lines = para.lines.len();
-        // Pushes units `from.0..to`, whose first is at sheet height `from.1`, as one slice.
-        let close = |flow: &mut Self, from: (usize, i32), to: usize| {
+        // A paragraph is shaped for the column it starts in, and its drawings lie on the page
+        // it starts on: a first line that does not fit moves on before either is settled.
+        if self.cols.len() > 1 || !anchors.is_empty() {
+            let first = para_units(&para).first().map_or(0, |u| u.1);
+            if first > self.avail() && !self.fresh() {
+                self.advance();
+                let was = width;
+                (left, width) = self.cols[self.col];
+                if width != was {
+                    para = self.shape(src, width, &floating);
+                }
+            }
+        }
+        for a in &anchors {
+            let at = ((left, width), self.y);
+            let (float, excl) =
+                page_float(self.fonts, docx, a, &src.images, &self.geom, at.0, at.1);
+            self.excl.extend(excl);
+            self.placed.push(a.target.clone());
+            self.page().floats.push(float);
+        }
+        // Beside a drawing that text flows around, the paragraph takes the side the drawing
+        // leaves it; with no room there it starts below the drawing.
+        let (top, bottom) = (self.y, self.y + para.total_h_px);
+        let beside = |e: &&Excl| {
+            e.side.is_some()
+                && (e.y0 < bottom && top < e.y1)
+                && (e.x0 < left + width && left < e.x1)
+        };
+        if let Some(e) = self.excl.iter().find(beside).copied() {
+            let (l, r) = ((e.x0 - left).max(0), (left + width - e.x1).max(0));
+            let right = match e.side {
+                Some(WrapSide::Left) => false,
+                Some(WrapSide::Right) => true,
+                _ => r > l,
+            };
+            let (x, w) = if right { (e.x1, r) } else { (left, l) };
+            if w >= MIN_WRAP_W_PX {
+                (left, width) = (x, w);
+                para = self.shape(src, width, &floating);
+            } else {
+                self.y = self.y.max(e.y1);
+            }
+        }
+        let extra = extras(src, para.text.len(), true);
+        // Where a line must start a page: right after the line break of a page break.
+        let is_break =
+            |&&(at, len): &&(usize, usize)| len == 1 && para.text[at..].starts_with('\n');
+        let breaks: Vec<usize> = extra.iter().filter(is_break).map(|e| e.0 + 1).collect();
+        // Where a line must start a column: right after the line feed of a column break.
+        let text = src.text();
+        let feed = |c: usize| {
+            let (byte, ch) = text.char_indices().nth(c)?;
+            (ch == '\n').then(|| shown(&extra, byte) + 1)
+        };
+        let col_breaks: Vec<usize> = match path.filter(|_| self.cols.len() > 1) {
+            Some(path) => docx.paragraph_column_breaks(path),
+            None => Vec::new(),
+        }
+        .into_iter()
+        .filter_map(feed)
+        .collect();
+        let units = para_units(&para);
+        let (lines, indent) = (para.lines.len(), para.left_indent_px);
+        // Pushes units `from.0..to`, whose first is at sheet height `from.1`, as one slice of
+        // the column whose left edge is `left`.
+        let close = |flow: &mut Self, from: (usize, i32), to: usize, left: i32| {
             if to == from.0 {
                 return;
             }
@@ -1153,13 +1680,13 @@ impl Flow<'_> {
                 src_y_px: units[from.0].0,
                 is_first: from.0 == 0,
             };
-            let w_px = g.content_w - para.left_indent_px;
             let h_px = flow.y - from.1;
+            flow.col_used = true;
             flow.page().slices.push(PageSlice {
                 kind,
-                x_px: x,
+                x_px: left + indent,
                 y_px: from.1,
-                w_px,
+                w_px: width - indent,
                 h_px,
             });
         };
@@ -1172,39 +1699,62 @@ impl Flow<'_> {
             };
             let refs = src.inline_anchors.iter().filter(on_line).map(|a| &a.kind);
             let notes = self.pending(refs);
+            if i > 0 && line.is_some_and(|l| col_breaks.contains(&l.byte_start)) {
+                close(self, open, i, left);
+                self.advance();
+                self.col_break = self.col > 0;
+                left = self.cols[self.col].0;
+                open = (i, self.y);
+            }
+            while let Some(below) = self.band_end(h) {
+                close(self, open, i, left);
+                self.y = below;
+                open = (i, self.y);
+            }
             let mut forced = i > 0 && line.is_some_and(|l| breaks.contains(&l.byte_start));
             while forced
-                || (h + self.notes_need(&notes) > self.avail() && !(self.blank() && open.0 == i))
+                || (h + self.notes_need(&notes) > self.avail() && !(self.fresh() && open.0 == i))
             {
-                close(self, open, i);
-                self.new_page();
+                close(self, open, i, left);
+                if forced {
+                    self.new_page();
+                } else {
+                    self.advance();
+                }
+                left = self.cols[self.col].0;
                 open = (i, self.y);
                 forced = false;
             }
             if i == 0 {
                 for name in &src.bookmarks {
-                    self.bookmark(name, x, self.y);
+                    self.bookmark(name, left + indent, self.y);
                 }
             }
             self.y += h;
             self.place_notes(notes);
         }
-        close(self, open, units.len());
+        close(self, open, units.len(), left);
         self.y += px(spacing.and_then(|s| s.after_twips));
         self.out.paras.insert(idx, para);
     }
 
     fn table(&mut self, idx: usize, src: &TableBlock) {
         let g = self.geom;
-        let t = shape_table(self.fonts, src, g.content_w, self.markup);
+        let (mut left, width) = self.cols[self.col];
+        while let Some(below) = self.band_end(1) {
+            self.y = below;
+        }
+        let t = shape_table(self.fonts, src, width, self.markup);
         let heads = src.rows.iter().take_while(|r| r.tbl_header).count();
         let head_h: i32 = t.row_hs[..heads].iter().sum();
         // The header rows repeat while they leave half the page to the rows below them.
         let repeat = heads < src.rows.len() && head_h * 2 <= g.content_h;
-        let close = |flow: &mut Self, top: i32, head: &[usize], rows: Vec<TableRowSlice>| {
+        type Rows = Vec<TableRowSlice>;
+        let close = |flow: &mut Self, (left, top): (i32, i32), head: &[usize], rows: Rows| {
             if rows.is_empty() {
                 return;
             }
+            flow.col_used = true;
             let kind = PageSliceKind::Table {
                 block_idx: idx,
                 repeated_header_rows: head.to_vec(),
@@ -1213,9 +1763,9 @@ impl Flow<'_> {
             let h_px = flow.y - top;
             flow.page().slices.push(PageSlice {
                 kind,
-                x_px: g.left,
+                x_px: left,
                 y_px: top,
-                w_px: g.content_w,
+                w_px: width,
                 h_px,
             });
         };
@@ -1234,7 +1784,7 @@ impl Flow<'_> {
             let mut clip = 0;
             loop {
                 let (rest, avail) = (h - clip, self.avail());
-                let fresh = self.blank() && rows.is_empty();
+                let fresh = self.fresh() && rows.is_empty();
                 let page_h = g.content_h - if repeat && r >= heads { head_h } else { 0 };
                 let part = if rest + self.notes_need(&notes) <= avail || (fresh && rest <= avail) {
                     rest
@@ -1257,7 +1807,7 @@ impl Flow<'_> {
                             let para = &t.cells[f.physical_row][f.physical_col][*i];
                             let y = self.y + para.y_offset_px - t.row_ys[r];
                             for name in &p.bookmarks {
-                                self.bookmark(name, g.left + t.edge(f.col_start), y);
+                                self.bookmark(name, left + t.edge(f.col_start), y);
                             }
                         }
                     }
@@ -1268,9 +1818,9 @@ impl Flow<'_> {
                 if clip >= h {
                     break;
                 }
-                close(self, top, &head, std::mem::take(&mut rows));
-                self.new_page();
-                top = self.y;
+                close(self, (left, top), &head, std::mem::take(&mut rows));
+                self.advance();
+                (left, top) = (self.cols[self.col].0, self.y);
                 head = if repeat && r >= heads {
                     (0..heads).collect()
                 } else {
@@ -1284,7 +1834,7 @@ impl Flow<'_> {
         }
         // One more pixel for the bottom border.
         self.y += 1;
-        close(self, top, &head, rows);
+        close(self, (left, top), &head, rows);
         self.out.tables.insert(idx, t);
     }
 
@@ -1346,6 +1896,15 @@ impl Flow<'_> {
             }
         }
         self.endnotes();
+        // A drawing anchored to no body paragraph, as in a table cell, lies on the first page.
+        let first = Geom::of(&self.secs[self.out.pages[0].section_index]);
+        let column = (first.left, first.content_w);
+        for a in self.docx.floating_anchors() {
+            if !self.placed.contains(&a.target) {
+                let float = page_float(self.fonts, self.docx, a, &[], &first, column, first.top);
+                self.out.pages[0].floats.push(float.0);
+            }
+        }
         let Self {
             fonts,
             docx,
@@ -1448,6 +2007,14 @@ pub fn paginate(
         geom: Geom::of(&secs[0]),
         y: 0,
         carry: Vec::new(),
+        cols: columns_px(&secs[0], &Geom::of(&secs[0])),
+        col: 0,
+        col_top: 0,
+        col_used: false,
+        col_break: false,
+        sec_from: 0,
+        excl: Vec::new(),
+        placed: Vec::new(),
     };
     flow.new_page();
     for (idx, block) in blocks.iter().enumerate() {
@@ -1463,16 +2030,21 @@ pub fn paginate(
         };
         if ends_section && flow.sec + 1 < secs.len() && idx + 1 < blocks.len() {
             let before = flow.geom;
+            flow.end_section();
             flow.sec += 1;
             flow.geom = Geom::of(&secs[flow.sec]);
+            flow.cols = columns_px(&secs[flow.sec], &flow.geom);
             // A continuous break stays on the page while the paper is the same; the first line
             // that does not fit then opens the section's own first page.
             let same_paper =
                 (before.width_px, before.height_px) == (flow.geom.width_px, flow.geom.height_px);
             if secs[flow.sec].break_type != SectionBreakType::Continuous || !same_paper {
                 flow.new_page();
+            } else {
+                flow.begin_columns();
             }
         }
     }
+    flow.end_section();
     flow.finish()
 }
