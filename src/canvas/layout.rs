@@ -1297,8 +1297,10 @@ impl ParaBlock {
             let end = start + run.text.len();
             let attrs = run_attrs(run, cx);
             // Cut the run where the composing syllable begins and ends.
-            let cut_a = pre_start.clamp(start, end) - start;
-            let cut_b = pre_end.clamp(start, end) - start;
+            // A range that the text has moved under since is cut back onto a character.
+            let cut = |at: usize| run.text.floor_char_boundary(at.clamp(start, end) - start);
+            let cut_a = cut(pre_start);
+            let cut_b = cut(pre_end).max(cut_a);
             let mut composing = attrs.clone();
             composing.text_decoration = TextDecoration {
                 underline: UnderlineStyle::Single,
@@ -2762,6 +2764,43 @@ impl CanvasDoc {
         self.layout();
     }
 
+    /// As [`Self::edit_para`] for an `edit` of the text alone. Such an edit of a body paragraph
+    /// renumbers no list and moves no box, so the paragraph alone is laid out again and the
+    /// blocks below it move by what its height changed.
+    fn edit_text(&mut self, at: Focus, edit: impl FnOnce(&mut ParaBlock) -> usize) {
+        let Focus::Paragraph(idx) = at else {
+            return self.edit_para(at, edit);
+        };
+        let Self { blocks, fonts, .. } = self;
+        let below = blocks.get_mut(idx..).and_then(<[_]>::split_first_mut);
+        let Some((CanvasBlock::Paragraph(p), below)) = below else {
+            return;
+        };
+        let (old_h, y_top) = (p.height, p.y_top);
+        let caret = edit(p);
+        p.rebuild(fonts);
+        p.set_caret(caret);
+        p.markup = None;
+        p.layout(fonts, 0, y_top, self.text_w as i32);
+        if self.markup == MarkupView::All {
+            p.project(fonts);
+        }
+        let grown = p.height - old_h;
+        self.height += grown;
+        for block in below.iter_mut().filter(|_| grown != 0) {
+            match block {
+                CanvasBlock::Paragraph(p) => p.y_top += grown,
+                CanvasBlock::Table(t) => {
+                    t.y_top += grown;
+                    let cells = t.rows.iter_mut().flat_map(|row| &mut row.cells);
+                    cells
+                        .flat_map(|cell| &mut cell.paras)
+                        .for_each(|p| p.y_top += grown);
+                }
+            }
+        }
+    }
+
     /// Runs a caret or selection `action` (in paragraph coordinates) on the paragraph at `at`.
     pub fn act(&mut self, at: Focus, action: Action) {
         self.active = at;
@@ -2789,7 +2828,7 @@ impl CanvasDoc {
 
     pub fn insert(&mut self, at: Focus, offset: usize, text: &str, style: &StyledRunInput) {
         self.active = at;
-        self.edit_para(at, |p| {
+        self.edit_text(at, |p| {
             p.insert(offset, text, style);
             offset + text.len()
         });
@@ -2797,7 +2836,7 @@ impl CanvasDoc {
 
     pub fn delete(&mut self, at: Focus, start: usize, end: usize) {
         self.active = at;
-        self.edit_para(at, |p| {
+        self.edit_text(at, |p| {
             p.delete(start, end);
             start
         });
@@ -2833,9 +2872,31 @@ impl CanvasDoc {
 
     /// Marks `range` of the paragraph at `at` as the syllable being composed (or clears it).
     pub fn set_preedit(&mut self, at: Focus, range: Option<(usize, usize)>) {
-        self.edit_para(at, |p| {
+        self.edit_text(at, |p| {
             p.preedit = range;
             range.map_or_else(|| p.caret(), |r| r.1)
+        });
+    }
+
+    /// Puts `text` in place of `old`, the syllable that was being composed (empty when none
+    /// was), and marks `preedit` as the one being composed now. The text and the mark change
+    /// together, so the paragraph is laid out once and never with a mark the text has left.
+    pub fn replace_preedit(
+        &mut self,
+        at: Focus,
+        old: (usize, usize),
+        text: &str,
+        style: &StyledRunInput,
+        preedit: Option<(usize, usize)>,
+    ) {
+        self.active = at;
+        self.edit_text(at, |p| {
+            if old.0 < old.1 {
+                p.delete(old.0, old.1);
+            }
+            p.insert(old.0, text, style);
+            p.preedit = preedit;
+            old.0 + text.len()
         });
     }
 

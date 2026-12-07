@@ -1278,10 +1278,23 @@ impl McpHandler for DocxMcp {
 }
 
 pub fn config(read_only: bool) -> McpServerConfig {
-    McpServerConfig::new(SERVER_NAME, env!("CARGO_PKG_VERSION")).with_read_only(read_only)
+    config_with(read_only, None)
 }
 
-pub async fn run(read_only: bool, root: Option<&Path>) -> Result<()> {
+pub fn config_with(read_only: bool, max_output_chars: Option<usize>) -> McpServerConfig {
+    let cfg =
+        McpServerConfig::new(SERVER_NAME, env!("CARGO_PKG_VERSION")).with_read_only(read_only);
+    match max_output_chars {
+        Some(limit) => cfg.with_max_output_chars(limit),
+        None => cfg,
+    }
+}
+
+pub async fn run(
+    read_only: bool,
+    root: Option<&Path>,
+    max_output_chars: Option<usize>,
+) -> Result<()> {
     let handler = DocxMcp::new(PathScope::new(root)?);
-    Ok(run_stdio(config(read_only), handler).await?)
+    Ok(run_stdio(config_with(read_only, max_output_chars), handler).await?)
 }

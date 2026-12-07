@@ -220,9 +220,14 @@ fn cli_parses_the_v010_command_set() {
         .unwrap()
         .command
     {
-        Some(Command::Mcp { read_only, root }) => {
+        Some(Command::Mcp {
+            read_only,
+            root,
+            max_output_chars,
+        }) => {
             assert!(read_only);
             assert_eq!(root.as_deref(), Some(Path::new("docs")));
+            assert_eq!(max_output_chars, None);
         }
         other => panic!("unexpected {other:?}"),
     }

@@ -1032,7 +1032,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Mail merge: one document per record of a CSV or JSON file
+    /// Mail merge: one document per CSV or JSON record, substituting {{key}} placeholders and
+    /// Word MERGEFIELD fields across body, tables, headers and footers
     Merge(Box<MailMergeArgs>),
     /// Table of contents: docx toc update <FILE>
     Toc {
@@ -1052,6 +1053,7 @@ pub enum Command {
     /// <EXPR>
     Equation(Box<EquationArgs>),
     /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf>
+    #[command(alias = "export-pdf")]
     Export(Box<ExportArgs>),
     /// Create a document from a Markdown file: docx import-md <FILE> -o <OUT>
     ImportMd(ImportMdArgs),
@@ -1083,20 +1085,25 @@ pub enum Command {
         /// Hide and refuse the write tools (docx_fill, docx_new, docx_set_paragraph,
         /// docx_table_edit, docx_image_insert, docx_compare, docx_revisions_review,
         /// docx_comments_edit, docx_page_setup, docx_header_footer, docx_notes_edit,
-        /// docx_export_pdf, docx_sanitize, docx_merge, docx_toc_update, docx_sdt_set,
+        /// docx_export_pdf, docx_sanitize, docx_import_md, docx_export_md_file,
+        /// docx_export_rtf_file, docx_merge, docx_toc_update, docx_sdt_set,
         /// docx_watermark_set, docx_columns_set, docx_textbox_set, docx_equation_edit)
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Truncate oversized MCP tool responses cleanly at this character limit
+        #[arg(long)]
+        max_output_chars: Option<usize>,
     },
     /// Run the HTTP API (/api/outline, /api/stats, /api/get, /api/diff, /api/revisions,
     /// /api/comments, /api/fill, /api/new, /api/set, /api/table, /api/image, /api/compare,
     /// /api/revisions/review, /api/comments/edit, /api/notes, /api/notes/edit, /api/page-setup,
-    /// /api/header-footer, /api/export/pdf, /api/styles, /api/sanitize, /api/fields, /api/merge,
-    /// /api/toc/update, /api/sdt, /api/watermark, /api/columns, /api/textboxes, /api/textbox,
-    /// /api/equations, /api/equation, /mcp)
+    /// /api/header-footer, /api/export/pdf, /api/styles, /api/sanitize, /api/import/md,
+    /// /api/export/md, /api/export/rtf, /api/fields, /api/merge, /api/toc/update, /api/sdt,
+    /// /api/watermark, /api/columns, /api/textboxes, /api/textbox, /api/equations,
+    /// /api/equation, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -1852,7 +1859,11 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Columns(args) => columns(*args),
         Command::Textbox(args) => textbox(*args),
         Command::Equation(args) => equation(*args),
-        Command::Mcp { read_only, root } => mcp::run(read_only, root.as_deref()).await,
+        Command::Mcp {
+            read_only,
+            root,
+            max_output_chars,
+        } => mcp::run(read_only, root.as_deref(), max_output_chars).await,
         Command::Serve {
             host,
             port,

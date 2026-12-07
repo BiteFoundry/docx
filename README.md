@@ -1,11 +1,11 @@
 # `@bitefoundry/docx`
 
 **ISO/IEC 29500 (`.docx` / `.docm`) terminal document workspace & AI agent toolkit** — write and
-edit documents in a WYSIWYG terminal editor, read tracked changes and comments in a contract, edit
-paragraphs, tables and images, and fill `{{placeholders}}` (even when split across runs) without
-disturbing formatting, bookmarks, revisions, fonts or macros. One engine
-([`bitefoundry-docx`](https://github.com/BiteFoundry/bitefoundry-ooxml)) behind four interfaces:
-CLI, TUI, HTTP API and MCP.
+edit documents in a WYSIWYG terminal editor, inspect and review tracked changes and comments, style
+paragraphs and tables, mail-merge CSV/JSON records, sanitize review copies, and export to PDF,
+Markdown or RTF without disturbing untouched formatting, bookmarks, revisions, fonts or macros. One
+engine ([`bitefoundry-docx`](https://github.com/BiteFoundry/bitefoundry-ooxml)) behind four
+interfaces: CLI, TUI, HTTP API and MCP.
 
 ## Install
 
@@ -15,9 +15,27 @@ npm install -g @bitefoundry/docx
 
 The npm package ships a prebuilt binary for Windows, macOS and Linux (x64 / arm64).
 
+## Quick start
+
+```console
+# 1. Inspect styles, style a paragraph, add a watermark, and export to PDF
+$ docx styles contract.docx
+$ docx set contract.docx /body/p[1] --style Quote --shading F0F4F8 --border-box single:6:1F4E79
+$ docx watermark contract.docx set "CONFIDENTIAL"
+$ docx export contract.docx -o contract.pdf
+
+# 2. Review a contract and produce a clean external copy
+$ docx comments contract.docx add /body/p[2] --text "Confirm payment deadline"
+$ docx sanitize contract.docx -o contract_clean.docx
+
+# 3. Mail-merge a template ({{key}} placeholders and Word MERGEFIELD fields) from CSV or JSON
+$ docx merge template.docx --data clients.csv --out-dir ./out --name-field company
+```
+
 ## Editor
 
-`docx` opens a blank untitled document and `docx <file>` opens an existing one. On terminals that
+`docx` opens a blank untitled document and `docx <file>` opens an existing one (requires an
+interactive terminal; use subcommands or `docx new <file> --no-open` in scripts). On terminals that
 draw pixels (Sixel, Kitty or iTerm2 graphics) the document appears as a WYSIWYG A4 page set in real
 fonts; elsewhere, or with `--text-ui`, it opens in the text viewer. `F6` switches between the two
 while the document is open.
@@ -25,115 +43,121 @@ while the document is open.
 | Key | Action |
 | :--- | :--- |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / save as |
+| `Ctrl+P` | Export current document to PDF |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
-| `Ctrl+B` `Ctrl+I` `Ctrl+U` | Bold, italic, underline: off when all of the selection has it, else on |
-| `Ctrl+Shift+X` / `Alt+S` | Strikethrough |
-| `Ctrl+L` `Ctrl+E` `Ctrl+R` `Ctrl+J` | Align left, centre, right, justify: the paragraph, the table cell or every selected paragraph |
-| `Ctrl+]` / `Ctrl+[`, `Ctrl+Shift+>` / `<`, `F4` / `F3` | Larger / smaller text |
-| `Ctrl+=` / `Ctrl+Shift+=` (`Ctrl++`) | Subscript / superscript |
-| `Ctrl+Space` | Clear the formatting of the selection |
-| `F5` | Font picker listing the fonts installed on this machine |
-| `Alt+K` | Text colour |
-| `Alt+T` | Tables: insert a table, add or delete rows and columns |
-| `Alt+I` | Insert an inline image |
-| `Ctrl+C` `Ctrl+X` `Ctrl+V`, `Ctrl+A` | Copy, cut, paste; select the whole body (in a table, the cell) |
-| `Shift+arrows`, `Ctrl+Shift+Home` / `End`, mouse drag | Select, across paragraphs too |
-| `Ctrl+←` / `Ctrl+→`, `Ctrl+Shift+←` / `→` | Move / select by word |
-| `Ctrl+Backspace` / `Ctrl+Delete` | Delete the word before / after the caret |
+| `Ctrl+B` `Ctrl+I` `Ctrl+U` / `Ctrl+Shift+X` (`Alt+S`) | Bold, italic, underline, strikethrough |
+| `Ctrl+L` `Ctrl+E` `Ctrl+R` `Ctrl+J` | Align left, centre, right, justify |
+| `Ctrl+]` / `Ctrl+[`, `F4` / `F3` | Larger / smaller text |
+| `Ctrl+=` / `Ctrl+Shift+=`, `Alt+,` / `Alt+.` | Subscript / superscript |
+| `Ctrl+Space` | Clear run formatting of the selection |
+| `F5` / `F7` | Font picker / Paragraph style gallery |
+| `Alt+F` | Format painter (arm, then click a word or drag; `Esc` cancels) |
+| `Alt+B` | Paragraph borders, shading and tab stops |
+| `Alt+K` / `Alt+H` | Text colour / highlight |
+| `Alt+]` / `Alt+[`, `Alt+L` | Left indent / line spacing (1.0, 1.15, 1.5, 2.0) |
+| `Alt+U` / `Alt+1` | Bulleted / numbered list |
+| `Alt+T` / `Alt+I` / `Ctrl+K` | Tables / inline image / hyperlink |
+| `Alt+V`, `Alt+=` `Alt+-` `Alt+0` | Paginated Print Layout view & zoom |
+| `Alt+D` / `F8` | Dark paper canvas / formatting marks (invisibles) |
+| `Alt+G` / `Alt+E` (or click header/footer) | Page setup / header & footer editor |
+| `Alt+N` / `Alt+Shift+N` | Add footnote / Notes panel |
+| `Alt+2` / `Alt+Q` | Watermark / Equation (`LaTeX` -> OMML) |
+| `Alt+4`, `Space` / `Enter`, `Tab` | Focus & edit content controls (works under `forms` protection) |
+| `Ctrl+C` `Ctrl+X` `Ctrl+V`, `Ctrl+A` | Copy, cut, paste, select all |
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |
-| `Alt+H` | Highlight: yellow, green, cyan, magenta, off |
-| `Alt+.` / `Alt+,` | Superscript / subscript |
-| `Alt+]` / `Alt+[` | Increase / decrease the paragraph's left indent |
-| `Alt+L` | Line spacing: 1.0, 1.15, 1.5, 2.0 |
 | `Ctrl+Shift+E` | Track Changes for every edit, on / off |
-| `Ctrl+Shift+G` / `Alt+W` | Document statistics |
-| `Alt+O` / `Alt+C` | Outline / Comments sidebar |
+| `Alt+R` / `Alt+Shift+A` `R` `Y` `X`, `Alt+M` | Revisions panel, accept/reject one or all, markup view |
+| `Alt+O` / `Alt+C` / `Alt+Shift+C` / `Alt+W` | Outline, Comments, add comment, document stats |
 | `F2` / `Shift+Space` | Korean 2-beolsik Hangul input (`--ko` starts with it on) |
-| `F6` | Switch to the text viewer and back |
-| `F1` | Help |
-| `Ctrl+Q` | Quit |
+| `F6` / `F1` / `Ctrl+Q` | Switch to text viewer / Help (`PgUp`/`PgDn` or wheel scrolls) / Quit |
 
 Track Changes is automatic and per paragraph: editing a paragraph that already carries tracked
 changes records your edit as a tracked insertion and deletion under your name (`--author`, default:
-OS user name). Other paragraphs are edited directly, unless `Ctrl+Shift+E` has turned Track Changes
-on for every edit.
+OS user name). Other paragraphs are edited directly unless `Ctrl+Shift+E` turns Track Changes on
+for every edit.
 
 ### Text viewer
-
-Title bar with file name, `[signed]` and counts; Outline / Comments drawer on the left; the
-document with inline insertions, deletions and comment markers in the middle.
 
 | Key | Action |
 | :--- | :--- |
 | `j k` / `↑ ↓`, `PgUp` `PgDn`, `Home g` / `End G` | Scroll |
-| `o` / `c` | Toggle the Outline / Comments drawer |
-| `↑ ↓` + `Enter` (drawer open) | Jump to the heading or commented paragraph |
+| `o` / `c` | Toggle Outline / Comments drawer (`↑ ↓` + `Enter` jumps) |
 | `/` | Search (`Enter` jumps, `Esc` clears); `n` / `N` next / previous |
-| `F6` | WYSIWYG canvas (pixel terminals) |
-| `?` | Help |
-| `q` / `Esc` | Quit |
-
-Mouse: scroll with the wheel, click a drawer entry to jump, click a comment marker to open it.
-Hotkeys also work while the Korean 2-beolsik input mode is on; Hangul typed after `/` is searched.
+| `F6` / `?` / `q` (`Esc`) | WYSIWYG canvas / Help / Quit |
 
 ## Commands
 
+All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1]/tc[2]`,
+`/body/tbl[1]/tr[1]/tc[2]/p[1]`. Most mutating commands save in place by default, accept
+`-o <out.docx>` to write a copy, and accept `--author <name>`, `--strip-signatures`,
+`--force-unprotect` and `--json`.
+
+### Inspect & read
+
 | Command | What it does |
 | :--- | :--- |
-| `docx [file] [--text-ui] [--ko] [--author <name>]` / `docx open <file>` | Open the editor; `--ko` starts in Hangul input |
-| `docx new [file] [--ko] [--no-open] [--json]` | Create a blank A4 document and open it; `--no-open` / `--json` only create the file |
-| `docx set <file> <path> --text <text> [--font <name>] [--size <pt>] [--color RRGGBB] [--bold] [--italic] [--underline] [--highlight <color>] [--vert-align baseline\|superscript\|subscript] [--space-before-pt <pt>] [--space-after-pt <pt>] [--line-spacing <mult>] [--indent-left-pt <pt>] [--track-changes]` | Replace one paragraph's text and style |
+| `docx [file] [--text-ui] [--ko] [--author <name>]` / `docx open <file>` | Open the interactive editor |
+| `docx outline <file> [--json]` | Headings, counts, digital-signature and document-protection status |
+| `docx stats <file> [--json]` | Paragraph, word, character (with/without spaces), Hangul and table counts |
+| `docx get <file> [path] [--text\|--json\|--annotated-md]` | Read the body or one element (`--md` alias for `--annotated-md`) |
+| `docx styles <file> [--json]` | List paragraph styles with heading level, font, size and colour |
+| `docx fields <file> [--json]` | List fields (`MERGEFIELD`, `DATE`, `TOC`, `PAGE`, ...) and TOC metadata |
+| `docx diff <old> <new> [--json]` | List paragraphs and table cells that differ between two documents |
+
+### Create, edit & style
+
+| Command | What it does |
+| :--- | :--- |
+| `docx new [file] [--from <template.dotx\|.dotm>] [--no-open] [--json]` | Create a blank A4 document or instantiate a template (`.docm` keeps macros) |
+| `docx set <file> <path> [--text <text>] [--style <id\|name>] [--shading RRGGBB\|clear] [--border-box STYLE[:SZ[:RGB]]\|clear] [--tab POS_MM:ALIGN[:LEADER]] [--clear-tabs] [--font ...] [--size ...] [--color ...] [--bold\|--italic\|--underline\|--strike] [--highlight ...] [--run-shading RRGGBB] [--caps\|--small-caps] [--align ...] [--list ...] [--track-changes]` | Replace a paragraph's text and formatting, or omit `--text` to change only paragraph style, borders, shading, tabs, spacing, indent or list while preserving existing runs |
 | `docx table <file> insert [--after <path>] --rows <R> --cols <C>` | Insert an empty table |
-| `docx table <file> <tbl_path> add-row [--at <R>] [--cells '["A","B"]']` | Add a row (default: at the end), optionally with cell texts |
-| `docx table <file> <tbl_path> del-row <R>` | Delete row `R` |
-| `docx table <file> <tbl_path> add-col [--at <C>]` | Add a column (default: at the end) |
-| `docx table <file> <tbl_path> del-col <C>` | Delete column `C` |
-| `docx image <file> insert <image> [--after <path>] [--width-mm <N>] [--alt <name>]` | Insert an image as an inline picture |
-| `docx outline <file> [--json]` | Headings and paragraph, table, revision and comment counts |
-| `docx stats <file> [--json]` | Paragraph, word, character (with / without spaces), Hangul and table counts |
-| `docx get <file> [path] [--text\|--json]` | Read the body or one element (default `/body`) |
-| `docx revisions <file> list [--json]` | Tracked insertions and deletions with author, date and path |
-| `docx comments <file> list [--json]` | Comments with author, date and anchored paragraph |
-| `docx fill <template> --data <vars.json> -o <out> [--json]` | Replace `{{key}}` placeholders and save a new document |
-| `docx mcp [--read-only] [--root <dir>]` | MCP server on stdio |
-| `docx serve [--host 127.0.0.1] [--port 0] [--read-only] [--root <dir>]` | HTTP API + `/mcp` |
+| `docx table <file> style-cell <cell_path> [--shading RRGGBB\|--clear-shading] [--v-align top\|center\|bottom] [--border-style <ST_Border>] [--border-color RRGGBB\|auto]` | Style one table cell |
+| `docx table <file> <tbl_path> add-row\|del-row\|add-col\|del-col\|merge\|split` | Modify table structure or merge/split cell regions |
+| `docx image <file> insert <image> [--after <path>] [--width-mm <N>] [--alt <name>]` | Insert an inline image |
+| `docx image <file> resize <target> [--index <N>] [--width-mm <N>] [--height-mm <N>]` | Resize an inline image (preserving aspect ratio when one dimension is given) |
 
-Paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1]/tc[2]`,
-`/body/tbl[1]/tr[1]/tc[2]/p[1]` (nested tables repeat `tbl/tr/tc`). Every path printed by
-`outline`, `revisions`, `comments`, `fill`, `table` and `image` can be passed back to `get`. Row
-and column numbers are 1-based too.
+### Review & sanitize
 
-`set`, `table` and `image` save in place, or to another file with `-o <out.docx>`; all three also
-take `--author <name>`, `--strip-signatures` and `--json`. A digitally signed document is refused
-unless `--strip-signatures` removes its signatures. `table` refuses tables with merged cells.
-`--width-mm` sets the picture width (up to 500) and the height keeps the aspect ratio.
+| Command | What it does |
+| :--- | :--- |
+| `docx compare <old> <new> -o <redline.docx> [--author <name>]` | Save `<new>` with its differences from `<old>` as tracked changes |
+| `docx revisions <file> list\|accept\|reject\|accept-all\|reject-all` | List, accept or reject tracked changes |
+| `docx comments <file> list\|add\|reply\|resolve\|delete` | List, add, reply to, resolve or delete comments |
+| `docx sanitize <file> -o <clean.docx> [--keep-properties] [--remove-thumbnail] [--keep-rsids] [--keep-hidden] [--remove-web-hidden] [--keep-comments] [--keep-revisions]` | Write a clean copy without document properties, comments, hidden text and `rsid`s, with tracked changes accepted |
 
-`set` formatting: `--highlight` takes a Word highlight name (`yellow`, `green`, `cyan`, `magenta`,
-...); `--space-before-pt` / `--space-after-pt` take 0 to 1584 pt; `--line-spacing` is a multiple of
-single spacing from 0.5 to 10 (`1.5`); `--indent-left-pt` takes -720 to 720 pt (negative values as
-`--indent-left-pt=-18`). `--track-changes` records the edit as a tracked change even when the
-paragraph has none yet.
+### Page layout, notes & rich content
 
-```console
-$ docx get contract.docx /body/p[2]
-지급 기한은 15일 이내입니다.
+| Command | What it does |
+| :--- | :--- |
+| `docx page-setup <file> [--paper a4\|letter\|legal] [--landscape\|--portrait] [--margin-*-mm <N>] [--different-first-page] [--page-num-start <N>] [--page-num-fmt ...]` | Configure section paper size, margins and page numbering |
+| `docx header\|footer <file> --text <TEXT>\|--page-numbers plain-center\|page-of-total\|--clear\|--inherit [--slot default\|first\|even] [--section <N>]` | Set, clear or inherit section headers and footers |
+| `docx notes <file> list\|add\|edit\|delete [--kind footnote\|endnote]` | Manage footnotes and endnotes |
+| `docx watermark <file> get\|set <TEXT> [--font ...] [--color RRGGBB] [--horizontal] [--opaque]\|clear` | Inspect, set (preserving existing letterhead) or clear text watermarks |
+| `docx sdt <file> list\|set <selector> (--checked\|--dropdown\|--date\|--text)` | List or fill content controls (`path`, `id:<N>` or `tag:<name>`) |
+| `docx columns <file> --num <1..12> [--space-mm <N>] [--sep] [--widths-mm W1,W2,...]` | Configure single- or multi-column section layouts |
+| `docx textbox <file> list\|set <target> --text <para>...` | List or update text boxes (synchronising DrawingML and VML branches) |
+| `docx equation <file> list\|insert <path> --latex <expr> [--display]\|set <target> --latex <expr>` | List, insert or replace Office Math (OMML) equations from LaTeX |
 
-$ docx table contract.docx insert --after /body/p[2] --rows 2 --cols 3
-Updated contract.docx (/body/tbl[2])
-$ docx table contract.docx /body/tbl[2] add-row --cells '["품목","수량","단가"]'
-$ docx image contract.docx insert logo.png --width-mm 80
+### Mail merge, TOC & import / export
 
-$ cat vars.json
-{ "회사명": "바이트파운드리", "대표자": "홍길동" }
-$ docx fill contract.docx --data vars.json -o out.docx
-filled 2 placeholder(s)  (saved out.docx)
-```
+| Command | What it does |
+| :--- | :--- |
+| `docx fill <template> --data <vars.json> -o <out.docx>` | Replace `{{key}}` placeholders from a JSON object into one output file |
+| `docx merge <template> --data <records.csv\|.json> --out-dir <dir> [--name-field <col>] [--date <ISO8601>] [--allow-missing]` | Mail-merge one document per CSV (UTF-8 / Excel BOM) or JSON record, replacing `{{key}}` placeholders and Word `MERGEFIELD` fields across body, tables, headers and footers |
+| `docx toc update <file> [-o <out.docx>]` | Rebuild an existing TOC field's entries and converged paginated page numbers |
+| `docx export <file> -o <out.pdf>` (alias: `export-pdf`) | Export paginated document to searchable PDF with embedded subset fonts |
+| `docx import-md <file.md> -o <out.docx>` | Create a styled `.docx` from GitHub-flavored Markdown |
+| `docx export-md <file> [-o <out.md>] [--revisions accepted\|original\|marked]` | Export clean GitHub-flavored Markdown |
+| `docx export-rtf <file> [-o <out.rtf>]` | Export Word-compatible RTF (with CJK/Unicode escapes) |
 
-`fill` never overwrites the template (`-o` must be a different file) and writes nothing when a
-placeholder crosses a tracked change, field, hyperlink or similar boundary. Digitally signed
-documents are refused. `--data` is a JSON object whose values are strings.
+### Servers
 
-Every failure exits `1`. With `--json`, errors are printed to stdout as
+| Command | What it does |
+| :--- | :--- |
+| `docx mcp [--read-only] [--root <dir>] [--max-output-chars <N>]` | Run the MCP server on stdio |
+| `docx serve [--host 127.0.0.1] [--port 0] [--read-only] [--root <dir>]` | Run the loopback HTTP API + Streamable HTTP `/mcp` |
+
+Runtime failures exit `1`. With `--json`, command errors are printed to stdout as
 `{"ok": false, "error": {"code": ..., "message": ...}}`.
 
 ## MCP
@@ -141,52 +165,66 @@ Every failure exits `1`. With `--json`, errors are printed to stdout as
 ```json
 {
   "mcpServers": {
-    "docx": { "command": "docx", "args": ["mcp", "--root", "/path/to/documents"] }
+    "docx": {
+      "command": "docx",
+      "args": ["mcp", "--root", "/path/to/documents", "--max-output-chars", "24000"]
+    }
   }
 }
 ```
 
-| Tool | Arguments |
-| :--- | :--- |
-| `docx_outline` | `path` |
-| `docx_get` | `path`, `target` (default `"/body"`) |
-| `docx_revisions_list` | `path` |
-| `docx_comments_list` | `path` |
-| `docx_stats` | `path` |
-| `docx_fill` | `path`, `output_path`, `vars` (object of strings) |
-| `docx_new` | `output_path` |
-| `docx_set_paragraph` | `path`, `target`, `text`, optional `font`, `size_pt`, `color`, `bold`, `italic`, `underline`, `highlight`, `vert_align`, `space_before_pt`, `space_after_pt`, `line_spacing`, `indent_left_pt`, `track_changes`, `author`, `strip_signatures`, `output_path` |
-| `docx_table_edit` | `path`, `action` (`insert_table`, `add_row`, `delete_row`, `add_col`, `delete_col`), optional `target` (the table; every action except `insert_table`), `after`, `rows`, `cols` (`insert_table`), `at` (1-based row or column), `cells` (`add_row`), `author`, `strip_signatures`, `output_path` |
-| `docx_image_insert` | `path`, `image_path`, optional `after`, `width_mm`, `alt_name`, `author`, `strip_signatures`, `output_path` |
+The MCP server exposes **38 tools** (15 read-only, 23 write) with `structuredContent` on every
+successful result:
 
-The last five tools write; `--read-only` hides them and refuses calls to them. With `--root`, every
-`path`, `image_path` and `output_path` is resolved inside that directory; paths that escape it are
-refused.
+- **Read-only (15):** `docx_outline`, `docx_get`, `docx_stats`, `docx_diff`, `docx_styles_list`,
+  `docx_revisions_list`, `docx_comments_list`, `docx_notes_list`, `docx_fields_list`,
+  `docx_sdt_list`, `docx_watermark_get`, `docx_textboxes_list`, `docx_equations_list`,
+  `docx_export_md`, `docx_export_rtf`
+- **Create / transform to new file (9):** `docx_new`, `docx_fill`, `docx_compare`, `docx_sanitize`,
+  `docx_merge`, `docx_export_pdf`, `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`
+- **Edit document in place or `-o` copy (14):** `docx_set_paragraph`, `docx_table_edit`,
+  `docx_image_insert`, `docx_revisions_review`, `docx_comments_edit`, `docx_page_setup`,
+  `docx_header_footer`, `docx_notes_edit`, `docx_toc_update`, `docx_sdt_set`,
+  `docx_watermark_set`, `docx_columns_set`, `docx_textbox_set`, `docx_equation_edit`
+
+`--read-only` hides all 23 write tools and refuses calls to them. `--root <dir>` restricts every
+input and output path inside that directory. `--max-output-chars <N>` truncates oversized responses
+cleanly to valid JSON.
 
 ## HTTP API
 
-`docx serve` binds to loopback and prints its address and bearer token on stderr. Send the token as
-`Authorization: Bearer <token>`.
+`docx serve` binds to `127.0.0.1` by default and prints its address and a fresh random bearer token
+on stderr. Authenticate every request with `Authorization: Bearer <token>`.
 
-| Route | Input |
-| :--- | :--- |
-| `GET /api/outline` | `?path=` |
-| `GET /api/stats` | `?path=` |
-| `GET /api/get` | `?path=&target=` (default `/body`) |
-| `GET /api/revisions` | `?path=` |
-| `GET /api/comments` | `?path=` |
-| `POST /api/fill` | JSON `{ "path", "output_path", "vars" }` |
-| `POST /api/new` | JSON `{ "output_path" }` |
-| `POST /api/set` | JSON `{ "path", "target", "text", ... }` — same fields as `docx_set_paragraph` |
-| `POST /api/table` | JSON `{ "path", "action", ... }` — same fields as `docx_table_edit` |
-| `POST /api/image` | JSON `{ "path", "image_path", ... }` — same fields as `docx_image_insert` |
-| `POST /mcp` | Streamable HTTP MCP, same tools as `docx mcp` |
+- **GET (15):** `/api/outline`, `/api/stats`, `/api/get`, `/api/diff`, `/api/styles`,
+  `/api/revisions`, `/api/comments`, `/api/notes`, `/api/fields`, `/api/sdt`, `/api/watermark`,
+  `/api/textboxes`, `/api/equations`, `/api/export/md`, `/api/export/rtf`
+- **POST (20 + `/mcp`):** `/api/new`, `/api/fill`, `/api/set`, `/api/table`, `/api/image`,
+  `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes/edit`,
+  `/api/page-setup`, `/api/header-footer`, `/api/sanitize`, `/api/export/pdf`, `/api/import/md`,
+  `/api/export/md`, `/api/export/rtf`, `/api/merge`, `/api/toc/update`, `/api/sdt`,
+  `/api/watermark`, `/api/columns`, `/api/textbox`, `/api/equation`, and Streamable HTTP `POST /mcp`
 
-Status codes: `403` for a `POST /api/*` route with `--read-only` or any path outside `--root`;
-`404` for a missing document, image file or target; `400` for anything else the request got wrong
-(bad path syntax, bad action or arguments, a file that is not an image, a table with merged cells,
-same input and output for `fill`, a placeholder crossing a boundary, signed document, malformed
-body).
+Status codes: `401` missing/invalid bearer token; `403` write route under `--read-only` or path
+outside `--root`; `404` missing file or target; `400` validation error (invalid path, unknown
+`ST_Border` style, same input/output, protected or signed document without opt-in).
+
+## Security & Privacy
+
+- **100% local and offline:** `docx` never phones home, sends telemetry, uploads documents or
+  contacts external APIs. Everything runs locally on your filesystem.
+- **No persistent credentials or hidden caches:** `docx` stores no accounts, API keys or background
+  databases. Saves are written atomically via a temporary file beside the destination and renamed
+  into place; failed edits leave existing files untouched.
+- **Document integrity guards:** Digitally signed documents are refused on write unless you pass
+  `--strip-signatures`. Protected documents (`readOnly`, `comments`, `trackedChanges`, `forms`)
+  enforce their locks unless you explicitly opt in with `--force-unprotect` (which removes
+  document protection from the written output).
+- **Agent containment:** Use `--root <dir>` and `--read-only` with `docx mcp` and `docx serve` to
+  confine AI agents to a workspace directory and block mutations. `docx serve` binds to loopback
+  with a per-process random bearer token printed only to stderr.
+- **XML & archive hardening:** DTDs/external entities are rejected on open, ZIP bombs are refused
+  while streaming, and mail-merge output filenames are sanitized to prevent directory traversal.
 
 ## License
 
