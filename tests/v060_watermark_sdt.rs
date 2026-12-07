@@ -131,6 +131,22 @@ fn t(text: &str) -> String {
 /// A two-page form under a letterhead: a checkbox and a list inside paragraphs, then a date, a
 /// text, a locked and a data-bound control between them. `protection` goes into the settings.
 fn form(protection: &str) -> Vec<u8> {
+    form_in(protection, false)
+}
+
+/// [`form`], with `ascii` in ASCII alone: what a host without a Hangul font can still draw.
+fn form_in(protection: &str, ascii: bool) -> Vec<u8> {
+    let drawn = |xml: String| {
+        if !ascii {
+            return xml;
+        }
+        let xml = xml
+            .replace(" 사내 문서", " Company Doc")
+            .replace('☐', "[ ]");
+        let xml = xml.replace("고객명", "Customer").replace("이름", "Name");
+        assert!(xml.is_ascii(), "{xml}");
+        xml
+    };
     let body = [
         format!("<w:p>{}</w:p>", t("Form title")),
         format!("<w:p>{}{AGREE}</w:p>", t("Agree: ")),
@@ -151,9 +167,9 @@ fn form(protection: &str) -> Vec<u8> {
     let types = format!(
         r#"{HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="{WML}.document.main+xml"/><Override PartName="/word/settings.xml" ContentType="{WML}.settings+xml"/><Override PartName="/word/header1.xml" ContentType="{WML}.header+xml"/></Types>"#
     );
-    let main = format!(
+    let main = drawn(format!(
         r#"{HEAD}<w:document {W} {W14} xmlns:r="{REL}"><w:body>{body}</w:body></w:document>"#
-    );
+    ));
     let text = |s: String| s.into_bytes();
     zip(&[
         ("[Content_Types].xml", text(types)),
@@ -178,9 +194,9 @@ fn form(protection: &str) -> Vec<u8> {
         ),
         (
             HEADER,
-            text(format!(
+            text(drawn(format!(
                 r#"{HEAD}<w:hdr {W} xmlns:r="{REL}" {DRAW}>{HEADER_INNER}</w:hdr>"#
-            )),
+            ))),
         ),
         (
             "word/_rels/header1.xml.rels",
@@ -538,10 +554,12 @@ fn streams(pdf: &[u8]) -> Vec<String> {
     out
 }
 
-/// The PDF of the form once `mark` is its watermark: the raw file and its page contents.
+/// The PDF of the form once `mark` is its watermark: the raw file and its page contents. The
+/// form is the ASCII one, so that every glyph is there whatever fonts the host has.
 fn pdf_with(mark: Option<WatermarkParams>) -> (Vec<u8>, Vec<String>) {
-    let dir = root_with(&["form.docx"]);
+    let dir = tempfile::tempdir().unwrap();
     let (doc, pdf) = (dir.path().join("form.docx"), dir.path().join("form.pdf"));
+    fs::write(&doc, form_in("", true)).unwrap();
     if let Some(mark) = mark {
         ops::set_watermark(&doc, None, mark).unwrap();
     }

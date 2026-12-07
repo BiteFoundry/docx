@@ -1,9 +1,10 @@
 //! Interactive shell: picks the WYSIWYG canvas or the text viewer and switches between them on
 //! `F6`. The text viewer has a stats bar, Outline / Comments drawer, `DocViewer` and `/` search.
 
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use bitefoundry_docx::{
     tui::{DocHit, DocViewState, DocViewer},
     DocxDocument,
@@ -498,6 +499,12 @@ pub fn run_interactive(
     author: String,
     hangul_mode: bool,
 ) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!(
+            "interactive editor requires a terminal (TTY); use subcommands such as `docx get`, \
+             `docx outline`, or pass `--no-open` to `docx new`"
+        );
+    }
     let mut doc = match path {
         Some(path) => ops::open(path)?,
         None => DocxDocument::create_blank()?,

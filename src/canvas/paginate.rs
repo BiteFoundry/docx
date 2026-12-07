@@ -119,6 +119,7 @@ pub struct PaginatedPara {
     /// The text of `buffer`: the paragraph's own, with a line break at each inline page break
     /// and, with all markup, the tracked deletions.
     pub text: String,
+    pub shaped_width_px: i32,
     pub left_indent_px: i32,
     pub text_h_px: i32,
     pub total_h_px: i32,
@@ -735,6 +736,7 @@ fn copy_para(
     p.cell_style.clone_from(&src.cell_style);
     p.set_props(&src.props());
     p.tab_px = src.tab_px;
+    p.preedit = src.preedit;
     p.images.clone_from(&src.images);
     p.runs.clone_from(&src.runs);
     let unedited = || src.runs == runs_from_segments(&src.revision_segments);
@@ -763,6 +765,96 @@ fn copy_para(
     }
     p.rebuild(fonts);
     p
+}
+
+/// `src` shaped `width` px wide. Its images `floating` are floating drawings: they take no
+/// room in the paragraph.
+fn shape_para(
+    fonts: &mut FontSystem,
+    markup: MarkupView,
+    src: &ParaBlock,
+    width: i32,
+    floating: &[usize],
+) -> PaginatedPara {
+    let mut p = copy_para(fonts, src, markup, true);
+    let mut nth = 0;
+    p.images.retain(|_| {
+        nth += 1;
+        !floating.contains(&(nth - 1))
+    });
+    p.layout(fonts, 0, 0, width);
+    if markup == MarkupView::All {
+        p.project(fonts);
+    }
+    let text_h_px = p.text_height();
+    let buffer = take_buffer(&mut p);
+    let (mut rects, mut inline, mut bottom) = (Vec::new(), p.images.iter(), text_h_px);
+    for i in 0..src.images.len() {
+        let own = match floating.contains(&i) {
+            true => None,
+            false => inline.next(),
+        };
+        let rect = own.map_or((0, bottom, 0, 0), |image| image.rect);
+        bottom = rect.1 + rect.3;
+        rects.push(rect);
+    }
+    PaginatedPara {
+        text: buffer_text(&buffer),
+        shaped_width_px: width,
+        left_indent_px: p.x_left,
+        text_h_px,
+        total_h_px: p.height,
+        image_rects: rects,
+        lines: line_metrics(&buffer),
+        buffer,
+    }
+}
+
+impl PageLayout {
+    /// Re-shapes one body paragraph in place when its text changed without changing its height,
+    /// line count, indent or inline break geometry. Returns `true` when existing page breaks
+    /// stay exact; `false` so the caller falls back to full [`paginate`].
+    pub fn try_update_para(
+        &mut self,
+        fonts: &mut FontSystem,
+        block_idx: usize,
+        src: &ParaBlock,
+        markup: MarkupView,
+    ) -> bool {
+        if !src.images.is_empty() || !break_offsets(src).is_empty() {
+            return false;
+        }
+        let Some(old) = self.paras.get(&block_idx) else {
+            return false;
+        };
+        let mut found = 0usize;
+        for sheet in &self.pages {
+            for slice in &sheet.slices {
+                if matches!(
+                    slice.kind,
+                    PageSliceKind::Paragraph { block_idx: b, .. } if b == block_idx
+                ) {
+                    if !sheet.floats.is_empty() || !sheet.equations.is_empty() {
+                        return false;
+                    }
+                    found += 1;
+                }
+            }
+        }
+        if found != 1 {
+            return false;
+        }
+        let fresh = shape_para(fonts, markup, src, old.shaped_width_px, &[]);
+        if fresh.total_h_px != old.total_h_px
+            || fresh.text_h_px != old.text_h_px
+            || fresh.left_indent_px != old.left_indent_px
+            || fresh.lines.len() != old.lines.len()
+        {
+            return false;
+        }
+        self.paras.insert(block_idx, fresh);
+        true
+    }
 }
 
 /// The shaped text of `p`: its tracked-change layout when it has one.
@@ -1447,37 +1539,7 @@ impl Flow<'_> {
     /// `src` shaped `width` px wide. Its images `floating` are floating drawings: they take no
     /// room in the paragraph.
     fn shape(&mut self, src: &ParaBlock, width: i32, floating: &[usize]) -> PaginatedPara {
-        let mut p = copy_para(self.fonts, src, self.markup, true);
-        let mut nth = 0;
-        p.images.retain(|_| {
-            nth += 1;
-            !floating.contains(&(nth - 1))
-        });
-        p.layout(self.fonts, 0, 0, width);
-        if self.markup == MarkupView::All {
-            p.project(self.fonts);
-        }
-        let text_h_px = p.text_height();
-        let buffer = take_buffer(&mut p);
-        let (mut rects, mut inline, mut bottom) = (Vec::new(), p.images.iter(), text_h_px);
-        for i in 0..src.images.len() {
-            let own = match floating.contains(&i) {
-                true => None,
-                false => inline.next(),
-            };
-            let rect = own.map_or((0, bottom, 0, 0), |image| image.rect);
-            bottom = rect.1 + rect.3;
-            rects.push(rect);
-        }
-        PaginatedPara {
-            text: buffer_text(&buffer),
-            left_indent_px: p.x_left,
-            text_h_px,
-            total_h_px: p.height,
-            image_rects: rects,
-            lines: line_metrics(&buffer),
-            buffer,
-        }
+        shape_para(self.fonts, self.markup, src, width, floating)
     }
 
     fn new_page(&mut self) {

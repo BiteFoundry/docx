@@ -358,8 +358,6 @@ fn run_actions(app: &mut CanvasApp, frames: usize, stages: bool) -> Vec<ActionRu
             stages: Default::default(),
         };
         if action == "korean_syllable" {
-            // At the end of its paragraph: composing in front of text can panic, see the report.
-            press(app, KeyCode::End, NONE);
             press(app, KeyCode::F(2), NONE);
             assert!(app.hangul_mode);
         }

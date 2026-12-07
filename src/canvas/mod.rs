@@ -11,6 +11,7 @@ pub mod render;
 pub mod table;
 pub mod undo;
 
+use std::cell::Cell;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bitefoundry_docx::{
-    BorderSpec, CellVAlign, CommentItem, DocEdit, DocxDocument, EditOptions, EditOutcome,
+    BorderSpec, CellVAlign, CommentItem, DocEdit, DocStats, DocxDocument, EditOptions, EditOutcome,
     HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, ListKind, NoteKind, OpcConfig,
     PageNumberStyle, ParagraphAlign, ParagraphBorders, PropChange, ProtectionKind, RevisionKind,
     SdtKind, SdtValue, StyledRunInput, TabAlign, TabLeader, TabStop, VertAlign, WatermarkAction,
@@ -295,6 +296,38 @@ pub enum Prompt {
     },
 }
 
+impl Prompt {
+    /// The line of text that typing and pasting change; `None` for a one-key menu.
+    fn field(&mut self) -> Option<&mut String> {
+        match self {
+            Self::SaveAs(text)
+            | Self::Find(text)
+            | Self::Table(text)
+            | Self::Image(text)
+            | Self::Hyperlink(text)
+            | Self::Comment(text)
+            | Self::CommentReply { text, .. }
+            | Self::PageSetup(text)
+            | Self::HeaderFooter(text)
+            | Self::Footnote(text)
+            | Self::Endnote(text)
+            | Self::EditNote { text, .. }
+            | Self::ExportPdf(text)
+            | Self::ParagraphBox(text)
+            | Self::Watermark(text)
+            | Self::Equation(text)
+            | Self::SdtValue { value: text, .. } => Some(text),
+            Self::Replace {
+                replace,
+                editing_replace: true,
+                ..
+            } => Some(replace),
+            Self::Replace { find, .. } => Some(find),
+            Self::Quit | Self::TableAction => None,
+        }
+    }
+}
+
 /// What an action changes, which decides whether an enforced `<w:documentProtection>` lets it
 /// run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,7 +427,14 @@ pub struct CanvasApp {
     story_section: Option<usize>,
     /// The pages of the print view; `None` until it is next shown after a change.
     paginated: Option<PageLayout>,
+    /// Whether the draft differs from the file, and its live counts, as of the last change;
+    /// [`Self::touch`] forgets both.
+    dirty_cache: Cell<Option<bool>>,
+    stats_cache: Cell<Option<DocStats>>,
     pub panel: Option<Panel>,
+    /// First row shown of a panel that has no picked row, which the wheel and `PageUp` and
+    /// `PageDown` move.
+    sidebar_scroll: usize,
     pub prompt: Option<Prompt>,
     quit_after_save: bool,
     pub families: Vec<String>,
@@ -466,7 +506,10 @@ impl CanvasApp {
             format_painter: None,
             story_section: None,
             paginated: None,
+            dirty_cache: Cell::new(None),
+            stats_cache: Cell::new(None),
             panel: None,
+            sidebar_scroll: 0,
             prompt: None,
             quit_after_save: false,
             families,
@@ -555,7 +598,8 @@ impl CanvasApp {
             return false;
         }
         self.undo.record(before);
-        (self.typing, self.paginated) = (false, None);
+        self.typing = false;
+        self.touch();
         self.sync_style();
         self.scroll_to_caret();
         true
@@ -604,8 +648,60 @@ impl CanvasApp {
     }
 
     pub fn dirty(&self) -> bool {
-        !diff_to_edits(&self.baseline, &self.doc).is_empty()
-            || self.working_epoch != self.saved_epoch
+        let fresh = || {
+            !diff_to_edits(&self.baseline, &self.doc).is_empty()
+                || self.working_epoch != self.saved_epoch
+        };
+        let dirty = self.dirty_cache.get().unwrap_or_else(fresh);
+        debug_assert_eq!(dirty, fresh(), "a change left the dirty flag stale");
+        self.dirty_cache.set(Some(dirty));
+        dirty
+    }
+
+    /// The live counts of the draft.
+    fn doc_stats(&self) -> DocStats {
+        let stats = self.stats_cache.get().unwrap_or_else(|| self.doc.stats());
+        debug_assert_eq!(stats, self.doc.stats(), "a change left the counts stale");
+        self.stats_cache.set(Some(stats));
+        stats
+    }
+
+    /// The draft or the file under it is about to change or just did: the pages of the print
+    /// view, the dirty flag and the counts are worked out again when next asked for.
+    fn touch(&mut self) {
+        self.paginated = None;
+        self.dirty_cache.set(None);
+        self.stats_cache.set(None);
+    }
+
+    /// As [`Self::touch`], keeping `self.paginated` until [`Self::finish_para_text_edit`] checks
+    /// whether the edited paragraph stayed the same height and line count.
+    fn touch_text(&mut self) {
+        self.dirty_cache.set(None);
+        self.stats_cache.set(None);
+    }
+
+    /// Re-shapes `focus` in place inside `self.paginated` when it stayed a single unchanged-height
+    /// body paragraph; drops `self.paginated` otherwise so the next print frame re-paginates.
+    fn finish_para_text_edit(&mut self, focus: Focus) {
+        let Some(layout) = self.paginated.as_mut() else {
+            return;
+        };
+        let kept = match focus {
+            Focus::Paragraph(idx) => {
+                let markup = self.doc.markup;
+                match self.doc.blocks.get(idx) {
+                    Some(CanvasBlock::Paragraph(p)) => {
+                        layout.try_update_para(&mut self.doc.fonts, idx, p, markup)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !kept {
+            self.paginated = None;
+        }
     }
 
     /// What the keyboard acts on: the active paragraph, the focused cell of the active table,
@@ -698,12 +794,18 @@ impl CanvasApp {
 
     /// Records an undo step before an edit. Consecutive typing shares one step.
     fn begin_edit(&mut self, typing: bool) {
+        self.begin_text_edit(typing);
+        self.paginated = None;
+    }
+
+    /// As [`Self::begin_edit`], deferring `paginated` invalidation to [`Self::finish_para_text_edit`].
+    fn begin_text_edit(&mut self, typing: bool) {
         if !(typing && self.typing) {
             self.undo.record(self.snapshot());
         }
         self.typing = typing;
         self.image = None;
-        self.paginated = None;
+        self.touch_text();
     }
 
     /// Flushes any pending canvas diff together with one semantic `DocEdit` (comment, revision
@@ -756,7 +858,7 @@ impl CanvasApp {
         self.docx = new_docx;
         self.working_doc_bytes = Some(Arc::new(new_bytes));
         self.working_epoch += 1;
-        self.paginated = None;
+        self.touch();
         self.typing = false;
         self.doc_anchor = None;
         self.image = prev_image;
@@ -780,7 +882,7 @@ impl CanvasApp {
 
     fn restore(&mut self, snapshot: &UndoSnapshot) {
         self.doc_anchor = None;
-        self.paginated = None;
+        self.touch();
         if snapshot.working_epoch != self.working_epoch {
             if let Some(bytes) = &snapshot.working_doc_bytes {
                 if let Ok(restored_doc) =
@@ -993,8 +1095,14 @@ impl CanvasApp {
             return;
         }
         self.end_composition();
-        self.begin_edit(!text.contains(char::is_whitespace));
+        let multi = self.multi_range().is_some();
+        self.begin_text_edit(!text.contains(char::is_whitespace));
         self.insert(text);
+        if multi || text.contains('\n') {
+            self.paginated = None;
+        } else {
+            self.finish_para_text_edit(self.focus());
+        }
         self.scroll_to_caret();
     }
 
@@ -1454,27 +1562,33 @@ impl CanvasApp {
 
     /// Replaces the syllable being composed with `committed` followed by the new `syllable`.
     fn replace_preedit(&mut self, committed: &str, syllable: Option<char>) {
-        self.paginated = None;
-        let start = match self.para().and_then(|p| p.preedit) {
-            Some((start, end)) => {
-                self.doc.delete(self.focus(), start, end);
-                start
+        let multi = self.multi_range().is_some();
+        let old = match self.para().and_then(|p| p.preedit) {
+            Some(old) => {
+                self.touch_text();
+                old
             }
             None => {
-                self.begin_edit(false);
+                self.begin_text_edit(false);
                 self.delete_selection();
-                self.caret()
+                (self.caret(), self.caret())
             }
         };
         let mut text = committed.to_string();
         text.extend(syllable);
-        let style = self.style.clone();
-        self.doc.insert(self.focus(), start, &text, &style);
         let composing = syllable.map(|ch| {
-            let from = start + committed.len();
+            let from = old.0 + committed.len();
             (from, from + ch.len_utf8())
         });
-        self.doc.set_preedit(self.focus(), composing);
+        let style = self.style.clone();
+        let focus = self.focus();
+        self.doc
+            .replace_preedit(focus, old, &text, &style, composing);
+        if multi {
+            self.paginated = None;
+        } else {
+            self.finish_para_text_edit(focus);
+        }
         self.scroll_to_caret();
     }
 
@@ -1482,7 +1596,9 @@ impl CanvasApp {
     fn end_composition(&mut self) {
         self.composer.flush();
         if self.para().is_some_and(|p| p.preedit.is_some()) {
-            self.doc.set_preedit(self.focus(), None);
+            let focus = self.focus();
+            self.doc.set_preedit(focus, None);
+            self.finish_para_text_edit(focus);
         }
     }
 
@@ -2225,6 +2341,7 @@ impl CanvasApp {
             None => (spec, false),
         };
         if latex.is_empty() {
+            self.status = "Equation: enter LaTeX (e.g. \\frac{a}{b})".into();
             return;
         }
         let edit = DocEdit::InsertEquation {
@@ -2241,10 +2358,29 @@ impl CanvasApp {
         self.sdt
     }
 
-    /// The paragraph that holds content control `idx`, for a control inside one.
+    /// The paragraph that holds content control `idx`: the one a control in the text is in,
+    /// else the first one inside a control around blocks, else the first one of the cell that
+    /// holds the control.
     fn sdt_host(&self, idx: usize) -> Option<Focus> {
-        let (host, _) = self.docx.sdts().get(idx)?.target.split_once("/sdt[")?;
+        let target = self.docx.sdts().get(idx)?.target.as_str();
+        let (host, _) = target.split_once("/sdt[")?;
+        let under = |p: &ParaBlock, of: &str| {
+            let rest = p
+                .orig_path
+                .as_deref()
+                .and_then(|path| path.strip_prefix(of));
+            rest.is_some_and(|rest| rest.starts_with('/'))
+        };
         self.focus_of_orig_path(host)
+            .or_else(|| self.doc.find_para(|p| under(p, target)))
+            .or_else(|| self.doc.find_para(|p| host != "/body" && under(p, host)))
+    }
+
+    /// Whether the protection of the document refuses a new value for a content control. A
+    /// document protected for forms lets that through, and nothing else.
+    fn sdt_locked(&mut self) -> bool {
+        let forms = matches!(self.lock(), Some((ProtectionKind::Forms, ..)));
+        !forms && self.locked(Change::Structure)
     }
 
     /// What the status bar says of content control `idx`.
@@ -2322,6 +2458,9 @@ impl CanvasApp {
         let Some(control) = self.docx.sdts().get(idx).cloned() else {
             return;
         };
+        if self.sdt_locked() {
+            return;
+        }
         let shown = || match control.showing_placeholder {
             true => String::new(),
             false => control.text.clone(),
@@ -2368,11 +2507,9 @@ impl CanvasApp {
         self.set_sdt_value(control.target, value);
     }
 
-    /// Sets the value of content control `selector` as one undo step. A document protected for
-    /// forms lets this through, and nothing else.
+    /// Sets the value of content control `selector` as one undo step.
     fn set_sdt_value(&mut self, selector: String, value: SdtValue) {
-        let forms = matches!(self.lock(), Some((ProtectionKind::Forms, ..)));
-        if !forms && self.locked(Change::Structure) {
+        if self.sdt_locked() {
             return;
         }
         let edit = DocEdit::SetSdtValue { selector, value };
@@ -2544,6 +2681,7 @@ impl CanvasApp {
         let was_open = self.panel.is_some();
         self.prompt_composer.flush();
         self.panel = panel;
+        self.sidebar_scroll = 0;
         if was_open != self.panel.is_some() {
             self.relayout((self.vt.term_w, self.vt.term_h));
         }
@@ -2726,7 +2864,7 @@ impl CanvasApp {
                 (" Keys".to_string(), items, None)
             }
             Some(Panel::Stats) => {
-                let stats = self.doc.stats();
+                let stats = self.doc_stats();
                 let items = [
                     ("Chars (incl. spaces):", stats.chars_with_spaces),
                     ("Chars (no spaces):   ", stats.chars_without_spaces),
@@ -2747,17 +2885,44 @@ impl CanvasApp {
         }
     }
 
-    /// First sidebar item shown, so that the selected one stays visible.
-    fn sidebar_offset(&self, selected: Option<usize>) -> usize {
+    /// First of the `len` sidebar items shown: so that the selected one stays visible, or as
+    /// far as a panel without one was scrolled.
+    fn sidebar_offset(&self, len: usize, selected: Option<usize>) -> usize {
         let visible = usize::from(self.vt.canvas_rows.saturating_sub(1));
-        selected.map_or(0, |s| (s + 1).saturating_sub(visible))
+        match selected {
+            Some(s) => (s + 1).saturating_sub(visible),
+            None => self.sidebar_scroll.min(len.saturating_sub(visible)),
+        }
+    }
+
+    /// The wheel over the panel, `Alt+PageUp` or `Alt+PageDown`: moves the picked row of a
+    /// panel that has one by `by` rows and scrolls the rows of the others.
+    fn sidebar_move(&mut self, by: isize) {
+        let (_, items, _) = self.sidebar();
+        let visible = usize::from(self.vt.canvas_rows.saturating_sub(1));
+        let last = items.len().saturating_sub(1);
+        // The review panels pick a row below their buttons.
+        let (row, max) = match &mut self.panel {
+            Some(
+                Panel::Fonts(FontPicker { selected, .. })
+                | Panel::Styles(StylePicker { selected, .. }),
+            ) => (selected, last),
+            Some(Panel::Revisions) => (&mut self.rev_selected, last.saturating_sub(1)),
+            Some(Panel::Comments) => (&mut self.comment_selected, last.saturating_sub(1)),
+            Some(Panel::Notes) => (&mut self.note_selected, last.saturating_sub(1)),
+            _ => (
+                &mut self.sidebar_scroll,
+                items.len().saturating_sub(visible),
+            ),
+        };
+        *row = row.saturating_add_signed(by).min(max);
     }
 
     fn sidebar_click(&mut self, row: u16, column: u16) {
         let (_, items, selected) = self.sidebar();
         let Some(item) = usize::from(row)
             .checked_sub(2)
-            .map(|i| i + self.sidebar_offset(selected))
+            .map(|i| i + self.sidebar_offset(items.len(), selected))
             .filter(|&i| i < items.len())
         else {
             return;
@@ -3012,33 +3177,7 @@ impl CanvasApp {
                         | Prompt::Equation(_)
                 );
                 let hangul = self.hangul_mode && !latin;
-                let text = match &mut prompt {
-                    Prompt::SaveAs(text)
-                    | Prompt::Find(text)
-                    | Prompt::Table(text)
-                    | Prompt::Image(text)
-                    | Prompt::Hyperlink(text)
-                    | Prompt::Comment(text)
-                    | Prompt::CommentReply { text, .. }
-                    | Prompt::PageSetup(text)
-                    | Prompt::HeaderFooter(text)
-                    | Prompt::Footnote(text)
-                    | Prompt::Endnote(text)
-                    | Prompt::EditNote { text, .. }
-                    | Prompt::ExportPdf(text)
-                    | Prompt::ParagraphBox(text)
-                    | Prompt::Watermark(text)
-                    | Prompt::Equation(text)
-                    | Prompt::SdtValue { value: text, .. } => Some(text),
-                    Prompt::Replace {
-                        replace,
-                        editing_replace: true,
-                        ..
-                    } => Some(replace),
-                    Prompt::Replace { find, .. } => Some(find),
-                    Prompt::Quit | Prompt::TableAction => None,
-                };
-                if let Some(text) = text {
+                if let Some(text) = prompt.field() {
                     edit_line(text, key, &mut self.prompt_composer, hangul);
                 }
                 self.prompt = Some(prompt);
@@ -3231,7 +3370,7 @@ impl CanvasApp {
         match inserted {
             Ok(()) => {
                 self.undo.record(before);
-                self.paginated = None;
+                self.touch();
                 self.typing = false;
                 self.place(Focus::Image {
                     block: at,
@@ -3366,7 +3505,7 @@ impl CanvasApp {
                 }
                 self.baseline = baseline;
                 self.docx = reopened;
-                self.paginated = None;
+                self.touch();
                 if self.working_doc_bytes.is_some() {
                     self.working_doc_bytes = Some(Arc::new(self.docx.source_bytes().to_vec()));
                     self.baseline_arc = Some(Arc::new(self.baseline.clone()));
@@ -3412,9 +3551,34 @@ impl CanvasApp {
         match event {
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
-            Event::Paste(text) => self.paste(&text),
+            Event::Paste(text) => self.paste_event(&text),
             Event::Resize(w, h) => self.resize(w, h),
             _ => {}
+        }
+    }
+
+    /// A paste from the terminal goes where typing would: its first line into the open prompt
+    /// or picker, else all of it into the text. A content control that has the keyboard takes
+    /// none of it.
+    fn paste_event(&mut self, text: &str) {
+        let line = text.split(['\r', '\n']).next().unwrap_or_default();
+        if let Some(prompt) = &mut self.prompt {
+            self.prompt_composer.flush();
+            if let Some(field) = prompt.field() {
+                field.push_str(line);
+            }
+        } else if let Some(
+            Panel::Fonts(FontPicker { query, selected })
+            | Panel::Styles(StylePicker {
+                query, selected, ..
+            }),
+        ) = &mut self.panel
+        {
+            self.prompt_composer.flush();
+            query.push_str(line);
+            *selected = 0;
+        } else if self.sdt.is_none() {
+            self.paste(text);
         }
     }
 
@@ -3558,9 +3722,11 @@ impl CanvasApp {
             }
             KeyCode::Esc => {
                 self.end_composition();
+                // The first Esc closes the panel and leaves what is selected as it is.
                 if self.panel.is_some() {
-                    self.set_panel(None);
-                } else if let Some(p) = self.para_mut() {
+                    return self.set_panel(None);
+                }
+                if let Some(p) = self.para_mut() {
                     p.editor.set_selection(Selection::None);
                 }
                 self.clear_multi();
@@ -3637,6 +3803,14 @@ impl CanvasApp {
             }
             KeyCode::Home => self.motion(Motion::Home, shift),
             KeyCode::End => self.motion(Motion::End, shift),
+            KeyCode::PageUp | KeyCode::PageDown if alt && self.panel.is_some() => {
+                let rows = self.vt.canvas_rows.saturating_sub(2).max(1) as isize;
+                self.sidebar_move(if key.code == KeyCode::PageDown {
+                    rows
+                } else {
+                    -rows
+                });
+            }
             KeyCode::PageUp => self.page(-1),
             KeyCode::PageDown => self.page(1),
             _ => {}
@@ -3752,16 +3926,27 @@ impl CanvasApp {
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         let wheel = 3 * self.vt.cell_h as i32;
+        let in_rows = mouse.row >= 1 && mouse.row <= self.vt.canvas_rows;
+        let in_sidebar = in_rows && mouse.column < self.vt.sidebar_w;
         match mouse.kind {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = mouse.kind == MouseEventKind::ScrollDown;
+                if in_sidebar {
+                    return self.sidebar_move(if down { 3 } else { -3 });
+                }
                 self.vt.scroll_y_px += if down { wheel } else { -wheel };
                 self.clamp_scroll();
             }
+            // A prompt or a picker has the keyboard: a click goes to the list of the picker
+            // and nowhere else.
+            MouseEventKind::Down(MouseButton::Left)
+                if self.modal() && !(in_sidebar && self.prompt.is_none()) => {}
             MouseEventKind::Down(MouseButton::Left) => {
                 let column = usize::from(mouse.column);
                 if mouse.row == 0 {
                     let toolbar = self.toolbar_text();
+                    // The separator keeps the badge of a lock that names tracking out of it.
+                    let trk = label_span(&toolbar, "│ TRK");
                     // `BIUS`, a separator, then the alignment badge.
                     match column.checked_sub(self.toolbar_head().width()) {
                         Some(flag @ 0..=2) => self.ctrl_key(['b', 'i', 'u'][flag], false),
@@ -3778,7 +3963,7 @@ impl CanvasApp {
                         _ if label_span(&toolbar, "•").contains(&column) => self.toggle_bullets(),
                         _ if label_span(&toolbar, "1.").contains(&column) => self.cycle_numbering(),
                         _ if label_span(&toolbar, "F2 ").contains(&column) => self.toggle_hangul(),
-                        _ if label_span(&toolbar, "TRK").contains(&column) => {
+                        _ if (trk.start + 2..trk.end).contains(&column) => {
                             self.toggle_track_changes();
                         }
                         _ => {}
@@ -3791,8 +3976,7 @@ impl CanvasApp {
                 if mouse.row + 1 == self.vt.term_h && self.prompt.is_none() && column < count_w {
                     return self.toggle_panel(Panel::Stats);
                 }
-                let in_rows = mouse.row >= 1 && mouse.row <= self.vt.canvas_rows;
-                if in_rows && mouse.column < self.vt.sidebar_w {
+                if in_sidebar {
                     return self.sidebar_click(mouse.row, mouse.column);
                 }
                 if let Some((x, y)) = self.cell_point(mouse.column, mouse.row) {
@@ -3848,9 +4032,15 @@ impl CanvasApp {
             || "Untitled".to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
+        // The painter is on right after the name, where a narrow terminal still shows it.
         format!(
-            " {name}{} │ {} {}pt │ ",
+            " {name}{} │ {}{} {}pt │ ",
             if self.dirty() { "*" } else { "" },
+            if self.format_painter.is_some() {
+                "PAINT │ "
+            } else {
+                ""
+            },
             self.style.font.as_deref().unwrap_or(layout::DEFAULT_FONT),
             f32::from(self.style.font_size_half_pt.unwrap_or(DEFAULT_HALF_PT)) / 2.0,
         )
@@ -3859,7 +4049,7 @@ impl CanvasApp {
     pub fn toolbar_text(&self) -> String {
         let flag = |on: bool, ch: char| if on { ch } else { '·' };
         format!(
-            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ {}{}F6:Text │ F1 Help",
+            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ {}F6:Text │ F1 Help",
             self.toolbar_head(),
             flag(self.style.bold, 'B'),
             flag(self.style.italic, 'I'),
@@ -3877,11 +4067,6 @@ impl CanvasApp {
                 "TRK ON"
             } else {
                 "TRK"
-            },
-            if self.format_painter.is_some() {
-                "PAINT │ "
-            } else {
-                ""
             },
             self.lock()
                 .map_or(String::new(), |(_, badge, _)| format!("{badge} │ ")),
@@ -3935,8 +4120,8 @@ impl CanvasApp {
                 format!(" Page setup (a4 landscape 20mm): {spec}_   (Enter set · Esc cancel)")
             }
             Some(Prompt::HeaderFooter(spec)) => format!(
-                " Header/footer (header|footer [first|even] text|page|page-of-total|clear|\
-                 inherit): {spec}_   (Enter set · Esc)"
+                " HF: {spec}_  (header|footer [first|even] text|page|page-of-total|clear|inherit \
+                 · Enter set · Esc)"
             ),
             Some(Prompt::Footnote(text)) => {
                 format!(" Footnote: {text}_   (Enter add · Esc cancel)")
@@ -3949,28 +4134,34 @@ impl CanvasApp {
                 format!(" Export PDF to: {path}_   (Enter export · Esc cancel)")
             }
             Some(Prompt::ParagraphBox(spec)) => format!(
-                " Paragraph (box [RRGGBB] | shade RRGGBB | tab MM [right] [dot] | clear \
-                 [borders|shade|tabs]): {spec}_   (Enter set · Esc)"
+                " Box: {spec}_  (box [RRGGBB] | shade RRGGBB | tab MM [right] [dot] | clear \
+                 [borders|shade|tabs] · Enter set · Esc)"
             ),
             Some(Prompt::Watermark(spec)) => format!(
-                " Watermark (text [#RRGGBB] [horizontal] [opaque] | clear): {spec}_   (Enter set \
+                " Watermark: {spec}_  (text [#RRGGBB] [horizontal] [opaque] | clear · Enter set \
                  · Esc)"
             ),
             Some(Prompt::Equation(spec)) => {
-                format!(" Equation ([display] LaTeX): {spec}_   (Enter add · Esc cancel)")
+                format!(" Equation: {spec}_  ([display] LaTeX · Enter add · Esc cancel)")
             }
             Some(Prompt::SdtValue { value, .. }) => {
                 format!(" Control value: {value}_   (Enter set · Esc cancel)")
             }
             None => {
-                let stats = self.doc.stats();
+                let stats = self.doc_stats();
                 // The page in the middle of the print view, and its zoom.
                 let page = self.page_view().map(|(layout, view)| {
                     let at = layout.page_at_y(view.to_doc(0, self.vt.px_h as i32 / 2).1);
                     format!("P{}/{} · {}% │ ", at + 1, layout.pages.len(), self.zoom_pct)
                 });
+                // What was last said comes right after the counts, ahead of the frame times
+                // that a narrow terminal cuts off.
+                let said = match self.status.as_str() {
+                    "" => String::new(),
+                    said => format!("{said} │ "),
+                };
                 format!(
-                    " {}자 · {}단어 │ {}{} · render {:.1}ms · encode {:.1}ms · {}/{} rows │ {}",
+                    " {}자 · {}단어 │ {said}{}{} · render {:.1}ms · encode {:.1}ms · {}/{} rows",
                     stats.chars_with_spaces,
                     stats.words,
                     page.unwrap_or_default(),
@@ -3979,7 +4170,6 @@ impl CanvasApp {
                     self.stats.encode_ms,
                     self.stats.dirty_rows,
                     self.vt.canvas_rows,
-                    self.status
                 )
             }
         }
@@ -4001,9 +4191,10 @@ impl CanvasApp {
             show_invisibles: self.show_invisibles,
         };
         // The paragraph with the focus holds the content control that has the keyboard.
+        // A control whose paragraph is not known is marked on the one with the focus.
         let control = self
             .sdt
-            .is_some_and(|idx| self.sdt_host(idx) == Some(focus));
+            .is_some_and(|idx| self.sdt_host(idx).is_none_or(|host| host == focus));
         let caret = show_caret && self.sdt.is_none();
         match (self.print_view(), &self.paginated) {
             (Some(view), Some(layout)) => render::paint_paginated_canvas(
@@ -4063,7 +4254,7 @@ impl CanvasApp {
         render::write_cells(out, (0, status_row), vt.term_w, STATUS, &self.status_text())?;
         if vt.sidebar_w > 0 {
             let (title, items, selected) = self.sidebar();
-            let offset = self.sidebar_offset(selected);
+            let offset = self.sidebar_offset(items.len(), selected);
             render::write_cells(out, (0, 1), vt.sidebar_w, TOOLBAR, &title)?;
             for row in 2..=vt.canvas_rows {
                 let item = usize::from(row - 2) + offset;
