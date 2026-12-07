@@ -342,13 +342,20 @@ fn the_pages_paint_and_a_click_outside_the_body_text_moves_nothing() {
     }
 
     // A drag from the second paragraph into the third selects across them.
+    click(&mut app, 34, 9);
+    assert_eq!(app.focus(), Focus::Paragraph(2));
+    let end_offset = app.caret();
+    let before = texts(&app);
+    assert!(second.1 > 0 && second.1 < before[1].len());
+    assert!(end_offset > 0 && end_offset < before[2].len());
+    let expected = format!("{}x{}", &before[1][..second.1], &before[2][end_offset..]);
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 30, 8);
     mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 34, 9);
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 34, 9);
     press(&mut app, KeyCode::Char('x'), NONE);
     let joined = texts(&app);
     assert_eq!(joined.len(), 3, "{joined:?}");
-    assert_eq!(joined[1], "First pagexd paragraph.");
+    assert_eq!(joined[1], expected);
     assert!(!frame(&mut app).is_empty());
 }
 
