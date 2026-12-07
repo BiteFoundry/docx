@@ -120,7 +120,7 @@ pub enum TocAction {
     Update(TocUpdateArgs),
 }
 
-/// Where `watermark`, `sdt`, `columns` and `textbox` save their edit.
+/// Where `watermark`, `sdt`, `columns`, `textbox` and `equation` save their edit.
 #[derive(Debug, Args)]
 pub struct EditSaveArgs {
     /// Output document (default: save in place)
@@ -271,6 +271,51 @@ pub struct TextboxArgs {
     pub file: PathBuf,
     #[command(subcommand)]
     pub action: TextboxAction,
+}
+
+#[derive(Debug, Args)]
+pub struct EquationInsertArgs {
+    /// Path of the paragraph that takes the equation, e.g. /body/p[2]
+    pub path: String,
+    /// The equation in LaTeX, e.g. "x = \\frac{a + b}{c}"
+    #[arg(long, allow_hyphen_values = true)]
+    pub latex: String,
+    /// Set the equation on a line of its own
+    #[arg(long)]
+    pub display: bool,
+    #[command(flatten)]
+    pub save: EditSaveArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct EquationSetArgs {
+    /// Target from "equation list", e.g. /body/p[2]/math[1]
+    pub target: String,
+    /// The new equation in LaTeX
+    #[arg(long, allow_hyphen_values = true)]
+    pub latex: String,
+    #[command(flatten)]
+    pub save: EditSaveArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EquationAction {
+    /// List the equations with their target, whether each is a display equation, and LaTeX
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add an equation at the end of a paragraph
+    Insert(EquationInsertArgs),
+    /// Replace one equation
+    Set(EquationSetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct EquationArgs {
+    pub file: PathBuf,
+    #[command(subcommand)]
+    pub action: EquationAction,
 }
 
 #[derive(Debug, Args)]
@@ -1003,6 +1048,9 @@ pub enum Command {
     Columns(Box<ColumnsArgs>),
     /// Text boxes: docx textbox <FILE> list | set <TARGET> --text <PARAGRAPH>...
     Textbox(Box<TextboxArgs>),
+    /// Equations: docx equation <FILE> list | insert <PATH> --latex <EXPR> | set <TARGET> --latex
+    /// <EXPR>
+    Equation(Box<EquationArgs>),
     /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf>
     Export(Box<ExportArgs>),
     /// Create a document from a Markdown file: docx import-md <FILE> -o <OUT>
@@ -1036,7 +1084,7 @@ pub enum Command {
         /// docx_table_edit, docx_image_insert, docx_compare, docx_revisions_review,
         /// docx_comments_edit, docx_page_setup, docx_header_footer, docx_notes_edit,
         /// docx_export_pdf, docx_sanitize, docx_merge, docx_toc_update, docx_sdt_set,
-        /// docx_watermark_set, docx_columns_set, docx_textbox_set)
+        /// docx_watermark_set, docx_columns_set, docx_textbox_set, docx_equation_edit)
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
@@ -1048,7 +1096,7 @@ pub enum Command {
     /// /api/revisions/review, /api/comments/edit, /api/notes, /api/notes/edit, /api/page-setup,
     /// /api/header-footer, /api/export/pdf, /api/styles, /api/sanitize, /api/fields, /api/merge,
     /// /api/toc/update, /api/sdt, /api/watermark, /api/columns, /api/textboxes, /api/textbox,
-    /// /mcp)
+    /// /api/equations, /api/equation, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -1103,6 +1151,11 @@ impl Cli {
             Some(Command::Textbox(args)) => match &args.action {
                 TextboxAction::List { json } => *json,
                 TextboxAction::Set(a) => a.save.json,
+            },
+            Some(Command::Equation(args)) => match &args.action {
+                EquationAction::List { json } => *json,
+                EquationAction::Insert(a) => a.save.json,
+                EquationAction::Set(a) => a.save.json,
             },
             Some(Command::ImportMd(args)) => args.json,
             Some(Command::ExportMd(args)) => args.json,
@@ -1798,6 +1851,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Sdt(args) => sdt(*args),
         Command::Columns(args) => columns(*args),
         Command::Textbox(args) => textbox(*args),
+        Command::Equation(args) => equation(*args),
         Command::Mcp { read_only, root } => mcp::run(read_only, root.as_deref()).await,
         Command::Serve {
             host,
@@ -1908,6 +1962,40 @@ fn textbox(args: TextboxArgs) -> Result<()> {
     };
     let result = ops::set_textbox(&args.file, a.save.output.as_deref(), params)?;
     print_updated(&result, a.save.json)
+}
+
+fn equation(args: EquationArgs) -> Result<()> {
+    let (action, target, latex, display, save) = match args.action {
+        EquationAction::List { json } => {
+            let result = ops::equations(&args.file)?;
+            if json {
+                return print_json(&result);
+            }
+            for e in &result.equations {
+                let kind = if e.display { "display" } else { "inline" };
+                println!("{}\t{kind}\t{}", clean(&e.target), clean(&e.latex));
+            }
+            return Ok(());
+        }
+        EquationAction::Insert(a) => (
+            ops::EquationAction::Insert,
+            a.path,
+            a.latex,
+            a.display,
+            a.save,
+        ),
+        EquationAction::Set(a) => (ops::EquationAction::Set, a.target, a.latex, false, a.save),
+    };
+    let params = ops::EquationEditParams {
+        action,
+        target,
+        latex,
+        display,
+        strip_signatures: save.strip_signatures,
+        force_unprotect: save.force_unprotect,
+    };
+    let result = ops::edit_equation(&args.file, save.output.as_deref(), params)?;
+    print_updated(&result, save.json)
 }
 
 fn sdt(args: SdtArgs) -> Result<()> {

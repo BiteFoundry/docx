@@ -5,8 +5,8 @@
 //! `docx_notes_edit`, `docx_export_pdf`, `docx_sanitize`, `docx_export_md`, `docx_export_rtf`,
 //! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`, `docx_fields_list`,
 //! `docx_merge`, `docx_toc_update`, `docx_sdt_list`, `docx_watermark_get`, `docx_sdt_set`,
-//! `docx_watermark_set`, `docx_textboxes_list`, `docx_columns_set`, `docx_textbox_set`) over
-//! stdio and HTTP `/mcp`.
+//! `docx_watermark_set`, `docx_textboxes_list`, `docx_equations_list`, `docx_columns_set`, `docx_textbox_set`,
+//! `docx_equation_edit`) over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
@@ -20,10 +20,10 @@ use serde_json::{json, Value};
 
 use crate::merge_cli::MergeParams;
 use crate::ops::{
-    self, ColumnsParams, CommentEditParams, Forced, HeaderFooterParams, InsertImageParams,
-    NoteEditParams, PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams,
-    SanitizeParams, SdtSetParams, SetParagraphParams, TableEditParams, TextboxSetParams,
-    WatermarkParams,
+    self, ColumnsParams, CommentEditParams, EquationEditParams, Forced, HeaderFooterParams,
+    InsertImageParams, NoteEditParams, PageSetupParams, PathScope, ResizeImageParams,
+    ReviewRevisionsParams, SanitizeParams, SdtSetParams, SetParagraphParams, TableEditParams,
+    TextboxSetParams, WatermarkParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
@@ -198,6 +198,11 @@ impl DocxMcp {
             McpToolDef::read_only(
                 "docx_textboxes_list",
                 "Text boxes of the body: target path (the target docx_textbox_set takes), anchor_path of the paragraph that holds it, has_choice (DrawingML) and has_fallback (VML), active_branch, the text of each paragraph, fill_color and border_color. A box written as DrawingML with a VML fallback is one item",
+                path_only(),
+            ),
+            McpToolDef::read_only(
+                "docx_equations_list",
+                "Equations of the body and its tables: target path (the target docx_equation_edit takes for set), para_path of the paragraph that holds it, index in that paragraph, display (on a line of its own), latex, and nodes, the equation as a tree",
                 path_only(),
             ),
             McpToolDef::write(
@@ -641,6 +646,23 @@ impl DocxMcp {
                     &["path", "target", "paragraphs"],
                 ),
             ),
+            McpToolDef::write(
+                "docx_equation_edit",
+                "Add an equation at the end of a paragraph (action: insert, target: the paragraph path) or replace one (action: set, target: the equation's target from docx_equations_list), and save in place, or to output_path when given. latex takes letters, digits, operators, Greek letters and common symbols, \\frac, ^, _, \\sqrt, \\sum, \\int and \\prod with limits, \\left ... \\right and the matrix, pmatrix and bmatrix environments",
+                schema(
+                    json!({
+                        "path": path,
+                        "action": { "type": "string", "enum": ["insert", "set"] },
+                        "target": { "type": "string", "description": "insert: paragraph path such as \"/body/p[2]\"; set: equation target such as \"/body/p[2]/math[1]\"" },
+                        "latex": { "type": "string", "description": "The equation, e.g. \"x = \\\\frac{a + b}{c}\"" },
+                        "display": { "type": "boolean", "default": false, "description": "insert only: set the equation on a line of its own" },
+                        "output_path": output_path,
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path", "action", "target", "latex"],
+                ),
+            ),
         ];
         Self { scope, tools }
     }
@@ -1073,12 +1095,18 @@ impl McpHandler for DocxMcp {
                     let path = self.path(&args.required_str("path")?)?;
                     ToolCallOutput::json_structured(&ops::fields(&path).map_err(op_error)?)
                 }
-                "docx_sdt_list" | "docx_watermark_get" | "docx_textboxes_list" => {
+                "docx_sdt_list"
+                | "docx_watermark_get"
+                | "docx_textboxes_list"
+                | "docx_equations_list" => {
                     args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     match name {
                         "docx_textboxes_list" => ToolCallOutput::json_structured(
                             &ops::textboxes(&path).map_err(op_error)?,
+                        ),
+                        "docx_equations_list" => ToolCallOutput::json_structured(
+                            &ops::equations(&path).map_err(op_error)?,
                         ),
                         "docx_sdt_list" => {
                             ToolCallOutput::json_structured(&ops::sdts(&path).map_err(op_error)?)
@@ -1141,6 +1169,24 @@ impl McpHandler for DocxMcp {
                     let set = params::<TextboxSetParams>(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::set_textbox(&path, output.as_deref(), set).map_err(op_error)?,
+                    )
+                }
+                "docx_equation_edit" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "action",
+                        "target",
+                        "latex",
+                        "display",
+                        "output_path",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let set = params::<EquationEditParams>(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::edit_equation(&path, output.as_deref(), set).map_err(op_error)?,
                     )
                 }
                 "docx_watermark_set" => {
