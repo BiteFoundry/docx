@@ -14,6 +14,7 @@
   },
   "files": [
     "bin/docx.js",
+    "scripts/postinstall.mjs",
     "README.md"
   ],
   "engines": {
@@ -33,7 +34,9 @@
     "mcp"
   ],
   "scripts": {
-    "sync-version": "node scripts/sync-version.mjs"
+    "postinstall": "node scripts/postinstall.mjs",
+    "sync-version": "node scripts/sync-version.mjs",
+    "build:npm": "node scripts/build-npm.mjs"
   },
   "optionalDependencies": {
     "@bitefoundry/docx-win32-x64": "0.6.1",

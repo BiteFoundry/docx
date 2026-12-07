@@ -1,6 +1,12 @@
 /target
 /.cargo-home
 node_modules/
+npm-debug.log*
+*.tgz
+npm/*/bin/docx
+npm/*/bin/docx.exe
+npm/*/LICENSE
+/dist-release/
 **/*.rs.bk
 *.pdb
 .DS_Store
