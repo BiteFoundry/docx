@@ -28,6 +28,7 @@ pub const DEFAULT_FONT: &str = "Malgun Gothic";
 pub const DEFAULT_HALF_PT: u16 = 22;
 /// Vertical gap between blocks in pixels.
 pub const BLOCK_GAP: i32 = 8;
+/// Ink of text that sets no colour, on light paper and in print.
 pub const INK: Color = Color::rgb(0x1E, 0x29, 0x3B);
 pub const PREEDIT_COLOR: Color = Color::rgb(0x1D, 0x4E, 0xD8);
 /// Colour of hyperlink text that has no colour of its own.
@@ -262,21 +263,19 @@ fn run_attrs<'a>(
         .color
         .as_deref()
         .or(cell.and_then(|c| c.color.as_deref()));
+    let color = color.and_then(parse_hex_color);
+    let color = color.or(run.hyperlink.is_some().then_some(LINK_COLOR));
     let mut attrs = Attrs::new()
         .family(Family::Name(font.unwrap_or(DEFAULT_FONT)))
         .metrics(run_metrics(run, heading, spacing, cell))
         .metadata(highlight << 2 | vert | if bold { META_BOLD } else { 0 })
         .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-        .style(if italic { Style::Italic } else { Style::Normal })
-        .color(
-            color
-                .and_then(parse_hex_color)
-                .unwrap_or(if run.hyperlink.is_some() {
-                    LINK_COLOR
-                } else {
-                    INK
-                }),
-        );
+        .style(if italic { Style::Italic } else { Style::Normal });
+    // Text with no colour of its own is drawn in the ink of what shows it: the paper of the
+    // canvas, light or dark, and `INK` in a PDF.
+    if let Some(color) = color {
+        attrs = attrs.color(color);
+    }
     attrs.text_decoration = TextDecoration {
         underline: if run.underline || run.hyperlink.is_some() {
             UnderlineStyle::Single

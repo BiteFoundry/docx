@@ -334,6 +334,25 @@ impl PageLayout {
         }
     }
 
+    /// The header or footer painted at `(page_x, page_y)`, a point as [`Self::hit_test_body`]
+    /// takes it: the section of its page, and which story of that section it is. `None`
+    /// anywhere else, the empty margin around a story included.
+    pub fn hit_test_header_footer(
+        &self,
+        page_x: i32,
+        page_y: i32,
+    ) -> Option<(usize, HeaderFooterKind, HeaderFooterSlot)> {
+        let page = self.pages.get(self.page_at_y(page_y))?;
+        let x = page_x - (self.max_page_w_px - page.width_px) / 2;
+        let y = page_y - page.sheet_y_px;
+        let stories = page.header.iter().chain(&page.footer);
+        let story = stories.into_iter().find(|s| {
+            let (left, top, w, h) = s.rect_px;
+            (left..left + w).contains(&x) && (top..top + h).contains(&y)
+        })?;
+        Some((page.section_index, story.kind, story.slot))
+    }
+
     /// Maps a [`PaginatedHit`] back to the UTF-8 byte offset inside the target editable
     /// [`ParaBlock`]'s text (accounting for inline page-break splits and `All Markup` deletions).
     pub fn hit_to_caret_offset(&self, hit: PaginatedHit, blocks: &[CanvasBlock]) -> Option<usize> {
