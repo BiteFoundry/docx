@@ -111,6 +111,7 @@ fn para(id: u64, text: &str) -> UndoBlockData {
         images: Vec::new(),
         list: None,
         page_break_before: false,
+        props: Default::default(),
     }
 }
 
@@ -131,6 +132,7 @@ fn baseline_abc() -> SavedBaseline {
                     has_revisions: false,
                     comment_ids: Vec::new(),
                     images: Vec::new(),
+                    props: Default::default(),
                 }),
                 table: None,
             })

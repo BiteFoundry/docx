@@ -119,7 +119,7 @@ fn tool_failed(reply: &Value) -> bool {
     reply["error"].is_object() || reply["result"]["isError"] == true
 }
 
-const READ_TOOLS: [&str; 7] = [
+const READ_TOOLS: [&str; 8] = [
     "docx_outline",
     "docx_get",
     "docx_revisions_list",
@@ -127,6 +127,7 @@ const READ_TOOLS: [&str; 7] = [
     "docx_stats",
     "docx_diff",
     "docx_notes_list",
+    "docx_styles_list",
 ];
 
 // ---------------------------------------------------------------- CLI parsing
@@ -197,6 +198,7 @@ fn cli_parses_the_v010_command_set() {
             data,
             output,
             json: true,
+            force_unprotect: false,
         }) => {
             assert_eq!(template, Path::new("t.docx"));
             assert_eq!(data, Path::new("vars.json"));
@@ -258,23 +260,15 @@ fn cli_parses_bare_launch_editor_flags_new_and_set() {
     let new = parse(&["new", "out.docx", "--no-open", "--json"]).unwrap();
     assert!(new.wants_json());
     match new.command {
-        Some(Command::New {
-            file,
-            no_open: true,
-            json: true,
-            text_ui: false,
-            ..
-        }) => assert_eq!(file.as_deref(), Some(Path::new("out.docx"))),
+        Some(Command::New(args)) => {
+            assert!(args.no_open && args.json && !args.text_ui && args.from.is_none());
+            assert_eq!(args.file.as_deref(), Some(Path::new("out.docx")));
+        }
         other => panic!("unexpected {other:?}"),
     }
     assert!(matches!(
         parse(&["new"]).unwrap().command,
-        Some(Command::New {
-            file: None,
-            no_open: false,
-            json: false,
-            ..
-        })
+        Some(Command::New(args)) if args.file.is_none() && !args.no_open && !args.json
     ));
 
     let set = parse(&[
@@ -571,12 +565,12 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_nineteen_tools_and_read_only_hides_and_refuses_writes() {
+async fn mcp_exposes_twenty_one_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names[..7], READ_TOOLS);
+    assert_eq!(names[..8], READ_TOOLS);
     assert_eq!(
-        names[7..],
+        names[8..],
         [
             "docx_fill",
             "docx_new",
@@ -589,7 +583,8 @@ async fn mcp_exposes_nineteen_tools_and_read_only_hides_and_refuses_writes() {
             "docx_export_pdf",
             "docx_compare",
             "docx_revisions_review",
-            "docx_comments_edit"
+            "docx_comments_edit",
+            "docx_sanitize"
         ]
     );
     for tool in handler.tools() {
@@ -603,7 +598,8 @@ async fn mcp_exposes_nineteen_tools_and_read_only_hides_and_refuses_writes() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 19);
+    assert_eq!(tool_names(&rw).len(), 21);
+    assert_eq!(tool_names(&rw)[8..].len(), 13);
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
             .await
@@ -670,12 +666,15 @@ async fn mcp_exposes_nineteen_tools_and_read_only_hides_and_refuses_writes() {
             "docx_export_pdf",
             json!({ "path": doc, "output_path": dir.path().join("out.pdf") }),
         ),
+        ("docx_sanitize", json!({ "path": doc, "output_path": out })),
     ] {
         let blocked = mcp_call(&handler, true, tool, args).await;
         assert!(tool_failed(&blocked), "{tool}: {blocked}");
     }
-    assert!(!dir.path().join("out.pdf").exists());
+    assert!(!dir.path().join("out.pdf").exists() && !out.exists());
     assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
+    let styles = mcp_call(&handler, true, "docx_styles_list", json!({ "path": doc })).await;
+    assert!(!tool_failed(&styles), "{styles}");
 }
 
 #[tokio::test]
@@ -710,6 +709,24 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
     )
     .await;
     assert!(escaped.to_string().contains("outside --root"), "{escaped}");
+    for (tool, args) in [
+        (
+            "docx_new",
+            json!({ "output_path": "new.docx", "from_template": "../t.dotx" }),
+        ),
+        (
+            "docx_sanitize",
+            json!({ "path": "../in.docx", "output_path": "out.docx" }),
+        ),
+        (
+            "docx_sanitize",
+            json!({ "path": "in.docx", "output_path": "../out.docx" }),
+        ),
+    ] {
+        let escaped = mcp_call(&handler, false, tool, args).await;
+        assert!(escaped.to_string().contains("outside --root"), "{escaped}");
+    }
+    assert!(!root.path().join("new.docx").exists());
     let set = |path: &str, output: Option<&str>| {
         let mut args = json!({ "path": path, "target": "/body/p[1]", "text": "x" });
         if let Some(output) = output {
@@ -854,7 +871,15 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    for route in ["outline", "stats", "get", "revisions", "comments"] {
+    for route in [
+        "outline",
+        "stats",
+        "get",
+        "revisions",
+        "comments",
+        "notes",
+        "styles",
+    ] {
         let uri = format!("/api/{route}?path=..%2Fcontract.docx");
         let (status, body) = send(&app, request("GET", &uri, t, None)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {body}");
@@ -865,10 +890,15 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     }
 
     let fill = fill_body("contract.docx", "out.docx");
-    let (status, body) = send(&app, request("POST", "/api/fill", t, Some(fill))).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(body.to_string().contains("--read-only"), "{body}");
+    let sanitize = json!({ "path": "contract.docx", "output_path": "out.docx" });
+    for (route, body) in [("/api/fill", fill), ("/api/sanitize", sanitize)] {
+        let (status, body) = send(&app, request("POST", route, t, Some(body))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{route}");
+        assert!(body.to_string().contains("--read-only"), "{body}");
+    }
     assert!(!dir.path().join("out.docx").exists());
+    let styles = request("GET", "/api/styles?path=contract.docx", t, None);
+    assert_eq!(send(&app, styles).await.0, StatusCode::OK);
 
     let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
     let (status, body) = send(&app, request("POST", "/mcp", t, Some(list.clone()))).await;
@@ -878,15 +908,22 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 19);
+    assert_eq!(tool_names(&body).len(), 21);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),
         fill_body("contract.docx", "../out.docx"),
     ] {
-        let (status, body) = send(&writable, request("POST", "/api/fill", t, Some(fill))).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        for route in ["/api/fill", "/api/sanitize"] {
+            let post = request("POST", route, t, Some(fill.clone()));
+            let (status, body) = send(&writable, post).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {body}");
+        }
     }
+    let from = json!({ "output_path": "new.docx", "from_template": "../contract.docx" });
+    let (status, body) = send(&writable, request("POST", "/api/new", t, Some(from))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(!dir.path().join("new.docx").exists());
     let malformed =
         json!({ "path": "contract.docx", "output_path": "out.docx", "vars": { "회사명": 3 } });
     let (status, _) = send(&writable, request("POST", "/api/fill", t, Some(malformed))).await;
@@ -1119,11 +1156,11 @@ fn cli_parses_ko_stats_and_set_formatting_flags() {
     ));
     assert!(matches!(
         parse(&["new", "--ko"]).unwrap().command,
-        Some(Command::New { ko: true, .. })
+        Some(Command::New(args)) if args.ko
     ));
     assert!(matches!(
         parse(&["new", "c.docx"]).unwrap().command,
-        Some(Command::New { ko: false, .. })
+        Some(Command::New(args)) if !args.ko
     ));
 
     let stats = parse(&["stats", "c.docx", "--json"]).unwrap();

@@ -1,8 +1,8 @@
 //! Hardened loopback HTTP API (`/api/outline`, `/api/stats`, `/api/get`, `/api/diff`,
 //! `/api/revisions`, `/api/comments`, `/api/fill`, `/api/new`, `/api/set`, `/api/table`,
 //! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes`,
-//! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`) plus
-//! Streamable HTTP `/mcp`.
+//! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`, `/api/styles`,
+//! `/api/sanitize`) plus Streamable HTTP `/mcp`.
 
 use std::{
     collections::BTreeMap,
@@ -19,7 +19,7 @@ use axum::{
     Json, Router,
 };
 use bitefoundry_docx::{
-    CommentItem, DocDiff, DocOutline, DocStats, DocxError, NoteItem, RevisionItem,
+    CommentItem, DocDiff, DocOutline, DocStats, DocxError, NoteItem, RevisionItem, StyleSummary,
 };
 use bitefoundry_serve::{
     bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
@@ -30,9 +30,10 @@ use serde_json::Value;
 use crate::{
     mcp::{DocxMcp, SERVER_NAME},
     ops::{
-        self, CommentEditParams, CompareResult, EditResult, FillResult, HeaderFooterParams,
+        self, CommentEditParams, CompareResult, EditResult, FillResult, Forced, HeaderFooterParams,
         InsertImageParams, NewResult, NoteEditParams, OutsideRoot, PageSetupParams, PathScope,
-        ResizeImageParams, ReviewRevisionsParams, SetParagraphParams, TableEditParams,
+        ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SanitizeResult,
+        SetParagraphParams, TableEditParams,
     },
     pdf::PdfExportOutcome,
 };
@@ -69,6 +70,8 @@ struct CompareBody {
     author: Option<String>,
     #[serde(default)]
     strip_signatures: bool,
+    #[serde(default)]
+    force_unprotect: bool,
 }
 
 #[derive(Deserialize)]
@@ -92,11 +95,27 @@ struct FillBody {
     path: String,
     output_path: String,
     vars: BTreeMap<String, String>,
+    #[serde(default)]
+    force_unprotect: bool,
 }
 
+/// Without `from_template` a blank document; the two flags only apply to a template.
 #[derive(Deserialize)]
 struct NewBody {
     output_path: String,
+    from_template: Option<String>,
+    #[serde(default)]
+    strip_signatures: bool,
+    #[serde(default)]
+    force_unprotect: bool,
+}
+
+#[derive(Deserialize)]
+struct SanitizeBody {
+    path: String,
+    output_path: String,
+    #[serde(flatten)]
+    params: SanitizeParams,
 }
 
 #[derive(Deserialize)]
@@ -199,6 +218,8 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/page-setup", post(http_page_setup))
         .route("/api/header-footer", post(http_header_footer))
         .route("/api/export/pdf", post(http_export_pdf))
+        .route("/api/styles", get(http_styles))
+        .route("/api/sanitize", post(http_sanitize))
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -276,7 +297,8 @@ async fn http_fill(
     let path = document(&state, &body.path)?;
     let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
     Ok(Json(
-        ops::fill(&path, &output, &body.vars).map_err(op_error)?,
+        ops::fill_with_options(&path, &output, &body.vars, body.force_unprotect)
+            .map_err(op_error)?,
     ))
 }
 
@@ -289,7 +311,16 @@ async fn http_new(
     }
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
-    Ok(Json(ops::create_new(&output).map_err(op_error)?))
+    let result = match &body.from_template {
+        Some(raw) => ops::create_from_template(
+            &existing(&state, raw, "template")?,
+            &output,
+            body.strip_signatures,
+            body.force_unprotect,
+        ),
+        None => ops::create_new(&output),
+    };
+    Ok(Json(result.map_err(op_error)?))
 }
 
 async fn http_set(
@@ -367,8 +398,9 @@ async fn http_compare(
     let old = document(&state, &body.old_path)?;
     let new = document(&state, &body.new_path)?;
     let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let (strip, force) = (body.strip_signatures, body.force_unprotect);
     Ok(Json(
-        ops::compare(&old, &new, &output, body.author, body.strip_signatures).map_err(op_error)?,
+        ops::compare(&old, &new, &output, body.author, strip, force).map_err(op_error)?,
     ))
 }
 
@@ -433,9 +465,11 @@ fn http_edit<P>(
 
 async fn http_note(
     State(state): State<AppState>,
-    body: Result<Json<EditBody<NoteEditParams>>, JsonRejection>,
+    body: Result<Json<EditBody<Forced<NoteEditParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::notes_edit)
+    http_edit(&state, body, |path, output, forced| {
+        ops::notes_edit_with(path, output, forced.params, forced.force_unprotect)
+    })
 }
 
 async fn http_page_setup(
@@ -447,9 +481,11 @@ async fn http_page_setup(
 
 async fn http_header_footer(
     State(state): State<AppState>,
-    body: Result<Json<EditBody<HeaderFooterParams>>, JsonRejection>,
+    body: Result<Json<EditBody<Forced<HeaderFooterParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::header_footer)
+    http_edit(&state, body, |path, output, forced| {
+        ops::header_footer_with(path, output, forced.params, forced.force_unprotect)
+    })
 }
 
 async fn http_export_pdf(
@@ -460,6 +496,26 @@ async fn http_export_pdf(
     let path = document(&state, &body.path)?;
     let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
     Ok(Json(ops::export_pdf(&path, &output).map_err(op_error)?))
+}
+
+async fn http_styles(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<Vec<StyleSummary>>, ApiError> {
+    let path = document(&state, &q.path)?;
+    Ok(Json(ops::styles_list(&path).map_err(op_error)?))
+}
+
+async fn http_sanitize(
+    State(state): State<AppState>,
+    body: Result<Json<SanitizeBody>, JsonRejection>,
+) -> Result<Json<SanitizeResult>, ApiError> {
+    let body = writable(&state, body)?;
+    let path = document(&state, &body.path)?;
+    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    Ok(Json(
+        ops::sanitize(&path, &output, body.params).map_err(op_error)?,
+    ))
 }
 
 pub async fn run(host: String, port: u16, read_only: bool, root: Option<&Path>) -> Result<()> {

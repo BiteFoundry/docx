@@ -69,6 +69,7 @@ fn edited(doc: &DocxDocument, edits: &[DocEdit], track_all_changes: bool) -> Doc
         author: "tester".to_string(),
         timestamp_utc: None,
         strip_signatures: true,
+        force_unprotect: false,
         track_all_changes,
     };
     let (bytes, _) = doc.apply_edits_bytes(edits, &opts).unwrap();

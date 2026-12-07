@@ -14,8 +14,8 @@ use cosmic_text::{Buffer, Cursor, Edit, FontSystem};
 
 use super::image::IMAGE_GAP;
 use super::layout::{
-    normalize_runs, runs_from_segments, twips_to_px, BlockId, CanvasBlock, Focus, InlineAnchorKind,
-    MarkupView, ParaBlock,
+    normalize_runs, runs_from_segments, twips_to_px, BlockId, BoxJoin, BoxPaint, CanvasBlock,
+    Focus, InlineAnchorKind, MarkupView, ParaBlock,
 };
 use super::table::{TableBlock, TableCellBlock, TableRowBlock};
 
@@ -232,6 +232,49 @@ pub fn format_page_number(num: u32, fmt: Option<&str>) -> String {
 }
 
 impl PageLayout {
+    /// The box (shading and borders) of the part of a body paragraph that `sheet.slices[at]`
+    /// puts on `sheet`, in sheet pixels. Paragraphs that share a box share it on one page: where
+    /// a page parts them, the upper one closes with its bottom border and the lower one opens
+    /// with its top border.
+    pub fn para_box(
+        &self,
+        sheet: &PageSheet,
+        at: usize,
+        blocks: &[CanvasBlock],
+    ) -> Option<BoxPaint> {
+        // Block, paragraph, and whether the slice holds its first and its last line.
+        let part = |i: usize| {
+            let PageSliceKind::Paragraph {
+                block_idx,
+                line_end,
+                image_end,
+                is_first,
+                ..
+            } = &sheet.slices.get(i)?.kind
+            else {
+                return None;
+            };
+            let CanvasBlock::Paragraph(p) = blocks.get(*block_idx)? else {
+                return None;
+            };
+            let lines = self.paras.get(block_idx)?.lines.len();
+            let last = *line_end == lines && *image_end == p.images.len();
+            Some((*block_idx, p, *is_first, last))
+        };
+        let (idx, p, first, last) = part(at)?;
+        if p.borders.is_none() && p.shading.is_none() {
+            return None;
+        }
+        let slice = &sheet.slices[at];
+        let up = at.checked_sub(1).and_then(part);
+        let above = first && up.is_some_and(|(i, up, _, ends)| i + 1 == idx && ends && up.joins(p));
+        let down = part(at + 1)
+            .filter(|(i, down, starts, _)| last && *i == idx + 1 && *starts && p.joins(down));
+        let below = down.map(|_| sheet.slices[at + 1].y_px - slice.y_px - slice.h_px);
+        let rect = (slice.x_px, slice.y_px, slice.w_px, slice.h_px);
+        Some(p.box_paint(rect, (first, last), BoxJoin { above, below }))
+    }
+
     /// See [`format_page_number`].
     pub fn format_page_number(num: u32, fmt: Option<&str>) -> String {
         format_page_number(num, fmt)
@@ -616,6 +659,8 @@ fn copy_para(
     p.indent.clone_from(&src.indent);
     p.list.clone_from(&src.list);
     p.cell_style.clone_from(&src.cell_style);
+    p.set_props(&src.props());
+    p.tab_px = src.tab_px;
     p.images.clone_from(&src.images);
     p.runs.clone_from(&src.runs);
     let unedited = || src.runs == runs_from_segments(&src.revision_segments);

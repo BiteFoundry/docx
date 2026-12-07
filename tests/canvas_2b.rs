@@ -420,6 +420,7 @@ fn row_inserted_above_an_edited_cell_shifts_the_cell_path_in_the_diff() {
             align: ParagraphAlign::Left,
             has_revisions: false,
             comment_ids: Vec::new(),
+            props: Default::default(),
         }],
     };
     let baseline = SavedBaseline {
@@ -454,6 +455,7 @@ fn row_inserted_above_an_edited_cell_shifts_the_cell_path_in_the_diff() {
                 vec![run(text)]
             },
             align: ParagraphAlign::Left,
+            props: Default::default(),
         }],
     };
     let table = |rows: Vec<UndoRow>, col_ids: Vec<BlockId>| UndoBlockData::Table {
@@ -1017,6 +1019,7 @@ fn deleting_several_drawings_of_one_paragraph_shifts_the_later_indexes() {
                 comment_ids: Vec::new(),
                 // Drawing 1 is a shape, not a picture, so the pictures are 0, 2 and 3.
                 images: vec![(BlockId(10), 0), (BlockId(11), 2), (BlockId(12), 3)],
+                props: Default::default(),
             }),
             table: None,
         }],
@@ -1031,6 +1034,7 @@ fn deleting_several_drawings_of_one_paragraph_shifts_the_later_indexes() {
         images: vec![image(11, 2)],
         list: None,
         page_break_before: false,
+        props: Default::default(),
     }];
     let views: Vec<BlockView<'_>> = current.iter().map(BlockView::from).collect();
     let delete = |drawing_index: usize| DocEdit::DeleteImage {

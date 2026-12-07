@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bitefoundry_docx::{
-    CellVAlign, CommentItem, DocEdit, DocxDocument, EditOptions, EditOutcome, HeaderFooterAction,
-    HeaderFooterKind, HeaderFooterSlot, ListKind, NoteKind, OpcConfig, PageNumberStyle,
-    ParagraphAlign, PropChange, RevisionKind, StyledRunInput, VertAlign,
+    BorderSpec, CellVAlign, CommentItem, DocEdit, DocxDocument, EditOptions, EditOutcome,
+    HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, ListKind, NoteKind, OpcConfig,
+    PageNumberStyle, ParagraphAlign, ParagraphBorders, PropChange, ProtectionKind, RevisionKind,
+    StyledRunInput, TabAlign, TabLeader, TabStop, VertAlign,
 };
 use bitefoundry_media::{
     flush_kitty_cleanup_if_used, kitty_cleanup_sequence, ActivePixelGraphic, PixelLayerTracker,
@@ -42,7 +43,7 @@ use layout::{
 };
 pub use layout::{Focus, MarkupView};
 use paginate::PageLayout;
-use picker::{filter_families, font_families, FontPicker};
+use picker::{filter_families, font_families, FontPicker, StylePicker};
 use render::{CanvasLook, PageView, PaperPalette, ViewportTransform};
 use undo::{UndoSnapshot, UndoStack};
 
@@ -151,7 +152,7 @@ const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 /// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
 const ZOOM_STOPS: [u16; 6] = [75, 90, 100, 125, 150, 200];
 
-const KEYMAP: [&str; 54] = [
+const KEYMAP: [&str; 56] = [
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
     "Ctrl+Z / Y    undo / redo",
@@ -163,12 +164,14 @@ const KEYMAP: [&str; 54] = [
     "Alt+, / .     subscript / superscript",
     "Ctrl+Space    clear formatting",
     "F5            font picker",
+    "F7            paragraph style",
     "Alt+K         text colour",
     "Ctrl+Shift+C  text colour",
     "Alt+F         format painter",
     "Alt+H         highlight",
     "Alt+[ / ]     indent less / more",
     "Alt+L         line spacing",
+    "Alt+B         paragraph box / tabs",
     "Alt+U / Alt+1 bullet / numbered list",
     "Ctrl+K        link (Ctrl+Click follows)",
     "Ctrl+Enter    page break before (Alt+P)",
@@ -216,7 +219,7 @@ const REVISION_BAR: &str = "[Acc] [Rej] [All✓] [All✗]";
 const COMMENT_BAR: &str = "[+Add] [Reply] [Resolve] [Del]";
 const NOTE_BAR: &str = "[+Fn] [+En] [Edit] [Del]";
 
-/// Docked left panel. Only the font picker takes over the keyboard.
+/// Docked left panel. Only the font and the style picker take over the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Panel {
     Outline,
@@ -224,6 +227,7 @@ pub enum Panel {
     Revisions,
     Notes,
     Fonts(FontPicker),
+    Styles(StylePicker),
     Help,
     Stats,
 }
@@ -270,7 +274,38 @@ pub enum Prompt {
     },
     /// Path of the PDF file to export the draft to.
     ExportPdf(String),
+    /// Box of the active paragraph: `box 1F4E79`, `shade F1F5F9`, `tab 120 right dot`, `clear`.
+    ParagraphBox(String),
 }
+
+/// What an action changes, which decides whether an enforced `<w:documentProtection>` lets it
+/// run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// Text: typing, deleting, pasting, splitting and joining paragraphs.
+    Text,
+    /// Direct formatting that is saved with the text of its paragraph.
+    Format,
+    /// Paragraph style, box, tabs and lists, which are saved on their own, never tracked.
+    Style,
+    /// Page setup, headers, notes, tables and images.
+    Structure,
+    Comment,
+    /// Accepting and rejecting revisions.
+    Review,
+}
+
+/// What `Alt+B` changes: borders, shading and tab stops, as `CanvasDoc::set_active_para_box`
+/// takes them.
+type BoxChange = (
+    Option<Option<ParagraphBorders>>,
+    Option<Option<String>>,
+    Option<Vec<TabStop>>,
+);
+
+const BOX_USAGE: &str = "Paragraph box: box [RRGGBB] · shade RRGGBB · tab MM \
+                         [left|center|right|decimal] [none|dot|hyphen|underscore] · clear \
+                         [borders|shade|tabs]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitRequest {
@@ -446,7 +481,63 @@ impl CanvasApp {
             app.clamp_scroll();
         }
         app.sync_style();
+        app.track_all_changes = matches!(app.lock(), Some((ProtectionKind::TrackedChanges, ..)));
         app
+    }
+
+    // ---- document protection ------------------------------------------------------------------
+
+    /// Kind, toolbar badge and `w:edit` name of the protection the document enforces; `None`
+    /// for a document that is free to edit.
+    fn lock(&self) -> Option<(ProtectionKind, &'static str, &'static str)> {
+        let p = self.docx.protection().filter(|p| p.enforced)?;
+        let (badge, name) = match p.kind {
+            ProtectionKind::ReadOnly => ("LOCK:RO", "readOnly"),
+            ProtectionKind::Comments => ("LOCK:CMT", "comments"),
+            ProtectionKind::TrackedChanges => ("LOCK:TRK", "trackedChanges"),
+            ProtectionKind::Forms => ("LOCK:FORM", "forms"),
+            ProtectionKind::None if p.formatting => ("LOCK:FMT", "formatting"),
+            ProtectionKind::None => return None,
+        };
+        Some((p.kind, badge, name))
+    }
+
+    /// Whether the protection of the document refuses `change`. Every action asks before it
+    /// touches the draft; when refused the status says why and nothing changes.
+    fn locked(&mut self, change: Change) -> bool {
+        let Some((kind, _, name)) = self.lock() else {
+            return false;
+        };
+        let untracked = matches!(change, Change::Style | Change::Structure | Change::Review);
+        let (refused, what) = match kind {
+            ProtectionKind::ReadOnly | ProtectionKind::Forms => (true, "editing"),
+            ProtectionKind::Comments => (change != Change::Comment, "editing"),
+            ProtectionKind::TrackedChanges => (untracked, "untracked changes"),
+            ProtectionKind::None => (
+                matches!(change, Change::Format | Change::Style),
+                "formatting",
+            ),
+        };
+        if refused {
+            self.status = format!("Protected document ({name}): {what} blocked");
+        }
+        refused
+    }
+
+    /// Runs `change` on the paragraph that has the focus as one undo step. `false`, and no undo
+    /// step, when it changed nothing.
+    fn edit_active(&mut self, change: impl FnOnce(&mut CanvasDoc) -> bool) -> bool {
+        self.end_composition();
+        let before = self.snapshot();
+        self.doc.active = self.focus();
+        if !change(&mut self.doc) {
+            return false;
+        }
+        self.undo.record(before);
+        (self.typing, self.paginated) = (false, None);
+        self.sync_style();
+        self.scroll_to_caret();
+        true
     }
 
     /// Hands the session back to the shell once [`Self::exit`] is set.
@@ -566,7 +657,7 @@ impl CanvasApp {
     }
 
     fn modal(&self) -> bool {
-        self.prompt.is_some() || matches!(self.panel, Some(Panel::Fonts(_)))
+        self.prompt.is_some() || matches!(self.panel, Some(Panel::Fonts(_) | Panel::Styles(_)))
     }
 
     // ---- undo -------------------------------------------------------------------------------
@@ -607,6 +698,7 @@ impl CanvasApp {
             author: self.author.clone(),
             timestamp_utc: None,
             strip_signatures: true,
+            force_unprotect: false,
             track_all_changes: self.track_all_changes,
         };
         let (new_bytes, outcome) = self
@@ -875,6 +967,9 @@ impl CanvasApp {
     }
 
     fn type_text(&mut self, text: &str) {
+        if self.locked(Change::Text) {
+            return;
+        }
         self.end_composition();
         self.begin_edit(!text.contains(char::is_whitespace));
         self.insert(text);
@@ -895,6 +990,9 @@ impl CanvasApp {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if self.locked(Change::Text) {
+            return;
+        }
         self.end_composition();
         self.begin_edit(false);
         for (i, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
@@ -911,6 +1009,9 @@ impl CanvasApp {
     /// `Ctrl+V` pastes the clipboard with its formatting, `Ctrl+Shift+V` (`plain`) its text in
     /// the typing style. Either way the selection goes first, all in one undo step.
     fn paste_clipboard(&mut self, plain: bool) {
+        if self.locked(Change::Text) {
+            return;
+        }
         let Some(clip) = self.clipboard.paste(plain) else {
             return;
         };
@@ -944,6 +1045,9 @@ impl CanvasApp {
     }
 
     fn backspace(&mut self) {
+        if self.locked(Change::Text) {
+            return;
+        }
         if self.delete_selected_image() {
             return;
         }
@@ -970,6 +1074,9 @@ impl CanvasApp {
     }
 
     fn delete_forward(&mut self) {
+        if self.locked(Change::Text) {
+            return;
+        }
         if self.delete_selected_image() {
             return;
         }
@@ -1003,6 +1110,9 @@ impl CanvasApp {
     /// `Ctrl+Backspace` and `Ctrl+Delete`: deletes the selection, or else from the caret to the
     /// word boundary that `motion` reaches.
     fn delete_word(&mut self, motion: Motion) {
+        if self.locked(Change::Text) {
+            return;
+        }
         if !self.has_selection() {
             self.motion(motion, true);
         }
@@ -1011,6 +1121,9 @@ impl CanvasApp {
 
     /// Changes the typing style and, when text is selected, that text; the selection stays.
     fn apply_style(&mut self, change: impl Fn(&mut StyledRunInput)) {
+        if self.locked(Change::Format) {
+            return;
+        }
         self.end_composition();
         change(&mut self.style);
         let slices = self.selected_slices();
@@ -1055,6 +1168,9 @@ impl CanvasApp {
 
     /// Aligns every paragraph the selection touches, or else the active paragraph or cell.
     fn set_align(&mut self, align: ParagraphAlign) {
+        if self.locked(Change::Format) {
+            return;
+        }
         self.end_composition();
         let (caret, selection) = (self.caret(), self.para().and_then(ParaBlock::selection));
         let mut targets: Vec<Focus> = self.selected_slices().iter().map(|s| s.0).collect();
@@ -1096,6 +1212,9 @@ impl CanvasApp {
     /// `Alt+F`: picks up the character formatting at the caret, or at the start of the
     /// selection, for the next click or drag to paint. Pressed again it lets go.
     fn toggle_format_painter(&mut self) {
+        if self.locked(Change::Format) {
+            return;
+        }
         self.end_composition();
         if self.format_painter.take().is_some() {
             self.status = "Format painter off".into();
@@ -1163,6 +1282,9 @@ impl CanvasApp {
     }
 
     fn indent_by(&mut self, delta_twips: i32) {
+        if self.locked(Change::Format) {
+            return;
+        }
         self.format_active(|p| {
             let indent = p.indent.get_or_insert_default();
             indent.left_twips = Some((indent.left_twips.unwrap_or(0) + delta_twips).max(0));
@@ -1170,6 +1292,9 @@ impl CanvasApp {
     }
 
     fn cycle_line_spacing(&mut self) {
+        if self.locked(Change::Format) {
+            return;
+        }
         let current = self.para().and_then(|p| p.spacing.as_ref()?.line);
         let at = LINE_SPACINGS.iter().position(|s| Some(*s) == current);
         let line = LINE_SPACINGS[at.map_or(1, |i| (i + 1) % LINE_SPACINGS.len())];
@@ -1190,6 +1315,9 @@ impl CanvasApp {
     /// Puts every body paragraph the selection touches, or else the active one, in a `kind`
     /// list; `None` takes them out of their list.
     fn set_list(&mut self, kind: Option<ListKind>) {
+        if self.locked(Change::Style) {
+            return;
+        }
         let mut targets: Vec<usize> = self.selected_slices().iter().map(|s| s.0.block()).collect();
         if targets.is_empty() {
             targets.push(self.active);
@@ -1235,6 +1363,9 @@ impl CanvasApp {
     /// `Tab` / `Shift+Tab` in a list item: one level deeper or back; back from the first level
     /// leaves the list.
     fn list_level(&mut self, deeper: bool) {
+        if self.locked(Change::Style) {
+            return;
+        }
         self.format_active(|p| match &mut p.list {
             Some(list) if deeper => list.level = (list.level + 1).min(8),
             Some(list) if list.level > 0 => list.level -= 1,
@@ -1243,6 +1374,9 @@ impl CanvasApp {
     }
 
     fn toggle_page_break(&mut self) {
+        if self.locked(Change::Format) {
+            return;
+        }
         let Some(on) = self.doc.para(self.active).map(|p| !p.page_break_before) else {
             return;
         };
@@ -1388,6 +1522,9 @@ impl CanvasApp {
     /// Accepts or rejects one revision, or `all` of them. The one is the revision picked in the
     /// open revisions panel, else the first in the active paragraph, else the first in the file.
     fn review(&mut self, accept: bool, all: bool) {
+        if self.locked(Change::Review) {
+            return;
+        }
         let (verb, past) = if accept {
             ("Accept", "Accepted")
         } else {
@@ -1444,6 +1581,9 @@ impl CanvasApp {
     /// `Alt+Shift+C` or `[+Add]`: asks for the text of a comment on the selection, or else on
     /// the whole active paragraph or cell. The file counts the range in characters.
     fn begin_comment(&mut self) {
+        if self.locked(Change::Comment) {
+            return;
+        }
         self.end_composition();
         let chars = |at: Focus, to: usize| {
             let text = self.doc.para_at(at)?.text();
@@ -1463,6 +1603,9 @@ impl CanvasApp {
 
     /// A button of the comments panel, acting on the picked comment.
     fn comment_action(&mut self, button: &str) {
+        if self.locked(Change::Comment) {
+            return;
+        }
         if button == "[+Add]" {
             return self.begin_comment();
         }
@@ -1495,6 +1638,11 @@ impl CanvasApp {
     }
 
     fn toggle_track_changes(&mut self) {
+        let forced = matches!(self.lock(), Some((ProtectionKind::TrackedChanges, ..)));
+        if forced && self.track_all_changes {
+            self.status = "Protected (trackedChanges): tracking cannot be disabled".to_string();
+            return;
+        }
         self.track_all_changes = !self.track_all_changes;
         let state = if self.track_all_changes { "ON" } else { "OFF" };
         self.status = format!("Track Changes: {state}");
@@ -1660,6 +1808,9 @@ impl CanvasApp {
         let next = match self.neighbor(step, false, true) {
             Some(next @ Focus::Cell { block: b, .. }) if b == block => next,
             _ if forward => {
+                if self.locked(Change::Structure) {
+                    return;
+                }
                 self.end_composition();
                 self.begin_edit(false);
                 self.doc.table_add_row(block, row + 1);
@@ -2044,6 +2195,9 @@ impl CanvasApp {
     /// A click on a header or footer of the print view: opens the header and footer prompt for
     /// that story of section `section`, with its kind and slot filled in.
     fn begin_story(&mut self, section: usize, kind: HeaderFooterKind, slot: HeaderFooterSlot) {
+        if self.locked(Change::Structure) {
+            return;
+        }
         self.end_composition();
         let kind = match kind {
             HeaderFooterKind::Header => "header",
@@ -2061,6 +2215,9 @@ impl CanvasApp {
     /// `Alt+N`, `[+Fn]` or `[+En]`: asks for the text of a note at the caret. The file counts
     /// the place in characters.
     fn begin_note(&mut self, kind: NoteKind) {
+        if self.locked(Change::Structure) {
+            return;
+        }
         self.end_composition();
         let chars = |p: &ParaBlock| p.text()[..p.caret()].chars().count();
         self.note_anchor = (self.live_path(self.focus()), self.para().map_or(0, chars));
@@ -2090,6 +2247,9 @@ impl CanvasApp {
 
     /// A button of the notes panel; `[Edit]` and `[Del]` act on the picked note.
     fn note_action(&mut self, button: &str) {
+        if self.locked(Change::Structure) {
+            return;
+        }
         let picked = self.docx.notes().get(self.note_selected);
         let picked = picked.map(|n| (n.kind, n.id, n.text.clone()));
         match (button, picked) {
@@ -2228,6 +2388,12 @@ impl CanvasApp {
                         RevisionKind::MoveTo => "→",
                         RevisionKind::RunPropsChange => "~",
                         RevisionKind::ParagraphPropsChange => "¶~",
+                        RevisionKind::TableRowInsert => "⊞+",
+                        RevisionKind::TableRowDelete => "⊞-",
+                        RevisionKind::TablePropsChange
+                        | RevisionKind::TableRowPropsChange
+                        | RevisionKind::TableCellPropsChange => "⊞~",
+                        RevisionKind::SectionPropsChange => "§~",
                     };
                     let author = r.author.as_deref().unwrap_or("?");
                     SidebarItem {
@@ -2275,6 +2441,21 @@ impl CanvasApp {
                     .collect();
                 (
                     format!(" Font: {}_", picker.query),
+                    items,
+                    Some(picker.selected),
+                )
+            }
+            Some(Panel::Styles(picker)) => {
+                let items = picker
+                    .matches()
+                    .into_iter()
+                    .map(|entry| SidebarItem {
+                        label: entry.label(),
+                        target: None,
+                    })
+                    .collect();
+                (
+                    format!(" Style: {}_", picker.query),
                     items,
                     Some(picker.selected),
                 )
@@ -2332,6 +2513,10 @@ impl CanvasApp {
                 picker.selected = item;
                 return self.pick_font();
             }
+            Some(Panel::Styles(picker)) => {
+                picker.selected = item;
+                return self.pick_style();
+            }
             Some(Panel::Revisions | Panel::Comments | Panel::Notes) if item == 0 => {
                 // The buttons are drawn one column in.
                 let at = usize::from(column).checked_sub(1);
@@ -2357,6 +2542,13 @@ impl CanvasApp {
 
     // ---- font picker --------------------------------------------------------------------------
 
+    /// `F5` or `Ctrl+Shift+F`: the installed fonts.
+    fn toggle_fonts(&mut self) {
+        if !self.locked(Change::Format) {
+            self.toggle_panel(Panel::Fonts(FontPicker::default()));
+        }
+    }
+
     fn pick_font(&mut self) {
         let Some(Panel::Fonts(picker)) = &self.panel else {
             return;
@@ -2371,22 +2563,79 @@ impl CanvasApp {
         }
     }
 
-    fn picker_key(&mut self, key: KeyEvent) {
-        let Some(Panel::Fonts(picker)) = &mut self.panel else {
+    /// `F7`: the styles of the document, with that of the paragraph in focus picked.
+    fn toggle_styles(&mut self) {
+        if self.locked(Change::Style) {
+            return;
+        }
+        self.doc.active = self.focus();
+        let picker = StylePicker::new(self.docx.styles(), self.doc.active_style_id());
+        self.toggle_panel(Panel::Styles(picker));
+    }
+
+    /// Gives the paragraph in focus the picked style. Its runs stay as they are, so the save
+    /// writes the style alone.
+    fn pick_style(&mut self) {
+        let Some(Panel::Styles(picker)) = &self.panel else {
             return;
         };
-        let matches = filter_families(&self.families, &picker.query).len();
+        let chosen = picker.matches().get(picker.selected).copied().cloned();
+        self.set_panel(None);
+        let Some(entry) = chosen else {
+            return;
+        };
+        self.status = format!("Style: {}", entry.name);
+        self.edit_active(|doc| doc.set_active_style_id(entry.id, entry.heading_level));
+    }
+
+    /// Keys of the font and the style picker: both filter a list and pick a row of it.
+    fn picker_key(&mut self, key: KeyEvent) {
+        let (close, matches, styles) = match &self.panel {
+            Some(Panel::Fonts(picker)) => {
+                let matches = filter_families(&self.families, &picker.query).len();
+                (KeyCode::F(5), matches, false)
+            }
+            Some(Panel::Styles(picker)) => (KeyCode::F(7), picker.matches().len(), true),
+            _ => return,
+        };
+        let Some(
+            Panel::Fonts(FontPicker { query, selected })
+            | Panel::Styles(StylePicker {
+                query, selected, ..
+            }),
+        ) = &mut self.panel
+        else {
+            return;
+        };
         match key.code {
-            KeyCode::Esc | KeyCode::F(5) => self.set_panel(None),
+            KeyCode::Esc => self.set_panel(None),
+            code if code == close => self.set_panel(None),
+            KeyCode::Enter if styles => self.pick_style(),
             KeyCode::Enter => self.pick_font(),
-            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
-            KeyCode::Down => picker.selected = (picker.selected + 1).min(matches.saturating_sub(1)),
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected = (*selected + 1).min(matches.saturating_sub(1)),
             _ => {
                 let hangul = self.hangul_mode;
-                edit_line(&mut picker.query, key, &mut self.prompt_composer, hangul);
-                picker.selected = 0;
+                edit_line(query, key, &mut self.prompt_composer, hangul);
+                *selected = 0;
             }
         }
+    }
+
+    /// `Alt+B`: gives the paragraph in focus the borders, shading or tab stop that `spec` asks
+    /// for, or takes them off, as one undo step.
+    fn set_para_box(&mut self, spec: &str) {
+        let tabs = self.para().map(|p| p.tabs.clone()).unwrap_or_default();
+        let Some((borders, shading, tabs)) = parse_para_box(spec, tabs) else {
+            self.status = BOX_USAGE.to_string();
+            return;
+        };
+        let changed = self.edit_active(|doc| doc.set_active_para_box(borders, shading, tabs));
+        self.status = if changed {
+            "Paragraph box updated".to_string()
+        } else {
+            "Paragraph box unchanged".to_string()
+        };
     }
 
     // ---- prompts, find, save ------------------------------------------------------------------
@@ -2466,6 +2715,7 @@ impl CanvasApp {
                 self.review_edit(edit, "Note updated".to_string(), "Note");
             }
             (Some(Prompt::ExportPdf(path)), KeyCode::Enter) => self.export_pdf(&path),
+            (Some(Prompt::ParagraphBox(spec)), KeyCode::Enter) => self.set_para_box(&spec),
             (Some(Prompt::TableAction), KeyCode::Char(ch)) => {
                 self.table_action(ch.to_ascii_lowercase());
             }
@@ -2491,11 +2741,14 @@ impl CanvasApp {
                 });
             }
             (Some(mut prompt), _) => {
-                // A table size is digits and an `x`, a link is a URL and a page setup is paper
-                // names: never Hangul.
+                // A table size is digits and an `x`, a link is a URL, a page setup is paper
+                // names and a paragraph box is keywords: never Hangul.
                 let latin = matches!(
                     prompt,
-                    Prompt::Table(_) | Prompt::Hyperlink(_) | Prompt::PageSetup(_)
+                    Prompt::Table(_)
+                        | Prompt::Hyperlink(_)
+                        | Prompt::PageSetup(_)
+                        | Prompt::ParagraphBox(_)
                 );
                 let hangul = self.hangul_mode && !latin;
                 let text = match &mut prompt {
@@ -2511,7 +2764,8 @@ impl CanvasApp {
                     | Prompt::Footnote(text)
                     | Prompt::Endnote(text)
                     | Prompt::EditNote { text, .. }
-                    | Prompt::ExportPdf(text) => Some(text),
+                    | Prompt::ExportPdf(text)
+                    | Prompt::ParagraphBox(text) => Some(text),
                     Prompt::Replace {
                         replace,
                         editing_replace: true,
@@ -2674,6 +2928,9 @@ impl CanvasApp {
     /// `Ctrl+Right` / `Ctrl+Left` on a selected image: scales it by `factor` in the file itself,
     /// keeping its proportions, as one undo step. The image stays selected.
     fn resize_selected_image(&mut self, factor: f64) {
+        if self.locked(Change::Structure) {
+            return;
+        }
         let Focus::Image { block, image_idx } = self.focus() else {
             return;
         };
@@ -2827,6 +3084,7 @@ impl CanvasApp {
             author: self.author.clone(),
             timestamp_utc: None,
             strip_signatures: true,
+            force_unprotect: false,
             track_all_changes: self.track_all_changes,
         };
         let saved = self
@@ -2907,10 +3165,13 @@ impl CanvasApp {
         if self.prompt.is_some() {
             return self.prompt_key(key);
         }
-        if matches!(self.panel, Some(Panel::Fonts(_))) {
+        if matches!(self.panel, Some(Panel::Fonts(_) | Panel::Styles(_))) {
             return self.picker_key(key);
         }
         if let Some(ch) = printable_text_char(key) {
+            if self.locked(Change::Text) {
+                return;
+            }
             let from_os_ime = ('\u{AC00}'..='\u{D7A3}').contains(&ch);
             if from_os_ime && !self.hangul_mode && !self.ime_hint_shown {
                 self.ime_hint_shown = true;
@@ -2948,10 +3209,16 @@ impl CanvasApp {
             KeyCode::Char('n' | 'N') if alt && shift => self.toggle_panel(Panel::Notes),
             KeyCode::Char('n' | 'N') if alt => self.begin_note(NoteKind::Footnote),
             KeyCode::Char('g' | 'G') if alt => {
+                if self.locked(Change::Structure) {
+                    return;
+                }
                 self.end_composition();
                 self.prompt = Some(Prompt::PageSetup(String::new()));
             }
             KeyCode::Char('e' | 'E') if alt => {
+                if self.locked(Change::Structure) {
+                    return;
+                }
                 self.end_composition();
                 self.story_section = None;
                 self.prompt = Some(Prompt::HeaderFooter(String::new()));
@@ -2979,7 +3246,17 @@ impl CanvasApp {
             KeyCode::Char('1') if alt => self.cycle_numbering(),
             KeyCode::Char('p' | 'P') if alt => self.toggle_page_break(),
             KeyCode::Char('w' | 'W') if alt => self.toggle_panel(Panel::Stats),
+            KeyCode::Char('b' | 'B') if alt => {
+                if self.locked(Change::Style) {
+                    return;
+                }
+                self.end_composition();
+                self.prompt = Some(Prompt::ParagraphBox(String::new()));
+            }
             KeyCode::Char('t' | 'T') if alt => {
+                if self.locked(Change::Structure) {
+                    return;
+                }
                 self.end_composition();
                 self.prompt = Some(match self.focus() {
                     Focus::Cell { .. } => Prompt::TableAction,
@@ -2987,13 +3264,17 @@ impl CanvasApp {
                 });
             }
             KeyCode::Char('i' | 'I') if alt => {
+                if self.locked(Change::Structure) {
+                    return;
+                }
                 self.end_composition();
                 self.prompt = Some(Prompt::Image(String::new()));
             }
             KeyCode::F(1) => self.toggle_panel(Panel::Help),
             KeyCode::F(3) => self.resize_font(-2),
             KeyCode::F(4) => self.resize_font(2),
-            KeyCode::F(5) => self.toggle_panel(Panel::Fonts(FontPicker::default())),
+            KeyCode::F(5) => self.toggle_fonts(),
+            KeyCode::F(7) => self.toggle_styles(),
             KeyCode::F(6) => {
                 self.end_composition();
                 self.format_painter = None;
@@ -3014,12 +3295,18 @@ impl CanvasApp {
             }
             KeyCode::Enter if ctrl => self.toggle_page_break(),
             KeyCode::Enter => {
+                if self.locked(Change::Text) {
+                    return;
+                }
                 self.end_composition();
                 let empty_item = matches!(self.focus(), Focus::Paragraph(_))
                     && self.list_kind().is_some()
                     && self.para().is_some_and(|p| p.runs.is_empty());
                 if empty_item {
                     // Enter in an empty list item ends the list.
+                    if self.locked(Change::Style) {
+                        return;
+                    }
                     return self.format_active(|p| p.list = None);
                 }
                 self.begin_edit(false);
@@ -3102,12 +3389,15 @@ impl CanvasApp {
                 let name = self.path.as_ref().map(|p| p.display().to_string());
                 self.prompt = Some(Prompt::SaveAs(name.unwrap_or_default()));
             }
-            ('f', true) => self.toggle_panel(Panel::Fonts(FontPicker::default())),
+            ('f', true) => self.toggle_fonts(),
             ('f', false) => {
                 self.end_composition();
                 self.prompt = Some(Prompt::Find(String::new()));
             }
             ('h', _) => {
+                if self.locked(Change::Text) {
+                    return;
+                }
                 self.end_composition();
                 self.prompt = Some(Prompt::Replace {
                     find: String::new(),
@@ -3123,6 +3413,9 @@ impl CanvasApp {
                 self.prompt = Some(Prompt::ExportPdf(pdf));
             }
             ('k', _) => {
+                if self.locked(Change::Text) {
+                    return;
+                }
                 self.end_composition();
                 let link = match self.para().and_then(|p| Some((p, p.selection()?))) {
                     Some((p, (start, _))) => p.style_at(start + 1).hyperlink,
@@ -3154,6 +3447,9 @@ impl CanvasApp {
             ('c', true) => self.cycle_color(),
             ('c', false) => self.copy(),
             ('x', false) => {
+                if self.locked(Change::Text) {
+                    return;
+                }
                 self.end_composition();
                 self.copy();
                 self.begin_edit(false);
@@ -3289,7 +3585,7 @@ impl CanvasApp {
     pub fn toolbar_text(&self) -> String {
         let flag = |on: bool, ch: char| if on { ch } else { '·' };
         format!(
-            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ {}F6:Text │ F1 Help",
+            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ {}{}F6:Text │ F1 Help",
             self.toolbar_head(),
             flag(self.style.bold, 'B'),
             flag(self.style.italic, 'I'),
@@ -3313,6 +3609,8 @@ impl CanvasApp {
             } else {
                 ""
             },
+            self.lock()
+                .map_or(String::new(), |(_, badge, _)| format!("{badge} │ ")),
         )
     }
 
@@ -3376,6 +3674,10 @@ impl CanvasApp {
             Some(Prompt::ExportPdf(path)) => {
                 format!(" Export PDF to: {path}_   (Enter export · Esc cancel)")
             }
+            Some(Prompt::ParagraphBox(spec)) => format!(
+                " Paragraph (box [RRGGBB] | shade RRGGBB | tab MM [right] [dot] | clear \
+                 [borders|shade|tabs]): {spec}_   (Enter set · Esc)"
+            ),
             None => {
                 let stats = self.doc.stats();
                 // The page in the middle of the print view, and its zoom.
@@ -3552,6 +3854,70 @@ fn edit_line(text: &mut String, key: KeyEvent, composer: &mut HangulComposer, ha
 
 /// Terminal columns of the indicator that starts at the last `label` in a toolbar or status
 /// `line` and runs up to the next separator.
+/// What an `Alt+B` command changes on a paragraph that has the tab stops `tabs`; `None` for a
+/// command that is not one. Keywords ignore case; a tab stop is given in millimetres.
+fn parse_para_box(spec: &str, mut tabs: Vec<TabStop>) -> Option<BoxChange> {
+    let spec = spec.to_ascii_lowercase();
+    let words: Vec<&str> = spec.split_whitespace().collect();
+    let hex = |word: &str| {
+        let is_rgb = word.len() == 6 && word.bytes().all(|b| b.is_ascii_hexdigit());
+        is_rgb.then(|| word.to_ascii_uppercase())
+    };
+    Some(match words.as_slice() {
+        ["box", color @ ..] if color.len() <= 1 => {
+            let line = Some(BorderSpec {
+                style: "single".to_string(),
+                size_eighths_pt: Some(6),
+                color: Some(hex(color.first().copied().unwrap_or("1F4E79"))?),
+            });
+            let borders = ParagraphBorders {
+                top: line.clone(),
+                bottom: line.clone(),
+                left: line.clone(),
+                right: line.clone(),
+                between: line,
+            };
+            (Some(Some(borders)), None, None)
+        }
+        ["shade", color] => (None, Some(Some(hex(color)?)), None),
+        ["tab", pos, rest @ ..] if rest.len() <= 2 => {
+            let mm = pos.trim_end_matches("mm").parse::<f32>().ok()?;
+            let (mut align, mut leader) = (TabAlign::Left, TabLeader::None);
+            for word in rest {
+                match *word {
+                    "left" => align = TabAlign::Left,
+                    "center" => align = TabAlign::Center,
+                    "right" => align = TabAlign::Right,
+                    "decimal" => align = TabAlign::Decimal,
+                    "none" => leader = TabLeader::None,
+                    "dot" => leader = TabLeader::Dot,
+                    "hyphen" => leader = TabLeader::Hyphen,
+                    "underscore" => leader = TabLeader::Underscore,
+                    _ => return None,
+                }
+            }
+            if !(mm > 0.0 && mm <= 558.0) {
+                return None;
+            }
+            // 1440 twips are one inch, 25.4 mm.
+            let pos_twips = (mm * 1440.0 / 25.4).round() as i32;
+            tabs.retain(|tab| tab.pos_twips != pos_twips);
+            tabs.push(TabStop {
+                pos_twips,
+                align,
+                leader,
+            });
+            tabs.sort_by_key(|tab| tab.pos_twips);
+            (None, None, Some(tabs))
+        }
+        ["clear"] => (Some(None), Some(None), Some(Vec::new())),
+        ["clear", "borders" | "border" | "box"] => (Some(None), None, None),
+        ["clear", "shade" | "shading"] => (None, Some(None), None),
+        ["clear", "tabs" | "tab"] => (None, None, Some(Vec::new())),
+        _ => return None,
+    })
+}
+
 fn on_off(on: bool) -> &'static str {
     if on {
         "on"

@@ -345,7 +345,8 @@ impl App {
         }
     }
 
-    /// File name, `[signed]`, then paragraph / table / revision / comment counts.
+    /// File name, `[signed]`, `[protected: ...]`, then paragraph / table / revision / comment
+    /// counts.
     fn draw_bar(&self, buf: &mut Buffer, bar: Rect, fs: &FrameStyles) {
         fill_surface(buf, bar, fs.bar);
         let o = self.doc.outline();
@@ -360,6 +361,12 @@ impl App {
         if o.digitally_signed {
             x = buf
                 .set_stringn(x + 1, bar.y, "[signed]", room(x + 1), fs.accent)
+                .0;
+        }
+        if let Some(protection) = &o.protection {
+            let badge = format!("[protected: {}]", ops::protection_label(protection));
+            x = buf
+                .set_stringn(x + 1, bar.y, &badge, room(x + 1), fs.accent)
                 .0;
         }
         let stats = format!(

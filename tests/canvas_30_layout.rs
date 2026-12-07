@@ -436,6 +436,7 @@ fn rich_table() -> DocxDocument {
         author: "tester".to_string(),
         timestamp_utc: None,
         strip_signatures: true,
+        force_unprotect: false,
         track_all_changes: false,
     };
     let blank = DocxDocument::create_blank().unwrap();
