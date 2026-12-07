@@ -1,0 +1,757 @@
+//! Pure-Rust PDF rendering adapter built on `krilla 0.8` + `cosmic-text`.
+//!
+//! Shares `cosmic-text` glyph shaping and `fontdb` face loading with the Canvas so rendered
+//! line breaks, Korean/CJK fallback fonts, images, and clickable links match print layout.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::Path;
+
+use anyhow::{anyhow, bail, Context, Result};
+use bitefoundry_docx::{BorderSpec, CellBorders, DocxDocument, NoteKind, StyledRunInput};
+use bitefoundry_runtime::canonicalize_existing_ancestor;
+use cosmic_text::{
+    fontdb, Attrs, Buffer, Color, Family, FontSystem, LayoutRun, Metrics, Shaping, UnderlineStyle,
+};
+use krilla::action::{Action, LinkAction};
+use krilla::annotation::{LinkAnnotation, Target};
+use krilla::color::rgb;
+use krilla::destination::{Destination, XyzDestination};
+use krilla::geom::{PathBuilder, Point, Rect, Size, Transform};
+use krilla::image::Image as KrillaImage;
+use krilla::num::NormalizedF32;
+use krilla::page::{Page, PageSettings};
+use krilla::paint::{Fill, FillRule, Stroke};
+use krilla::surface::Surface;
+use krilla::text::{Font as KrillaFont, GlyphId, KrillaGlyph, Tag};
+use krilla::{Data, Document};
+use serde::Serialize;
+
+use crate::canvas::layout::{
+    runs_text, CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind, MarkupView, DEFAULT_FONT,
+    HIGHLIGHTS, INK,
+};
+use crate::canvas::paginate::{
+    paginate, PageLayout, PageSheet, PageSliceKind, PaginatedTable, ResolvedStoryPara,
+    CELL_PAD_X_PX, FOOTNOTE_RULE_GAP_PX,
+};
+use crate::canvas::table::TableBlock;
+
+/// CSS pixels (96 dpi) to PDF points (72 dpi).
+pub const PX_TO_PT: f32 = 0.75;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PdfExportOutcome {
+    pub output: String,
+    pub pages: usize,
+    pub bytes_written: usize,
+}
+
+/// Caches `krilla::text::Font` instances per `(fontdb::ID, weight)` across all pages so each
+/// referenced font face is parsed and subsetted once per exported PDF.
+#[derive(Default)]
+pub struct PdfFontCache {
+    fonts: HashMap<(fontdb::ID, u16), KrillaFont>,
+}
+
+impl PdfFontCache {
+    pub fn resolve(
+        &mut self,
+        fonts: &FontSystem,
+        id: fontdb::ID,
+        weight: u16,
+    ) -> Result<KrillaFont> {
+        if let Some(font) = self.fonts.get(&(id, weight)) {
+            return Ok(font.clone());
+        }
+        let db = fonts.db();
+        let face_name = db
+            .face(id)
+            .and_then(|f| f.families.first().map(|(n, _)| n.clone()))
+            .unwrap_or_else(|| format!("{id:?}"));
+        let loaded = db.with_face_data(id, |bytes, index| {
+            let data = Data::from(bytes.to_vec());
+            let coords = [(Tag::new(b"wght"), f32::from(weight))];
+            KrillaFont::new_variable(data.clone(), index, &coords)
+                .or_else(|| KrillaFont::new(data, index))
+        });
+        let font = loaded
+            .flatten()
+            .ok_or_else(|| anyhow!("cannot embed font face \"{face_name}\" into PDF"))?;
+        self.fonts.insert((id, weight), font.clone());
+        Ok(font)
+    }
+}
+
+pub fn fill_color(r: u8, g: u8, b: u8) -> Fill {
+    Fill {
+        paint: rgb::Color::new(r, g, b).into(),
+        opacity: NormalizedF32::ONE,
+        rule: Default::default(),
+    }
+}
+
+pub fn stroke_color(r: u8, g: u8, b: u8, width_pt: f32) -> Stroke {
+    Stroke {
+        paint: rgb::Color::new(r, g, b).into(),
+        width: width_pt,
+        opacity: NormalizedF32::ONE,
+        ..Stroke::default()
+    }
+}
+
+pub fn fill_rect_pt(surface: &mut Surface<'_>, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
+    if w <= 0.0 || h <= 0.0 || rgba[3] == 0 {
+        return;
+    }
+    let Some(rect) = Rect::from_xywh(x, y, w, h) else {
+        return;
+    };
+    let mut pb = PathBuilder::new();
+    pb.push_rect(rect);
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let opacity = NormalizedF32::new(f32::from(rgba[3]) / 255.0).unwrap_or(NormalizedF32::ONE);
+    surface.set_stroke(None);
+    surface.set_fill(Some(Fill {
+        paint: rgb::Color::new(rgba[0], rgba[1], rgba[2]).into(),
+        opacity,
+        rule: Default::default(),
+    }));
+    surface.draw_path(&path);
+}
+
+pub fn stroke_line_pt(
+    surface: &mut Surface<'_>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    width_pt: f32,
+    rgb_color: [u8; 3],
+) {
+    if width_pt <= 0.0 {
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    surface.set_fill(None);
+    surface.set_stroke(Some(stroke_color(
+        rgb_color[0],
+        rgb_color[1],
+        rgb_color[2],
+        width_pt,
+    )));
+    surface.draw_path(&path);
+}
+
+/// Draws one shaped `cosmic-text` `LayoutRun` onto `surface` at document origin `(ox_px, oy_px)`
+/// (in 96-dpi CSS pixels, converted once to 72-dpi PDF points).
+pub fn draw_layout_run(
+    surface: &mut Surface<'_>,
+    fonts: &FontSystem,
+    cache: &mut PdfFontCache,
+    run: &LayoutRun<'_>,
+    ox_px: f32,
+    oy_px: f32,
+    default_color: Color,
+) -> Result<()> {
+    let glyphs = run.glyphs;
+    if glyphs.is_empty() {
+        return Ok(());
+    }
+    let mut i = 0;
+    while i < glyphs.len() {
+        let first = &glyphs[i];
+        let font_id = first.font_id;
+        let weight = first.font_weight.0;
+        let size_px = first.font_size;
+        let color = first.color_opt.unwrap_or(default_color);
+        let vert = first.metadata & 3;
+        let mut end = i + 1;
+        while end < glyphs.len() {
+            let g = &glyphs[end];
+            if g.font_id != font_id
+                || g.font_weight.0 != weight
+                || (g.font_size - size_px).abs() > f32::EPSILON
+                || g.color_opt.unwrap_or(default_color) != color
+                || (g.metadata & 3) != vert
+            {
+                break;
+            }
+            end += 1;
+        }
+        let font = cache.resolve(fonts, font_id, weight)?;
+        let size_pt = (size_px * PX_TO_PT).max(0.5);
+        let dy_px = match vert {
+            1 => -(run.line_height * 0.22),
+            2 => run.line_height * 0.16,
+            _ => 0.0,
+        };
+        let mut krilla_glyphs = Vec::with_capacity(end - i);
+        for g in &glyphs[i..end] {
+            if g.glyph_id == 0 {
+                let ch = run.text.get(g.start..g.end).unwrap_or("");
+                if !ch.trim().is_empty() {
+                    bail!("missing PDF glyph for text {ch:?}");
+                }
+            }
+            krilla_glyphs.push(KrillaGlyph {
+                glyph_id: GlyphId::new(u32::from(g.glyph_id)),
+                text_range: g.start..g.end,
+                x_advance: if size_px > 0.0 { g.w / size_px } else { 0.0 },
+                x_offset: g.x_offset,
+                y_offset: g.y_offset,
+                y_advance: 0.0,
+                location: None,
+            });
+        }
+        let (r, g, b, _) = color.as_rgba_tuple();
+        surface.set_stroke(None);
+        surface.set_fill(Some(fill_color(r, g, b)));
+        let origin = Point::from_xy(
+            (ox_px + first.x) * PX_TO_PT,
+            (oy_px + run.line_y + dy_px) * PX_TO_PT,
+        );
+        surface.draw_glyphs(origin, &krilla_glyphs, font, run.text, size_pt, false);
+        i = end;
+    }
+    Ok(())
+}
+
+/// Converts raw image bytes (PNG, JPEG, WebP) or pre-decoded RGBA pixels into a `krilla::image::Image`.
+pub fn krilla_image(
+    raw: Option<(&[u8], &str)>,
+    rgba: Option<(&[u8], u32, u32)>,
+) -> Result<KrillaImage> {
+    if let Some((bytes, ext)) = raw {
+        let data = Data::from(bytes.to_vec());
+        match ext {
+            "png" => {
+                if let Ok(img) = KrillaImage::from_png(data, true) {
+                    return Ok(img);
+                }
+            }
+            "jpg" | "jpeg" => {
+                if let Ok(img) = KrillaImage::from_jpeg(data, true) {
+                    return Ok(img);
+                }
+            }
+            "webp" => {
+                if let Ok(img) = KrillaImage::from_webp(data, true) {
+                    return Ok(img);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((pixels, w, h)) = rgba {
+        return Ok(KrillaImage::from_rgba8(pixels.to_vec(), w, h));
+    }
+    bail!("unsupported or missing image data for PDF export")
+}
+
+/// Draws `image` into the destination rectangle `(x_pt, y_pt, w_pt, h_pt)` on `surface`.
+pub fn draw_image_pt(
+    surface: &mut Surface<'_>,
+    image: KrillaImage,
+    x_pt: f32,
+    y_pt: f32,
+    w_pt: f32,
+    h_pt: f32,
+) {
+    let Some(size) = Size::from_wh(w_pt, h_pt) else {
+        return;
+    };
+    surface.push_transform(&Transform::from_translate(x_pt, y_pt));
+    surface.draw_image(image, size);
+    surface.pop();
+}
+
+pub fn add_uri_link(page: &mut Page<'_>, rect_pt: Rect, uri: String) {
+    page.add_annotation(
+        LinkAnnotation::new(rect_pt, Target::Action(Action::Link(LinkAction::new(uri)))).into(),
+    );
+}
+
+pub fn add_internal_link(page: &mut Page<'_>, rect_pt: Rect, target_page: usize, y_pt: f32) {
+    let dest = XyzDestination::new(target_page, Point::from_xy(0.0, y_pt));
+    page.add_annotation(
+        LinkAnnotation::new(rect_pt, Target::Destination(Destination::Xyz(dest))).into(),
+    );
+}
+
+/// Starts a `krilla` PDF page of size `w_pt` x `h_pt`.
+pub fn start_page(doc: &mut Document, w_pt: f32, h_pt: f32) -> Result<Page<'_>> {
+    let settings = PageSettings::from_wh(w_pt, h_pt)
+        .ok_or_else(|| anyhow!("invalid PDF page dimensions {w_pt}x{h_pt} pt"))?;
+    Ok(doc.start_page_with(settings))
+}
+
+/// Colour of a border or rule the document gives no colour.
+const LINE_RGB: [u8; 3] = [0x33, 0x33, 0x33];
+
+fn hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let v = u32::from_str_radix(hex, 16)
+        .ok()
+        .filter(|_| hex.len() == 6)?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+/// What one export paints with, and the links of the page being painted.
+struct Painter<'a> {
+    fonts: &'a mut FontSystem,
+    cache: PdfFontCache,
+    /// Rectangle in points and target of each link on the page.
+    links: Vec<(Rect, String)>,
+}
+
+impl Painter<'_> {
+    /// Draws one line of `text` with its top at `y` px: its left end at `x`, or with `right` its
+    /// right end.
+    fn label(
+        &mut self,
+        surface: &mut Surface<'_>,
+        text: &str,
+        metrics: Metrics,
+        (x, y): (f32, f32),
+        right: bool,
+    ) -> Result<()> {
+        let mut label = Buffer::new(self.fonts, metrics);
+        let attrs = Attrs::new().family(Family::Name(DEFAULT_FONT));
+        label.set_text(text, &attrs, Shaping::Advanced, None);
+        label.shape_until_scroll(self.fonts, false);
+        for run in label.layout_runs() {
+            let x = if right { x - run.line_w } else { x };
+            draw_layout_run(surface, self.fonts, &mut self.cache, &run, x, y, INK)?;
+        }
+        Ok(())
+    }
+
+    /// Draws visual lines `lines` of `buffer`, whose top-left is at `(ox, oy)` px on the page:
+    /// highlights, glyphs, underlines, strike-throughs and the marks of the note references in
+    /// `anchors`. The links of `runs`, the text the buffer was shaped from, are kept for the page.
+    fn text(
+        &mut self,
+        surface: &mut Surface<'_>,
+        buffer: &Buffer,
+        (runs, anchors): (&[StyledRunInput], &[InlineAnchor]),
+        lines: Range<usize>,
+        (ox, oy): (f32, f32),
+    ) -> Result<()> {
+        // The buffer's text is that of the runs with a line break more at each page break.
+        let (src, mut shaped, mut starts) = (runs_text(runs), String::new(), Vec::new());
+        for line in &buffer.lines {
+            starts.push(shaped.len());
+            shaped.push_str(line.text());
+            shaped.push('\n');
+        }
+        let to_shaped = |at: usize| {
+            let (src, shaped) = (src.as_bytes(), shaped.as_bytes());
+            let (mut i, mut j) = (0, 0);
+            while i < at.min(src.len()) && j < shaped.len() {
+                i += usize::from(src[i] == shaped[j]);
+                j += 1;
+            }
+            j
+        };
+        let (mut links, mut at) = (Vec::new(), 0);
+        for run in runs {
+            if let Some(target) = &run.hyperlink {
+                links.push((to_shaped(at), to_shaped(at + run.text.len()), target));
+            }
+            at += run.text.len();
+        }
+        let marks = anchors.iter().filter_map(|a| match &a.kind {
+            InlineAnchorKind::NoteRef { display_mark, .. } => {
+                Some((to_shaped(a.byte_offset), display_mark))
+            }
+            _ => None,
+        });
+        let marks: Vec<(usize, &String)> = marks.collect();
+        let small = buffer.metrics().font_size * 0.65;
+        for (i, run) in buffer.layout_runs().enumerate() {
+            if !lines.contains(&i) {
+                continue;
+            }
+            let (top, line_h) = (oy + run.line_top, run.line_height);
+            for g in run.glyphs {
+                let highlight = (g.metadata >> 2 & 0x1F).checked_sub(1);
+                if let Some((_, color)) = highlight.and_then(|i| HIGHLIGHTS.get(i)) {
+                    // Half a pixel wider, so neighbouring boxes leave no seam.
+                    let (x, w) = ((ox + g.x) * PX_TO_PT, (g.w + 0.5) * PX_TO_PT);
+                    fill_rect_pt(surface, x, top * PX_TO_PT, w, line_h * PX_TO_PT, *color);
+                }
+            }
+            draw_layout_run(surface, self.fonts, &mut self.cache, &run, ox, oy, INK)?;
+            // Left and right end in px of the glyphs that `keep` picks.
+            let extent = |keep: &dyn Fn(usize) -> bool| {
+                let picked = run.glyphs.iter().enumerate().filter(|(i, _)| keep(*i));
+                let ends = picked.map(|(_, g)| (g.x, g.x + g.w));
+                ends.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            };
+            for span in run.decorations {
+                let Some((x0, x1)) = extent(&|i| span.glyph_range.contains(&i)) else {
+                    continue;
+                };
+                let (deco, size) = (&span.data, span.font_size);
+                let (r, g, b, a) = span.color_opt.unwrap_or(INK).as_rgba_tuple();
+                let mut line = |m: cosmic_text::DecorationMetrics| {
+                    let y = (oy + run.line_y - m.offset * size) * PX_TO_PT;
+                    let h = (m.thickness * size).max(1.0) * PX_TO_PT;
+                    let (x, w) = ((ox + x0) * PX_TO_PT, (x1 - x0) * PX_TO_PT);
+                    fill_rect_pt(surface, x, y, w, h, [r, g, b, a]);
+                };
+                if !matches!(deco.text_decoration.underline, UnderlineStyle::None) {
+                    line(deco.underline_metrics);
+                }
+                if deco.text_decoration.strikethrough {
+                    line(deco.strikethrough_metrics);
+                }
+            }
+            let base = starts[run.line_i];
+            for (start, end, target) in &links {
+                let inside = |i: usize| (*start..*end).contains(&(base + run.glyphs[i].start));
+                let rect = extent(&inside).and_then(|(x0, x1)| {
+                    let (x, w) = ((ox + x0) * PX_TO_PT, (x1 - x0) * PX_TO_PT);
+                    Rect::from_xywh(x, top * PX_TO_PT, w, line_h * PX_TO_PT)
+                });
+                if let Some(rect) = rect {
+                    self.links.push((rect, (*target).clone()));
+                }
+            }
+            // A mark stands before the glyph at its offset, or at the end of the paragraph line.
+            let line_end = base + run.text.len();
+            for (at, mark) in &marks {
+                let holds =
+                    |g: &&cosmic_text::LayoutGlyph| (base + g.start..base + g.end).contains(at);
+                let before = run.glyphs.iter().find(holds).map(|g| g.x);
+                let ends_line = run.glyphs.iter().all(|g| base + g.end <= *at) && *at == line_end;
+                let end = || extent(&|_| true).map_or(0.0, |e| e.1);
+                if let Some(x) = before.or_else(|| ends_line.then(end)) {
+                    let metrics = Metrics::new(small, small * 1.2);
+                    self.label(surface, mark, metrics, (ox + x, top), false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws the paragraphs of a header, footer or note stacked from `(x, y)` px.
+    fn story(
+        &mut self,
+        surface: &mut Surface<'_>,
+        paras: &[ResolvedStoryPara],
+        (x, y): (i32, i32),
+    ) -> Result<()> {
+        for para in paras {
+            let at = (x as f32, (y + para.y_offset_px) as f32);
+            self.text(surface, &para.buffer, (&para.runs, &[]), 0..usize::MAX, at)?;
+        }
+        Ok(())
+    }
+
+    /// Draws the part `clip.0..clip.1` px of row `row`, with the top of that part at `top` px on
+    /// the page and the table's left edge at `left`: of every cell on the row its shading, text
+    /// and the borders the document gives it. A cell merged over several rows is drawn with each.
+    fn table_row(
+        &mut self,
+        surface: &mut Surface<'_>,
+        (t, src): (&PaginatedTable, &TableBlock),
+        row: usize,
+        clip: (i32, i32),
+        (left, top): (i32, i32),
+    ) -> Result<()> {
+        type Edge = fn(&CellBorders) -> &Option<BorderSpec>;
+        let table_end = t
+            .col_xs
+            .last()
+            .zip(t.col_ws.last())
+            .map_or(0, |(x, w)| x + w);
+        let edge = |g: usize| left + t.col_xs.get(g).copied().unwrap_or(table_end);
+        let table_top = top - clip.0 - t.row_ys[row];
+        let (y0, y1) = (
+            top as f32 * PX_TO_PT,
+            (top + clip.1 - clip.0) as f32 * PX_TO_PT,
+        );
+        let on_row = |f: &&bitefoundry_docx::CellFootprint| {
+            (f.row_start..f.row_start + f.row_span).contains(&row)
+        };
+        for f in t.footprints.iter().filter(on_row) {
+            let cell = &src.rows[f.physical_row].cells[f.physical_col];
+            let styled = cell.resolved_style.as_ref();
+            let (right, bottom) = (f.col_start + f.col_span, f.row_start + f.row_span);
+            let (x0, x1) = (
+                edge(f.col_start) as f32 * PX_TO_PT,
+                edge(right) as f32 * PX_TO_PT,
+            );
+            let mut pb = PathBuilder::new();
+            if let Some(rect) = Rect::from_ltrb(x0, y0, x1, y1) {
+                pb.push_rect(rect);
+            }
+            let Some(path) = pb.finish() else { continue };
+            surface.push_clip_path(&path, &FillRule::default());
+            let shading = cell.shading.as_deref();
+            let shading = shading.or_else(|| styled.and_then(|s| s.shading.as_deref()));
+            if let Some([r, g, b]) = shading.and_then(hex_rgb) {
+                fill_rect_pt(surface, x0, y0, x1 - x0, y1 - y0, [r, g, b, 0xFF]);
+            }
+            let first_link = self.links.len();
+            let paras = t.cells[f.physical_row][f.physical_col].iter();
+            for (para, p) in paras.zip(&cell.paras) {
+                let x = (edge(f.col_start) + CELL_PAD_X_PX + para.left_indent_px) as f32;
+                let y = (table_top + para.y_offset_px) as f32;
+                if let Some(list) = &p.list {
+                    let metrics = para.buffer.metrics();
+                    self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
+                }
+                let src = (&p.runs[..], &p.inline_anchors[..]);
+                self.text(surface, &para.buffer, src, 0..usize::MAX, (x, y))?;
+            }
+            surface.pop();
+            // A link outside this part of the row belongs to another part.
+            let mut at = 0;
+            self.links.retain(|(rect, _)| {
+                at += 1;
+                at <= first_link || (y0..y1).contains(&((rect.top() + rect.bottom()) / 2.0))
+            });
+            // The cell's own border, else the table's: its outer one on the table's edge and
+            // its inside one between cells. An edge the document says nothing about has none.
+            let stroke = |own: Edge, inside: Edge, outer: bool| {
+                let of_cell = cell.borders.as_ref();
+                let of_cell = of_cell.or_else(|| styled.and_then(|s| s.borders.as_ref()));
+                let of_cell = of_cell.and_then(|b| own(b).as_ref());
+                let of_table = src.borders.as_ref();
+                let of_table =
+                    of_table.and_then(|b| if outer { own(b) } else { inside(b) }.as_ref());
+                let spec = of_cell.or(of_table)?;
+                let width = spec.size_eighths_pt.map_or(0.5, |s| s as f32 / 8.0);
+                let color = spec.color.as_deref().and_then(hex_rgb).unwrap_or(LINE_RGB);
+                (!matches!(spec.style.as_str(), "none" | "nil")).then_some((width, color))
+            };
+            let (rows, cols) = (t.row_hs.len(), t.col_xs.len());
+            let starts = f.row_start == row && clip.0 == 0;
+            let ends = bottom == row + 1 && clip.1 == t.row_hs[row];
+            let edges = [
+                (
+                    stroke(|b| &b.top, |b| &b.inside_h, f.row_start == 0),
+                    starts,
+                    (x0, y0, x1, y0),
+                ),
+                (
+                    stroke(|b| &b.bottom, |b| &b.inside_h, bottom == rows),
+                    ends,
+                    (x0, y1, x1, y1),
+                ),
+                (
+                    stroke(|b| &b.left, |b| &b.inside_v, f.col_start == 0),
+                    true,
+                    (x0, y0, x0, y1),
+                ),
+                (
+                    stroke(|b| &b.right, |b| &b.inside_v, right == cols),
+                    true,
+                    (x1, y0, x1, y1),
+                ),
+            ];
+            for (edge, shown, (ax, ay, bx, by)) in edges {
+                if let Some((width, color)) = edge.filter(|_| shown) {
+                    stroke_line_pt(surface, ax, ay, bx, by, width, color);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws what the document prints on `sheet`: header, footer, body and notes.
+    fn sheet(
+        &mut self,
+        surface: &mut Surface<'_>,
+        sheet: &PageSheet,
+        layout: &PageLayout,
+        blocks: &[CanvasBlock],
+        first_endnote: Option<i32>,
+    ) -> Result<()> {
+        for story in sheet.header.iter().chain(&sheet.footer) {
+            self.story(
+                surface,
+                &story.paragraphs,
+                (story.rect_px.0, story.rect_px.1),
+            )?;
+        }
+        for slice in &sheet.slices {
+            match &slice.kind {
+                PageSliceKind::Paragraph {
+                    block_idx,
+                    line_start,
+                    line_end,
+                    image_start,
+                    image_end,
+                    src_y_px,
+                    is_first,
+                } => {
+                    let para = layout.paras.get(block_idx);
+                    let (Some(para), Some(CanvasBlock::Paragraph(src))) =
+                        (para, blocks.get(*block_idx))
+                    else {
+                        continue;
+                    };
+                    let (x, y) = (slice.x_px as f32, (slice.y_px - src_y_px) as f32);
+                    if let Some(list) = src.list.as_ref().filter(|_| *is_first) {
+                        let metrics = para.buffer.metrics();
+                        self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
+                    }
+                    let text = (&src.runs[..], &src.inline_anchors[..]);
+                    self.text(surface, &para.buffer, text, *line_start..*line_end, (x, y))?;
+                    let images = src.images.iter().zip(&para.image_rects);
+                    for (image, rect) in images.take(*image_end).skip(*image_start) {
+                        let raw = image.source.as_ref();
+                        let raw = raw.map(|(bytes, ext)| (bytes.as_slice(), ext.as_str()));
+                        let pixels = image.pixels.as_ref();
+                        let pixels = pixels.map(|p| (p.rgba.as_slice(), p.width, p.height));
+                        // An image whose bytes the document does not hold prints nothing.
+                        if let Ok(image) = krilla_image(raw, pixels) {
+                            let at = |v: i32, origin: f32| (origin + v as f32) * PX_TO_PT;
+                            let (w, h) = (rect.2 as f32 * PX_TO_PT, rect.3 as f32 * PX_TO_PT);
+                            draw_image_pt(surface, image, at(rect.0, x), at(rect.1, y), w, h);
+                        }
+                    }
+                }
+                PageSliceKind::Table {
+                    block_idx,
+                    repeated_header_rows,
+                    rows,
+                } => {
+                    let table = layout.tables.get(block_idx);
+                    let (Some(t), Some(CanvasBlock::Table(src))) = (table, blocks.get(*block_idx))
+                    else {
+                        continue;
+                    };
+                    let mut y = slice.y_px;
+                    for &row in repeated_header_rows {
+                        let at = (slice.x_px, y);
+                        self.table_row(surface, (t, src), row, (0, t.row_hs[row]), at)?;
+                        y += t.row_hs[row];
+                    }
+                    for part in rows {
+                        let clip = (part.clip_y_start, part.clip_y_end);
+                        let at = (slice.x_px, slice.y_px + part.slice_y_offset);
+                        self.table_row(surface, (t, src), part.row_idx, clip, at)?;
+                    }
+                }
+            }
+        }
+        // The rule above the notes is a third of the text width, as Word draws it.
+        let (left, _, content_w, _) = sheet.content_rect_px;
+        let mut rule = |y: i32| {
+            let (x0, x1) = (
+                left as f32 * PX_TO_PT,
+                (left + content_w / 3) as f32 * PX_TO_PT,
+            );
+            let y = y as f32 * PX_TO_PT;
+            stroke_line_pt(surface, x0, y, x1, y, 0.5, LINE_RGB);
+        };
+        let notes = &sheet.footnotes;
+        if let Some(y) = sheet.footnote_rule_y_px {
+            rule(y);
+        }
+        // Endnotes that begin on a page with footnotes get a rule of their own.
+        let begins = |n: &&crate::canvas::paginate::PageFootnote| {
+            !n.continued && Some(n.id) == first_endnote
+        };
+        let endnote = notes
+            .iter()
+            .filter(|n| n.kind == NoteKind::Endnote)
+            .find(begins);
+        if let Some(n) = endnote.filter(|_| notes.iter().any(|n| n.kind == NoteKind::Footnote)) {
+            rule(n.rect_px.1 - FOOTNOTE_RULE_GAP_PX);
+        }
+        for note in notes {
+            self.story(surface, &note.paragraphs, (note.rect_px.0, note.rect_px.1))?;
+        }
+        Ok(())
+    }
+}
+
+/// Exports `docx` as it is saved to a searchable PDF at `output_path`; see
+/// [`export_canvas_draft_to_pdf`].
+pub fn export_docx_to_pdf(
+    docx: &DocxDocument,
+    source_path: Option<&Path>,
+    output_path: &Path,
+) -> Result<PdfExportOutcome> {
+    let (mut doc, _) = CanvasDoc::from_docx(FontSystem::new(), docx, 600.0);
+    export_canvas_draft_to_pdf(&mut doc.fonts, &doc.blocks, docx, source_path, output_path)
+}
+
+/// Exports the live Canvas draft (including unsaved typing, without mutating `dirty()` or undo
+/// state) to a searchable PDF at `output_path`, refusing to overwrite `source_path`. Only what
+/// the document prints is drawn. The file is written beside `output_path` and moved over it, so
+/// an export that fails leaves an earlier PDF as it was.
+pub fn export_canvas_draft_to_pdf(
+    fonts: &mut FontSystem,
+    blocks: &[CanvasBlock],
+    docx: &DocxDocument,
+    source_path: Option<&Path>,
+    output_path: &Path,
+) -> Result<PdfExportOutcome> {
+    let resolved = canonicalize_existing_ancestor(output_path);
+    if source_path.is_some_and(|src| canonicalize_existing_ancestor(src) == resolved) {
+        bail!(
+            "refusing to overwrite source document {} with PDF output",
+            output_path.display()
+        );
+    }
+    let layout = paginate(fonts, blocks, docx, MarkupView::NoMarkup);
+    let first_endnote = docx.notes().iter().find(|n| n.kind == NoteKind::Endnote);
+    let first_endnote = first_endnote.map(|n| n.id);
+    let mut painter = Painter {
+        fonts,
+        cache: PdfFontCache::default(),
+        links: Vec::new(),
+    };
+    let mut pdf_doc = Document::new();
+    for sheet in &layout.pages {
+        let mut page = start_page(&mut pdf_doc, sheet.width_pt, sheet.height_pt)?;
+        let mut surface = page.surface();
+        painter.sheet(&mut surface, sheet, &layout, blocks, first_endnote)?;
+        surface.finish();
+        for (rect, target) in painter.links.drain(..) {
+            match target.strip_prefix('#') {
+                Some(name) => {
+                    if let Some(&(to_page, _, y_pt)) = layout.bookmark_targets.get(name) {
+                        add_internal_link(&mut page, rect, to_page, y_pt);
+                    }
+                }
+                None => add_uri_link(&mut page, rect, target),
+            }
+        }
+        page.finish();
+    }
+    let bytes = pdf_doc
+        .finish()
+        .map_err(|err| anyhow!("failed to finalize PDF: {err:?}"))?;
+    let dir = output_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let stem = output_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let tmp = dir.join(format!(".{stem}.{}.pdf.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, output_path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("cannot write {}", output_path.display()))?;
+    Ok(PdfExportOutcome {
+        output: output_path.display().to_string(),
+        pages: layout.pages.len(),
+        bytes_written: bytes.len(),
+    })
+}

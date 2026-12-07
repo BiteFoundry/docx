@@ -48,6 +48,13 @@ pub struct UndoCell {
     pub id: BlockId,
     pub grid_span: u16,
     pub v_merge: Option<VMerge>,
+    /// The cell's paragraphs, never empty.
+    pub paras: Vec<UndoCellPara>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoCellPara {
+    pub id: BlockId,
     pub runs: Vec<StyledRunInput>,
     pub align: ParagraphAlign,
 }

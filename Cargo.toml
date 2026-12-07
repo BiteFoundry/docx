@@ -1,6 +1,6 @@
 [package]
 name = "docx-cli"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "ISO/IEC 29500 (.docx/.docm) terminal document workspace & AI agent toolkit — tracked changes, comments, split-run fill, CLI, TUI, HTTP API & MCP"
 license = "MIT"
@@ -29,7 +29,7 @@ path = "src/main.rs"
 anyhow = "1"
 arboard = { version = "3.6", default-features = false }
 axum = "0.8"
-bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.5.0", features = ["serde", "tui"] }
+bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.6.0", features = ["serde", "tui"] }
 bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1" }
 bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false }
 bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.11.1", default-features = false, features = ["cli"] }
@@ -41,6 +41,7 @@ clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
 crossterm = "0.29"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

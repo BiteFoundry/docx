@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod hangul;
 pub mod image;
 pub mod layout;
+pub mod paginate;
 pub mod picker;
 pub mod render;
 pub mod table;
@@ -16,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bitefoundry_docx::{
-    CellVAlign, CommentItem, DocEdit, DocxDocument, EditOptions, EditOutcome, ListKind, OpcConfig,
+    CellVAlign, CommentItem, DocEdit, DocxDocument, EditOptions, EditOutcome, HeaderFooterAction,
+    HeaderFooterKind, HeaderFooterSlot, ListKind, NoteKind, OpcConfig, PageNumberStyle,
     ParagraphAlign, PropChange, RevisionKind, StyledRunInput, VertAlign,
 };
 use bitefoundry_media::{
@@ -39,9 +41,43 @@ use layout::{
     diff_to_edits, CanvasBlock, CanvasDoc, CanvasList, ParaBlock, SavedBaseline, DEFAULT_HALF_PT,
 };
 pub use layout::{Focus, MarkupView};
+use paginate::PageLayout;
 use picker::{filter_families, font_families, FontPicker};
-use render::ViewportTransform;
+use render::{PageView, ViewportTransform};
 use undo::{UndoSnapshot, UndoStack};
+
+/// Canvas viewing mode: scrolling continuous sheet (`Continuous`, launch default) or physical
+/// A4/Letter/section print pages (`Paginated`, toggled by `Alt+V`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    Continuous,
+    Paginated,
+}
+
+/// View & cursor state preserved across `F6` Canvas <-> Text Viewer round-trips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasViewState {
+    pub focus: Focus,
+    pub caret: usize,
+    pub view_mode: ViewMode,
+    pub zoom_pct: u16,
+    pub scroll_x_px: i32,
+    pub scroll_y_px: i32,
+}
+
+impl Default for CanvasViewState {
+    fn default() -> Self {
+        Self {
+            focus: Focus::Paragraph(0),
+            caret: 0,
+            view_mode: ViewMode::Continuous,
+            zoom_pct: 100,
+            scroll_x_px: 0,
+            scroll_y_px: 0,
+        }
+    }
+}
 
 /// Launch configuration handed from the app shell into the WYSIWYG canvas editor.
 #[derive(Debug, Clone)]
@@ -55,6 +91,8 @@ pub struct CanvasLaunch {
     pub hangul_mode: bool,
     /// Preserves unsaved semantic-edit state across `F6` Text Viewer <-> Canvas switches.
     pub dirty: bool,
+    /// Optional focus, caret, view mode, zoom and scroll preserved across `F6` round-trips.
+    pub view_state: Option<CanvasViewState>,
 }
 
 /// Outcome returned when the WYSIWYG canvas session yields control back to the shell.
@@ -68,6 +106,7 @@ pub enum CanvasExit {
         path: Option<PathBuf>,
         pending_edits: Vec<DocEdit>,
         dirty: bool,
+        view_state: CanvasViewState,
     },
 }
 
@@ -80,8 +119,10 @@ const HIGHLIGHT_CYCLE: [&str; 4] = ["yellow", "green", "cyan", "magenta"];
 const LINE_SPACINGS: [u32; 4] = [240, 276, 360, 480];
 /// Cell fills cycled by `H` in the table menu, after which the fill goes again.
 const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
+/// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
+const ZOOM_STOPS: [u16; 6] = [75, 90, 100, 125, 150, 200];
 
-const KEYMAP: [&str; 40] = [
+const KEYMAP: [&str; 48] = [
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
     "Ctrl+Z / Y    undo / redo",
@@ -106,6 +147,7 @@ const KEYMAP: [&str; 40] = [
     "Ctrl+Shift+V  paste as plain text",
     "Ctrl+A        select all",
     "Ctrl+←/→      word left / right",
+    "Ctrl+←/→ (image) resize ±10%",
     "Shift+arrows  select (Ctrl: by word)",
     "Ctrl+Bksp/Del delete word",
     "Ctrl+F / H    find / replace",
@@ -116,7 +158,14 @@ const KEYMAP: [&str; 40] = [
     "Alt+Shift+C   add comment",
     "Alt+R         revisions",
     "Alt+Shift+A/R accept / reject revision",
+    "Alt+Shift+Y/X accept / reject all revisions",
     "Alt+M         markup: simple, all, none",
+    "Alt+V         print view (pages)",
+    "Alt+= / - / 0 zoom in / out / 100%",
+    "Alt+G         page setup",
+    "Alt+E         header / footer",
+    "Alt+N / S-N   footnote / notes panel",
+    "Ctrl+P        export PDF",
     "F2 / S-Space  Hangul 2-beolsik",
     "F6            text viewer",
     "F1            this help",
@@ -129,8 +178,9 @@ const STATUS: ((u8, u8, u8), (u8, u8, u8)) = ((30, 41, 59), (203, 213, 225));
 const SIDEBAR: ((u8, u8, u8), (u8, u8, u8)) = ((241, 245, 249), (30, 41, 59));
 const SIDEBAR_PICK: ((u8, u8, u8), (u8, u8, u8)) = ((29, 78, 216), (255, 255, 255));
 /// Buttons on the first row of the revisions and the comments panel.
-const REVISION_BAR: &str = "[Accept] [Reject] [All✓] [All✗]";
+const REVISION_BAR: &str = "[Acc] [Rej] [All✓] [All✗]";
 const COMMENT_BAR: &str = "[+Add] [Reply] [Resolve] [Del]";
+const NOTE_BAR: &str = "[+Fn] [+En] [Edit] [Del]";
 
 /// Docked left panel. Only the font picker takes over the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +188,7 @@ pub enum Panel {
     Outline,
     Comments,
     Revisions,
+    Notes,
     Fonts(FontPicker),
     Help,
     Stats,
@@ -170,6 +221,21 @@ pub enum Prompt {
         parent_id: String,
         text: String,
     },
+    /// Paper, orientation and margins, such as `a4 landscape 20mm`.
+    PageSetup(String),
+    /// `header <text>`, `footer page`, `header first <text>`, `footer clear`, ...
+    HeaderFooter(String),
+    /// Text of a new footnote or endnote at the caret.
+    Footnote(String),
+    Endnote(String),
+    /// New text of the note picked in the notes panel.
+    EditNote {
+        kind: NoteKind,
+        id: i32,
+        text: String,
+    },
+    /// Path of the PDF file to export the draft to.
+    ExportPdf(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,8 +246,8 @@ pub enum ExitRequest {
 
 struct SidebarItem {
     label: String,
-    /// Block the canvas jumps to when the item is clicked.
-    block: Option<usize>,
+    /// Paragraph the canvas jumps to when the item is clicked.
+    target: Option<Focus>,
 }
 
 #[derive(Default)]
@@ -207,8 +273,8 @@ pub struct CanvasApp {
     pub baseline: SavedBaseline,
     /// Index of the block that has the focus.
     pub active: usize,
-    /// `(row, column)` of the focused cell while the active block is a table.
-    pub cell: (usize, usize),
+    /// `(row, column, paragraph)` of the focused cell while the active block is a table.
+    pub cell: (usize, usize, usize),
     /// Index of the selected image in the active paragraph.
     pub image: Option<usize>,
     /// `(block, byte offset)` where a selection of body text started, once it is extended with
@@ -228,6 +294,11 @@ pub struct CanvasApp {
     /// Every edit of the next save is written as a tracked change.
     pub track_all_changes: bool,
     pub vt: ViewportTransform,
+    pub view_mode: ViewMode,
+    pub zoom_pct: u16,
+    pub scroll_x_px: i32,
+    /// The pages of the print view; `None` until it is next shown after a change.
+    paginated: Option<PageLayout>,
     pub panel: Option<Panel>,
     pub prompt: Option<Prompt>,
     quit_after_save: bool,
@@ -235,6 +306,9 @@ pub struct CanvasApp {
     /// Revision and comment picked in their panels.
     rev_selected: usize,
     comment_selected: usize,
+    note_selected: usize,
+    /// Path of the paragraph, and character in it, where the open note prompt adds its note.
+    note_anchor: (String, usize),
     /// Start path, start, end path and end of the text that the open comment prompt is about.
     comment_anchor: (String, Option<usize>, Option<String>, Option<usize>),
     clipboard: RichClipboard,
@@ -274,7 +348,7 @@ impl CanvasApp {
             doc,
             baseline,
             active,
-            cell: (0, 0),
+            cell: (0, 0, 0),
             image: None,
             doc_anchor: None,
             style: StyledRunInput::default(),
@@ -286,12 +360,18 @@ impl CanvasApp {
             ime_hint_shown: false,
             track_all_changes: false,
             vt,
+            view_mode: ViewMode::Continuous,
+            zoom_pct: 100,
+            scroll_x_px: 0,
+            paginated: None,
             panel: None,
             prompt: None,
             quit_after_save: false,
             families,
             rev_selected: 0,
             comment_selected: 0,
+            note_selected: 0,
+            note_anchor: Default::default(),
             comment_anchor: Default::default(),
             clipboard: RichClipboard::new_headless(),
             osc52: None,
@@ -305,6 +385,18 @@ impl CanvasApp {
             dragging: false,
             exit: None,
         };
+        if let Some(vs) = launch.view_state {
+            app.view_mode = vs.view_mode;
+            app.zoom_pct = vs.zoom_pct.clamp(75, 200);
+            app.scroll_x_px = vs.scroll_x_px.max(0);
+            app.place(vs.focus);
+            app.clamp_focus();
+            if let Some(p) = app.para_mut() {
+                p.set_caret(vs.caret);
+            }
+            app.vt.scroll_y_px = vs.scroll_y_px.max(0);
+            app.clamp_scroll();
+        }
         app.sync_style();
         app
     }
@@ -315,11 +407,20 @@ impl CanvasApp {
             Some(ExitRequest::SwitchToText) => {
                 let pending_edits = diff_to_edits(&self.baseline, &self.doc);
                 let dirty = !pending_edits.is_empty() || self.working_epoch != self.saved_epoch;
+                let view_state = CanvasViewState {
+                    focus: self.focus(),
+                    caret: self.caret(),
+                    view_mode: self.view_mode,
+                    zoom_pct: self.zoom_pct,
+                    scroll_x_px: self.scroll_x_px,
+                    scroll_y_px: self.vt.scroll_y_px,
+                };
                 CanvasExit::SwitchToText {
                     doc: self.docx,
                     path: self.path,
                     dirty,
                     pending_edits,
+                    view_state,
                 }
             }
             _ => CanvasExit::Quit,
@@ -354,6 +455,7 @@ impl CanvasApp {
                 block,
                 row: self.cell.0,
                 col: self.cell.1,
+                para: self.cell.2,
             },
             (None, Some(image_idx)) => Focus::Image { block, image_idx },
             (None, None) => Focus::Paragraph(block),
@@ -363,8 +465,8 @@ impl CanvasApp {
     fn place(&mut self, to: Focus) {
         self.active = to.block();
         self.cell = match to {
-            Focus::Cell { row, col, .. } => (row, col),
-            _ => (0, 0),
+            Focus::Cell { row, col, para, .. } => (row, col, para),
+            _ => (0, 0, 0),
         };
         self.image = match to {
             Focus::Image { image_idx, .. } => Some(image_idx),
@@ -378,13 +480,16 @@ impl CanvasApp {
         if let Some(table) = self.doc.table(self.active) {
             let row = self.cell.0.min(table.rows.len().saturating_sub(1));
             let cells = table.rows.get(row).map_or(0, |r| r.cells.len());
-            self.cell = table.master(row, self.cell.1.min(cells.saturating_sub(1)));
+            let (row, col) = table.master(row, self.cell.1.min(cells.saturating_sub(1)));
+            let paras = table.rows.get(row).and_then(|r| r.cells.get(col));
+            let paras = paras.map_or(0, |cell| cell.paras.len());
+            self.cell = (row, col, self.cell.2.min(paras.saturating_sub(1)));
         }
         let images = self.doc.para(self.active).map_or(0, |p| p.images.len());
         self.image = self.image.filter(|&idx| idx < images);
     }
 
-    /// The paragraph being edited: a body paragraph or the paragraph of the focused cell.
+    /// The paragraph being edited: a body paragraph or the focused paragraph of a cell.
     fn para(&self) -> Option<&ParaBlock> {
         self.doc.para_at(self.focus())
     }
@@ -401,6 +506,10 @@ impl CanvasApp {
     /// Terminal cell under the caret, where the hardware cursor goes so the OS IME composes
     /// there; `None` while the caret is scrolled out of view.
     pub fn caret_cell(&self) -> Option<(u16, u16)> {
+        if self.view_mode == ViewMode::Paginated {
+            let (x, y, h) = self.page_caret()?;
+            return self.vt.canvas_to_cell(x, y + h / 2);
+        }
         let p = self.para()?;
         let (x, y, h) = p.caret_rect();
         self.vt.doc_to_cell(p.x_left + x, p.y_top + y + h / 2)
@@ -432,6 +541,7 @@ impl CanvasApp {
         }
         self.typing = typing;
         self.image = None;
+        self.paginated = None;
     }
 
     /// Flushes any pending canvas diff together with one semantic `DocEdit` (comment, revision
@@ -439,6 +549,8 @@ impl CanvasApp {
     /// transaction. On failure nothing changes; on success it records one undoable epoch step.
     pub fn apply_semantic_edit(&mut self, edit: DocEdit) -> Result<EditOutcome, String> {
         self.end_composition();
+        let keep_image = matches!(edit, DocEdit::ResizeImage { .. });
+        let prev_image = if keep_image { self.image } else { None };
         let mut edits = diff_to_edits(&self.baseline, &self.doc);
         edits.push(edit);
         let opts = EditOptions {
@@ -481,9 +593,10 @@ impl CanvasApp {
         self.docx = new_docx;
         self.working_doc_bytes = Some(Arc::new(new_bytes));
         self.working_epoch += 1;
+        self.paginated = None;
         self.typing = false;
         self.doc_anchor = None;
-        self.image = None;
+        self.image = prev_image;
         self.clamp_focus();
         self.clamp_review();
         if let Some(p) = self.para_mut() {
@@ -497,11 +610,13 @@ impl CanvasApp {
     fn clamp_review(&mut self) {
         let last = |len: usize| len.saturating_sub(1);
         self.rev_selected = self.rev_selected.min(last(self.docx.revisions().len()));
+        self.note_selected = self.note_selected.min(last(self.docx.notes().len()));
         self.comment_selected = self.comment_selected.min(last(self.docx.comments().len()));
     }
 
     fn restore(&mut self, snapshot: &UndoSnapshot) {
         self.doc_anchor = None;
+        self.paginated = None;
         if snapshot.working_epoch != self.working_epoch {
             if let Some(bytes) = &snapshot.working_doc_bytes {
                 if let Ok(restored_doc) =
@@ -717,15 +832,15 @@ impl CanvasApp {
     }
 
     fn split_at_caret(&mut self) {
-        // A table cell has one editable paragraph: Enter starts a new line inside it.
-        if matches!(self.focus(), Focus::Cell { .. }) {
-            return self.insert("\n");
-        }
         self.delete_selection();
-        let at = self.caret();
+        let (focus, at) = (self.focus(), self.caret());
         if self.para().is_some() {
-            self.doc.split(self.active, at);
-            self.active += 1;
+            self.doc.split(focus, at);
+            // In a table cell the new paragraph is the next one of the cell.
+            match focus {
+                Focus::Cell { .. } => self.cell.2 += 1,
+                _ => self.active += 1,
+            }
         }
     }
 
@@ -796,6 +911,8 @@ impl CanvasApp {
             let text = self.para().map(ParaBlock::text).unwrap_or_default();
             let prev = text[..at].char_indices().last().map_or(0, |(i, _)| i);
             self.doc.delete(self.focus(), prev, at);
+        } else if self.doc.merge_cell_para(self.focus()).is_some() {
+            self.cell.2 -= 1;
         } else if self.doc.merge_with_prev(self.active).is_some() {
             self.active -= 1;
         }
@@ -814,6 +931,20 @@ impl CanvasApp {
             self.delete_selection();
         } else if let Some(ch) = text[at..].chars().next() {
             self.doc.delete(self.focus(), at, at + ch.len_utf8());
+        } else if let Focus::Cell {
+            block,
+            row,
+            col,
+            para,
+        } = self.focus()
+        {
+            let para = para + 1;
+            self.doc.merge_cell_para(Focus::Cell {
+                block,
+                row,
+                col,
+                para,
+            });
         } else {
             self.doc.merge_with_prev(self.active + 1);
         }
@@ -1055,7 +1186,7 @@ impl CanvasApp {
         };
         match (0..self.doc.blocks.len()).find(named) {
             Some(idx) => {
-                self.jump_to(idx);
+                self.jump_to_focus(Focus::Paragraph(idx));
                 self.status = format!("Jumped to {target}");
             }
             None => self.status = format!("Link: {target}"),
@@ -1066,6 +1197,7 @@ impl CanvasApp {
 
     /// Replaces the syllable being composed with `committed` followed by the new `syllable`.
     fn replace_preedit(&mut self, committed: &str, syllable: Option<char>) {
+        self.paginated = None;
         let start = match self.para().and_then(|p| p.preedit) {
             Some((start, end)) => {
                 self.doc.delete(self.focus(), start, end);
@@ -1114,6 +1246,7 @@ impl CanvasApp {
             MarkupView::NoMarkup => (MarkupView::Simple, "Simple"),
         };
         self.doc.set_markup(next);
+        self.paginated = None;
         self.status = format!("Markup: {name}");
         self.scroll_to_caret();
     }
@@ -1124,19 +1257,17 @@ impl CanvasApp {
         let table = is_table(&at.block());
         let n = (0..=at.block()).filter(|i| is_table(i) == table).count();
         match at {
-            Focus::Cell { row, col, .. } => {
-                format!("/body/tbl[{n}]/tr[{}]/tc[{}]/p[1]", row + 1, col + 1)
+            Focus::Cell { row, col, para, .. } => {
+                let (row, col, para) = (row + 1, col + 1, para + 1);
+                format!("/body/tbl[{n}]/tr[{row}]/tc[{col}]/p[{para}]")
             }
             _ => format!("/body/p[{n}]"),
         }
     }
 
-    /// The body paragraph that is at `path` in the open file.
-    fn block_of(&self, path: &str) -> Option<usize> {
-        self.doc.blocks.iter().position(|b| match b {
-            CanvasBlock::Paragraph(p) => p.orig_path.as_deref() == Some(path),
-            CanvasBlock::Table(_) => false,
-        })
+    /// The paragraph, in the body or in a table cell, that is at `path` in the open file.
+    fn focus_of_orig_path(&self, path: &str) -> Option<Focus> {
+        self.doc.find_para(|p| p.orig_path.as_deref() == Some(path))
     }
 
     /// Applies a review or comment `edit` and says `done`, or why `what` failed.
@@ -1282,11 +1413,33 @@ impl CanvasApp {
     }
 
     fn clamp_scroll(&mut self) {
+        if let Some(view) = self.print_view() {
+            self.vt.scroll_y_px = self.vt.scroll_y_px.clamp(0, view.max_scroll_y);
+            self.scroll_x_px = self.scroll_x_px.clamp(0, view.max_scroll_x);
+            return;
+        }
         let max = self.vt.max_scroll(self.doc.height);
         self.vt.scroll_y_px = self.vt.scroll_y_px.clamp(0, max);
     }
 
     fn scroll_to_caret(&mut self) {
+        if self.print_view().is_some() {
+            // In the print view a zoomed page also pans sideways to the caret.
+            if let Some((x, y, h)) = self.page_caret() {
+                let (view_w, view_h) = (self.vt.px_w as i32, self.vt.px_h as i32);
+                if y < 0 {
+                    self.vt.scroll_y_px += y - 8;
+                } else if y + h > view_h {
+                    self.vt.scroll_y_px += y + h - view_h + 8;
+                }
+                if x < 0 {
+                    self.scroll_x_px += x - 24;
+                } else if x >= view_w {
+                    self.scroll_x_px += x - view_w + 24;
+                }
+            }
+            return self.clamp_scroll();
+        }
         let Some(p) = self.para() else { return };
         // A selected image is what has to be in view, not the caret above it.
         let (y, h) = match self.image.and_then(|idx| p.images.get(idx)) {
@@ -1325,13 +1478,41 @@ impl CanvasApp {
     }
 
     /// Where the caret goes when it leaves its paragraph in direction `step` (`-1` or `1`):
-    /// the neighbouring cell while inside a table, else the neighbouring block. Up and Down
-    /// (`vertical`) move by table row, Left and Right by cell.
-    fn neighbor(&self, step: isize, vertical: bool) -> Option<Focus> {
+    /// the neighbouring paragraph of the cell, then the neighbouring cell while inside a table,
+    /// else the neighbouring block. Up and Down (`vertical`) move by table row, Left and Right
+    /// by cell. `by_cell` (Tab) goes straight to the first paragraph of the neighbouring cell.
+    fn neighbor(&self, step: isize, vertical: bool, by_cell: bool) -> Option<Focus> {
         let last = |cells: usize| cells.saturating_sub(1);
-        if let Focus::Cell { block, row, col } = self.focus() {
+        // A cell is entered at its first paragraph going forward and at its last going back.
+        let enter = |table: &table::TableBlock, block, row: usize, col: usize| Focus::Cell {
+            block,
+            row,
+            col,
+            para: if step > 0 || by_cell {
+                0
+            } else {
+                last(table.rows[row].cells[col].paras.len())
+            },
+        };
+        if let Focus::Cell {
+            block,
+            row,
+            col,
+            para,
+        } = self.focus()
+        {
             let table = self.doc.table(block)?;
             let cells = |row: usize| table.rows[row].cells.len();
+            let paras = table.rows[row].cells[col].paras.len();
+            let within = para.checked_add_signed(step).filter(|&p| p < paras);
+            if let Some(para) = within.filter(|_| !by_cell) {
+                return Some(Focus::Cell {
+                    block,
+                    row,
+                    col,
+                    para,
+                });
+            }
             let (mut row, mut col) = (row, col);
             loop {
                 let next_row = row
@@ -1349,7 +1530,7 @@ impl CanvasApp {
                 match inside {
                     // A cell that continues a vertical merge is passed over.
                     Some(at) if table.master(at.0, at.1) != at => (row, col) = at,
-                    Some((row, col)) => return Some(Focus::Cell { block, row, col }),
+                    Some((row, col)) => return Some(enter(table, block, row, col)),
                     None => break,
                 }
             }
@@ -1363,7 +1544,7 @@ impl CanvasApp {
                 let cells = table.rows.get(row).map_or(0, |r| r.cells.len());
                 let col = if step > 0 { 0 } else { last(cells) };
                 let (row, col) = table.master(row, col);
-                Some(Focus::Cell { block, row, col })
+                Some(enter(table, block, row, col))
             }
         }
     }
@@ -1371,11 +1552,11 @@ impl CanvasApp {
     /// `Tab` / `Shift+Tab` in a table: the next or previous cell. `Tab` in the last cell adds
     /// a row and moves into it.
     fn cell_tab(&mut self, forward: bool) {
-        let Focus::Cell { block, row, col } = self.focus() else {
+        let here @ Focus::Cell { block, row, .. } = self.focus() else {
             return;
         };
         let step = if forward { 1 } else { -1 };
-        let next = match self.neighbor(step, false) {
+        let next = match self.neighbor(step, false, true) {
             Some(next @ Focus::Cell { block: b, .. }) if b == block => next,
             _ if forward => {
                 self.end_composition();
@@ -1385,9 +1566,10 @@ impl CanvasApp {
                     block,
                     row: row + 1,
                     col: 0,
+                    para: 0,
                 }
             }
-            _ => Focus::Cell { block, row, col },
+            _ => here,
         };
         self.set_focus(next);
         self.after_move();
@@ -1429,7 +1611,7 @@ impl CanvasApp {
             let next = self.doc.adjacent_para(self.active, step).filter(|_| body);
             next.map(Focus::Paragraph)
         } else {
-            self.neighbor(step, matches!(motion, Motion::Up | Motion::Down))
+            self.neighbor(step, matches!(motion, Motion::Up | Motion::Down), false)
         };
         if let Some(next) = next {
             if extend {
@@ -1453,6 +1635,9 @@ impl CanvasApp {
 
     /// Mouse press or drag at document point `(x, y)`.
     fn point_at(&mut self, x: i32, y: i32, press: bool, double: bool) {
+        if self.view_mode == ViewMode::Paginated {
+            return self.page_point(x, y, press);
+        }
         if press {
             let Some(idx) = self.doc.block_at_y(y) else {
                 return;
@@ -1489,28 +1674,336 @@ impl CanvasApp {
 
     fn page(&mut self, direction: i32) {
         self.end_composition();
+        let by = direction * (self.vt.px_h as i32 - self.vt.cell_h as i32);
+        if self.print_view().is_some() {
+            // The caret goes to the text now shown where it was on the screen.
+            let caret = self.page_caret();
+            self.vt.scroll_y_px += by;
+            self.clamp_scroll();
+            if let (Some((x, y, h)), Some(view)) = (caret, self.print_view()) {
+                let (x, y) = view.to_doc(x, y + h / 2);
+                self.page_point(x, y, true);
+            }
+            return;
+        }
         let Some(p) = self.para() else { return };
         let (x, y, h) = p.caret_rect();
         let on_screen = self.vt.doc_to_canvas(p.x_left + x, p.y_top + y + h / 2);
-        self.vt.scroll_y_px += direction * (self.vt.px_h as i32 - self.vt.cell_h as i32);
+        self.vt.scroll_y_px += by;
         self.clamp_scroll();
         let (x, y) = self.vt.canvas_to_doc(on_screen.0, on_screen.1);
         self.point_at(x, y.clamp(0, self.doc.height - 1), true, false);
     }
 
-    /// Scrolls block `idx` to the top of the view and puts the caret at its start.
-    fn jump_to(&mut self, idx: usize) {
-        if self.doc.para(idx).is_none() {
+    /// Scrolls the paragraph at `to` to the top of the view and puts the caret at its start.
+    fn jump_to_focus(&mut self, to: Focus) {
+        let Some(top) = self.doc.para_at(to).map(|p| p.y_top) else {
             return;
-        }
-        self.set_focus(Focus::Paragraph(idx));
+        };
+        self.set_focus(to);
         if let Some(p) = self.para_mut() {
             p.editor.set_selection(Selection::None);
             p.set_caret(0);
         }
-        self.vt.scroll_y_px = self.doc.blocks[idx].y_top();
+        if self.view_mode == ViewMode::Paginated {
+            return self.after_move();
+        }
+        self.vt.scroll_y_px = top;
         self.clamp_scroll();
         self.sync_style();
+    }
+
+    // ---- print view ---------------------------------------------------------------------------
+
+    /// The print view with its pages laid out; `None` in the continuous view.
+    fn print_view(&mut self) -> Option<PageView> {
+        if self.view_mode != ViewMode::Paginated {
+            return None;
+        }
+        let Self {
+            paginated,
+            doc,
+            docx,
+            ..
+        } = self;
+        let layout = paginated.get_or_insert_with(|| {
+            paginate::paginate(&mut doc.fonts, &doc.blocks, docx, doc.markup)
+        });
+        Some(PageView::new(
+            &self.vt,
+            layout,
+            self.zoom_pct,
+            self.scroll_x_px,
+        ))
+    }
+
+    /// The pages as last laid out and how the print view shows them.
+    fn page_view(&self) -> Option<(&PageLayout, PageView)> {
+        let shown = self.view_mode == ViewMode::Paginated;
+        let layout = self.paginated.as_ref().filter(|_| shown)?;
+        let view = PageView::new(&self.vt, layout, self.zoom_pct, self.scroll_x_px);
+        Some((layout, view))
+    }
+
+    /// Canvas pixel of the top of the caret, or of the selected image, in the print view, and
+    /// its height there.
+    fn page_caret(&self) -> Option<(i32, i32, i32)> {
+        let (layout, view) = self.page_view()?;
+        let caret = layout.caret_in_pages(self.focus(), self.caret(), &self.doc.blocks)?;
+        let sheet = &layout.pages[caret.page_index];
+        let centred = (layout.max_page_w_px - sheet.width_px) / 2;
+        let (x, y) = view.to_canvas(centred + caret.sheet_x_px, caret.doc_y_px);
+        Some((x, y, (caret.height_px as f32 * view.scale) as i32))
+    }
+
+    /// Point under terminal cell `(col, row)`: of the document in the continuous view, of the
+    /// stacked pages in the print view.
+    fn cell_point(&mut self, col: u16, row: u16) -> Option<(i32, i32)> {
+        match self.print_view() {
+            Some(view) => {
+                let (x, y) = self.vt.cell_to_canvas(col, row)?;
+                Some(view.to_doc(x, y))
+            }
+            None => self.vt.cell_to_doc(col, row),
+        }
+    }
+
+    /// Mouse press or drag at point `(x, y)` of the stacked pages. In a page gap, a margin, a
+    /// header, a footer or a note nothing moves.
+    fn page_point(&mut self, x: i32, y: i32, press: bool) {
+        let Some(layout) = &self.paginated else {
+            return;
+        };
+        let Some(hit) = layout.hit_test_body(x, y, &self.doc.blocks) else {
+            return;
+        };
+        let offset = layout.hit_to_caret_offset(hit, &self.doc.blocks);
+        if press {
+            self.set_focus(hit.focus);
+        }
+        // A click on an image selects it; the caret stays where it was.
+        let Some(offset) = offset.filter(|_| hit.image_idx.is_none()) else {
+            return;
+        };
+        match hit.focus {
+            _ if press => {
+                if let Some(p) = self.para_mut() {
+                    p.editor.set_selection(Selection::None);
+                    p.set_caret(offset);
+                }
+            }
+            // A drag in the body carries the selection into the paragraph under it.
+            Focus::Paragraph(block) if self.doc.para(self.active).is_some() => {
+                return self.extend_to(block, offset);
+            }
+            to if to == self.focus() => {
+                let from = self.anchor_here().1;
+                if let Some(p) = self.para_mut() {
+                    p.select(from, offset);
+                }
+            }
+            _ => {}
+        }
+        self.sync_style();
+    }
+
+    /// `Alt+V`: the continuous sheet or the printed pages.
+    fn toggle_view(&mut self) {
+        self.end_composition();
+        self.view_mode = match self.view_mode {
+            ViewMode::Continuous => ViewMode::Paginated,
+            ViewMode::Paginated => ViewMode::Continuous,
+        };
+        self.scroll_to_caret();
+        let pages = self.page_view().map(|(layout, _)| layout.pages.len());
+        self.status = match pages {
+            Some(pages) => format!("View: Paginated ({pages} pages)"),
+            None => "View: Continuous".to_string(),
+        };
+    }
+
+    /// Sets the zoom of the print view; what is at the top of the view stays there.
+    fn set_zoom(&mut self, pct: u16) {
+        self.vt.scroll_y_px = self.vt.scroll_y_px * i32::from(pct) / i32::from(self.zoom_pct);
+        self.zoom_pct = pct;
+        self.clamp_scroll();
+        self.status = format!("Zoom: {pct}%");
+    }
+
+    /// `Alt+=` / `Alt+-`: the next or the previous zoom stop.
+    fn zoom(&mut self, step: isize) {
+        let last = ZOOM_STOPS.len() - 1;
+        let at = ZOOM_STOPS.iter().position(|&stop| stop >= self.zoom_pct);
+        let next = at.unwrap_or(last).saturating_add_signed(step).min(last);
+        self.set_zoom(ZOOM_STOPS[next]);
+    }
+
+    // ---- page setup, headers, notes, PDF ------------------------------------------------------
+
+    /// `Alt+G`: paper (`a4`, `a5`, `letter`, `legal`), `portrait` or `landscape`, and one margin
+    /// for all four sides in millimetres (`20mm`, `margins 25`), in any order.
+    fn set_page_setup(&mut self, spec: &str) {
+        let now = self.docx.page_setup();
+        let (mut paper, mut landscape, mut margin) = (None, now.landscape, None);
+        for word in spec.to_ascii_lowercase().split_whitespace() {
+            match (word, word.trim_end_matches("mm").parse::<f32>()) {
+                ("a4", _) => paper = Some((11906, 16838)),
+                ("a5", _) => paper = Some((8391, 11906)),
+                ("letter", _) => paper = Some((12240, 15840)),
+                ("legal", _) => paper = Some((12240, 20160)),
+                ("portrait" | "landscape", _) => landscape = word == "landscape",
+                ("margin" | "margins", _) => {}
+                // 1440 twips are one inch, 25.4 mm.
+                (_, Ok(mm)) if mm >= 0.0 => margin = Some((mm * 1440.0 / 25.4).round() as u32),
+                _ => {
+                    self.status = format!("Page setup \"{word}\" is not such as a4 landscape 20mm");
+                    return;
+                }
+            }
+        }
+        let (short, long) = paper.unwrap_or((
+            now.width_twips.min(now.height_twips),
+            now.width_twips.max(now.height_twips),
+        ));
+        let (width, height) = if landscape {
+            (long, short)
+        } else {
+            (short, long)
+        };
+        let edit = DocEdit::SetPageSetup {
+            section_index: None,
+            width_twips: Some(width),
+            height_twips: Some(height),
+            landscape: Some(landscape),
+            margin_top_twips: margin.map(|m| m as i32),
+            margin_bottom_twips: margin.map(|m| m as i32),
+            margin_left_twips: margin,
+            margin_right_twips: margin,
+            margin_header_twips: None,
+            margin_footer_twips: None,
+            margin_gutter_twips: None,
+            different_first_page: None,
+            page_num_start: PropChange::Keep,
+            page_num_fmt: PropChange::Keep,
+        };
+        self.review_edit(edit, "Page setup updated".to_string(), "Page setup");
+    }
+
+    /// `Alt+E`: `header` or `footer` (a header when neither), then `first` or `even` for that
+    /// slot, then the text, or `page`, `page-of-total`, `clear` or `inherit`.
+    fn set_header_footer(&mut self, spec: &str) {
+        let mut rest = spec.trim();
+        let mut take = |word: &str| {
+            let first = rest.split_whitespace().next();
+            let found = first.is_some_and(|w| w.eq_ignore_ascii_case(word));
+            if found {
+                rest = rest[word.len()..].trim_start();
+            }
+            found
+        };
+        let footer = take("footer");
+        let (kind, name) = if footer {
+            (HeaderFooterKind::Footer, "Footer")
+        } else {
+            take("header");
+            (HeaderFooterKind::Header, "Header")
+        };
+        let slot = if take("first") {
+            HeaderFooterSlot::First
+        } else if take("even") {
+            HeaderFooterSlot::Even
+        } else {
+            HeaderFooterSlot::Default
+        };
+        let set = |text: &str, page_numbers| HeaderFooterAction::Set {
+            text_runs: vec![StyledRunInput {
+                text: text.to_string(),
+                ..StyledRunInput::default()
+            }],
+            align: None,
+            page_numbers,
+        };
+        let action = match rest {
+            "clear" => HeaderFooterAction::Clear,
+            "inherit" => HeaderFooterAction::Inherit,
+            "page" => set("", Some(PageNumberStyle::PlainCenter)),
+            "page-of-total" => set("", Some(PageNumberStyle::PageOfTotal)),
+            text => set(text, None),
+        };
+        let edit = DocEdit::SetHeaderFooter {
+            section_index: None,
+            kind,
+            slot,
+            action,
+        };
+        self.review_edit(edit, format!("{name} updated"), name);
+    }
+
+    /// `Alt+N`, `[+Fn]` or `[+En]`: asks for the text of a note at the caret. The file counts
+    /// the place in characters.
+    fn begin_note(&mut self, kind: NoteKind) {
+        self.end_composition();
+        let chars = |p: &ParaBlock| p.text()[..p.caret()].chars().count();
+        self.note_anchor = (self.live_path(self.focus()), self.para().map_or(0, chars));
+        self.prompt = Some(match kind {
+            NoteKind::Footnote => Prompt::Footnote(String::new()),
+            NoteKind::Endnote => Prompt::Endnote(String::new()),
+        });
+    }
+
+    fn add_note(&mut self, kind: NoteKind, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let (path, at_char) = self.note_anchor.clone();
+        let name = match kind {
+            NoteKind::Footnote => "Footnote",
+            NoteKind::Endnote => "Endnote",
+        };
+        let edit = DocEdit::AddNote {
+            kind,
+            path,
+            at_char: Some(at_char),
+            text: text.trim().to_string(),
+        };
+        self.review_edit(edit, format!("{name} added"), name);
+    }
+
+    /// A button of the notes panel; `[Edit]` and `[Del]` act on the picked note.
+    fn note_action(&mut self, button: &str) {
+        let picked = self.docx.notes().get(self.note_selected);
+        let picked = picked.map(|n| (n.kind, n.id, n.text.clone()));
+        match (button, picked) {
+            ("[+Fn]", _) => self.begin_note(NoteKind::Footnote),
+            ("[+En]", _) => self.begin_note(NoteKind::Endnote),
+            (_, None) => self.status = "No notes".to_string(),
+            ("[Edit]", Some((kind, id, text))) => {
+                self.end_composition();
+                self.prompt = Some(Prompt::EditNote { kind, id, text });
+            }
+            (_, Some((kind, id, _))) => {
+                let edit = DocEdit::DeleteNote { kind, id };
+                self.review_edit(edit, "Note deleted".to_string(), "Delete");
+            }
+        }
+    }
+
+    /// `Ctrl+P`: writes the document as it is on the canvas, unsaved edits included, to the PDF
+    /// file `out`. The document itself and its undo history stay as they are.
+    fn export_pdf(&mut self, out: &str) {
+        let out = Path::new(out.trim().trim_matches('"'));
+        let (doc, source) = (&mut self.doc, self.path.as_deref());
+        let exported = crate::pdf::export_canvas_draft_to_pdf(
+            &mut doc.fonts,
+            &doc.blocks,
+            &self.docx,
+            source,
+            out,
+        );
+        self.status = match exported {
+            Ok(done) => format!("Exported PDF: {} ({} pages)", done.output, done.pages),
+            Err(err) => format!("PDF export failed: {err}"),
+        };
     }
 
     fn set_panel(&mut self, panel: Option<Panel>) {
@@ -1549,7 +2042,7 @@ impl CanvasApp {
         let bar = |buttons: &str| {
             std::iter::once(SidebarItem {
                 label: buttons.to_string(),
-                block: None,
+                target: None,
             })
         };
         match &self.panel {
@@ -1563,7 +2056,7 @@ impl CanvasApp {
                     let shown = names.iter().filter(|name| !name.starts_with('_'));
                     shown.map(move |name| SidebarItem {
                         label: format!("  #{name}"),
-                        block: Some(idx),
+                        target: Some(Focus::Paragraph(idx)),
                     })
                 });
                 let items = self
@@ -1578,7 +2071,7 @@ impl CanvasApp {
                                 "  ".repeat(usize::from(level.saturating_sub(1))),
                                 p.text()
                             ),
-                            block: Some(idx),
+                            target: Some(Focus::Paragraph(idx)),
                         }),
                         CanvasBlock::Table(_) => None,
                     })
@@ -1595,7 +2088,10 @@ impl CanvasApp {
                         c.author.as_deref().unwrap_or("?"),
                         c.text
                     ),
-                    block: c.anchor_path.as_deref().and_then(|at| self.block_of(at)),
+                    target: c
+                        .anchor_path
+                        .as_deref()
+                        .and_then(|at| self.focus_of_orig_path(at)),
                 });
                 (
                     format!(" Comments ({})", self.docx.comments().len()),
@@ -1607,13 +2103,17 @@ impl CanvasApp {
                 let revisions = self.docx.revisions();
                 let rows = revisions.iter().map(|r| {
                     let sign = match r.kind {
-                        RevisionKind::Insert | RevisionKind::ParagraphMarkInsert => '+',
-                        RevisionKind::Delete | RevisionKind::ParagraphMarkDelete => '-',
+                        RevisionKind::Insert | RevisionKind::ParagraphMarkInsert => "+",
+                        RevisionKind::Delete | RevisionKind::ParagraphMarkDelete => "-",
+                        RevisionKind::MoveFrom => "←",
+                        RevisionKind::MoveTo => "→",
+                        RevisionKind::RunPropsChange => "~",
+                        RevisionKind::ParagraphPropsChange => "¶~",
                     };
                     let author = r.author.as_deref().unwrap_or("?");
                     SidebarItem {
                         label: format!("#{} {sign} {author}: {}", r.id, r.text),
-                        block: self.block_of(&r.path),
+                        target: self.focus_of_orig_path(&r.path),
                     }
                 });
                 (
@@ -1622,12 +2122,36 @@ impl CanvasApp {
                     Some(self.rev_selected + 1),
                 )
             }
+            Some(Panel::Notes) => {
+                let notes = self.docx.notes();
+                let rows = notes.iter().map(|n| SidebarItem {
+                    label: format!(
+                        "[{}{}] {}",
+                        if n.kind == NoteKind::Footnote {
+                            "fn"
+                        } else {
+                            "en"
+                        },
+                        n.display_mark,
+                        n.text
+                    ),
+                    target: n
+                        .anchor_path
+                        .as_deref()
+                        .and_then(|at| self.focus_of_orig_path(at)),
+                });
+                (
+                    format!(" Notes ({})", notes.len()),
+                    bar(NOTE_BAR).chain(rows).collect(),
+                    Some(self.note_selected + 1),
+                )
+            }
             Some(Panel::Fonts(picker)) => {
                 let items = filter_families(&self.families, &picker.query)
                     .into_iter()
                     .map(|name| SidebarItem {
                         label: name.to_string(),
-                        block: None,
+                        target: None,
                     })
                     .collect();
                 (
@@ -1641,7 +2165,7 @@ impl CanvasApp {
                     .iter()
                     .map(|line| SidebarItem {
                         label: (*line).to_string(),
-                        block: None,
+                        target: None,
                     })
                     .collect();
                 (" Keys".to_string(), items, None)
@@ -1659,7 +2183,7 @@ impl CanvasApp {
                 .iter()
                 .map(|(name, count)| SidebarItem {
                     label: format!("{name} {count}"),
-                    block: None,
+                    target: None,
                 })
                 .collect();
                 (" Stats".to_string(), items, None)
@@ -1683,29 +2207,32 @@ impl CanvasApp {
         else {
             return;
         };
+        let notes = self.panel == Some(Panel::Notes);
         match &mut self.panel {
             Some(Panel::Fonts(picker)) => {
                 picker.selected = item;
                 return self.pick_font();
             }
-            Some(Panel::Revisions | Panel::Comments) if item == 0 => {
+            Some(Panel::Revisions | Panel::Comments | Panel::Notes) if item == 0 => {
                 // The buttons are drawn one column in.
                 let at = usize::from(column).checked_sub(1);
                 return match at.and_then(|at| button_at(&items[0].label, at)) {
-                    Some("[Accept]") => self.review(true, false),
-                    Some("[Reject]") => self.review(false, false),
+                    Some("[Acc]") => self.review(true, false),
+                    Some("[Rej]") => self.review(false, false),
                     Some("[All✓]") => self.review(true, true),
                     Some("[All✗]") => self.review(false, true),
+                    Some(button) if notes => self.note_action(button),
                     Some(button) => self.comment_action(button),
                     None => {}
                 };
             }
+            Some(Panel::Notes) => self.note_selected = item - 1,
             Some(Panel::Revisions) => self.rev_selected = item - 1,
             Some(Panel::Comments) => self.comment_selected = item - 1,
             _ => {}
         }
-        if let Some(idx) = items[item].block {
-            self.jump_to(idx);
+        if let Some(target) = items[item].target {
+            self.jump_to_focus(target);
         }
     }
 
@@ -1806,6 +2333,20 @@ impl CanvasApp {
                     self.review_edit(edit, "Reply added".to_string(), "Reply");
                 }
             }
+            (Some(Prompt::PageSetup(spec)), KeyCode::Enter) => self.set_page_setup(&spec),
+            (Some(Prompt::HeaderFooter(spec)), KeyCode::Enter) => self.set_header_footer(&spec),
+            (Some(Prompt::Footnote(text)), KeyCode::Enter) => {
+                self.add_note(NoteKind::Footnote, &text);
+            }
+            (Some(Prompt::Endnote(text)), KeyCode::Enter) => {
+                self.add_note(NoteKind::Endnote, &text);
+            }
+            (Some(Prompt::EditNote { kind, id, text }), KeyCode::Enter) => {
+                let text = text.trim().to_string();
+                let edit = DocEdit::EditNote { kind, id, text };
+                self.review_edit(edit, "Note updated".to_string(), "Note");
+            }
+            (Some(Prompt::ExportPdf(path)), KeyCode::Enter) => self.export_pdf(&path),
             (Some(Prompt::TableAction), KeyCode::Char(ch)) => {
                 self.table_action(ch.to_ascii_lowercase());
             }
@@ -1831,8 +2372,12 @@ impl CanvasApp {
                 });
             }
             (Some(mut prompt), _) => {
-                // A table size is digits and an `x`, and a link is a URL: never Hangul.
-                let latin = matches!(prompt, Prompt::Table(_) | Prompt::Hyperlink(_));
+                // A table size is digits and an `x`, a link is a URL and a page setup is paper
+                // names: never Hangul.
+                let latin = matches!(
+                    prompt,
+                    Prompt::Table(_) | Prompt::Hyperlink(_) | Prompt::PageSetup(_)
+                );
                 let hangul = self.hangul_mode && !latin;
                 let text = match &mut prompt {
                     Prompt::SaveAs(text)
@@ -1841,7 +2386,13 @@ impl CanvasApp {
                     | Prompt::Image(text)
                     | Prompt::Hyperlink(text)
                     | Prompt::Comment(text)
-                    | Prompt::CommentReply { text, .. } => Some(text),
+                    | Prompt::CommentReply { text, .. }
+                    | Prompt::PageSetup(text)
+                    | Prompt::HeaderFooter(text)
+                    | Prompt::Footnote(text)
+                    | Prompt::Endnote(text)
+                    | Prompt::EditNote { text, .. }
+                    | Prompt::ExportPdf(text) => Some(text),
                     Prompt::Replace {
                         replace,
                         editing_replace: true,
@@ -1882,6 +2433,7 @@ impl CanvasApp {
             block: at,
             row: 0,
             col: 0,
+            para: 0,
         });
         self.status = format!("Inserted a {rows}x{cols} table");
         self.after_move();
@@ -1889,7 +2441,10 @@ impl CanvasApp {
 
     /// One key of the `Alt+T` menu, acting on the focused cell's row, column or table.
     fn table_action(&mut self, key: char) {
-        let Focus::Cell { block, row, col } = self.focus() else {
+        let Focus::Cell {
+            block, row, col, ..
+        } = self.focus()
+        else {
             return;
         };
         let merged = self.doc.table(block).is_some_and(|t| t.has_merged_cells);
@@ -1913,12 +2468,12 @@ impl CanvasApp {
         match key {
             'r' => {
                 self.doc.table_add_row(block, row + 1);
-                self.cell = (row + 1, col);
+                self.cell = (row + 1, col, 0);
             }
             'd' => self.doc.table_delete_row(block, row),
             'c' => {
                 self.doc.table_add_col(block, col + 1);
-                self.cell = (row, col + 1);
+                self.cell = (row, col + 1, 0);
             }
             _ => self.doc.table_delete_col(block, col),
         }
@@ -1997,6 +2552,32 @@ impl CanvasApp {
         };
     }
 
+    /// `Ctrl+Right` / `Ctrl+Left` on a selected image: scales it by `factor` in the file itself,
+    /// keeping its proportions, as one undo step. The image stays selected.
+    fn resize_selected_image(&mut self, factor: f64) {
+        let Focus::Image { block, image_idx } = self.focus() else {
+            return;
+        };
+        let Some(img) = self.doc.para(block).and_then(|p| p.images.get(image_idx)) else {
+            return;
+        };
+        let width_emu = ((img.width_emu as f64) * factor).round().max(1.0) as u64;
+        let height = u128::from(width_emu) * u128::from(img.height_emu);
+        let height_emu = (height / u128::from(img.width_emu.max(1))).max(1) as u64;
+        let edit = DocEdit::ResizeImage {
+            path: self.live_path(Focus::Paragraph(block)),
+            drawing_index: img.drawing_index,
+            width_emu,
+            height_emu,
+        };
+        // 36,000 EMU are one millimetre.
+        let mm = |emu: u64| (emu as f64 / 36_000.0).round();
+        self.status = match self.apply_semantic_edit(edit) {
+            Ok(_) => format!("Image resized: {}x{} mm", mm(width_emu), mm(height_emu)),
+            Err(err) => format!("Image not resized: {err}"),
+        };
+    }
+
     /// Reads the image file at `path` and inserts it in a paragraph of its own after the
     /// active block, selected.
     fn insert_image(&mut self, path: &str) {
@@ -2010,6 +2591,7 @@ impl CanvasApp {
         match inserted {
             Ok(()) => {
                 self.undo.record(before);
+                self.paginated = None;
                 self.typing = false;
                 self.place(Focus::Image {
                     block: at,
@@ -2143,6 +2725,7 @@ impl CanvasApp {
                 }
                 self.baseline = baseline;
                 self.docx = reopened;
+                self.paginated = None;
                 if self.working_doc_bytes.is_some() {
                     self.working_doc_bytes = Some(Arc::new(self.docx.source_bytes().to_vec()));
                     self.baseline_arc = Some(Arc::new(self.baseline.clone()));
@@ -2231,8 +2814,28 @@ impl CanvasApp {
             KeyCode::Char('c' | 'C') if alt => self.toggle_panel(Panel::Comments),
             KeyCode::Char('a' | 'A') if alt && shift => self.review(true, false),
             KeyCode::Char('r' | 'R') if alt && shift => self.review(false, false),
+            KeyCode::Char('y' | 'Y') if alt && shift => self.review(true, true),
+            KeyCode::Char('x' | 'X') if alt && shift => self.review(false, true),
             KeyCode::Char('r' | 'R') if alt => self.toggle_panel(Panel::Revisions),
             KeyCode::Char('m' | 'M') if alt => self.cycle_markup(),
+            KeyCode::Char('v' | 'V') if alt => self.toggle_view(),
+            // With Shift held some keyboards send `+` for `=`.
+            KeyCode::Char('=' | '+') if alt => self.zoom(1),
+            KeyCode::Char('-') if alt => self.zoom(-1),
+            KeyCode::Char('0') if alt => {
+                self.scroll_x_px = 0;
+                self.set_zoom(100);
+            }
+            KeyCode::Char('n' | 'N') if alt && shift => self.toggle_panel(Panel::Notes),
+            KeyCode::Char('n' | 'N') if alt => self.begin_note(NoteKind::Footnote),
+            KeyCode::Char('g' | 'G') if alt => {
+                self.end_composition();
+                self.prompt = Some(Prompt::PageSetup(String::new()));
+            }
+            KeyCode::Char('e' | 'E') if alt => {
+                self.end_composition();
+                self.prompt = Some(Prompt::HeaderFooter(String::new()));
+            }
             KeyCode::Char('k' | 'K') if alt => self.cycle_color(),
             KeyCode::Char('h' | 'H') if alt => self.cycle_highlight(),
             KeyCode::Char('s' | 'S') if alt => self.ctrl_key('x', true),
@@ -2301,6 +2904,19 @@ impl CanvasApp {
             KeyCode::Delete if ctrl => self.delete_word(Motion::NextWord),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete_forward(),
+            KeyCode::Left | KeyCode::Right if ctrl && !shift && self.image.is_some() => {
+                self.resize_selected_image(if key.code == KeyCode::Right { 1.1 } else { 0.9 });
+            }
+            // A zoomed page that is wider than the view pans sideways.
+            KeyCode::Left | KeyCode::Right if alt && self.view_mode == ViewMode::Paginated => {
+                let step = 4 * self.vt.cell_w as i32;
+                self.scroll_x_px += if key.code == KeyCode::Right {
+                    step
+                } else {
+                    -step
+                };
+                self.clamp_scroll();
+            }
             KeyCode::Left if ctrl => self.motion(Motion::PreviousWord, shift),
             KeyCode::Right if ctrl => self.motion(Motion::NextWord, shift),
             KeyCode::Left => self.motion(Motion::Left, shift),
@@ -2315,7 +2931,7 @@ impl CanvasApp {
             }
             KeyCode::Home if ctrl => {
                 if let Some(first) = self.body_edge(false) {
-                    self.jump_to(first);
+                    self.jump_to_focus(Focus::Paragraph(first));
                 }
             }
             KeyCode::End if ctrl => {
@@ -2365,6 +2981,12 @@ impl CanvasApp {
                 });
             }
             ('g', true) => self.toggle_panel(Panel::Stats),
+            ('p', _) => {
+                self.end_composition();
+                let pdf = self.path.as_ref().map(|p| p.with_extension("pdf"));
+                let pdf = pdf.map_or("document.pdf".to_string(), |p| p.display().to_string());
+                self.prompt = Some(Prompt::ExportPdf(pdf));
+            }
             ('k', _) => {
                 self.end_composition();
                 let link = match self.para().and_then(|p| Some((p, p.selection()?))) {
@@ -2469,7 +3091,7 @@ impl CanvasApp {
                 if in_rows && mouse.column < self.vt.sidebar_w {
                     return self.sidebar_click(mouse.row, mouse.column);
                 }
-                if let Some((x, y)) = self.vt.cell_to_doc(mouse.column, mouse.row) {
+                if let Some((x, y)) = self.cell_point(mouse.column, mouse.row) {
                     let double = self.last_click.is_some_and(|(at, col, row)| {
                         at.elapsed() < Duration::from_millis(380)
                             && (col, row) == (mouse.column, mouse.row)
@@ -2483,7 +3105,7 @@ impl CanvasApp {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
-                if let Some((x, y)) = self.vt.cell_to_doc(mouse.column, mouse.row) {
+                if let Some((x, y)) = self.cell_point(mouse.column, mouse.row) {
                     self.point_at(x, y, false, false);
                 }
             }
@@ -2576,12 +3198,35 @@ impl CanvasApp {
             Some(Prompt::CommentReply { text, .. }) => {
                 format!(" Reply: {text}_   (Enter add · Esc cancel)")
             }
+            Some(Prompt::PageSetup(spec)) => {
+                format!(" Page setup (a4 landscape 20mm): {spec}_   (Enter set · Esc cancel)")
+            }
+            Some(Prompt::HeaderFooter(spec)) => format!(
+                " Header/footer (header|footer [first|even] text|page|page-of-total|clear|\
+                 inherit): {spec}_   (Enter set · Esc)"
+            ),
+            Some(Prompt::Footnote(text)) => {
+                format!(" Footnote: {text}_   (Enter add · Esc cancel)")
+            }
+            Some(Prompt::Endnote(text)) => format!(" Endnote: {text}_   (Enter add · Esc cancel)"),
+            Some(Prompt::EditNote { text, .. }) => {
+                format!(" Note: {text}_   (Enter set · Esc cancel)")
+            }
+            Some(Prompt::ExportPdf(path)) => {
+                format!(" Export PDF to: {path}_   (Enter export · Esc cancel)")
+            }
             None => {
                 let stats = self.doc.stats();
+                // The page in the middle of the print view, and its zoom.
+                let page = self.page_view().map(|(layout, view)| {
+                    let at = layout.page_at_y(view.to_doc(0, self.vt.px_h as i32 / 2).1);
+                    format!("P{}/{} · {}% │ ", at + 1, layout.pages.len(), self.zoom_pct)
+                });
                 format!(
-                    " {}자 · {}단어 │ {} · render {:.1}ms · encode {:.1}ms · {}/{} rows │ {}",
+                    " {}자 · {}단어 │ {}{} · render {:.1}ms · encode {:.1}ms · {}/{} rows │ {}",
                     stats.chars_with_spaces,
                     stats.words,
+                    page.unwrap_or_default(),
                     self.caps.protocol.as_str(),
                     self.stats.render_ms,
                     self.stats.encode_ms,
@@ -2608,14 +3253,25 @@ impl CanvasApp {
         let started = Instant::now();
         let show_caret = !self.modal();
         let focus = self.focus();
-        render::paint_canvas(
-            &mut self.doc,
-            &mut self.swash,
-            &vt,
-            focus,
-            show_caret,
-            &mut self.cur_rgba,
-        );
+        match (self.print_view(), &self.paginated) {
+            (Some(view), Some(layout)) => render::paint_paginated_canvas(
+                layout,
+                &mut self.doc,
+                &mut self.swash,
+                &view,
+                focus,
+                show_caret,
+                &mut self.cur_rgba,
+            ),
+            _ => render::paint_canvas(
+                &mut self.doc,
+                &mut self.swash,
+                &vt,
+                focus,
+                show_caret,
+                &mut self.cur_rgba,
+            ),
+        }
         self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.0;
 
         render::write_cells(out, (0, 0), vt.term_w, TOOLBAR, &self.toolbar_text())?;

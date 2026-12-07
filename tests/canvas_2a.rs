@@ -44,6 +44,7 @@ fn launch(doc: DocxDocument, path: Option<PathBuf>, caps: TerminalGraphicsCaps) 
         pending_edits: Vec::new(),
         hangul_mode: false,
         dirty: false,
+        view_state: None,
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -622,11 +623,14 @@ fn f6_hands_unsaved_edits_to_the_text_viewer_and_back() {
     assert_eq!(app.exit, Some(ExitRequest::SwitchToText));
     let edited = texts(&app);
 
+    let before_focus = app.focus();
+    let before_caret = app.caret();
     let CanvasExit::SwitchToText {
         doc,
         path,
         pending_edits,
         dirty,
+        view_state,
     } = app.into_exit()
     else {
         panic!("F6 switches to the text viewer");
@@ -634,8 +638,10 @@ fn f6_hands_unsaved_edits_to_the_text_viewer_and_back() {
     assert!(dirty);
     assert_eq!(pending_edits.len(), 2);
     assert_eq!(path, Some(fixture("contract_kr.docx")));
+    assert_eq!(view_state.focus, before_focus);
+    assert_eq!(view_state.caret, before_caret);
 
-    // Coming back with the same document and edits restores the unsaved state.
+    // Coming back with the same document and edits restores the unsaved state and view state.
     let launch = CanvasLaunch {
         path,
         author: "tester".to_string(),
@@ -643,10 +649,13 @@ fn f6_hands_unsaved_edits_to_the_text_viewer_and_back() {
         pending_edits: pending_edits.clone(),
         hangul_mode: false,
         dirty,
+        view_state: Some(view_state),
     };
     let back = CanvasApp::new(doc, launch, (110, 32));
     assert_eq!(texts(&back), edited);
     assert_ne!(edited, original);
+    assert_eq!(back.focus(), before_focus);
+    assert_eq!(back.caret(), before_caret);
     assert_eq!(diff_to_edits(&back.baseline, &back.doc), pending_edits);
 }
 

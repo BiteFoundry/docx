@@ -55,6 +55,8 @@ pub struct ImageItem {
 impl PartialEq for ImageItem {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
+            && self.width_emu == other.width_emu
+            && self.height_emu == other.height_emu
     }
 }
 

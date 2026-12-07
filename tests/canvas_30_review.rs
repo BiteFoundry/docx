@@ -18,7 +18,7 @@ const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 
-const REVISION_BAR: &str = " [Accept] [Reject] [All✓] [All✗]";
+const REVISION_BAR: &str = " [Acc] [Rej] [All✓] [All✗]";
 const COMMENT_BAR: &str = " [+Add] [Reply] [Resolve] [Del]";
 const BLUE: [u8; 4] = [0x1D, 0x4E, 0xD8, 0xFF];
 const CRIMSON: [u8; 4] = [0xB9, 0x1C, 0x1C, 0xFF];
@@ -40,6 +40,7 @@ fn launch_with(
         pending_edits: edits,
         hangul_mode: false,
         dirty,
+        view_state: None,
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -252,6 +253,7 @@ fn typing_a_comment_and_an_accepted_paragraph_mark_undo_redo_switch_and_save_as_
         path: kept,
         pending_edits,
         dirty,
+        ..
     } = app.into_exit()
     else {
         panic!("F6 switches to the text viewer");
@@ -511,7 +513,7 @@ fn revisions_panel_accepts_rejects_one_or_all_with_undo_and_redo() {
     assert_eq!(app.active, 2);
     click(&mut app, 5, 3);
     assert_eq!(app.active, 1);
-    click_button(&mut app, REVISION_BAR, "[Reject]");
+    click_button(&mut app, REVISION_BAR, "[Rej]");
     assert_eq!(app.status, "Rejected revision #21");
     assert_eq!(revision_ids(app.docx()), ["20", "22"]);
     assert_eq!(texts(&app)[1], "지급 기한은 30일15일 이내입니다.");
@@ -522,7 +524,7 @@ fn revisions_panel_accepts_rejects_one_or_all_with_undo_and_redo() {
     assert_eq!(revision_ids(app.docx()), ["20", "22"]);
 
     click(&mut app, 5, 3);
-    click_button(&mut app, REVISION_BAR, "[Accept]");
+    click_button(&mut app, REVISION_BAR, "[Acc]");
     assert_eq!(app.status, "Accepted revision #20");
     assert_eq!(revision_ids(app.docx()), ["22"]);
 
@@ -542,7 +544,7 @@ fn revisions_panel_accepts_rejects_one_or_all_with_undo_and_redo() {
     click_button(&mut app, REVISION_BAR, "[All✓]");
     assert_eq!(app.status, "Accepted all revisions");
     assert!(app.docx().revisions().is_empty());
-    click_button(&mut app, REVISION_BAR, "[Accept]");
+    click_button(&mut app, REVISION_BAR, "[Acc]");
     assert_eq!(app.status, "No revisions");
 
     press(&mut app, KeyCode::Char('s'), CTRL);

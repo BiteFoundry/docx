@@ -1,7 +1,8 @@
 //! Hardened loopback HTTP API (`/api/outline`, `/api/stats`, `/api/get`, `/api/diff`,
 //! `/api/revisions`, `/api/comments`, `/api/fill`, `/api/new`, `/api/set`, `/api/table`,
-//! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`) plus Streamable
-//! HTTP `/mcp`.
+//! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes`,
+//! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`) plus
+//! Streamable HTTP `/mcp`.
 
 use std::{
     collections::BTreeMap,
@@ -17,19 +18,23 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use bitefoundry_docx::{CommentItem, DocDiff, DocOutline, DocStats, DocxError, RevisionItem};
+use bitefoundry_docx::{
+    CommentItem, DocDiff, DocOutline, DocStats, DocxError, NoteItem, RevisionItem,
+};
 use bitefoundry_serve::{
     bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
 };
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::Value;
 
 use crate::{
     mcp::{DocxMcp, SERVER_NAME},
     ops::{
-        self, CommentEditParams, CompareResult, EditResult, FillResult, InsertImageParams,
-        NewResult, OutsideRoot, PathScope, ReviewRevisionsParams, SetParagraphParams,
-        TableEditParams,
+        self, CommentEditParams, CompareResult, EditResult, FillResult, HeaderFooterParams,
+        InsertImageParams, NewResult, NoteEditParams, OutsideRoot, PageSetupParams, PathScope,
+        ResizeImageParams, ReviewRevisionsParams, SetParagraphParams, TableEditParams,
     },
+    pdf::PdfExportOutcome,
 };
 
 #[derive(Clone)]
@@ -110,13 +115,31 @@ struct TableBody {
     params: TableEditParams,
 }
 
+/// `action` is `insert` (the default, with `image_path`) or `resize`; `params` are those of
+/// [`InsertImageParams`] or [`ResizeImageParams`].
 #[derive(Deserialize)]
 struct ImageBody {
     path: String,
-    image_path: String,
+    action: Option<String>,
+    image_path: Option<String>,
     output_path: Option<String>,
     #[serde(flatten)]
-    params: InsertImageParams,
+    params: Value,
+}
+
+/// A document edit whose other fields are the `P` of its operation.
+#[derive(Deserialize)]
+struct EditBody<P> {
+    path: String,
+    output_path: Option<String>,
+    #[serde(flatten)]
+    params: P,
+}
+
+#[derive(Deserialize)]
+struct ExportBody {
+    path: String,
+    output_path: String,
 }
 
 fn forbidden(err: OutsideRoot) -> ApiError {
@@ -171,6 +194,11 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/compare", post(http_compare))
         .route("/api/revisions/review", post(http_review))
         .route("/api/comments/edit", post(http_comment))
+        .route("/api/notes", get(http_notes))
+        .route("/api/notes/edit", post(http_note))
+        .route("/api/page-setup", post(http_page_setup))
+        .route("/api/header-footer", post(http_header_footer))
+        .route("/api/export/pdf", post(http_export_pdf))
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -306,11 +334,26 @@ async fn http_image(
     }
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let path = document(&state, &body.path)?;
-    let image = existing(&state, &body.image_path, "image")?;
     let output = output(&state, body.output_path.as_deref())?;
-    Ok(Json(
-        ops::insert_image(&path, &image, output.as_deref(), body.params).map_err(op_error)?,
-    ))
+    let output = output.as_deref();
+    fn params<P: DeserializeOwned>(raw: Value) -> Result<P, ApiError> {
+        serde_json::from_value(raw).map_err(|e| ApiError::bad_request(e.to_string()))
+    }
+    let result = match body.action.as_deref() {
+        Some("resize") => {
+            ops::resize_image(&path, output, params::<ResizeImageParams>(body.params)?)
+        }
+        None | Some("insert") => {
+            let Some(image) = &body.image_path else {
+                return Err(ApiError::bad_request("missing field `image_path`"));
+            };
+            let image = existing(&state, image, "image")?;
+            let params = params::<InsertImageParams>(body.params)?;
+            ops::insert_image(&path, &image, output, params)
+        }
+        Some(other) => Err(anyhow::anyhow!("action {other:?} is not insert or resize")),
+    };
+    Ok(Json(result.map_err(op_error)?))
 }
 
 async fn http_compare(
@@ -357,6 +400,66 @@ async fn http_comment(
     Ok(Json(
         ops::edit_comments(&path, output.as_deref(), body.params).map_err(op_error)?,
     ))
+}
+
+async fn http_notes(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<Vec<NoteItem>>, ApiError> {
+    let path = document(&state, &q.path)?;
+    Ok(Json(ops::notes_list(&path).map_err(op_error)?))
+}
+
+/// The body of a POST route: `403` with `--read-only`, `400` when it is not what the route takes.
+fn writable<T>(state: &AppState, body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    if state.read_only {
+        return Err(ApiError::forbidden("server is running with --read-only"));
+    }
+    Ok(body.map_err(|e| ApiError::bad_request(e.body_text()))?.0)
+}
+
+fn http_edit<P>(
+    state: &AppState,
+    body: Result<Json<EditBody<P>>, JsonRejection>,
+    edit: fn(&Path, Option<&Path>, P) -> Result<EditResult>,
+) -> Result<Json<EditResult>, ApiError> {
+    let body = writable(state, body)?;
+    let path = document(state, &body.path)?;
+    let output = output(state, body.output_path.as_deref())?;
+    Ok(Json(
+        edit(&path, output.as_deref(), body.params).map_err(op_error)?,
+    ))
+}
+
+async fn http_note(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<NoteEditParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::notes_edit)
+}
+
+async fn http_page_setup(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<PageSetupParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::page_setup)
+}
+
+async fn http_header_footer(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<HeaderFooterParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::header_footer)
+}
+
+async fn http_export_pdf(
+    State(state): State<AppState>,
+    body: Result<Json<ExportBody>, JsonRejection>,
+) -> Result<Json<PdfExportOutcome>, ApiError> {
+    let body = writable(&state, body)?;
+    let path = document(&state, &body.path)?;
+    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    Ok(Json(ops::export_pdf(&path, &output).map_err(op_error)?))
 }
 
 pub async fn run(host: String, port: u16, read_only: bool, root: Option<&Path>) -> Result<()> {

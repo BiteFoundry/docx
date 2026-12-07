@@ -1,0 +1,1414 @@
+//! Physical pagination: the document laid out on the printed pages of its sections, at each
+//! section's own content width. The result does not depend on the terminal, the sidebar or the
+//! zoom, and the continuous canvas layout is left as it is.
+
+use std::collections::HashMap;
+
+use bitefoundry_docx::numbering::format_counter;
+use bitefoundry_docx::{
+    BodyBlock, CellFootprint, DocxDocument, HeaderFooterKind, HeaderFooterSlot, InlineSegment,
+    NoteKind, PageFieldKind, ParagraphAlign, SectionBreakType, SectionSetup, StyledRunInput,
+    VertAlign,
+};
+use cosmic_text::{Buffer, Cursor, Edit, FontSystem};
+
+use super::image::IMAGE_GAP;
+use super::layout::{
+    normalize_runs, runs_from_segments, twips_to_px, BlockId, CanvasBlock, Focus, InlineAnchorKind,
+    MarkupView, ParaBlock,
+};
+use super::table::{TableBlock, TableCellBlock, TableRowBlock};
+
+/// Vertical gap between two sheets in the stacked page view.
+pub const PAGE_GAP_PX: i32 = 24;
+/// Room between the footnote separator rule and the first footnote below it.
+pub const FOOTNOTE_RULE_GAP_PX: i32 = 14;
+pub const CELL_PAD_X_PX: i32 = 8;
+pub const CELL_PAD_Y_PX: i32 = 5;
+pub const CELL_PARA_GAP_PX: i32 = 4;
+
+/// One paragraph inside a header, footer, footnote, or endnote with dynamic fields expanded.
+pub struct ResolvedStoryPara {
+    pub align: ParagraphAlign,
+    pub runs: Vec<StyledRunInput>,
+    pub buffer: Buffer,
+    pub y_offset_px: i32,
+    pub height_px: i32,
+}
+
+/// Resolved header or footer story positioned inside a physical page sheet.
+pub struct PageHeaderFooter {
+    pub kind: HeaderFooterKind,
+    pub slot: HeaderFooterSlot,
+    /// `(x, y, w, h)` in logical 96 dpi px relative to sheet top-left.
+    pub rect_px: (i32, i32, i32, i32),
+    pub paragraphs: Vec<ResolvedStoryPara>,
+}
+
+/// Footnote slice placed at the bottom of a page, or endnote slice placed after the last body
+/// block of the document.
+pub struct PageFootnote {
+    pub kind: NoteKind,
+    pub id: i32,
+    pub display_mark: String,
+    /// The note began on an earlier page.
+    pub continued: bool,
+    /// `(x, y, w, h)` in logical 96 dpi px relative to sheet top-left.
+    pub rect_px: (i32, i32, i32, i32),
+    pub paragraphs: Vec<ResolvedStoryPara>,
+}
+
+/// One row (or vertical clip of a tall row) inside a paginated table slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRowSlice {
+    pub row_idx: usize,
+    pub clip_y_start: i32,
+    pub clip_y_end: i32,
+    pub slice_y_offset: i32,
+    /// `(col_idx, master_row_idx)` of the cells whose vertical merge started on an earlier page:
+    /// the master cell's index in its row, and that row.
+    pub continued_vmerges: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageSliceKind {
+    Paragraph {
+        block_idx: usize,
+        /// Visual layout-run line range `line_start..line_end` in `PaginatedPara::buffer`.
+        line_start: usize,
+        line_end: usize,
+        /// Image indices `image_start..image_end` placed in this slice.
+        image_start: usize,
+        image_end: usize,
+        /// Y offset inside `PaginatedPara` corresponding to the start of this slice.
+        src_y_px: i32,
+        /// True for the first slice of this paragraph (carries list marker & bookmark anchor).
+        is_first: bool,
+    },
+    Table {
+        block_idx: usize,
+        /// Leading `tblHeader` row indices repeated on continuation pages (empty on the first
+        /// page of the table).
+        repeated_header_rows: Vec<usize>,
+        /// Body rows placed in this slice.
+        rows: Vec<TableRowSlice>,
+    },
+}
+
+/// A piece of one block on a page; the rectangle is in logical 96 dpi px relative to the
+/// sheet's top-left. For a paragraph it starts where the text does, right of the indent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSlice {
+    pub kind: PageSliceKind,
+    pub x_px: i32,
+    pub y_px: i32,
+    pub w_px: i32,
+    pub h_px: i32,
+}
+
+/// Physically shaped paragraph at its section's content width.
+pub struct PaginatedPara {
+    pub buffer: Buffer,
+    /// The text of `buffer`: the paragraph's own, with a line break at each inline page break
+    /// and, with all markup, the tracked deletions.
+    pub text: String,
+    pub left_indent_px: i32,
+    pub text_h_px: i32,
+    pub total_h_px: i32,
+    /// `(x, y, w, h)` inside the paragraph for each image at section content width.
+    pub image_rects: Vec<(i32, i32, i32, i32)>,
+    /// Line metrics in visual order.
+    pub lines: Vec<ParaLineMetric>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParaLineMetric {
+    pub line_idx: usize,
+    pub y_top_px: i32,
+    pub height_px: i32,
+    /// Byte range in `PaginatedPara::text`; a line ends where the next one starts.
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+/// Physically shaped cell paragraph at the table column width.
+pub struct PaginatedCellPara {
+    pub buffer: Buffer,
+    /// Top of the paragraph relative to the table's top.
+    pub y_offset_px: i32,
+    pub height_px: i32,
+    /// Left text inset relative to the cell's padded left edge (`x_left - cell_left - CELL_PAD_X_PX`).
+    pub left_indent_px: i32,
+}
+
+/// Physically shaped table at its section's content width.
+pub struct PaginatedTable {
+    pub col_xs: Vec<i32>,
+    pub col_ws: Vec<i32>,
+    pub row_ys: Vec<i32>,
+    pub row_hs: Vec<i32>,
+    pub total_h_px: i32,
+    pub footprints: Vec<CellFootprint>,
+    /// Indexed `[row_idx][cell_idx][para_idx]`.
+    pub cells: Vec<Vec<Vec<PaginatedCellPara>>>,
+}
+
+impl PaginatedTable {
+    /// Left edge of grid column `g`; the right edge of the table past the last column.
+    fn edge(&self, g: usize) -> i32 {
+        let end = self.col_xs.last().zip(self.col_ws.last());
+        let end = end.map_or(0, |(x, w)| x + w);
+        self.col_xs.get(g).copied().unwrap_or(end)
+    }
+}
+
+/// One physical printed/rendered page sheet.
+pub struct PageSheet {
+    pub page_index: usize,
+    pub section_index: usize,
+    pub display_page_num: u32,
+    pub section_page_count: u32,
+    /// Exact typographic points (`twips / 20.0`) for PDF media box.
+    pub width_pt: f32,
+    pub height_pt: f32,
+    /// Logical 96 dpi px (`twips / 15.0`).
+    pub width_px: i32,
+    pub height_px: i32,
+    /// `(left, top, content_w, content_h)` inside the sheet in logical 96 dpi px.
+    pub content_rect_px: (i32, i32, i32, i32),
+    /// Vertical origin of this sheet in stacked Paginated Canvas scroll space (unzoomed px).
+    pub sheet_y_px: i32,
+    pub header: Option<PageHeaderFooter>,
+    pub footer: Option<PageHeaderFooter>,
+    pub slices: Vec<PageSlice>,
+    /// The page's footnotes, then the endnotes that follow the body on it.
+    pub footnotes: Vec<PageFootnote>,
+    /// Sheet-relative Y of the separator rule above the footnotes; on a page that has only
+    /// endnotes, of the rule above those.
+    pub footnote_rule_y_px: Option<i32>,
+}
+
+/// Result of hit-testing a stacked Paginated Canvas logical coordinate against body content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaginatedHit {
+    pub page_index: usize,
+    pub focus: Focus,
+    /// Coordinates local to the shaped buffer of the paragraph that was hit.
+    pub local_x_px: i32,
+    pub local_y_px: i32,
+    /// Set when the hit landed on an inline image.
+    pub image_idx: Option<usize>,
+}
+
+/// Caret position mapped into Paginated Canvas logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaginatedCaret {
+    pub page_index: usize,
+    /// X and Y relative to the sheet's top-left corner (logical px).
+    pub sheet_x_px: i32,
+    pub sheet_y_px: i32,
+    pub height_px: i32,
+    /// Absolute Y in stacked Paginated Canvas scroll space (`sheet.sheet_y_px + sheet_y_px`).
+    pub doc_y_px: i32,
+}
+
+/// Complete physical pagination result.
+pub struct PageLayout {
+    pub pages: Vec<PageSheet>,
+    pub total_height_px: i32,
+    pub max_page_w_px: i32,
+    /// Bookmark name -> `(page_index, x_pt, y_pt_from_top)` for PDF internal links (`#bookmark`).
+    pub bookmark_targets: HashMap<String, (usize, f32, f32)>,
+    /// Shaped paragraphs keyed by `block_idx`.
+    pub paras: HashMap<usize, PaginatedPara>,
+    /// Shaped tables keyed by `block_idx`.
+    pub tables: HashMap<usize, PaginatedTable>,
+}
+
+/// `num` as section number format `fmt` writes it: `decimal` (also when unset), `lowerRoman`,
+/// `upperRoman`, `lowerLetter` or `upperLetter`.
+pub fn format_page_number(num: u32, fmt: Option<&str>) -> String {
+    format_counter(fmt.unwrap_or("decimal"), num as i32)
+}
+
+impl PageLayout {
+    /// See [`format_page_number`].
+    pub fn format_page_number(num: u32, fmt: Option<&str>) -> String {
+        format_page_number(num, fmt)
+    }
+
+    /// 0-based index of the page at scroll position `doc_y_px`; in a gap, the page above it.
+    pub fn page_at_y(&self, doc_y_px: i32) -> usize {
+        let after = self.pages.partition_point(|p| p.sheet_y_px <= doc_y_px);
+        after.saturating_sub(1)
+    }
+
+    /// What body content is at `(x_px, y_px)`: `x_px` from the left edge of the widest page
+    /// (narrower sheets are centred), `y_px` in stacked scroll space. `None` in a page gap, a
+    /// margin, a header, a footer, the notes, or between two blocks.
+    pub fn hit_test_body(
+        &self,
+        x_px: i32,
+        y_px: i32,
+        _blocks: &[CanvasBlock],
+    ) -> Option<PaginatedHit> {
+        let page = self.pages.get(self.page_at_y(y_px))?;
+        let x = x_px - (self.max_page_w_px - page.width_px) / 2;
+        let y = y_px - page.sheet_y_px;
+        let (left, top, w, h) = page.content_rect_px;
+        if !(left..left + w).contains(&x) || !(top..top + h).contains(&y) {
+            return None;
+        }
+        let on_row = |s: &&PageSlice| (s.y_px..s.y_px + s.h_px).contains(&y);
+        let slice = page.slices.iter().find(on_row)?;
+        let (lx, ly) = (x - slice.x_px, y - slice.y_px);
+        let hit = |focus, local_x_px, local_y_px, image_idx| PaginatedHit {
+            page_index: page.page_index,
+            focus,
+            local_x_px,
+            local_y_px,
+            image_idx,
+        };
+        match &slice.kind {
+            PageSliceKind::Paragraph {
+                block_idx: block,
+                image_start,
+                image_end,
+                src_y_px,
+                ..
+            } => {
+                let para = self.paras.get(block)?;
+                let py = ly + src_y_px;
+                let image_idx = (*image_start..*image_end).find(|&i| {
+                    let (ix, iy, iw, ih) = para.image_rects[i];
+                    (ix..ix + iw).contains(&lx) && (iy..iy + ih).contains(&py)
+                });
+                let focus = match image_idx {
+                    Some(image_idx) => Focus::Image {
+                        block: *block,
+                        image_idx,
+                    },
+                    None => Focus::Paragraph(*block),
+                };
+                Some(hit(focus, lx, py, image_idx))
+            }
+            PageSliceKind::Table {
+                block_idx: block,
+                repeated_header_rows,
+                rows,
+            } => {
+                let t = self.tables.get(block)?;
+                // The row under the point and the point's height in the whole table: in a
+                // repeated header row, as in the row itself.
+                let mut head_top = 0;
+                let in_head = repeated_header_rows.iter().find_map(|&r| {
+                    head_top += t.row_hs[r];
+                    (ly < head_top).then(|| (r, t.row_ys[r] + ly - (head_top - t.row_hs[r])))
+                });
+                let (row, ty) = in_head.or_else(|| {
+                    let part = rows.iter().find(|r| {
+                        let h = r.clip_y_end - r.clip_y_start;
+                        (r.slice_y_offset..r.slice_y_offset + h).contains(&ly)
+                    })?;
+                    let y = t.row_ys[part.row_idx] + part.clip_y_start + ly - part.slice_y_offset;
+                    Some((part.row_idx, y))
+                })?;
+                let f = t.footprints.iter().find(|f| {
+                    (f.row_start..f.row_start + f.row_span).contains(&row)
+                        && (t.edge(f.col_start)..t.edge(f.col_start + f.col_span)).contains(&lx)
+                })?;
+                let paras = t.cells.get(f.physical_row)?.get(f.physical_col)?;
+                let above =
+                    |p: &&PaginatedCellPara| p.y_offset_px + p.height_px + CELL_PARA_GAP_PX <= ty;
+                let para = paras.iter().take_while(above).count();
+                let para = para.min(paras.len().checked_sub(1)?);
+                let focus = Focus::Cell {
+                    block: *block,
+                    row: f.physical_row,
+                    col: f.physical_col,
+                    para,
+                };
+                let x = lx - cell_para_x(t, &paras[para], f);
+                Some(hit(focus, x, ty - paras[para].y_offset_px, None))
+            }
+        }
+    }
+
+    /// Maps a [`PaginatedHit`] back to the UTF-8 byte offset inside the target editable
+    /// [`ParaBlock`]'s text (accounting for inline page-break splits and `All Markup` deletions).
+    pub fn hit_to_caret_offset(&self, hit: PaginatedHit, blocks: &[CanvasBlock]) -> Option<usize> {
+        let (buffer, shaped_text, src, breaks) = match hit.focus {
+            Focus::Paragraph(block) | Focus::Image { block, .. } => {
+                let shaped = self.paras.get(&block)?;
+                let CanvasBlock::Paragraph(src) = blocks.get(block)? else {
+                    return None;
+                };
+                (&shaped.buffer, shaped.text.clone(), src, true)
+            }
+            Focus::Cell {
+                block,
+                row,
+                col,
+                para,
+            } => {
+                let cell = self
+                    .tables
+                    .get(&block)?
+                    .cells
+                    .get(row)?
+                    .get(col)?
+                    .get(para)?;
+                let CanvasBlock::Table(t) = blocks.get(block)? else {
+                    return None;
+                };
+                let src = t.rows.get(row)?.cells.get(col)?.paras.get(para)?;
+                (&cell.buffer, buffer_text(&cell.buffer), src, false)
+            }
+        };
+        let cursor = buffer.hit(hit.local_x_px as f32, hit.local_y_px as f32)?;
+        let line_start: usize = shaped_text
+            .split('\n')
+            .take(cursor.line)
+            .map(|l| l.len() + 1)
+            .sum();
+        let shown_byte = (line_start + cursor.index).min(shaped_text.len());
+        let extra = extras(src, shaped_text.len(), breaks);
+        let hidden: usize = extra
+            .iter()
+            .map(|&(start, len)| shown_byte.saturating_sub(start).min(len))
+            .sum();
+        let mut edited = shown_byte.saturating_sub(hidden).min(src.text().len());
+        let text = src.text();
+        while edited > 0 && !text.is_char_boundary(edited) {
+            edited -= 1;
+        }
+        Some(edited)
+    }
+
+    /// Where the caret at byte `caret_byte` of the paragraph `focus` edits is on the pages; for
+    /// an image, where the image is.
+    pub fn caret_in_pages(
+        &self,
+        focus: Focus,
+        caret_byte: usize,
+        blocks: &[CanvasBlock],
+    ) -> Option<PaginatedCaret> {
+        let caret = |page: &PageSheet, x: i32, y: i32, height_px: i32| PaginatedCaret {
+            page_index: page.page_index,
+            sheet_x_px: x,
+            sheet_y_px: y,
+            height_px,
+            doc_y_px: page.sheet_y_px + y,
+        };
+        let slices = || {
+            let pages = self.pages.iter();
+            pages.flat_map(|page| page.slices.iter().map(move |s| (page, s)))
+        };
+        let Focus::Cell {
+            block,
+            row,
+            col,
+            para,
+        } = focus
+        else {
+            let block = focus.block();
+            let shaped = self.paras.get(&block)?;
+            let (x, y, h) = match focus {
+                Focus::Image { image_idx, .. } => {
+                    let (x, y, _, h) = *shaped.image_rects.get(image_idx)?;
+                    (x, y, h)
+                }
+                _ => {
+                    let CanvasBlock::Paragraph(src) = blocks.get(block)? else {
+                        return None;
+                    };
+                    let extra = extras(src, shaped.text.len(), true);
+                    caret_rect(&shaped.buffer, &shaped.text, shown(&extra, caret_byte))
+                }
+            };
+            return slices().find_map(|(page, s)| match &s.kind {
+                PageSliceKind::Paragraph {
+                    block_idx,
+                    src_y_px,
+                    ..
+                } if *block_idx == block && (*src_y_px..src_y_px + s.h_px).contains(&y) => {
+                    Some(caret(page, s.x_px + x, s.y_px + y - src_y_px, h))
+                }
+                _ => None,
+            });
+        };
+        let t = self.tables.get(&block)?;
+        let cell = t.cells.get(row)?.get(col)?.get(para)?;
+        let CanvasBlock::Table(src) = blocks.get(block)? else {
+            return None;
+        };
+        let src = src.rows.get(row)?.cells.get(col)?.paras.get(para)?;
+        let text = buffer_text(&cell.buffer);
+        let at = shown(&extras(src, text.len(), false), caret_byte);
+        let (x, y, h) = caret_rect(&cell.buffer, &text, at);
+        let own = |f: &&CellFootprint| (f.physical_row, f.physical_col) == (row, col);
+        let x = x + cell_para_x(t, cell, t.footprints.iter().find(own)?);
+        let ty = cell.y_offset_px + y;
+        let at_row = t.row_ys.partition_point(|&top| top <= ty).saturating_sub(1);
+        let in_row = ty - t.row_ys.get(at_row)?;
+        slices().find_map(|(page, s)| match &s.kind {
+            PageSliceKind::Table {
+                block_idx, rows, ..
+            } if *block_idx == block => {
+                let holds = |r: &&TableRowSlice| {
+                    r.row_idx == at_row && (r.clip_y_start..r.clip_y_end).contains(&in_row)
+                };
+                let part = rows.iter().find(holds)?;
+                let y = s.y_px + part.slice_y_offset + in_row - part.clip_y_start;
+                Some(caret(page, s.x_px + x, y, h))
+            }
+            _ => None,
+        })
+    }
+}
+
+/// Left edge, relative to the table's, of the text of the cell paragraph `cell`, whose cell has
+/// footprint `f`.
+fn cell_para_x(t: &PaginatedTable, cell: &PaginatedCellPara, f: &CellFootprint) -> i32 {
+    t.edge(f.col_start) + CELL_PAD_X_PX + cell.left_indent_px
+}
+
+fn buffer_text(buffer: &Buffer) -> String {
+    let lines: Vec<&str> = buffer.lines.iter().map(|line| line.text()).collect();
+    lines.join("\n")
+}
+
+/// Caret rectangle `(x, y, height)` at byte `offset` of `text`, the text of `buffer`.
+fn caret_rect(buffer: &Buffer, text: &str, offset: usize) -> (i32, i32, i32) {
+    let before = text.get(..offset).unwrap_or(text);
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let cursor = Cursor::new(before.matches('\n').count(), before.len() - line_start);
+    let on_line = buffer.layout_runs().filter(|run| run.line_i == cursor.line);
+    let rect = on_line.into_iter().find_map(|run| {
+        let x = run.cursor_position(&cursor)?;
+        Some((x as i32, run.line_top as i32, run.line_height as i32))
+    });
+    rect.unwrap_or((0, 0, buffer.metrics().line_height as i32))
+}
+
+/// The visual lines of `buffer` with their byte ranges in its text.
+fn line_metrics(buffer: &Buffer) -> Vec<ParaLineMetric> {
+    let (mut starts, mut end) = (Vec::new(), 0);
+    for line in &buffer.lines {
+        starts.push(end);
+        end += line.text().len() + 1;
+    }
+    let mut last_line = None;
+    let mut lines: Vec<ParaLineMetric> = Vec::new();
+    for (line_idx, run) in buffer.layout_runs().enumerate() {
+        // A buffer line starts at its first byte; a wrapped part of it at its first glyph.
+        let wrapped = last_line.replace(run.line_i) == Some(run.line_i);
+        let first = run.glyphs.iter().map(|g| g.start).min();
+        let byte_start = starts[run.line_i] + first.filter(|_| wrapped).unwrap_or(0);
+        if let Some(prev) = lines.last_mut() {
+            prev.byte_end = byte_start;
+        }
+        lines.push(ParaLineMetric {
+            line_idx,
+            y_top_px: run.line_top as i32,
+            height_px: run.line_height as i32,
+            byte_start,
+            byte_end: end.saturating_sub(1),
+        });
+    }
+    lines
+}
+
+/// Byte offsets in the text of `p` of its inline page breaks, in order. They are as loaded, so
+/// after an edit each is moved back onto the text.
+fn break_offsets(p: &ParaBlock) -> Vec<usize> {
+    let text = p.text();
+    let on_text = |mut at: usize| {
+        at = at.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let anchors = p.inline_anchors.iter();
+    let breaks = anchors.filter(|a| a.kind == InlineAnchorKind::PageBreak);
+    let mut breaks: Vec<usize> = breaks.map(|a| on_text(a.byte_offset)).collect();
+    breaks.sort_unstable();
+    breaks
+}
+
+/// Start and length, in the shaped text `shaped_len` bytes long, of what it holds beyond the
+/// text of `p`: the line break of each page break (when `breaks`) and, when the paragraph was
+/// shaped with all markup, its tracked deletions.
+fn extras(p: &ParaBlock, shaped_len: usize, breaks: bool) -> Vec<(usize, usize)> {
+    let offsets = if breaks { break_offsets(p) } else { Vec::new() };
+    let plain: Vec<(usize, usize)> = offsets
+        .iter()
+        .enumerate()
+        .map(|(i, at)| (at + i, 1))
+        .collect();
+    if p.text().len() + plain.len() == shaped_len {
+        return plain;
+    }
+    let (mut at, mut out) = (0, Vec::new());
+    for seg in &p.revision_segments {
+        match seg {
+            InlineSegment::Text { text, .. } | InlineSegment::Inserted { text, .. } => {
+                at += text.len();
+            }
+            InlineSegment::Tab | InlineSegment::LineBreak => at += 1,
+            InlineSegment::PageBreak if breaks => {
+                out.push((at, 1));
+                at += 1;
+            }
+            InlineSegment::Deleted { text, .. } => {
+                out.push((at, text.len()));
+                at += text.len();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where offset `at` of a paragraph's own text is in its shaped text.
+fn shown(extras: &[(usize, usize)], at: usize) -> usize {
+    let pass = |at, &(start, len): &(usize, usize)| if start <= at { at + len } else { at };
+    extras.iter().fold(at, pass)
+}
+
+/// A copy of `src` that the continuous layout's own code shapes, so both draw the same text
+/// attributes. With `breaks`, each inline page break becomes a line break.
+fn copy_para(
+    fonts: &mut FontSystem,
+    src: &ParaBlock,
+    markup: MarkupView,
+    breaks: bool,
+) -> ParaBlock {
+    let mut p = ParaBlock::new(
+        fonts,
+        src.id,
+        Vec::new(),
+        src.align,
+        src.heading_level,
+        100.0,
+    );
+    p.spacing.clone_from(&src.spacing);
+    p.indent.clone_from(&src.indent);
+    p.list.clone_from(&src.list);
+    p.cell_style.clone_from(&src.cell_style);
+    p.images.clone_from(&src.images);
+    p.runs.clone_from(&src.runs);
+    let unedited = || src.runs == runs_from_segments(&src.revision_segments);
+    if markup == MarkupView::All && src.has_revisions && unedited() {
+        let shown = |seg: &InlineSegment| match seg {
+            InlineSegment::PageBreak if breaks => InlineSegment::LineBreak,
+            other => other.clone(),
+        };
+        p.revision_segments = src.revision_segments.iter().map(shown).collect();
+        p.runs = runs_from_segments(&p.revision_segments);
+    } else if breaks {
+        for at in break_offsets(src).into_iter().rev() {
+            let mut start = 0;
+            let holds = |run: &&mut StyledRunInput| {
+                start += run.text.len();
+                at <= start
+            };
+            match p.runs.iter_mut().find(holds) {
+                Some(run) => run.text.insert(at + run.text.len() - start, '\n'),
+                None => p.runs.push(StyledRunInput {
+                    text: "\n".to_string(),
+                    ..StyledRunInput::default()
+                }),
+            }
+        }
+    }
+    p.rebuild(fonts);
+    p
+}
+
+/// The shaped text of `p`: its tracked-change layout when it has one.
+fn take_buffer(p: &mut ParaBlock) -> Buffer {
+    match p.markup.take() {
+        Some(markup) => markup.buffer,
+        None => p.editor.with_buffer(Clone::clone),
+    }
+}
+
+fn shape_table(
+    fonts: &mut FontSystem,
+    t: &TableBlock,
+    width: i32,
+    markup: MarkupView,
+) -> PaginatedTable {
+    let mut rows = Vec::with_capacity(t.rows.len());
+    for row in &t.rows {
+        let mut cells = Vec::with_capacity(row.cells.len());
+        for cell in &row.cells {
+            let paras = cell.paras.iter();
+            cells.push(TableCellBlock {
+                id: cell.id,
+                grid_span: cell.grid_span,
+                v_merge: cell.v_merge,
+                shading: None,
+                v_align: cell.v_align,
+                borders: None,
+                resolved_style: cell.resolved_style.clone(),
+                paras: paras.map(|p| copy_para(fonts, p, markup, false)).collect(),
+            });
+        }
+        rows.push(TableRowBlock {
+            id: row.id,
+            grid_before: row.grid_before,
+            tbl_header: row.tbl_header,
+            cells,
+        });
+    }
+    let mut copy = TableBlock {
+        id: t.id,
+        orig_path: None,
+        grid_cols_dxa: t.grid_cols_dxa.clone(),
+        col_ids: t.col_ids.clone(),
+        rows,
+        has_merged_cells: t.has_merged_cells,
+        borders: None,
+        footprints: Vec::new(),
+        y_top: 0,
+        height: 0,
+        col_xs: Vec::new(),
+        col_ws: Vec::new(),
+        row_ys: Vec::new(),
+        row_hs: Vec::new(),
+    };
+    copy.layout(fonts, width as f32, 0, markup);
+    let mut cells = Vec::with_capacity(copy.rows.len());
+    for r in 0..copy.rows.len() {
+        let mut row_cells = Vec::with_capacity(copy.rows[r].cells.len());
+        for c in 0..copy.rows[r].cells.len() {
+            let cell_left = copy.cell_span(r, c).0;
+            let shaped_paras = copy.rows[r].cells[c]
+                .paras
+                .iter_mut()
+                .map(|p| PaginatedCellPara {
+                    y_offset_px: p.y_top,
+                    height_px: p.height,
+                    left_indent_px: p.x_left - cell_left - CELL_PAD_X_PX,
+                    buffer: take_buffer(p),
+                })
+                .collect();
+            row_cells.push(shaped_paras);
+        }
+        cells.push(row_cells);
+    }
+    PaginatedTable {
+        cells,
+        col_xs: copy.col_xs,
+        col_ws: copy.col_ws,
+        row_ys: copy.row_ys,
+        row_hs: copy.row_hs,
+        total_h_px: copy.height,
+        footprints: copy.footprints,
+    }
+}
+
+fn story_para(
+    fonts: &mut FontSystem,
+    runs: Vec<StyledRunInput>,
+    align: ParagraphAlign,
+    width: i32,
+) -> ResolvedStoryPara {
+    let mut p = ParaBlock::new(fonts, BlockId(0), runs, align, None, width as f32);
+    p.layout(fonts, 0, 0, width);
+    ResolvedStoryPara {
+        align,
+        runs: std::mem::take(&mut p.runs),
+        buffer: take_buffer(&mut p),
+        y_offset_px: 0,
+        height_px: p.height,
+    }
+}
+
+/// The paragraphs of a header, footer or note shaped `width` px wide and stacked. `field` gives
+/// the text of a page field; `mark` is the note's own mark, set small before its text.
+fn story(
+    fonts: &mut FontSystem,
+    blocks: &[BodyBlock],
+    width: i32,
+    field: &dyn Fn(PageFieldKind) -> String,
+    mark: Option<&str>,
+) -> Vec<ResolvedStoryPara> {
+    let (mut out, mut y) = (Vec::new(), 0);
+    for block in blocks {
+        let BodyBlock::Paragraph(p) = block else {
+            continue;
+        };
+        let mut runs = Vec::new();
+        if let Some(mark) = mark.filter(|_| out.is_empty()) {
+            let spaced = p.text.starts_with(char::is_whitespace);
+            runs.push(StyledRunInput {
+                text: mark.to_string(),
+                vert_align: Some(VertAlign::Superscript),
+                ..StyledRunInput::default()
+            });
+            runs.push(StyledRunInput {
+                text: if spaced { "" } else { " " }.to_string(),
+                ..StyledRunInput::default()
+            });
+        }
+        for seg in &p.segments {
+            match seg {
+                InlineSegment::PageField { field: kind } => {
+                    let style = runs.last().cloned().unwrap_or_default();
+                    let text = field(*kind);
+                    runs.push(StyledRunInput { text, ..style });
+                }
+                other => runs.extend(runs_from_segments(std::slice::from_ref(other))),
+            }
+        }
+        normalize_runs(&mut runs);
+        let mut para = story_para(fonts, runs, p.align, width);
+        para.y_offset_px = y;
+        y += para.height_px;
+        out.push(para);
+    }
+    out
+}
+
+fn stack_height(paras: &[ResolvedStoryPara]) -> i32 {
+    paras.iter().map(|p| p.height_px).sum()
+}
+
+/// Takes from the front of `paras` what fits in `avail` px: whole paragraphs, then the lines of
+/// the next one that still fit.
+fn take_fit(
+    fonts: &mut FontSystem,
+    paras: &mut Vec<ResolvedStoryPara>,
+    avail: i32,
+    width: i32,
+) -> Vec<ResolvedStoryPara> {
+    let (mut out, mut used) = (Vec::new(), 0);
+    while let Some(next) = paras.first() {
+        if used + next.height_px <= avail {
+            let mut whole = paras.remove(0);
+            whole.y_offset_px = used;
+            used += whole.height_px;
+            out.push(whole);
+            continue;
+        }
+        let lines = line_metrics(&next.buffer);
+        let fits = |l: &&ParaLineMetric| used + l.y_top_px + l.height_px <= avail;
+        let fit = lines.iter().take_while(fits).count();
+        if (1..lines.len()).contains(&fit) {
+            let cut = lines[fit].byte_start;
+            let (mut head, mut tail, mut start) = (Vec::new(), Vec::new(), 0);
+            for run in &next.runs {
+                let at = cut.clamp(start, start + run.text.len()) - start;
+                let part = |text: &str| StyledRunInput {
+                    text: text.to_string(),
+                    ..run.clone()
+                };
+                head.push(part(&run.text[..at]));
+                tail.push(part(&run.text[at..]));
+                start += run.text.len();
+            }
+            normalize_runs(&mut head);
+            normalize_runs(&mut tail);
+            let align = next.align;
+            let mut head = story_para(fonts, head, align, width);
+            head.y_offset_px = used;
+            out.push(head);
+            paras[0] = story_para(fonts, tail, align, width);
+        }
+        break;
+    }
+    out
+}
+
+/// Sheet and content box of a section's pages.
+#[derive(Clone, Copy)]
+struct Geom {
+    width_pt: f32,
+    height_pt: f32,
+    width_px: i32,
+    height_px: i32,
+    left: i32,
+    top: i32,
+    content_w: i32,
+    content_h: i32,
+}
+
+impl Geom {
+    fn of(sec: &SectionSetup) -> Self {
+        let (w, h) = (sec.width_twips.max(1440), sec.height_twips.max(1440));
+        let (width_px, height_px) = (twips_to_px(w as i32), twips_to_px(h as i32));
+        let m = &sec.margins;
+        let left = twips_to_px((m.left_twips + m.gutter_twips) as i32);
+        let right = twips_to_px(m.right_twips as i32);
+        let top = twips_to_px(m.top_twips.abs());
+        let bottom = twips_to_px(m.bottom_twips.abs());
+        Self {
+            width_pt: w as f32 / 20.0,
+            height_pt: h as f32 / 20.0,
+            width_px,
+            height_px,
+            left,
+            top,
+            content_w: (width_px - left - right).max(60),
+            content_h: (height_px - top - bottom).max(60),
+        }
+    }
+}
+
+/// A footnote that is being placed: what is left of it.
+struct Pending {
+    kind: NoteKind,
+    id: i32,
+    mark: String,
+    /// A part of it is on an earlier page.
+    continued: bool,
+    paras: Vec<ResolvedStoryPara>,
+}
+
+/// The pages being filled, top to bottom.
+struct Flow<'a> {
+    fonts: &'a mut FontSystem,
+    docx: &'a DocxDocument,
+    secs: &'a [SectionSetup],
+    markup: MarkupView,
+    out: PageLayout,
+    /// Section of the block being placed, and its geometry.
+    sec: usize,
+    geom: Geom,
+    /// Sheet-relative top of the next body slice on the last page.
+    y: i32,
+    /// Footnotes, or what is left of them, that go on the next page.
+    carry: Vec<Pending>,
+}
+
+impl Flow<'_> {
+    fn page(&mut self) -> &mut PageSheet {
+        let last = self.out.pages.len() - 1;
+        &mut self.out.pages[last]
+    }
+
+    fn footnotes_height(&self) -> i32 {
+        let notes = self.out.pages.last().map_or(&[][..], |p| &p.footnotes);
+        let notes = notes.iter().filter(|n| n.kind == NoteKind::Footnote);
+        notes.map(|n| n.rect_px.3).sum()
+    }
+
+    /// Height the body can still take on the page, above its footnotes.
+    fn avail(&self) -> i32 {
+        let page = self.out.pages.last();
+        let (_, top, _, h) = page.map_or((0, 0, 0, 0), |p| p.content_rect_px);
+        let notes = self.footnotes_height();
+        let rule = if notes > 0 { FOOTNOTE_RULE_GAP_PX } else { 0 };
+        top + h - notes - rule - self.y
+    }
+
+    /// Nothing is on the page yet.
+    fn blank(&self) -> bool {
+        let page = self.out.pages.last();
+        page.is_none_or(|p| p.slices.is_empty() && p.footnotes.is_empty())
+    }
+
+    fn new_page(&mut self) {
+        let (sec, g) = (&self.secs[self.sec], self.geom);
+        let prev = self.out.pages.last();
+        let mut num = prev.map_or(1, |p| p.display_page_num + 1);
+        if prev.is_none_or(|p| p.section_index != self.sec) {
+            num = sec.page_num_start.unwrap_or(num);
+            // An odd or even section break skips a number, as the blank page it stands for.
+            match sec.break_type {
+                SectionBreakType::OddPage if num.is_multiple_of(2) => num += 1,
+                SectionBreakType::EvenPage if !num.is_multiple_of(2) => num += 1,
+                _ => {}
+            }
+        }
+        let sheet_y_px = prev.map_or(0, |p| p.sheet_y_px + p.height_px + PAGE_GAP_PX);
+        self.out.pages.push(PageSheet {
+            page_index: self.out.pages.len(),
+            section_index: self.sec,
+            display_page_num: num,
+            section_page_count: 0,
+            width_pt: g.width_pt,
+            height_pt: g.height_pt,
+            width_px: g.width_px,
+            height_px: g.height_px,
+            content_rect_px: (g.left, g.top, g.content_w, g.content_h),
+            sheet_y_px,
+            header: None,
+            footer: None,
+            slices: Vec::new(),
+            footnotes: Vec::new(),
+            footnote_rule_y_px: None,
+        });
+        self.y = g.top;
+        let carried = std::mem::take(&mut self.carry);
+        self.place_notes(carried);
+    }
+
+    /// The footnotes that the anchors `refs` of one line or row refer to, shaped.
+    fn pending<'r>(&mut self, refs: impl Iterator<Item = &'r InlineAnchorKind>) -> Vec<Pending> {
+        let mut out = Vec::new();
+        for anchor in refs {
+            let InlineAnchorKind::NoteRef {
+                kind: NoteKind::Footnote,
+                id,
+                display_mark,
+            } = anchor
+            else {
+                continue;
+            };
+            let is_it =
+                |n: &&bitefoundry_docx::NoteItem| (n.kind, n.id) == (NoteKind::Footnote, *id);
+            let Some(note) = self.docx.notes().iter().find(is_it) else {
+                continue;
+            };
+            let width = self.geom.content_w;
+            let field = |_| String::new();
+            out.push(Pending {
+                kind: NoteKind::Footnote,
+                id: *id,
+                mark: display_mark.clone(),
+                continued: false,
+                paras: story(self.fonts, &note.blocks, width, &field, Some(display_mark)),
+            });
+        }
+        out
+    }
+
+    /// Height `notes` add to the footnotes of the page.
+    fn notes_need(&self, notes: &[Pending]) -> i32 {
+        let h: i32 = notes.iter().map(|n| stack_height(&n.paras)).sum();
+        let first = h > 0 && self.footnotes_height() == 0;
+        h + if first { FOOTNOTE_RULE_GAP_PX } else { 0 }
+    }
+
+    /// Puts `notes` at the bottom of the page. What does not fit goes on the next page.
+    fn place_notes(&mut self, notes: Vec<Pending>) {
+        for mut note in notes {
+            if !self.carry.is_empty() {
+                self.carry.push(note);
+                continue;
+            }
+            let g = self.geom;
+            let rule = if self.footnotes_height() == 0 {
+                FOOTNOTE_RULE_GAP_PX
+            } else {
+                0
+            };
+            let avail = self.avail() - rule;
+            let fit = take_fit(self.fonts, &mut note.paras, avail, g.content_w);
+            if !fit.is_empty() {
+                let page = self.page();
+                page.footnotes.push(PageFootnote {
+                    kind: note.kind,
+                    id: note.id,
+                    display_mark: note.mark.clone(),
+                    continued: note.continued,
+                    rect_px: (g.left, 0, g.content_w, stack_height(&fit)),
+                    paragraphs: fit,
+                });
+                note.continued = true;
+                // The footnotes stand on the bottom margin, under their rule.
+                let (_, top, _, h) = page.content_rect_px;
+                let mut y = top + h - page.footnotes.iter().map(|n| n.rect_px.3).sum::<i32>();
+                page.footnote_rule_y_px = Some(y - FOOTNOTE_RULE_GAP_PX);
+                for placed in &mut page.footnotes {
+                    placed.rect_px.1 = y;
+                    y += placed.rect_px.3;
+                }
+            }
+            if !note.paras.is_empty() {
+                self.carry.push(note);
+            }
+        }
+    }
+
+    fn bookmark(&mut self, name: &str, x_px: i32, y_px: i32) {
+        let at = (
+            self.out.pages.len() - 1,
+            x_px as f32 * 0.75,
+            y_px as f32 * 0.75,
+        );
+        self.out
+            .bookmark_targets
+            .entry(name.to_string())
+            .or_insert(at);
+    }
+
+    fn paragraph(&mut self, idx: usize, src: &ParaBlock) {
+        let g = self.geom;
+        let mut p = copy_para(self.fonts, src, self.markup, true);
+        p.layout(self.fonts, 0, 0, g.content_w);
+        if self.markup == MarkupView::All {
+            p.project(self.fonts);
+        }
+        let text_h_px = p.text_height();
+        let buffer = take_buffer(&mut p);
+        let para = PaginatedPara {
+            text: buffer_text(&buffer),
+            left_indent_px: p.x_left,
+            text_h_px,
+            total_h_px: p.height,
+            image_rects: p.images.iter().map(|image| image.rect).collect(),
+            lines: line_metrics(&buffer),
+            buffer,
+        };
+        let extra = extras(src, para.text.len(), true);
+        // Where a line must start a page: right after the line break of a page break.
+        let is_break =
+            |&&(at, len): &&(usize, usize)| len == 1 && para.text[at..].starts_with('\n');
+        let breaks: Vec<usize> = extra.iter().filter(is_break).map(|e| e.0 + 1).collect();
+        // Top and height of each line, then of each image with the gap above it.
+        let mut units: Vec<(i32, i32)> = Vec::new();
+        units.extend(para.lines.iter().map(|l| (l.y_top_px, l.height_px)));
+        let images = para.image_rects.iter();
+        units.extend(images.map(|r| (r.1 - IMAGE_GAP, r.3 + IMAGE_GAP)));
+
+        let px = |twips: Option<u32>| twips.map_or(0, |t| twips_to_px(t as i32));
+        let spacing = src.spacing.as_ref();
+        if src.page_break_before && !self.blank() {
+            self.new_page();
+        }
+        self.y += px(spacing.and_then(|s| s.before_twips));
+        let x = g.left + para.left_indent_px;
+        let lines = para.lines.len();
+        // Pushes units `from.0..to`, whose first is at sheet height `from.1`, as one slice.
+        let close = |flow: &mut Self, from: (usize, i32), to: usize| {
+            if to == from.0 {
+                return;
+            }
+            let kind = PageSliceKind::Paragraph {
+                block_idx: idx,
+                line_start: from.0.min(lines),
+                line_end: to.min(lines),
+                image_start: from.0.saturating_sub(lines),
+                image_end: to.saturating_sub(lines),
+                src_y_px: units[from.0].0,
+                is_first: from.0 == 0,
+            };
+            let w_px = g.content_w - para.left_indent_px;
+            let h_px = flow.y - from.1;
+            flow.page().slices.push(PageSlice {
+                kind,
+                x_px: x,
+                y_px: from.1,
+                w_px,
+                h_px,
+            });
+        };
+        let mut open = (0, self.y);
+        for (i, &(_, h)) in units.iter().enumerate() {
+            let line = para.lines.get(i);
+            let on_line = |a: &&super::layout::InlineAnchor| {
+                let at = shown(&extra, a.byte_offset);
+                line.is_some_and(|l| l.byte_start <= at && (at < l.byte_end || i + 1 == lines))
+            };
+            let refs = src.inline_anchors.iter().filter(on_line).map(|a| &a.kind);
+            let notes = self.pending(refs);
+            let mut forced = i > 0 && line.is_some_and(|l| breaks.contains(&l.byte_start));
+            while forced
+                || (h + self.notes_need(&notes) > self.avail() && !(self.blank() && open.0 == i))
+            {
+                close(self, open, i);
+                self.new_page();
+                open = (i, self.y);
+                forced = false;
+            }
+            if i == 0 {
+                for name in &src.bookmarks {
+                    self.bookmark(name, x, self.y);
+                }
+            }
+            self.y += h;
+            self.place_notes(notes);
+        }
+        close(self, open, units.len());
+        self.y += px(spacing.and_then(|s| s.after_twips));
+        self.out.paras.insert(idx, para);
+    }
+
+    fn table(&mut self, idx: usize, src: &TableBlock) {
+        let g = self.geom;
+        let t = shape_table(self.fonts, src, g.content_w, self.markup);
+        let heads = src.rows.iter().take_while(|r| r.tbl_header).count();
+        let head_h: i32 = t.row_hs[..heads].iter().sum();
+        // The header rows repeat while they leave half the page to the rows below them.
+        let repeat = heads < src.rows.len() && head_h * 2 <= g.content_h;
+        let close = |flow: &mut Self, top: i32, head: &[usize], rows: Vec<TableRowSlice>| {
+            if rows.is_empty() {
+                return;
+            }
+            let kind = PageSliceKind::Table {
+                block_idx: idx,
+                repeated_header_rows: head.to_vec(),
+                rows,
+            };
+            let h_px = flow.y - top;
+            flow.page().slices.push(PageSlice {
+                kind,
+                x_px: g.left,
+                y_px: top,
+                w_px: g.content_w,
+                h_px,
+            });
+        };
+        let (mut top, mut head, mut rows) = (self.y, Vec::new(), Vec::new());
+        let mut merges = Vec::new();
+        for (r, &h) in t.row_hs.iter().enumerate() {
+            let starts = t.footprints.iter().filter(|f| f.row_start == r);
+            let paras: Vec<(&CellFootprint, usize, &ParaBlock)> = starts
+                .flat_map(|f| {
+                    let cell = &src.rows[f.physical_row].cells[f.physical_col];
+                    cell.paras.iter().enumerate().map(move |(i, p)| (f, i, p))
+                })
+                .collect();
+            let anchors = paras.iter().flat_map(|(.., p)| &p.inline_anchors);
+            let mut notes = self.pending(anchors.map(|a| &a.kind));
+            let mut clip = 0;
+            loop {
+                let (rest, avail) = (h - clip, self.avail());
+                let fresh = self.blank() && rows.is_empty();
+                let page_h = g.content_h - if repeat && r >= heads { head_h } else { 0 };
+                let part = if rest + self.notes_need(&notes) <= avail || (fresh && rest <= avail) {
+                    rest
+                } else if !fresh && rest <= page_h {
+                    0
+                } else {
+                    // A row taller than a page is cut where the page ends.
+                    avail.clamp(0, rest)
+                };
+                if part > 0 {
+                    rows.push(TableRowSlice {
+                        row_idx: r,
+                        clip_y_start: clip,
+                        clip_y_end: clip + part,
+                        slice_y_offset: self.y - top,
+                        continued_vmerges: std::mem::take(&mut merges),
+                    });
+                    if clip == 0 {
+                        for (f, i, p) in &paras {
+                            let para = &t.cells[f.physical_row][f.physical_col][*i];
+                            let y = self.y + para.y_offset_px - t.row_ys[r];
+                            for name in &p.bookmarks {
+                                self.bookmark(name, g.left + t.edge(f.col_start), y);
+                            }
+                        }
+                    }
+                    self.y += part;
+                    clip += part;
+                    self.place_notes(std::mem::take(&mut notes));
+                }
+                if clip >= h {
+                    break;
+                }
+                close(self, top, &head, std::mem::take(&mut rows));
+                self.new_page();
+                top = self.y;
+                head = if repeat && r >= heads {
+                    (0..heads).collect()
+                } else {
+                    Vec::new()
+                };
+                self.y += head.iter().map(|&row| t.row_hs[row]).sum::<i32>();
+                let spans = |f: &&CellFootprint| f.row_start < r && r < f.row_start + f.row_span;
+                let masters = t.footprints.iter().filter(spans);
+                merges = masters.map(|f| (f.physical_col, f.physical_row)).collect();
+            }
+        }
+        // One more pixel for the bottom border.
+        self.y += 1;
+        close(self, top, &head, rows);
+        self.out.tables.insert(idx, t);
+    }
+
+    /// Endnotes follow the last body block, under their own rule, on as many pages as they need.
+    fn endnotes(&mut self) {
+        let docx = self.docx;
+        let mut notes = docx.notes().iter().filter(|n| n.kind == NoteKind::Endnote);
+        let mut next = notes.next();
+        if next.is_some() {
+            let y = self.y;
+            let page = self.page();
+            page.footnote_rule_y_px = page.footnote_rule_y_px.or(Some(y));
+            self.y += FOOTNOTE_RULE_GAP_PX;
+        }
+        let mut fresh = false;
+        while let Some(note) = next {
+            let g = self.geom;
+            let mark = note.display_mark.as_str();
+            let field = |_| String::new();
+            let mut paras = story(self.fonts, &note.blocks, g.content_w, &field, Some(mark));
+            let mut continued = false;
+            loop {
+                let avail = self.avail();
+                let fit = take_fit(self.fonts, &mut paras, avail, g.content_w);
+                let (h, y) = (stack_height(&fit), self.y);
+                let placed = !fit.is_empty();
+                if placed {
+                    self.page().footnotes.push(PageFootnote {
+                        kind: NoteKind::Endnote,
+                        id: note.id,
+                        display_mark: mark.to_string(),
+                        continued,
+                        rect_px: (g.left, y, g.content_w, h),
+                        paragraphs: fit,
+                    });
+                    self.y += h;
+                    continued = true;
+                }
+                // A line that no page can hold is left out.
+                if paras.is_empty() || (fresh && !placed) {
+                    break;
+                }
+                self.new_page();
+                fresh = true;
+            }
+            fresh = false;
+            next = notes.next();
+        }
+    }
+
+    /// Flushes the notes, then gives each page its section page count, header and footer.
+    fn finish(mut self) -> PageLayout {
+        let left = |carry: &[Pending]| carry.iter().map(|n| stack_height(&n.paras)).sum::<i32>();
+        while !self.carry.is_empty() {
+            let before = left(&self.carry);
+            self.new_page();
+            if left(&self.carry) == before {
+                break;
+            }
+        }
+        self.endnotes();
+        let Self {
+            fonts,
+            docx,
+            secs,
+            mut out,
+            ..
+        } = self;
+        let total = out.pages.len();
+        let mut counts = vec![0u32; secs.len()];
+        for page in &out.pages {
+            counts[page.section_index] += 1;
+        }
+        let mut prev_sec = None;
+        for page in &mut out.pages {
+            let (at, num) = (page.section_index, page.display_page_num);
+            let (sec, g) = (&secs[at], Geom::of(&secs[at]));
+            page.section_page_count = counts[at];
+            let first = prev_sec.replace(at) != Some(at);
+            let slot = if sec.different_first_page && first {
+                HeaderFooterSlot::First
+            } else if docx.even_and_odd_headers() && num.is_multiple_of(2) {
+                HeaderFooterSlot::Even
+            } else {
+                HeaderFooterSlot::Default
+            };
+            let field = |kind| match kind {
+                PageFieldKind::Page => format_page_number(num, sec.page_num_fmt.as_deref()),
+                PageFieldKind::NumPages => total.to_string(),
+                PageFieldKind::SectionPages => counts[at].to_string(),
+            };
+            for kind in [HeaderFooterKind::Header, HeaderFooterKind::Footer] {
+                let header = kind == HeaderFooterKind::Header;
+                // A section without the slot shows that of the nearest section before it.
+                let found = secs[..=at].iter().rev().find_map(|s| {
+                    let refs = if header {
+                        &s.header_refs
+                    } else {
+                        &s.footer_refs
+                    };
+                    refs.iter().find(|r| r.slot == slot)
+                });
+                let Some(found) = found else {
+                    continue;
+                };
+                let paragraphs = story(fonts, &found.blocks, g.content_w, &field, None);
+                let h = stack_height(&paragraphs);
+                let y = if header {
+                    twips_to_px(sec.margins.header_twips as i32)
+                } else {
+                    g.height_px - twips_to_px(sec.margins.footer_twips as i32) - h
+                };
+                let story = Some(PageHeaderFooter {
+                    kind,
+                    slot,
+                    rect_px: (g.left, y, g.content_w, h),
+                    paragraphs,
+                });
+                if header {
+                    page.header = story;
+                } else {
+                    page.footer = story;
+                }
+            }
+        }
+        let last = out.pages.last();
+        out.total_height_px = last.map_or(0, |p| p.sheet_y_px + p.height_px);
+        out.max_page_w_px = out.pages.iter().map(|p| p.width_px).max().unwrap_or(0);
+        out
+    }
+}
+
+/// Lays `blocks` out on the physical pages of the sections of `docx`. `markup` chooses what a
+/// paragraph with tracked changes shows, as on the canvas; a PDF export passes
+/// [`MarkupView::NoMarkup`].
+pub fn paginate(
+    fonts: &mut FontSystem,
+    blocks: &[CanvasBlock],
+    docx: &DocxDocument,
+    markup: MarkupView,
+) -> PageLayout {
+    let fallback = [SectionSetup::default()];
+    let secs = match docx.sections() {
+        [] => &fallback[..],
+        secs => secs,
+    };
+    let mut flow = Flow {
+        fonts,
+        docx,
+        secs,
+        markup,
+        out: PageLayout {
+            pages: Vec::new(),
+            total_height_px: 0,
+            max_page_w_px: 0,
+            bookmark_targets: HashMap::new(),
+            paras: HashMap::new(),
+            tables: HashMap::new(),
+        },
+        sec: 0,
+        geom: Geom::of(&secs[0]),
+        y: 0,
+        carry: Vec::new(),
+    };
+    flow.new_page();
+    for (idx, block) in blocks.iter().enumerate() {
+        let ends_section = match block {
+            CanvasBlock::Paragraph(p) => {
+                flow.paragraph(idx, p);
+                p.orig_path.is_some() && p.orig_path == secs[flow.sec].end_para_path
+            }
+            CanvasBlock::Table(t) => {
+                flow.table(idx, t);
+                false
+            }
+        };
+        if ends_section && flow.sec + 1 < secs.len() && idx + 1 < blocks.len() {
+            let before = flow.geom;
+            flow.sec += 1;
+            flow.geom = Geom::of(&secs[flow.sec]);
+            // A continuous break stays on the page while the paper is the same; the first line
+            // that does not fit then opens the section's own first page.
+            let same_paper =
+                (before.width_px, before.height_px) == (flow.geom.width_px, flow.geom.height_px);
+            if secs[flow.sec].break_type != SectionBreakType::Continuous || !same_paper {
+                flow.new_page();
+            }
+        }
+    }
+    flow.finish()
+}

@@ -2,14 +2,16 @@
 
 use bitefoundry_docx::{
     resolve_table_footprints, CellBorders, CellFootprint, CellVAlign, ParagraphAlign,
-    TableCellData, TableData, TableRowData, VMerge,
+    TableCellData, TableCellResolvedStyle, TableData, TableRowData, VMerge,
 };
-use cosmic_text::{Edit, FontSystem};
+use cosmic_text::FontSystem;
 
-use super::layout::{BlockId, CanvasBlock, CanvasDoc, ParaBlock};
+use super::layout::{BlockId, CanvasBlock, CanvasDoc, MarkupView, ParaBlock};
 
 pub const CELL_PAD_X: i32 = 8;
 pub const CELL_PAD_Y: i32 = 5;
+/// Vertical gap between the paragraphs of one cell.
+pub const CELL_PARA_GAP: i32 = 4;
 const MIN_ROW_H: i32 = 28;
 
 pub struct TableCellBlock {
@@ -20,14 +22,27 @@ pub struct TableCellBlock {
     pub shading: Option<String>,
     pub v_align: Option<CellVAlign>,
     pub borders: Option<CellBorders>,
-    /// The cell's first paragraph, which is the one that is shown and edited.
-    pub para: ParaBlock,
+    /// What the table style gives the cell. It is only drawn: it never reaches the runs, the
+    /// cell's own properties above, the baseline or a save.
+    pub resolved_style: Option<TableCellResolvedStyle>,
+    /// The cell's paragraphs, never empty. A nested table stays in the file untouched.
+    pub paras: Vec<ParaBlock>,
+}
+
+impl TableCellBlock {
+    /// Height of the paragraphs stacked with their gaps.
+    fn content_height(&self) -> i32 {
+        let gaps = CELL_PARA_GAP * (self.paras.len() as i32 - 1);
+        self.paras.iter().map(|p| p.height).sum::<i32>() + gaps
+    }
 }
 
 pub struct TableRowBlock {
     pub id: BlockId,
     /// Grid columns the row leaves empty before its first cell.
     pub grid_before: u16,
+    /// The row repeats as a header on every page.
+    pub tbl_header: bool,
     pub cells: Vec<TableCellBlock>,
 }
 
@@ -133,8 +148,19 @@ impl TableBlock {
         (cells > 0).then(|| self.master(row, col))
     }
 
-    /// Lays the table out `text_w` pixels wide with its top at document height `y_top`.
-    pub fn layout(&mut self, fonts: &mut FontSystem, text_w: f32, y_top: i32) {
+    /// Cell and paragraph in it under the point `(x, y)` relative to the table's top-left, as
+    /// `(row, col, para)`; below the last paragraph of a cell that is the last one.
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<(usize, usize, usize)> {
+        let (row, col) = self.cell_at(x, y)?;
+        let paras = &self.rows[row].cells[col].paras;
+        let below = |p: &ParaBlock| p.y_top + p.height + CELL_PARA_GAP <= self.y_top + y;
+        let para = paras.iter().take_while(|p| below(p)).count();
+        Some((row, col, para.min(paras.len() - 1)))
+    }
+
+    /// Lays the table out `text_w` pixels wide with its top at document height `y_top`. With
+    /// all `markup` on, the tracked changes of each paragraph are laid out too.
+    pub fn layout(&mut self, fonts: &mut FontSystem, text_w: f32, y_top: i32, markup: MarkupView) {
         let n = self.col_ids.len();
         // Saved widths that do not describe these columns give way to equal widths.
         let dxa: Vec<u64> = if self.grid_cols_dxa.len() == n && !self.grid_cols_dxa.contains(&0) {
@@ -160,10 +186,12 @@ impl TableBlock {
             shading: None,
             v_align: None,
             borders: None,
+            resolved_style: None,
         };
         let row = |r: &TableRowBlock| TableRowData {
             cells: r.cells.iter().map(cell).collect(),
             grid_before: r.grid_before,
+            tbl_header: r.tbl_header,
         };
         self.footprints = resolve_table_footprints(&TableData {
             path: String::new(),
@@ -180,12 +208,21 @@ impl TableBlock {
         for f in self.footprints.clone() {
             let x = self.edge(f.col_start);
             let w = self.edge(f.col_start + f.col_span) - x;
-            let para = &mut self.rows[f.physical_row].cells[f.physical_col].para;
-            let text_w = ((w - 2 * CELL_PAD_X) as f32).max(24.0);
-            para.editor
-                .with_buffer_mut(|buffer| buffer.set_size(Some(text_w), None));
-            para.layout(fonts, x + CELL_PAD_X, 0, text_w as i32);
-            let need = para.height + 2 * CELL_PAD_Y;
+            let cell = &mut self.rows[f.physical_row].cells[f.physical_col];
+            let text_w = (w - 2 * CELL_PAD_X).max(24);
+            for para in &mut cell.paras {
+                // The table style's text defaults reach a paragraph here, wherever it came from.
+                if para.cell_style != cell.resolved_style {
+                    para.cell_style.clone_from(&cell.resolved_style);
+                    para.rebuild(fonts);
+                }
+                para.markup = None;
+                para.layout(fonts, x + CELL_PAD_X, 0, text_w);
+                if markup == MarkupView::All {
+                    para.project(fonts);
+                }
+            }
+            let need = cell.content_height() + 2 * CELL_PAD_Y;
             if f.row_span == 1 {
                 self.row_hs[f.row_start] = self.row_hs[f.row_start].max(need);
             } else {
@@ -207,13 +244,19 @@ impl TableBlock {
         for f in self.footprints.clone() {
             let (_, top, _, height) = self.cell_rect(&f);
             let cell = &mut self.rows[f.physical_row].cells[f.physical_col];
-            let free = height - cell.para.height - 2 * CELL_PAD_Y;
-            let down = match cell.v_align {
+            let free = height - cell.content_height() - 2 * CELL_PAD_Y;
+            let styled = cell.resolved_style.as_ref().and_then(|s| s.v_align);
+            let down = match cell.v_align.or(styled) {
                 Some(CellVAlign::Center) => free / 2,
                 Some(CellVAlign::Bottom) => free,
                 _ => 0,
             };
-            cell.para.y_top = y_top + top + CELL_PAD_Y + down;
+            // The paragraphs move together, one below the other.
+            let mut y = y_top + top + CELL_PAD_Y + down;
+            for para in &mut cell.paras {
+                para.y_top = y;
+                y += para.height + CELL_PARA_GAP;
+            }
         }
         // One more pixel for the bottom border.
         self.height = y + 1;
@@ -236,7 +279,7 @@ impl CanvasDoc {
     }
 
     pub(super) fn empty_cell(&mut self, grid_span: u16) -> TableCellBlock {
-        let id = self.fresh_id();
+        let (id, para_id) = (self.fresh_id(), self.fresh_id());
         let (align, text_w) = (ParagraphAlign::Left, self.text_w);
         TableCellBlock {
             id,
@@ -245,7 +288,15 @@ impl CanvasDoc {
             shading: None,
             v_align: None,
             borders: None,
-            para: ParaBlock::new(&mut self.fonts, id, Vec::new(), align, None, text_w),
+            resolved_style: None,
+            paras: vec![ParaBlock::new(
+                &mut self.fonts,
+                para_id,
+                Vec::new(),
+                align,
+                None,
+                text_w,
+            )],
         }
     }
 
@@ -260,6 +311,7 @@ impl CanvasDoc {
                 .map(|_| TableRowBlock {
                     id: self.fresh_id(),
                     grid_before: 0,
+                    tbl_header: false,
                     cells: (0..cols).map(|_| self.empty_cell(1)).collect(),
                 })
                 .collect(),
@@ -291,6 +343,7 @@ impl CanvasDoc {
         let row = TableRowBlock {
             id: self.fresh_id(),
             grid_before: 0,
+            tbl_header: false,
             cells: spans.into_iter().map(|s| self.empty_cell(s)).collect(),
         };
         if let Some(table) = self.table_mut(block) {

@@ -7,7 +7,8 @@ use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
     BodyBlock, CellBorders, CellVAlign, DocEdit, DocStats, DocTarget, DocxDocument, InlineSegment,
     ListKind, ListMarker, ListSpec, ParagraphAlign, ParagraphData, ParagraphIndent,
-    ParagraphSpacing, StyledRunInput, TableData, TableRowData, VertAlign,
+    ParagraphSpacing, StyledRunInput, TableCellData, TableCellResolvedStyle, TableData,
+    TableRowData, VertAlign,
 };
 use cosmic_text::{
     Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family,
@@ -17,7 +18,7 @@ use cosmic_text::{
 
 use super::image::{ImageItem, IMAGE_GAP};
 use super::table::{TableBlock, TableCellBlock, TableRowBlock};
-use super::undo::{UndoBlockData, UndoCell, UndoRow};
+use super::undo::{UndoBlockData, UndoCell, UndoCellPara, UndoRow};
 
 /// Identity of a block that survives edits, undo and saves; paths are derived from it at save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -179,6 +180,8 @@ pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
             InlineSegment::Tab => push_char(&mut runs, '\t'),
             InlineSegment::LineBreak => push_char(&mut runs, '\n'),
             InlineSegment::PageBreak
+            | InlineSegment::PageField { .. }
+            | InlineSegment::NoteRef { .. }
             | InlineSegment::Deleted { .. }
             | InlineSegment::Image { .. } => {}
         }
@@ -187,8 +190,13 @@ pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
     runs
 }
 
-fn run_px(run: &StyledRunInput, heading: Option<u8>) -> f32 {
-    match (run.font_size_half_pt, heading) {
+/// What the table style sets for the text of a cell. It only fills in what a run leaves unset,
+/// and only in what is drawn.
+type CellText<'a> = Option<&'a TableCellResolvedStyle>;
+
+fn run_px(run: &StyledRunInput, heading: Option<u8>, cell: CellText<'_>) -> f32 {
+    let half_pt = run.font_size_half_pt;
+    match (half_pt.or(cell.and_then(|c| c.font_size_half_pt)), heading) {
         // Half-points to CSS pixels at 96 dpi.
         (Some(half_pt), _) => f32::from(half_pt) * 2.0 / 3.0,
         (None, Some(1)) => 26.0,
@@ -204,8 +212,9 @@ fn run_metrics(
     run: &StyledRunInput,
     heading: Option<u8>,
     spacing: Option<&ParagraphSpacing>,
+    cell: CellText<'_>,
 ) -> Metrics {
-    let px = run_px(run, heading);
+    let px = run_px(run, heading, cell);
     let natural = (px * 1.55).round();
     let line_height = match spacing.and_then(|s| Some((s.line?, s.line_rule.as_deref()))) {
         Some((line, None | Some("auto"))) => {
@@ -233,6 +242,7 @@ fn run_attrs<'a>(
     run: &'a StyledRunInput,
     heading: Option<u8>,
     spacing: Option<&ParagraphSpacing>,
+    cell: CellText<'a>,
 ) -> Attrs<'a> {
     // Glyph tag read back when painting: bits 0-1 are 1 for superscript and 2 for subscript,
     // bits 2-6 the 1-based index into `HIGHLIGHTS`, and `META_BOLD` marks bold text.
@@ -245,24 +255,28 @@ fn run_attrs<'a>(
         Some(VertAlign::Subscript) => 2,
         _ => 0,
     };
-    let bold = run.bold || heading.is_some();
+    let bold = run.bold || heading.is_some() || cell.and_then(|c| c.bold) == Some(true);
+    let italic = run.italic || cell.and_then(|c| c.italic) == Some(true);
+    let font = run.font.as_deref().or(cell.and_then(|c| c.font.as_deref()));
+    let color = run
+        .color
+        .as_deref()
+        .or(cell.and_then(|c| c.color.as_deref()));
     let mut attrs = Attrs::new()
-        .family(Family::Name(run.font.as_deref().unwrap_or(DEFAULT_FONT)))
-        .metrics(run_metrics(run, heading, spacing))
+        .family(Family::Name(font.unwrap_or(DEFAULT_FONT)))
+        .metrics(run_metrics(run, heading, spacing, cell))
         .metadata(highlight << 2 | vert | if bold { META_BOLD } else { 0 })
         .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-        .style(if run.italic {
-            Style::Italic
-        } else {
-            Style::Normal
-        })
-        .color(run.color.as_deref().and_then(parse_hex_color).unwrap_or(
-            if run.hyperlink.is_some() {
-                LINK_COLOR
-            } else {
-                INK
-            },
-        ));
+        .style(if italic { Style::Italic } else { Style::Normal })
+        .color(
+            color
+                .and_then(parse_hex_color)
+                .unwrap_or(if run.hyperlink.is_some() {
+                    LINK_COLOR
+                } else {
+                    INK
+                }),
+        );
     attrs.text_decoration = TextDecoration {
         underline: if run.underline || run.hyperlink.is_some() {
             UnderlineStyle::Single
@@ -383,20 +397,25 @@ fn list_marker(kind: ListKind, at: usize, counts: &[i32; 9]) -> String {
     }
 }
 
-type CellStyle = (Option<String>, Option<CellVAlign>, Option<CellBorders>);
+/// Shading, vertical alignment and borders of a cell, and what its table style resolves to.
+type CellStyle = (
+    Option<String>,
+    Option<CellVAlign>,
+    Option<CellBorders>,
+    Option<TableCellResolvedStyle>,
+);
 
 /// What the file holds that the baseline and the undo data have no field for, by the id of the
 /// paragraph, table, row or cell.
 #[derive(Default)]
 struct SavedProps {
-    /// List, page break and bookmark names of each paragraph.
+    /// List, page break and bookmark names of each paragraph, in the body or in a cell.
     paras: HashMap<BlockId, (Option<ListSpec>, bool, Vec<String>)>,
     /// Segments of each paragraph that has tracked changes.
     revisions: HashMap<BlockId, Vec<InlineSegment>>,
-    /// Shading, vertical alignment and borders of each cell.
     cells: HashMap<BlockId, CellStyle>,
-    /// `gridBefore` of each row.
-    rows: HashMap<BlockId, u16>,
+    /// `gridBefore` and `tblHeader` of each row.
+    rows: HashMap<BlockId, (u16, bool)>,
     /// Borders of each table.
     tables: HashMap<BlockId, Option<CellBorders>>,
 }
@@ -424,6 +443,64 @@ impl MarkupLayout {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineAnchorKind {
+    PageBreak,
+    NoteRef {
+        kind: bitefoundry_docx::NoteKind,
+        id: i32,
+        display_mark: String,
+    },
+    Image {
+        image_idx: usize,
+    },
+}
+
+/// Something in a paragraph that is not text and takes no place in its runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineAnchor {
+    /// UTF-8 byte offset in accepted `ParaBlock::text()` where this anchor sits.
+    pub byte_offset: usize,
+    pub kind: InlineAnchorKind,
+}
+
+/// The page breaks, note references and images of `segments`, in document order.
+fn inline_anchors(segments: &[InlineSegment]) -> Vec<InlineAnchor> {
+    let (mut byte_offset, mut images) = (0, 0);
+    let mut anchors = Vec::new();
+    for seg in segments {
+        let kind = match seg {
+            InlineSegment::Text { text, .. } | InlineSegment::Inserted { text, .. } => {
+                byte_offset += text.len();
+                continue;
+            }
+            InlineSegment::Tab | InlineSegment::LineBreak => {
+                byte_offset += 1;
+                continue;
+            }
+            InlineSegment::Deleted { .. } | InlineSegment::PageField { .. } => continue,
+            InlineSegment::PageBreak => InlineAnchorKind::PageBreak,
+            InlineSegment::NoteRef {
+                note_kind,
+                id,
+                display_mark,
+            } => InlineAnchorKind::NoteRef {
+                kind: *note_kind,
+                id: *id,
+                display_mark: display_mark.clone(),
+            },
+            InlineSegment::Image { .. } => {
+                images += 1;
+                InlineAnchorKind::Image {
+                    image_idx: images - 1,
+                }
+            }
+        };
+        anchors.push(InlineAnchor { byte_offset, kind });
+    }
+    anchors
+}
+
 /// One editable paragraph: `runs` is the data that gets saved, `editor` is its laid-out cache.
 pub struct ParaBlock {
     pub id: BlockId,
@@ -443,7 +520,12 @@ pub struct ParaBlock {
     /// Names of the bookmarks that start in the paragraph, which `#name` links jump to.
     pub bookmarks: Vec<String>,
     pub page_break_before: bool,
+    /// Where the file has page breaks, note references and images in the text, as loaded.
+    pub inline_anchors: Vec<InlineAnchor>,
     pub runs: Vec<StyledRunInput>,
+    /// Text defaults from the table style of the cell the paragraph is in. They are only drawn
+    /// and never reach `runs`.
+    pub cell_style: Option<TableCellResolvedStyle>,
     pub editor: Editor<'static>,
     /// Style used while the paragraph has no text.
     empty_style: StyledRunInput,
@@ -484,7 +566,9 @@ impl ParaBlock {
             list: None,
             bookmarks: Vec::new(),
             page_break_before: false,
+            inline_anchors: Vec::new(),
             runs,
+            cell_style: None,
             editor: Editor::new(buffer),
             empty_style,
             preedit: None,
@@ -515,7 +599,7 @@ impl ParaBlock {
     }
 
     /// Lays the tracked changes out for [`MarkupView::All`], making room for the deleted text.
-    fn project(&mut self, fonts: &mut FontSystem) {
+    pub(super) fn project(&mut self, fonts: &mut FontSystem) {
         let segments = &self.revision_segments;
         if segments.is_empty() || self.runs != runs_from_segments(segments) {
             return;
@@ -539,11 +623,12 @@ impl ParaBlock {
             shown.push((run, Some(deleted)));
         }
         let (heading, spacing) = (self.heading_level, self.spacing.as_ref());
+        let cell = self.cell_style.as_ref();
         let base = self.runs.first().unwrap_or(&self.empty_style);
         let (mut text, mut deleted) = (String::new(), Vec::new());
         let mut spans = Vec::with_capacity(shown.len());
         for (run, mark) in &shown {
-            let mut attrs = run_attrs(run, heading, spacing);
+            let mut attrs = run_attrs(run, heading, spacing, cell);
             match mark {
                 Some(true) => {
                     attrs = attrs.color(DELETED_COLOR);
@@ -559,9 +644,10 @@ impl ParaBlock {
             text.push_str(&run.text);
             spans.push((run.text.as_str(), attrs));
         }
-        let mut buffer = Buffer::new(fonts, run_metrics(base, heading, spacing));
+        let mut buffer = Buffer::new(fonts, run_metrics(base, heading, spacing, cell));
         buffer.set_size(self.editor.with_buffer(Buffer::size).0, None);
-        let (base, align) = (run_attrs(base, heading, spacing), cosmic_align(self.align));
+        let base = run_attrs(base, heading, spacing, cell);
+        let align = cosmic_align(self.align);
         buffer.set_rich_text(spans, &base, Shaping::Advanced, Some(align));
         buffer.shape_until_scroll(fonts, false);
         let extra = (buffer_height(&buffer) - self.text_height()).max(0);
@@ -709,16 +795,17 @@ impl ParaBlock {
     }
 
     /// Re-lays the paragraph out from `runs`; the caller places the caret afterwards.
-    fn rebuild(&mut self, fonts: &mut FontSystem) {
+    pub(super) fn rebuild(&mut self, fonts: &mut FontSystem) {
         let (heading, spacing) = (self.heading_level, self.spacing.as_ref());
+        let cell = self.cell_style.as_ref();
         let base = self.runs.first().unwrap_or(&self.empty_style);
-        let base_attrs = run_attrs(base, heading, spacing);
+        let base_attrs = run_attrs(base, heading, spacing, cell);
         let (pre_start, pre_end) = self.preedit.unwrap_or((usize::MAX, usize::MAX));
         let mut spans: Vec<(&str, Attrs<'_>)> = Vec::with_capacity(self.runs.len() + 2);
         let mut start = 0;
         for run in &self.runs {
             let end = start + run.text.len();
-            let attrs = run_attrs(run, heading, spacing);
+            let attrs = run_attrs(run, heading, spacing, cell);
             // Cut the run where the composing syllable begins and ends.
             let cut_a = pre_start.clamp(start, end) - start;
             let cut_b = pre_end.clamp(start, end) - start;
@@ -738,7 +825,7 @@ impl ParaBlock {
             spans.push(("", base_attrs.clone()));
         }
         let align = cosmic_align(self.align);
-        let metrics = run_metrics(base, heading, spacing);
+        let metrics = run_metrics(base, heading, spacing, cell);
         let newlines = |r: &StyledRunInput| r.text.matches('\n').count();
         let line_count = self.runs.iter().map(newlines).sum::<usize>() + 1;
         self.editor.with_buffer_mut(|buffer| {
@@ -801,10 +888,12 @@ impl CanvasBlock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Paragraph(usize),
+    /// Paragraph `para` of a table cell.
     Cell {
         block: usize,
         row: usize,
         col: usize,
+        para: usize,
     },
     Image {
         block: usize,
@@ -826,13 +915,23 @@ impl From<usize> for Focus {
     }
 }
 
-/// The paragraph `at` edits: a body paragraph (also the one holding a selected image) or the
+/// The table cell that `at` is in.
+fn cell_in(blocks: &mut [CanvasBlock], at: Focus) -> Option<&mut TableCellBlock> {
+    match (blocks.get_mut(at.block())?, at) {
+        (CanvasBlock::Table(t), Focus::Cell { row, col, .. }) => {
+            t.rows.get_mut(row)?.cells.get_mut(col)
+        }
+        _ => None,
+    }
+}
+
+/// The paragraph `at` edits: a body paragraph (also the one holding a selected image) or a
 /// paragraph of a table cell.
 fn para_in(blocks: &mut [CanvasBlock], at: Focus) -> Option<&mut ParaBlock> {
     match (blocks.get_mut(at.block())?, at) {
         (CanvasBlock::Paragraph(p), _) => Some(p),
-        (CanvasBlock::Table(t), Focus::Cell { row, col, .. }) => {
-            Some(&mut t.rows.get_mut(row)?.cells.get_mut(col)?.para)
+        (CanvasBlock::Table(t), Focus::Cell { row, col, para, .. }) => {
+            t.rows.get_mut(row)?.cells.get_mut(col)?.paras.get_mut(para)
         }
         (CanvasBlock::Table(_), _) => None,
     }
@@ -855,8 +954,18 @@ pub struct BaselinePara {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineCell {
     pub id: BlockId,
+    /// The cell's paragraphs, never empty.
+    pub paras: Vec<BaselineCellPara>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineCellPara {
+    pub id: BlockId,
+    pub path: String,
     pub runs: Vec<StyledRunInput>,
     pub align: ParagraphAlign,
+    pub has_revisions: bool,
+    pub comment_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -889,10 +998,16 @@ pub struct SavedBaseline {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct CellView<'a> {
+pub struct CellParaView<'a> {
     pub id: BlockId,
     pub runs: &'a [StyledRunInput],
     pub align: ParagraphAlign,
+}
+
+#[derive(Debug, Clone)]
+pub struct CellView<'a> {
+    pub id: BlockId,
+    pub paras: Vec<CellParaView<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -959,25 +1074,31 @@ impl<'a> From<&'a UndoBlockData> for BlockView<'a> {
             },
             UndoBlockData::Table {
                 id, col_ids, rows, ..
-            } => Self::Table {
-                id: *id,
-                cols: col_ids,
-                rows: rows
-                    .iter()
-                    .map(|row| RowView {
-                        id: row.id,
-                        cells: row
-                            .cells
-                            .iter()
-                            .map(|cell| CellView {
-                                id: cell.id,
-                                runs: &cell.runs,
-                                align: cell.align,
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            },
+            } => {
+                let para_view = |p: &'a UndoCellPara| CellParaView {
+                    id: p.id,
+                    runs: &p.runs,
+                    align: p.align,
+                };
+                Self::Table {
+                    id: *id,
+                    cols: col_ids,
+                    rows: rows
+                        .iter()
+                        .map(|row| RowView {
+                            id: row.id,
+                            cells: row
+                                .cells
+                                .iter()
+                                .map(|cell| CellView {
+                                    id: cell.id,
+                                    paras: cell.paras.iter().map(para_view).collect(),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                }
+            }
         }
     }
 }
@@ -993,9 +1114,10 @@ fn live_path(live: &[(BlockId, bool)], idx: usize) -> String {
     }
 }
 
-/// `SetParagraph` edits for the cells of the table at `path` that differ from `old` (every cell
-/// with text when the table is new). Cell paths are the current positions, so these run after
-/// the table's rows and columns are in place.
+/// Edits for the paragraphs of the cells of the table at `path` that differ from `old` (every
+/// cell with text when the table is new). Cell paths are the current positions, so these run
+/// after the table's rows and columns are in place; each paragraph path is its position in the
+/// cell at the moment that edit runs.
 fn diff_cells(
     edits: &mut Vec<DocEdit>,
     path: &str,
@@ -1009,23 +1131,64 @@ fn diff_cells(
         .collect();
     for (r, row) in rows.iter().enumerate() {
         for (c, cell) in row.cells.iter().enumerate() {
-            let old = saved.get(&cell.id);
-            let old_align = old.map_or(ParagraphAlign::Left, |o| o.align);
-            let changed = match old {
-                Some(old) => old.runs != cell.runs || old.align != cell.align,
-                None => !cell.runs.is_empty() || cell.align != ParagraphAlign::Left,
-            };
-            if changed {
+            let p_path = |n: usize| format!("{path}/tr[{}]/tc[{}]/p[{}]", r + 1, c + 1, n + 1);
+            let now = |id: BlockId| cell.paras.iter().find(|p| p.id == id);
+            // The cell's paragraphs in the file; a new cell has one empty paragraph.
+            let mut live: Vec<(BlockId, &[StyledRunInput], ParagraphAlign)> =
+                match saved.get(&cell.id) {
+                    Some(old) => old
+                        .paras
+                        .iter()
+                        .map(|p| (p.id, &p.runs[..], p.align))
+                        .collect(),
+                    None => vec![(BlockId(0), &[], ParagraphAlign::Left)],
+                };
+            // The file's first paragraph is rewritten in place when the cell now starts with
+            // one the file does not have, so a cell never loses its last paragraph on the way.
+            let first = cell.paras[0].id;
+            if !live.iter().any(|p| p.0 == first) {
+                live[0].0 = first;
+            }
+            let mut kept = 0;
+            live.retain(|p| {
+                let stays = now(p.0).is_some();
+                if stays {
+                    kept += 1;
+                } else {
+                    edits.push(DocEdit::DeleteParagraph { path: p_path(kept) });
+                }
+                stays
+            });
+            for (idx, (id, runs, align)) in live.iter().enumerate() {
+                let Some(para) = now(*id).filter(|p| p.runs != *runs || p.align != *align) else {
+                    continue;
+                };
                 edits.push(DocEdit::SetParagraph {
-                    path: format!("{path}/tr[{}]/tc[{}]/p[1]", r + 1, c + 1),
-                    runs: cell.runs.to_vec(),
-                    align: (old_align != cell.align).then_some(cell.align),
+                    path: p_path(idx),
+                    runs: para.runs.to_vec(),
+                    align: (*align != para.align).then_some(para.align),
                     spacing: None,
                     indent: None,
                     page_break_before: None,
                     preserve_base_style: true,
                     edit_hyperlinks: false,
                 });
+            }
+            let mut at = 0;
+            for para in &cell.paras {
+                match live.iter().position(|p| p.0 == para.id) {
+                    Some(idx) => at = idx + 1,
+                    None => {
+                        edits.push(DocEdit::InsertParagraphAfter {
+                            after_path: Some(p_path(at - 1)),
+                            runs: para.runs.to_vec(),
+                            heading_level: None,
+                            align: (para.align != ParagraphAlign::Left).then_some(para.align),
+                        });
+                        live.insert(at, (para.id, para.runs, para.align));
+                        at += 1;
+                    }
+                }
             }
         }
     }
@@ -1316,8 +1479,15 @@ pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> 
                             .iter()
                             .map(|cell| CellView {
                                 id: cell.id,
-                                runs: &cell.para.runs,
-                                align: cell.para.align,
+                                paras: cell
+                                    .paras
+                                    .iter()
+                                    .map(|p| CellParaView {
+                                        id: p.id,
+                                        runs: &p.runs,
+                                        align: p.align,
+                                    })
+                                    .collect(),
                             })
                             .collect(),
                     })
@@ -1328,22 +1498,33 @@ pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> 
     diff_blocks(baseline, &views)
 }
 
+/// The paragraphs of a file cell; a nested table is not one of them.
+fn cell_paragraphs(cell: &TableCellData) -> impl Iterator<Item = &ParagraphData> {
+    cell.blocks.iter().filter_map(|block| match block {
+        BodyBlock::Paragraph(p) => Some(p),
+        BodyBlock::Table(_) => None,
+    })
+}
+
 fn image_count(p: &ParagraphData) -> usize {
     let is_image = |seg: &&InlineSegment| matches!(seg, InlineSegment::Image { .. });
     p.segments.iter().filter(is_image).count()
 }
 
 /// Whether canvas block `mine` and file block `theirs` have the same shape, so `theirs` can
-/// take over the ids of `mine`, its images, rows and cells.
+/// take over the ids of `mine`, its images, rows, cells and cell paragraphs.
 fn lines_up(mine: &CanvasBlock, theirs: &BodyBlock) -> bool {
     match (mine, theirs) {
         (CanvasBlock::Paragraph(p), BodyBlock::Paragraph(q)) => p.images.len() == image_count(q),
         (CanvasBlock::Table(t), BodyBlock::Table(u)) => {
+            let same = |(a, b): (&TableCellBlock, &TableCellData)| {
+                a.paras.len() == cell_paragraphs(b).count().max(1)
+            };
+            let rows = t.rows.iter().zip(&u.rows);
             t.rows.len() == u.rows.len()
-                && t.rows
-                    .iter()
-                    .zip(&u.rows)
-                    .all(|(a, b)| a.cells.len() == b.cells.len())
+                && rows.into_iter().all(|(a, b)| {
+                    a.cells.len() == b.cells.len() && a.cells.iter().zip(&b.cells).all(same)
+                })
         }
         _ => false,
     }
@@ -1390,28 +1571,7 @@ impl CanvasDoc {
             };
             match body {
                 BodyBlock::Paragraph(p) => {
-                    let runs = runs_from_paragraph(p);
-                    let mut block = ParaBlock::new(
-                        &mut self.fonts,
-                        id,
-                        runs.clone(),
-                        p.align,
-                        p.heading_level,
-                        self.text_w,
-                    );
-                    block.orig_path = Some(p.path.clone());
-                    block.indent.clone_from(&p.indent);
-                    if p.spacing.is_some() {
-                        block.spacing.clone_from(&p.spacing);
-                        block.rebuild(&mut self.fonts);
-                    }
-                    block.has_revisions = p.has_revisions;
-                    if p.has_revisions {
-                        block.revision_segments.clone_from(&p.segments);
-                    }
-                    block.comment_ids.clone_from(&p.comment_ids);
-                    block.list = p.list.as_ref().map(CanvasList::from);
-                    block.bookmarks.clone_from(&p.bookmark_names);
+                    let mut block = self.load_para(p, id, p.heading_level);
                     block.page_break_before = p.page_break_before;
                     let kept = match old.get(i) {
                         Some(CanvasBlock::Paragraph(o)) => o.images.as_slice(),
@@ -1432,6 +1592,8 @@ impl CanvasDoc {
                         let image = match kept.get(block.images.len()) {
                             Some(kept) => ImageItem {
                                 drawing_index: *drawing_index,
+                                width_emu: *width_emu,
+                                height_emu: *height_emu,
                                 ..kept.clone()
                             },
                             None => ImageItem::from_part(
@@ -1451,7 +1613,7 @@ impl CanvasDoc {
                         id,
                         path: p.path.clone(),
                         para: Some(BaselinePara {
-                            runs,
+                            runs: block.runs.clone(),
                             align: p.align,
                             spacing: p.spacing.clone(),
                             indent: p.indent.clone(),
@@ -1489,27 +1651,55 @@ impl CanvasDoc {
         baseline
     }
 
+    /// The block for file paragraph `p`, with what the file holds for it beyond its runs.
+    fn load_para(&mut self, p: &ParagraphData, id: BlockId, heading: Option<u8>) -> ParaBlock {
+        let (runs, text_w) = (runs_from_paragraph(p), self.text_w);
+        let mut block = ParaBlock::new(&mut self.fonts, id, runs, p.align, heading, text_w);
+        block.orig_path = Some(p.path.clone());
+        block.indent.clone_from(&p.indent);
+        if p.spacing.is_some() {
+            block.spacing.clone_from(&p.spacing);
+            block.rebuild(&mut self.fonts);
+        }
+        block.has_revisions = p.has_revisions;
+        if p.has_revisions {
+            block.revision_segments.clone_from(&p.segments);
+        }
+        block.comment_ids.clone_from(&p.comment_ids);
+        block.list = p.list.as_ref().map(CanvasList::from);
+        block.bookmarks.clone_from(&p.bookmark_names);
+        block.inline_anchors = inline_anchors(&p.segments);
+        block
+    }
+
     /// Reads from `docx` what `baseline`, the ids of its blocks, has no field for. Called
     /// whenever the file the canvas compares with changes.
     pub fn sync_saved(&mut self, docx: &DocxDocument, baseline: &SavedBaseline) {
         let mut saved = SavedProps::default();
+        let para = |saved: &mut SavedProps, id: BlockId, p: &ParagraphData| {
+            let list = p.list.as_ref().map(|lm| CanvasList::from(lm).spec());
+            let props = (list, p.page_break_before, p.bookmark_names.clone());
+            saved.paras.insert(id, props);
+            if p.has_revisions {
+                saved.revisions.insert(id, p.segments.clone());
+            }
+        };
         for (block, body) in baseline.blocks.iter().zip(docx.blocks()) {
             match (body, &block.table) {
-                (BodyBlock::Paragraph(p), _) => {
-                    let list = p.list.as_ref().map(|lm| CanvasList::from(lm).spec());
-                    let props = (list, p.page_break_before, p.bookmark_names.clone());
-                    saved.paras.insert(block.id, props);
-                    if p.has_revisions {
-                        saved.revisions.insert(block.id, p.segments.clone());
-                    }
-                }
+                (BodyBlock::Paragraph(p), _) => para(&mut saved, block.id, p),
                 (BodyBlock::Table(t), Some(ids)) => {
                     saved.tables.insert(block.id, t.borders.clone());
                     for (row_ids, row) in ids.rows.iter().zip(&t.rows) {
-                        saved.rows.insert(row_ids.id, row.grid_before);
+                        let row_props = (row.grid_before, row.tbl_header);
+                        saved.rows.insert(row_ids.id, row_props);
                         for (cell_ids, cell) in row_ids.cells.iter().zip(&row.cells) {
-                            let style = (cell.shading.clone(), cell.v_align, cell.borders.clone());
+                            let resolved = cell.resolved_style.as_deref().cloned();
+                            let (shading, borders) = (cell.shading.clone(), cell.borders.clone());
+                            let style = (shading, cell.v_align, borders, resolved);
                             saved.cells.insert(cell_ids.id, style);
+                            for (ids, p) in cell_ids.paras.iter().zip(cell_paragraphs(cell)) {
+                                para(&mut saved, ids.id, p);
+                            }
                         }
                     }
                 }
@@ -1519,8 +1709,8 @@ impl CanvasDoc {
         self.saved = saved;
     }
 
-    /// Builds the table block for `data`. Each cell shows and edits its first paragraph; what
-    /// else the cell holds stays in the file untouched.
+    /// Builds the table block for `data`. Each cell shows and edits its paragraphs; a table
+    /// nested in it stays in the file untouched.
     fn load_table(
         &mut self,
         data: &TableData,
@@ -1553,22 +1743,51 @@ impl CanvasDoc {
             };
             let (mut cells, mut saved_cells) = (Vec::new(), Vec::new());
             for (c, cell) in row.cells.iter().enumerate() {
-                let cell_id = match kept_row.and_then(|k| k.cells.get(c)) {
+                let kept_cell = kept_row.and_then(|k| k.cells.get(c));
+                let cell_id = match kept_cell {
                     Some(kept) => kept.id,
                     None => self.fresh_id(),
                 };
-                let first = cell.blocks.iter().find_map(|block| match block {
-                    BodyBlock::Paragraph(p) => Some(p),
-                    BodyBlock::Table(_) => None,
-                });
-                let runs = first.map(runs_from_paragraph).unwrap_or_default();
-                let align = first.map_or(ParagraphAlign::Left, |p| p.align);
+                let (mut paras, mut saved_paras) = (Vec::new(), Vec::new());
+                for (i, p) in cell_paragraphs(cell).enumerate() {
+                    let id = match kept_cell.and_then(|k| k.paras.get(i)) {
+                        Some(kept) => kept.id,
+                        None => self.fresh_id(),
+                    };
+                    let para = self.load_para(p, id, None);
+                    saved_paras.push(BaselineCellPara {
+                        id,
+                        path: p.path.clone(),
+                        runs: para.runs.clone(),
+                        align: p.align,
+                        has_revisions: p.has_revisions,
+                        comment_ids: p.comment_ids.clone(),
+                    });
+                    paras.push(para);
+                }
+                if paras.is_empty() {
+                    let (id, align, text_w) = (self.fresh_id(), ParagraphAlign::Left, self.text_w);
+                    paras.push(ParaBlock::new(
+                        &mut self.fonts,
+                        id,
+                        Vec::new(),
+                        align,
+                        None,
+                        text_w,
+                    ));
+                    saved_paras.push(BaselineCellPara {
+                        id,
+                        path: format!("{}/p[1]", cell.path),
+                        runs: Vec::new(),
+                        align,
+                        has_revisions: false,
+                        comment_ids: Vec::new(),
+                    });
+                }
                 saved_cells.push(BaselineCell {
                     id: cell_id,
-                    runs: runs.clone(),
-                    align,
+                    paras: saved_paras,
                 });
-                let text_w = self.text_w;
                 cells.push(TableCellBlock {
                     id: cell_id,
                     grid_span: cell.grid_span,
@@ -1576,7 +1795,8 @@ impl CanvasDoc {
                     shading: cell.shading.clone(),
                     v_align: cell.v_align,
                     borders: cell.borders.clone(),
-                    para: ParaBlock::new(&mut self.fonts, cell_id, runs, align, None, text_w),
+                    resolved_style: cell.resolved_style.as_deref().cloned(),
+                    paras,
                 });
             }
             saved.rows.push(BaselineRow {
@@ -1586,6 +1806,7 @@ impl CanvasDoc {
             rows.push(TableRowBlock {
                 id: row_id,
                 grid_before: row.grid_before,
+                tbl_header: row.tbl_header,
                 cells,
             });
         }
@@ -1673,7 +1894,7 @@ impl CanvasDoc {
                     }
                     y += before + after;
                 }
-                CanvasBlock::Table(t) => t.layout(&mut self.fonts, text_w, y),
+                CanvasBlock::Table(t) => t.layout(&mut self.fonts, text_w, y, self.markup),
             }
             y += block.height() + BLOCK_GAP;
         }
@@ -1711,12 +1932,12 @@ impl CanvasDoc {
         }
     }
 
-    /// The paragraph that `at` edits: a body paragraph or the paragraph of a table cell.
+    /// The paragraph that `at` edits: a body paragraph or a paragraph of a table cell.
     pub fn para_at(&self, at: Focus) -> Option<&ParaBlock> {
         match (self.blocks.get(at.block())?, at) {
             (CanvasBlock::Paragraph(p), _) => Some(p),
-            (CanvasBlock::Table(t), Focus::Cell { row, col, .. }) => {
-                Some(&t.rows.get(row)?.cells.get(col)?.para)
+            (CanvasBlock::Table(t), Focus::Cell { row, col, para, .. }) => {
+                t.rows.get(row)?.cells.get(col)?.paras.get(para)
             }
             (CanvasBlock::Table(_), _) => None,
         }
@@ -1726,7 +1947,7 @@ impl CanvasDoc {
         para_in(&mut self.blocks, at)
     }
 
-    /// Every editable paragraph in document order: body paragraphs and table cells.
+    /// Every editable paragraph in document order: body paragraphs and those of table cells.
     pub fn para_focuses(&self) -> Vec<Focus> {
         let mut out = Vec::new();
         for (block, b) in self.blocks.iter().enumerate() {
@@ -1734,7 +1955,15 @@ impl CanvasDoc {
                 CanvasBlock::Paragraph(_) => out.push(Focus::Paragraph(block)),
                 CanvasBlock::Table(t) => {
                     for (row, r) in t.rows.iter().enumerate() {
-                        out.extend((0..r.cells.len()).map(|col| Focus::Cell { block, row, col }));
+                        for (col, cell) in r.cells.iter().enumerate() {
+                            let at = |para| Focus::Cell {
+                                block,
+                                row,
+                                col,
+                                para,
+                            };
+                            out.extend((0..cell.paras.len()).map(at));
+                        }
                     }
                 }
             }
@@ -1796,16 +2025,15 @@ impl CanvasDoc {
         self.blocks.iter().position(|b| b.id() == id)
     }
 
-    /// Where the paragraph or table cell with `id` is now.
+    /// Where the paragraph with `id`, in the body or in a table cell, is now.
     pub fn focus_of(&self, id: BlockId) -> Option<Focus> {
-        let find = |(block, b): (usize, &CanvasBlock)| match b {
-            CanvasBlock::Paragraph(p) => (p.id == id).then_some(Focus::Paragraph(block)),
-            CanvasBlock::Table(t) => t.rows.iter().enumerate().find_map(|(row, r)| {
-                let col = r.cells.iter().position(|cell| cell.id == id)?;
-                Some(Focus::Cell { block, row, col })
-            }),
-        };
-        self.blocks.iter().enumerate().find_map(find)
+        self.find_para(|p| p.id == id)
+    }
+
+    /// The first paragraph, in the body or in a table cell, that `matches`.
+    pub fn find_para(&self, matches: impl Fn(&ParaBlock) -> bool) -> Option<Focus> {
+        let found = |&at: &Focus| self.para_at(at).is_some_and(&matches);
+        self.para_focuses().into_iter().find(found)
     }
 
     /// What a click at document point `(x, y)` on block `block` focuses.
@@ -1822,8 +2050,13 @@ impl CanvasDoc {
                     None => Focus::Paragraph(block),
                 }
             }
-            Some(CanvasBlock::Table(t)) => match t.cell_at(x, y - t.y_top) {
-                Some((row, col)) => Focus::Cell { block, row, col },
+            Some(CanvasBlock::Table(t)) => match t.hit_test(x, y - t.y_top) {
+                Some((row, col, para)) => Focus::Cell {
+                    block,
+                    row,
+                    col,
+                    para,
+                },
                 None => Focus::Paragraph(block),
             },
             None => Focus::Paragraph(block),
@@ -1936,17 +2169,19 @@ impl CanvasDoc {
         });
     }
 
-    /// Splits paragraph `idx` at `offset`; the tail becomes a new paragraph right after it.
-    pub fn split(&mut self, idx: usize, offset: usize) {
+    /// Splits the paragraph at `at` at `offset`; the tail becomes a new paragraph right after
+    /// it, in the body or in the same table cell.
+    pub fn split(&mut self, at: impl Into<Focus>, offset: usize) {
+        let at = at.into();
         let id = self.fresh_id();
         let text_w = self.text_w;
-        let Some(CanvasBlock::Paragraph(p)) = self.blocks.get_mut(idx) else {
+        let Some(p) = para_in(&mut self.blocks, at) else {
             return;
         };
         let at_end = offset >= p.text().len();
         let style = p.style_at(offset);
-        let at = split_runs_at(&mut p.runs, offset);
-        let tail = p.runs.split_off(at);
+        let cut = split_runs_at(&mut p.runs, offset);
+        let tail = p.runs.split_off(cut);
         if p.runs.is_empty() {
             p.empty_style = style.clone();
         }
@@ -1961,8 +2196,47 @@ impl CanvasDoc {
             new.empty_style = style;
             new.rebuild(&mut self.fonts);
         }
-        self.blocks.insert(idx + 1, CanvasBlock::Paragraph(new));
+        match (cell_in(&mut self.blocks, at), at) {
+            (Some(cell), Focus::Cell { para, .. }) => cell.paras.insert(para + 1, new),
+            _ => self
+                .blocks
+                .insert(at.block() + 1, CanvasBlock::Paragraph(new)),
+        }
         self.layout();
+    }
+
+    /// Joins the cell paragraph at `at` onto the end of the one before it in the same cell and
+    /// returns the join offset. A paragraph with tracked changes stays a separate one.
+    pub fn merge_cell_para(&mut self, at: Focus) -> Option<usize> {
+        let Focus::Cell {
+            block,
+            row,
+            col,
+            para,
+        } = at
+        else {
+            return None;
+        };
+        let prev = para.checked_sub(1)?;
+        let paras = &mut cell_in(&mut self.blocks, at)?.paras;
+        if paras.get(para)?.has_revisions || paras[prev].has_revisions {
+            return None;
+        }
+        let removed = paras.remove(para);
+        let offset = paras[prev].text().len();
+        let para = prev;
+        let prev = Focus::Cell {
+            block,
+            row,
+            col,
+            para,
+        };
+        self.edit_para(prev, |p| {
+            p.runs.extend(removed.runs);
+            p.settle();
+            offset
+        });
+        Some(offset)
     }
 
     /// Joins paragraph `idx` onto the end of the block before it and returns the join offset.
@@ -2023,12 +2297,16 @@ impl CanvasDoc {
     }
 
     pub fn snapshot(&self) -> Vec<UndoBlockData> {
+        let para_data = |p: &ParaBlock| UndoCellPara {
+            id: p.id,
+            runs: p.runs.clone(),
+            align: p.align,
+        };
         let cell_data = |cell: &TableCellBlock| UndoCell {
             id: cell.id,
             grid_span: cell.grid_span,
             v_merge: cell.v_merge,
-            runs: cell.para.runs.clone(),
-            align: cell.para.align,
+            paras: cell.paras.iter().map(para_data).collect(),
         };
         self.blocks
             .iter()
@@ -2098,6 +2376,18 @@ impl CanvasDoc {
         block
     }
 
+    /// Puts the marks that the file has on the paragraph at `path` back on `block`.
+    fn restore_marks(&self, block: &mut ParaBlock, path: &str, revised: bool, comments: &[String]) {
+        block.orig_path = Some(path.to_string());
+        block.has_revisions = revised;
+        block.comment_ids = comments.to_vec();
+        let segments = self.saved.revisions.get(&block.id).cloned();
+        block.revision_segments = segments.unwrap_or_default();
+        if let Some((_, _, bookmarks)) = self.saved.paras.get(&block.id) {
+            block.bookmarks.clone_from(bookmarks);
+        }
+    }
+
     /// Puts the document back to `snapshot`. Paragraphs and cells that still exist are reused;
     /// one that was removed since is rebuilt, taking its saved metadata from `baseline`.
     pub fn restore(&mut self, snapshot: &[UndoBlockData], baseline: &SavedBaseline) {
@@ -2112,24 +2402,42 @@ impl CanvasDoc {
                     has_merged_cells,
                     rows,
                 } => {
-                    let mut cells: HashMap<BlockId, TableCellBlock> = match old.remove(id) {
+                    let mut paras: HashMap<BlockId, ParaBlock> = match old.remove(id) {
                         Some(CanvasBlock::Table(t)) => t
                             .rows
                             .into_iter()
                             .flat_map(|row| row.cells)
-                            .map(|cell| (cell.id, cell))
+                            .flat_map(|cell| cell.paras)
+                            .map(|p| (p.id, p))
                             .collect(),
                         _ => HashMap::new(),
                     };
+                    let saved = baseline.blocks.iter().find(|b| b.id == *id);
+                    let saved_paras: HashMap<BlockId, &BaselineCellPara> = saved
+                        .iter()
+                        .filter_map(|b| b.table.as_ref())
+                        .flat_map(|t| t.rows.iter().flat_map(|row| &row.cells))
+                        .flat_map(|cell| cell.paras.iter().map(|p| (p.id, p)))
+                        .collect();
                     let mut restored = Vec::with_capacity(rows.len());
                     for row in rows {
                         let mut row_cells = Vec::with_capacity(row.cells.len());
                         for cell in &row.cells {
-                            let existing = cells.remove(&cell.id).map(|c| c.para);
-                            let para =
-                                self.restored_para(existing, cell.id, &cell.runs, cell.align, None);
+                            let mut cell_paras = Vec::with_capacity(cell.paras.len());
+                            for p in &cell.paras {
+                                let existing = paras.remove(&p.id);
+                                let mut para =
+                                    self.restored_para(existing, p.id, &p.runs, p.align, None);
+                                if let Some(saved) = saved_paras.get(&p.id) {
+                                    let (revised, comments) =
+                                        (saved.has_revisions, &saved.comment_ids);
+                                    self.restore_marks(&mut para, &saved.path, revised, comments);
+                                }
+                                cell_paras.push(para);
+                            }
                             let style = self.saved.cells.get(&cell.id).cloned();
-                            let (shading, v_align, borders) = style.unwrap_or_default();
+                            let (shading, v_align, borders, resolved_style) =
+                                style.unwrap_or_default();
                             row_cells.push(TableCellBlock {
                                 id: cell.id,
                                 grid_span: cell.grid_span,
@@ -2137,16 +2445,19 @@ impl CanvasDoc {
                                 shading,
                                 v_align,
                                 borders,
-                                para,
+                                resolved_style,
+                                paras: cell_paras,
                             });
                         }
+                        let row_props = self.saved.rows.get(&row.id).copied();
+                        let (grid_before, tbl_header) = row_props.unwrap_or_default();
                         restored.push(TableRowBlock {
                             id: row.id,
-                            grid_before: self.saved.rows.get(&row.id).copied().unwrap_or(0),
+                            grid_before,
+                            tbl_header,
                             cells: row_cells,
                         });
                     }
-                    let saved = baseline.blocks.iter().find(|b| b.id == *id);
                     self.blocks.push(CanvasBlock::Table(TableBlock {
                         id: *id,
                         orig_path: saved.map(|b| b.path.clone()),
@@ -2181,17 +2492,10 @@ impl CanvasDoc {
                     };
                     let mut block = self.restored_para(existing, *id, runs, *align, *heading_level);
                     // Undoing a review or comment step also puts the file's own marks back.
-                    if let Some(saved) = baseline.blocks.iter().find(|b| b.id == *id) {
-                        block.orig_path = Some(saved.path.clone());
-                        if let Some(para) = &saved.para {
-                            block.has_revisions = para.has_revisions;
-                            block.comment_ids.clone_from(&para.comment_ids);
-                        }
-                        let segments = self.saved.revisions.get(id).cloned();
-                        block.revision_segments = segments.unwrap_or_default();
-                        if let Some((_, _, bookmarks)) = self.saved.paras.get(id) {
-                            block.bookmarks.clone_from(bookmarks);
-                        }
+                    let saved = baseline.blocks.iter().find(|b| b.id == *id);
+                    if let Some((saved, para)) = saved.and_then(|b| Some((b, b.para.as_ref()?))) {
+                        let (revised, comments) = (para.has_revisions, &para.comment_ids);
+                        self.restore_marks(&mut block, &saved.path, revised, comments);
                     }
                     block.list = list.as_ref().map(CanvasList::from);
                     block.page_break_before = *page_break_before;
@@ -2223,18 +2527,18 @@ impl CanvasDoc {
             .map(|(idx, _)| idx)
     }
 
-    /// The paragraph that `path` (`/body/p[N]` or `/body/tbl[T]/tr[R]/tc[C]/p[1]`) names now.
+    /// The paragraph that `path` (`/body/p[N]` or `/body/tbl[T]/tr[R]/tc[C]/p[P]`) names now.
     fn focus_of_path(&self, path: &str) -> Option<Focus> {
         match DocTarget::parse(path).ok()? {
             DocTarget::Paragraph(_) => self.index_of_path(path).map(Focus::Paragraph),
-            DocTarget::CellParagraph {
-                steps,
-                paragraph: 1,
-            } if steps.len() == 1 => Some(Focus::Cell {
-                block: self.index_of_path(&format!("/body/tbl[{}]", steps[0].table))?,
-                row: steps[0].row - 1,
-                col: steps[0].col - 1,
-            }),
+            DocTarget::CellParagraph { steps, paragraph } if steps.len() == 1 => {
+                Some(Focus::Cell {
+                    block: self.index_of_path(&format!("/body/tbl[{}]", steps[0].table))?,
+                    row: steps[0].row - 1,
+                    col: steps[0].col - 1,
+                    para: paragraph - 1,
+                })
+            }
             _ => None,
         }
     }
@@ -2252,11 +2556,20 @@ impl CanvasDoc {
     pub fn apply_edits(&mut self, edits: &[DocEdit]) {
         for edit in edits {
             match edit {
-                DocEdit::DeleteParagraph { path } => {
-                    if let Some(idx) = self.index_of_path(path) {
-                        self.blocks.remove(idx);
-                    }
-                }
+                DocEdit::DeleteParagraph { path } => match self.focus_of_path(path) {
+                    Some(at @ Focus::Cell { para, .. }) => match cell_in(&mut self.blocks, at) {
+                        Some(cell) if para < cell.paras.len() && cell.paras.len() > 1 => {
+                            cell.paras.remove(para);
+                        }
+                        // The file keeps the last paragraph of a cell, without its text.
+                        _ => self.edit_para(at, |p| {
+                            p.runs.clear();
+                            0
+                        }),
+                    },
+                    Some(at) => drop(self.blocks.remove(at.block())),
+                    None => {}
+                },
                 DocEdit::SetParagraph {
                     path,
                     runs,
@@ -2290,16 +2603,21 @@ impl CanvasDoc {
                     heading_level,
                     align,
                 } => {
-                    if let Some(at) = self.index_after(after_path.as_deref()) {
-                        let id = self.fresh_id();
-                        let block = ParaBlock::new(
-                            &mut self.fonts,
-                            id,
-                            runs.clone(),
-                            align.unwrap_or_default(),
-                            *heading_level,
-                            self.text_w,
-                        );
+                    let id = self.fresh_id();
+                    let block = ParaBlock::new(
+                        &mut self.fonts,
+                        id,
+                        runs.clone(),
+                        align.unwrap_or_default(),
+                        *heading_level,
+                        self.text_w,
+                    );
+                    let after = after_path.as_deref().and_then(|p| self.focus_of_path(p));
+                    if let Some(at @ Focus::Cell { para, .. }) = after {
+                        if let Some(cell) = cell_in(&mut self.blocks, at) {
+                            cell.paras.insert((para + 1).min(cell.paras.len()), block);
+                        }
+                    } else if let Some(at) = self.index_after(after_path.as_deref()) {
                         self.blocks.insert(at, CanvasBlock::Paragraph(block));
                     }
                 }

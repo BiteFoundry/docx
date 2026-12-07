@@ -119,13 +119,14 @@ fn tool_failed(reply: &Value) -> bool {
     reply["error"].is_object() || reply["result"]["isError"] == true
 }
 
-const READ_TOOLS: [&str; 6] = [
+const READ_TOOLS: [&str; 7] = [
     "docx_outline",
     "docx_get",
     "docx_revisions_list",
     "docx_comments_list",
     "docx_stats",
     "docx_diff",
+    "docx_notes_list",
 ];
 
 // ---------------------------------------------------------------- CLI parsing
@@ -292,28 +293,18 @@ fn cli_parses_bare_launch_editor_flags_new_and_set() {
     .unwrap();
     assert!(set.wants_json());
     match set.command {
-        Some(Command::Set {
-            file,
-            target,
-            text,
-            font,
-            size,
-            color: None,
-            bold: true,
-            italic: false,
-            underline: false,
-            strip_signatures: false,
-            output: None,
-            json: true,
-            ..
-        }) => {
-            assert_eq!(file, Path::new("file.docx"));
+        Some(Command::Set(args)) => {
+            assert_eq!(args.file, Path::new("file.docx"));
             assert_eq!(
-                (target.as_str(), text.as_deref()),
+                (args.target.as_str(), args.text.as_deref()),
                 ("/body/p[1]", Some("hi"))
             );
-            assert_eq!(font.as_deref(), Some("Batang"));
-            assert_eq!(size, Some(14.0));
+            assert_eq!(args.font.as_deref(), Some("Batang"));
+            assert_eq!(args.size, Some(14.0));
+            assert_eq!(args.color, None);
+            assert!(args.bold && !args.italic && !args.underline && !args.strip_signatures);
+            assert_eq!(args.output, None);
+            assert!(args.json);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -349,23 +340,19 @@ fn cli_parses_table_and_image_commands() {
     .unwrap();
     assert!(insert.wants_json());
     match insert.command {
-        Some(Command::Table {
-            file,
-            table_path: None,
-            action:
+        Some(Command::Table(args)) => {
+            assert_eq!(args.file, Path::new("a.docx"));
+            assert_eq!(args.table_path, None);
+            assert!(!args.strip_signatures && args.json);
+            assert_eq!(args.output.as_deref(), Some(Path::new("out.docx")));
+            match args.action {
                 TableAction::Insert {
                     after,
                     rows: 2,
                     cols: 3,
-                },
-            strip_signatures: false,
-            output,
-            json: true,
-            ..
-        }) => {
-            assert_eq!(file, Path::new("a.docx"));
-            assert_eq!(after.as_deref(), Some("/body/p[1]"));
-            assert_eq!(output.as_deref(), Some(Path::new("out.docx")));
+                } => assert_eq!(after.as_deref(), Some("/body/p[1]")),
+                other => panic!("unexpected {other:?}"),
+            }
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -374,15 +361,9 @@ fn cli_parses_table_and_image_commands() {
     let table = |args: &[&str]| {
         let all = [&["table", "a.docx", "/body/tbl[1]"], args].concat();
         match parse(&all).unwrap().command {
-            Some(Command::Table {
-                table_path,
-                action,
-                strip_signatures,
-                json,
-                ..
-            }) => {
-                assert_eq!(table_path.as_deref(), Some("/body/tbl[1]"));
-                (action, strip_signatures, json)
+            Some(Command::Table(args)) => {
+                assert_eq!(args.table_path.as_deref(), Some("/body/tbl[1]"));
+                (args.action, args.strip_signatures, args.json)
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -590,18 +571,22 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_fourteen_tools_and_read_only_hides_and_refuses_writes() {
+async fn mcp_exposes_nineteen_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names[..6], READ_TOOLS);
+    assert_eq!(names[..7], READ_TOOLS);
     assert_eq!(
-        names[6..],
+        names[7..],
         [
             "docx_fill",
             "docx_new",
             "docx_set_paragraph",
             "docx_table_edit",
             "docx_image_insert",
+            "docx_page_setup",
+            "docx_header_footer",
+            "docx_notes_edit",
+            "docx_export_pdf",
             "docx_compare",
             "docx_revisions_review",
             "docx_comments_edit"
@@ -618,7 +603,7 @@ async fn mcp_exposes_fourteen_tools_and_read_only_hides_and_refuses_writes() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 14);
+    assert_eq!(tool_names(&rw).len(), 19);
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
             .await
@@ -672,10 +657,24 @@ async fn mcp_exposes_fourteen_tools_and_read_only_hides_and_refuses_writes() {
             "docx_comments_edit",
             json!({ "path": doc, "action": "add", "target": "/body/p[1]", "text": "x" }),
         ),
+        ("docx_page_setup", json!({ "path": doc, "paper": "letter" })),
+        (
+            "docx_header_footer",
+            json!({ "path": doc, "kind": "header", "text": "x" }),
+        ),
+        (
+            "docx_notes_edit",
+            json!({ "path": doc, "action": "add", "target": "/body/p[1]", "text": "x" }),
+        ),
+        (
+            "docx_export_pdf",
+            json!({ "path": doc, "output_path": dir.path().join("out.pdf") }),
+        ),
     ] {
         let blocked = mcp_call(&handler, true, tool, args).await;
         assert!(tool_failed(&blocked), "{tool}: {blocked}");
     }
+    assert!(!dir.path().join("out.pdf").exists());
     assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
 }
 
@@ -750,7 +749,7 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
         ("docx_table_edit", table("in.docx")),
         ("docx_image_insert", image("in.docx", "logo.png")),
     ] {
-        args["height_mm"] = json!(10);
+        args["dry_run"] = json!(true);
         let unknown_arg = mcp_call(&handler, false, tool, args).await;
         assert!(tool_failed(&unknown_arg), "{tool}: {unknown_arg}");
     }
@@ -879,7 +878,7 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 14);
+    assert_eq!(tool_names(&body).len(), 19);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),
@@ -1156,34 +1155,33 @@ fn cli_parses_ko_stats_and_set_formatting_flags() {
     ])
     .unwrap();
     match set.command {
-        Some(Command::Set {
-            highlight,
-            vert_align,
-            space_before_pt,
-            space_after_pt,
-            line_spacing,
-            indent_left_pt,
-            track_changes: true,
-            ..
-        }) => {
-            assert_eq!(highlight.as_deref(), Some("yellow"));
-            assert_eq!(vert_align, Some(VertAlign::Superscript));
-            assert_eq!((space_before_pt, space_after_pt), (Some(6.0), Some(12.5)));
-            assert_eq!((line_spacing, indent_left_pt), (Some(1.5), Some(-18.0)));
+        Some(Command::Set(args)) => {
+            assert_eq!(args.highlight.as_deref(), Some("yellow"));
+            assert_eq!(args.vert_align, Some(VertAlign::Superscript));
+            assert_eq!(
+                (args.space_before_pt, args.space_after_pt),
+                (Some(6.0), Some(12.5))
+            );
+            assert_eq!(
+                (args.line_spacing, args.indent_left_pt),
+                (Some(1.5), Some(-18.0))
+            );
+            assert!(args.track_changes);
         }
         other => panic!("unexpected {other:?}"),
     }
     let plain = parse(&["set", "c.docx", "/body/p[1]", "--text", "hi"]).unwrap();
-    assert!(matches!(
-        plain.command,
-        Some(Command::Set {
-            highlight: None,
-            vert_align: None,
-            line_spacing: None,
-            track_changes: false,
-            ..
-        })
-    ));
+    match plain.command {
+        Some(Command::Set(args)) => {
+            assert!(
+                args.highlight.is_none()
+                    && args.vert_align.is_none()
+                    && args.line_spacing.is_none()
+                    && !args.track_changes
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
     let bad = ["set", "c.docx", "/body/p[1]", "--text", "x", "--vert-align"];
     assert!(parse(&[&bad[..], &["sideways"]].concat()).is_err());
     assert!(parse(&[&bad[..], &["subscript"]].concat()).is_ok());
