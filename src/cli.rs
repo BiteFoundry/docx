@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
-    CellVAlign, DiffKind, EditOutcome, FillOutcome, HeaderFooterKind, HeaderFooterSlot, NoteKind,
-    PageNumberStyle, ParagraphAlign, RevisionKind, TabAlign, TabLeader, TabStop, VertAlign,
+    CellVAlign, DiffKind, EditOutcome, FillOutcome, HeaderFooterKind, HeaderFooterSlot,
+    MarkdownRevisionView, NoteKind, PageNumberStyle, ParagraphAlign, RevisionKind, TabAlign,
+    TabLeader, TabStop, VertAlign,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
 use clap::{Args, Parser, Subcommand};
@@ -75,6 +76,40 @@ pub struct ExportArgs {
     /// PDF to write (must differ from the document)
     #[arg(short, long)]
     pub output: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ImportMdArgs {
+    /// UTF-8 Markdown file (CommonMark with GFM tables, footnotes and strikethrough)
+    pub file: PathBuf,
+    /// Document to create; a file that is already there is replaced
+    #[arg(short, long)]
+    pub output: PathBuf,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportMdArgs {
+    pub file: PathBuf,
+    /// Tracked changes to show: accepted, original, or marked ({++inserted++} and ~~deleted~~)
+    #[arg(long, value_parser = parse_choice::<MarkdownRevisionView>, default_value = "accepted")]
+    pub revisions: MarkdownRevisionView,
+    /// Markdown file to write (default: print the Markdown)
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportRtfArgs {
+    pub file: PathBuf,
+    /// RTF file to write (default: print the RTF)
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
     #[arg(long)]
     pub json: bool,
 }
@@ -738,6 +773,12 @@ pub enum Command {
     },
     /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf>
     Export(Box<ExportArgs>),
+    /// Create a document from a Markdown file: docx import-md <FILE> -o <OUT>
+    ImportMd(ImportMdArgs),
+    /// Print the document as clean GitHub-flavored Markdown, or write it with -o
+    ExportMd(ExportMdArgs),
+    /// Print the document as RTF, or write it with -o
+    ExportRtf(ExportRtfArgs),
     /// Change the paper, margins and page numbering of a section
     PageSetup(Box<PageSetupArgs>),
     /// Set, clear or inherit a section's header
@@ -809,6 +850,9 @@ impl Cli {
             Some(Command::Sanitize(args)) => args.json,
             Some(Command::Table(args)) => args.json,
             Some(Command::Export(args)) => args.json,
+            Some(Command::ImportMd(args)) => args.json,
+            Some(Command::ExportMd(args)) => args.json,
+            Some(Command::ExportRtf(args)) => args.json,
             Some(Command::PageSetup(args)) => args.json,
             Some(Command::Header(args) | Command::Footer(args)) => args.json,
             _ => false,
@@ -1082,6 +1126,22 @@ pub async fn run(cli: Cli) -> Result<()> {
                 result.bytes_written
             );
             Ok(())
+        }
+        Command::ImportMd(args) => {
+            let result = ops::import_md(&args.file, &args.output)?;
+            if args.json {
+                return print_json(&result);
+            }
+            println!("Imported Markdown: {}", clean(&result.output));
+            Ok(())
+        }
+        Command::ExportMd(args) => {
+            let result = ops::export_md(&args.file, args.revisions, args.output.as_deref())?;
+            print_export("Markdown", &result, args.json)
+        }
+        Command::ExportRtf(args) => {
+            let result = ops::export_rtf(&args.file, args.output.as_deref())?;
+            print_export("RTF", &result, args.json)
         }
         Command::PageSetup(args) => {
             let a = *args;
@@ -1508,6 +1568,20 @@ fn print_comments(file: &Path, json: bool) -> Result<()> {
 
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+/// The exported text itself, `Exported RTF: out.rtf` when it went to a file, or the whole result
+/// with `--json`.
+fn print_export(what: &str, result: &ops::ExportTextResult, json: bool) -> Result<()> {
+    if json {
+        return print_json(result);
+    }
+    match (&result.content, &result.output) {
+        (Some(content), _) => print!("{content}"),
+        (None, Some(output)) => println!("Exported {what}: {}", clean(output)),
+        (None, None) => {}
+    }
     Ok(())
 }
 

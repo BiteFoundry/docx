@@ -2,7 +2,8 @@
 //! `/api/revisions`, `/api/comments`, `/api/fill`, `/api/new`, `/api/set`, `/api/table`,
 //! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes`,
 //! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`, `/api/styles`,
-//! `/api/sanitize`) plus Streamable HTTP `/mcp`.
+//! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`) plus Streamable HTTP
+//! `/mcp`.
 
 use std::{
     collections::BTreeMap,
@@ -19,7 +20,8 @@ use axum::{
     Json, Router,
 };
 use bitefoundry_docx::{
-    CommentItem, DocDiff, DocOutline, DocStats, DocxError, NoteItem, RevisionItem, StyleSummary,
+    CommentItem, DocDiff, DocOutline, DocStats, DocxError, MarkdownRevisionView, NoteItem,
+    RevisionItem, StyleSummary,
 };
 use bitefoundry_serve::{
     bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
@@ -30,10 +32,10 @@ use serde_json::Value;
 use crate::{
     mcp::{DocxMcp, SERVER_NAME},
     ops::{
-        self, CommentEditParams, CompareResult, EditResult, FillResult, Forced, HeaderFooterParams,
-        InsertImageParams, NewResult, NoteEditParams, OutsideRoot, PageSetupParams, PathScope,
-        ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SanitizeResult,
-        SetParagraphParams, TableEditParams,
+        self, CommentEditParams, CompareResult, EditResult, ExportTextResult, FillResult, Forced,
+        HeaderFooterParams, ImportMdResult, InsertImageParams, NewResult, NoteEditParams,
+        OutsideRoot, PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams,
+        SanitizeParams, SanitizeResult, SetParagraphParams, TableEditParams,
     },
     pdf::PdfExportOutcome,
 };
@@ -161,6 +163,29 @@ struct ExportBody {
     output_path: String,
 }
 
+#[derive(Deserialize)]
+struct ExportMdQuery {
+    path: String,
+    #[serde(default)]
+    revisions: MarkdownRevisionView,
+}
+
+#[derive(Deserialize)]
+struct ExportMdBody {
+    path: String,
+    output_path: String,
+    #[serde(default)]
+    revisions: MarkdownRevisionView,
+}
+
+/// Exactly one of `markdown_path` and `markdown`.
+#[derive(Deserialize)]
+struct ImportMdBody {
+    output_path: String,
+    markdown_path: Option<String>,
+    markdown: Option<String>,
+}
+
 fn forbidden(err: OutsideRoot) -> ApiError {
     ApiError::forbidden(err.to_string())
 }
@@ -220,6 +245,15 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/export/pdf", post(http_export_pdf))
         .route("/api/styles", get(http_styles))
         .route("/api/sanitize", post(http_sanitize))
+        .route("/api/import/md", post(http_import_md))
+        .route(
+            "/api/export/md",
+            get(http_export_md).post(http_export_md_file),
+        )
+        .route(
+            "/api/export/rtf",
+            get(http_export_rtf).post(http_export_rtf_file),
+        )
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -515,6 +549,64 @@ async fn http_sanitize(
     let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
     Ok(Json(
         ops::sanitize(&path, &output, body.params).map_err(op_error)?,
+    ))
+}
+
+async fn http_import_md(
+    State(state): State<AppState>,
+    body: Result<Json<ImportMdBody>, JsonRejection>,
+) -> Result<Json<ImportMdResult>, ApiError> {
+    let body = writable(&state, body)?;
+    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let source = match &body.markdown_path {
+        Some(raw) => Some(existing(&state, raw, "Markdown file")?),
+        None => None,
+    };
+    Ok(Json(
+        ops::import_md_from(source.as_deref(), body.markdown.as_deref(), &output)
+            .map_err(op_error)?,
+    ))
+}
+
+async fn http_export_md(
+    State(state): State<AppState>,
+    Query(q): Query<ExportMdQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let path = document(&state, &q.path)?;
+    let result = ops::export_md(&path, q.revisions, None).map_err(op_error)?;
+    Ok(Json(result.keyed("markdown")))
+}
+
+async fn http_export_md_file(
+    State(state): State<AppState>,
+    body: Result<Json<ExportMdBody>, JsonRejection>,
+) -> Result<Json<ExportTextResult>, ApiError> {
+    let body = writable(&state, body)?;
+    let path = document(&state, &body.path)?;
+    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    Ok(Json(
+        ops::export_md(&path, body.revisions, Some(&output)).map_err(op_error)?,
+    ))
+}
+
+async fn http_export_rtf(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let path = document(&state, &q.path)?;
+    let result = ops::export_rtf(&path, None).map_err(op_error)?;
+    Ok(Json(result.keyed("rtf")))
+}
+
+async fn http_export_rtf_file(
+    State(state): State<AppState>,
+    body: Result<Json<ExportBody>, JsonRejection>,
+) -> Result<Json<ExportTextResult>, ApiError> {
+    let body = writable(&state, body)?;
+    let path = document(&state, &body.path)?;
+    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    Ok(Json(
+        ops::export_rtf(&path, Some(&output)).map_err(op_error)?,
     ))
 }
 

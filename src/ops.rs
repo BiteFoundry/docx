@@ -10,18 +10,22 @@ use anyhow::{bail, Context, Result};
 /// What `sanitize` removes: the engine's options, as sent by `docx sanitize`, MCP and HTTP.
 pub use bitefoundry_docx::SanitizeOptions as SanitizeParams;
 use bitefoundry_docx::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, CommentItem, CompareOutcome, DocDiff, DocEdit,
-    DocOutline, DocStats, DocTarget, DocumentProtection, DocxDocument, EditOptions, EditOutcome,
-    FillOutcome, GetContent, HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, InlineSegment,
-    ListKind, ListSpec, NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders,
-    ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome,
-    StyleSummary, StyledRunInput, TabStop, TableData, VertAlign,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, CleanMarkdownOptions, CommentItem,
+    CompareOutcome, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
+    DocxDocument, EditOptions, EditOutcome, FillOutcome, GetContent, HeaderFooterAction,
+    HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind, ListSpec, MarkdownRevisionView,
+    NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders, ParagraphIndent,
+    ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome, StyleSummary,
+    StyledRunInput, TabStop, TableData, VertAlign,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::pdf::{self, PdfExportOutcome};
+use crate::{
+    md_import,
+    pdf::{self, PdfExportOutcome},
+};
 
 /// Target read by `get` when none is given.
 pub const DEFAULT_TARGET: &str = "/body";
@@ -951,6 +955,123 @@ pub fn export_pdf(path: &Path, output: &Path) -> Result<PdfExportOutcome> {
     let mut outcome = pdf::export_docx_to_pdf(&open(path)?, Some(path), output)?;
     outcome.output = shown(output);
     Ok(outcome)
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImportMdResult {
+    pub output: String,
+}
+
+/// An export as text: `content` when it was returned, `output` when it was written to a file.
+#[derive(Debug, Serialize)]
+pub struct ExportTextResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    pub bytes: usize,
+}
+
+impl ExportTextResult {
+    /// `{ "<key>": content, "bytes": n }`, as MCP and HTTP return an export that is not a file.
+    pub fn keyed(&self, key: &str) -> Value {
+        json!({ key: self.content, "bytes": self.bytes })
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    canonicalize_existing_ancestor(a) == canonicalize_existing_ancestor(b)
+}
+
+/// Writes `dst` through a sibling temp file, so it is replaced only by a complete file.
+fn write_replacing(dst: &Path, data: &[u8]) -> Result<()> {
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dst.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let written = fs::write(&tmp, data).and_then(|()| fs::rename(&tmp, dst));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("cannot write {}", shown(dst)))
+}
+
+/// Writes the UTF-8 Markdown file `md_path` as a new document to `dst_docx`.
+pub fn import_md(md_path: &Path, dst_docx: &Path) -> Result<ImportMdResult> {
+    if same_file(md_path, dst_docx) {
+        bail!("output {} is the Markdown file itself", shown(dst_docx));
+    }
+    let markdown = fs::read_to_string(md_path)
+        .with_context(|| format!("cannot read {} as UTF-8 Markdown", shown(md_path)))?;
+    import_md_str(&markdown, dst_docx)
+}
+
+/// Writes Markdown text (GFM tables, footnotes, strikethrough) as a new document to `dst_docx`.
+pub fn import_md_str(markdown: &str, dst_docx: &Path) -> Result<ImportMdResult> {
+    let markdown = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let doc = md_import::parse_markdown(markdown);
+    DocxDocument::from_markdown_doc_save(&doc, dst_docx)?;
+    Ok(ImportMdResult {
+        output: shown(dst_docx),
+    })
+}
+
+/// [`import_md`] or [`import_md_str`], as MCP and HTTP send them: exactly one of the two.
+pub fn import_md_from(
+    md_path: Option<&Path>,
+    markdown: Option<&str>,
+    dst_docx: &Path,
+) -> Result<ImportMdResult> {
+    match (md_path, markdown) {
+        (Some(path), None) => import_md(path, dst_docx),
+        (None, Some(text)) => import_md_str(text, dst_docx),
+        _ => bail!("pass exactly one of markdown_path and markdown"),
+    }
+}
+
+/// The document as clean GFM, returned, or written to `output`, which must not be the document.
+pub fn export_md(
+    src_docx: &Path,
+    revisions: MarkdownRevisionView,
+    output: Option<&Path>,
+) -> Result<ExportTextResult> {
+    let markdown = open(src_docx)?.to_clean_markdown(&CleanMarkdownOptions { revisions });
+    let bytes = markdown.len();
+    let Some(dst) = output else {
+        return Ok(ExportTextResult {
+            content: Some(markdown),
+            output: None,
+            bytes,
+        });
+    };
+    if same_file(src_docx, dst) {
+        bail!("output {} is the document itself", shown(dst));
+    }
+    write_replacing(dst, markdown.as_bytes())?;
+    Ok(ExportTextResult {
+        content: None,
+        output: Some(shown(dst)),
+        bytes,
+    })
+}
+
+/// The document as RTF, returned, or written to `output`; the engine refuses an `output` that
+/// is the document.
+pub fn export_rtf(src_docx: &Path, output: Option<&Path>) -> Result<ExportTextResult> {
+    let doc = open(src_docx)?;
+    let Some(dst) = output else {
+        let rtf = doc.to_rtf()?;
+        return Ok(ExportTextResult {
+            bytes: rtf.len(),
+            content: Some(rtf),
+            output: None,
+        });
+    };
+    doc.export_rtf_save(dst)?;
+    let size = fs::metadata(dst).with_context(|| format!("cannot read {}", shown(dst)))?;
+    Ok(ExportTextResult {
+        content: None,
+        output: Some(shown(dst)),
+        bytes: usize::try_from(size.len()).unwrap_or(usize::MAX),
+    })
 }
 
 /// Paper, margins and page numbering of one section, as sent by `docx page-setup`, MCP and HTTP.

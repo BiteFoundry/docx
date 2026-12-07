@@ -119,7 +119,7 @@ fn tool_failed(reply: &Value) -> bool {
     reply["error"].is_object() || reply["result"]["isError"] == true
 }
 
-const READ_TOOLS: [&str; 8] = [
+const READ_TOOLS: [&str; 10] = [
     "docx_outline",
     "docx_get",
     "docx_revisions_list",
@@ -128,6 +128,8 @@ const READ_TOOLS: [&str; 8] = [
     "docx_diff",
     "docx_notes_list",
     "docx_styles_list",
+    "docx_export_md",
+    "docx_export_rtf",
 ];
 
 // ---------------------------------------------------------------- CLI parsing
@@ -565,12 +567,12 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_twenty_one_tools_and_read_only_hides_and_refuses_writes() {
+async fn mcp_exposes_twenty_six_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names[..8], READ_TOOLS);
+    assert_eq!(names[..10], READ_TOOLS);
     assert_eq!(
-        names[8..],
+        names[10..],
         [
             "docx_fill",
             "docx_new",
@@ -584,7 +586,10 @@ async fn mcp_exposes_twenty_one_tools_and_read_only_hides_and_refuses_writes() {
             "docx_compare",
             "docx_revisions_review",
             "docx_comments_edit",
-            "docx_sanitize"
+            "docx_sanitize",
+            "docx_import_md",
+            "docx_export_md_file",
+            "docx_export_rtf_file"
         ]
     );
     for tool in handler.tools() {
@@ -598,8 +603,8 @@ async fn mcp_exposes_twenty_one_tools_and_read_only_hides_and_refuses_writes() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 21);
-    assert_eq!(tool_names(&rw)[8..].len(), 13);
+    assert_eq!(tool_names(&rw).len(), 26);
+    assert_eq!(tool_names(&rw)[10..].len(), 16);
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
             .await
@@ -667,11 +672,24 @@ async fn mcp_exposes_twenty_one_tools_and_read_only_hides_and_refuses_writes() {
             json!({ "path": doc, "output_path": dir.path().join("out.pdf") }),
         ),
         ("docx_sanitize", json!({ "path": doc, "output_path": out })),
+        (
+            "docx_import_md",
+            json!({ "output_path": out, "markdown": "# 제목" }),
+        ),
+        (
+            "docx_export_md_file",
+            json!({ "path": doc, "output_path": dir.path().join("out.md") }),
+        ),
+        (
+            "docx_export_rtf_file",
+            json!({ "path": doc, "output_path": dir.path().join("out.rtf") }),
+        ),
     ] {
         let blocked = mcp_call(&handler, true, tool, args).await;
         assert!(tool_failed(&blocked), "{tool}: {blocked}");
     }
     assert!(!dir.path().join("out.pdf").exists() && !out.exists());
+    assert!(!dir.path().join("out.md").exists() && !dir.path().join("out.rtf").exists());
     assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
     let styles = mcp_call(&handler, true, "docx_styles_list", json!({ "path": doc })).await;
     assert!(!tool_failed(&styles), "{styles}");
@@ -908,7 +926,7 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 21);
+    assert_eq!(tool_names(&body).len(), 26);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),

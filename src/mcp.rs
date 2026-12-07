@@ -2,11 +2,13 @@
 //! `docx_comments_list`, `docx_fill`, `docx_new`, `docx_set_paragraph`, `docx_table_edit`,
 //! `docx_image_insert`, `docx_compare`, `docx_revisions_review`, `docx_comments_edit`,
 //! `docx_notes_list`, `docx_styles_list`, `docx_page_setup`, `docx_header_footer`,
-//! `docx_notes_edit`, `docx_export_pdf`, `docx_sanitize`) over stdio and HTTP `/mcp`.
+//! `docx_notes_edit`, `docx_export_pdf`, `docx_sanitize`, `docx_export_md`, `docx_export_rtf`,
+//! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`) over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use bitefoundry_docx::MarkdownRevisionView;
 use bitefoundry_mcp::{
     run_stdio, Args, BoxFuture, McpError, McpHandler, McpServerConfig, McpToolDef, ToolCallOutput,
 };
@@ -70,6 +72,7 @@ impl DocxMcp {
             "additionalProperties": false
         });
         let path_only = || schema(json!({ "path": path }), &["path"]);
+        let revisions = json!({ "type": "string", "enum": ["accepted", "original", "marked"], "default": "accepted", "description": "Tracked changes: accepted shows insertions and leaves deletions out, original the reverse, marked shows insertions as {++text++} and deletions as ~~text~~" });
         // The look properties of docx_set_paragraph, apart from the rest: one `json!` object with
         // all of them is past the macro recursion limit.
         let set_look = json!({
@@ -160,6 +163,16 @@ impl DocxMcp {
             McpToolDef::read_only(
                 "docx_styles_list",
                 "Paragraph styles: id (the value docx_set_paragraph style takes), name, heading level, resolved font, size, color, bold, italic, alignment and which one is the default",
+                path_only(),
+            ),
+            McpToolDef::read_only(
+                "docx_export_md",
+                "The document body as clean GitHub-flavored Markdown without target paths: headings, lists, quotes, code blocks, pipe tables, links and footnotes. Returns markdown and its size in bytes",
+                schema(json!({ "path": path, "revisions": revisions }), &["path"]),
+            ),
+            McpToolDef::read_only(
+                "docx_export_rtf",
+                "The document as RTF with Korean text as Unicode escapes. Returns rtf and its size in bytes",
                 path_only(),
             ),
             McpToolDef::write(
@@ -457,6 +470,41 @@ impl DocxMcp {
                         "accept_revisions": { "type": "boolean", "default": true },
                         "force_unprotect": { "type": "boolean", "default": false, "description": "Sanitize a protected document anyway and remove its protection from the copy" },
                         "strip_signatures": strip_signatures
+                    }),
+                    &["path", "output_path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_import_md",
+                "Create a document at output_path from Markdown (CommonMark with GFM tables, footnotes and strikethrough), given as the file markdown_path or as the text markdown: exactly one of the two. Replaces a file that is already there",
+                schema(
+                    json!({
+                        "output_path": { "type": "string", "description": "Where to create the .docx" },
+                        "markdown_path": { "type": "string", "description": "UTF-8 Markdown file to read" },
+                        "markdown": { "type": "string", "description": "Markdown text" }
+                    }),
+                    &["output_path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_export_md_file",
+                "Write the document body as clean GitHub-flavored Markdown to output_path, which must differ from path. Returns the bytes written",
+                schema(
+                    json!({
+                        "path": path,
+                        "output_path": { "type": "string", "description": "Where to write the Markdown" },
+                        "revisions": revisions
+                    }),
+                    &["path", "output_path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_export_rtf_file",
+                "Write the document as RTF to output_path, which must differ from path. Returns the bytes written",
+                schema(
+                    json!({
+                        "path": path,
+                        "output_path": { "type": "string", "description": "Where to write the RTF" }
                     }),
                     &["path", "output_path"],
                 ),
@@ -857,6 +905,55 @@ impl McpHandler for DocxMcp {
                     let params = params::<SanitizeParams>(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::sanitize(&path, &output, params).map_err(op_error)?,
+                    )
+                }
+                "docx_export_md"
+                | "docx_export_md_file"
+                | "docx_export_rtf"
+                | "docx_export_rtf_file" => {
+                    let (md, to_file) = (name.contains("_md"), name.ends_with("_file"));
+                    let known = [
+                        Some("path"),
+                        to_file.then_some("output_path"),
+                        md.then_some("revisions"),
+                    ];
+                    args.reject_unknown(&known.into_iter().flatten().collect::<Vec<_>>())?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = match to_file {
+                        true => Some(self.path(&args.required_str("output_path")?)?),
+                        false => None,
+                    };
+                    let output = output.as_deref();
+                    let result = match args.get("revisions") {
+                        _ if !md => ops::export_rtf(&path, output),
+                        Some(view) => ops::export_md(&path, params(view)?, output),
+                        None => ops::export_md(&path, MarkdownRevisionView::default(), output),
+                    }
+                    .map_err(op_error)?;
+                    match (to_file, md) {
+                        (true, _) => ToolCallOutput::json_structured(&result),
+                        (false, true) => ToolCallOutput::json_structured(&result.keyed("markdown")),
+                        (false, false) => ToolCallOutput::json_structured(&result.keyed("rtf")),
+                    }
+                }
+                "docx_import_md" => {
+                    args.reject_unknown(&["output_path", "markdown_path", "markdown"])?;
+                    let output = self.path(&args.required_str("output_path")?)?;
+                    let source = match args.optional_str("markdown_path")? {
+                        Some(raw) => Some(self.path(&raw)?),
+                        None => None,
+                    };
+                    // as it is: `optional_str` would trim the indent of a leading code block
+                    let markdown = match args.get("markdown") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(text)) => Some(text.as_str()),
+                        Some(_) => {
+                            return Err(McpError::invalid_params("'markdown' must be a string"))
+                        }
+                    };
+                    ToolCallOutput::json_structured(
+                        &ops::import_md_from(source.as_deref(), markdown, &output)
+                            .map_err(op_error)?,
                     )
                 }
                 other => Err(McpError::unknown_tool(other)),
