@@ -192,11 +192,13 @@ impl TableBlock {
             cells: r.cells.iter().map(cell).collect(),
             grid_before: r.grid_before,
             tbl_header: r.tbl_header,
+            cant_split: false,
         };
         self.footprints = resolve_table_footprints(&TableData {
             path: String::new(),
             rows: self.rows.iter().map(row).collect(),
             grid_cols_dxa: Vec::new(),
+            width: None,
             style: None,
             borders: None,
         });
