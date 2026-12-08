@@ -6,9 +6,9 @@ use std::collections::HashMap;
 
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
-    BodyBlock, CellFootprint, DocxDocument, FloatingAnchor, FloatingWrap, HeaderFooterKind,
-    HeaderFooterSlot, InlineSegment, NoteKind, PageFieldKind, ParagraphAlign, SectionBreakType,
-    SectionSetup, StyledRunInput, VertAlign, WrapSide,
+    BodyBlock, CellFootprint, ChartSummary, DocxDocument, FloatingAnchor, FloatingWrap,
+    HeaderFooterKind, HeaderFooterSlot, InlineSegment, NoteKind, PageFieldKind, ParagraphAlign,
+    SectionBreakType, SectionSetup, StyledRunInput, VertAlign, WrapSide,
 };
 use cosmic_text::{Buffer, Cursor, Edit, FontSystem};
 
@@ -31,6 +31,11 @@ pub const CELL_PARA_GAP_PX: i32 = 4;
 pub const FLOAT_PAD_PX: i32 = 6;
 /// Room above and below an equation.
 pub const EQUATION_PAD_PX: i32 = 4;
+/// Fill of the summary card of a chart.
+pub const CHART_FILL_RGB: [u8; 3] = [0xF3, 0xF4, 0xF6];
+/// How many series a chart card lists, and how many categories or values of one.
+const CHART_MAX_SERIES: usize = 6;
+const CHART_MAX_VALUES: usize = 8;
 /// Narrowest strip beside a floating drawing that text still flows in.
 const MIN_WRAP_W_PX: i32 = 48;
 
@@ -201,6 +206,15 @@ pub struct PageEquation {
     pub latex: String,
 }
 
+/// The summary card of a chart of a body paragraph on its page, below that paragraph: a box
+/// holding the type, title, categories and series of the chart as text.
+pub struct PageChart {
+    /// `(x, y, w, h)` in logical 96 dpi px relative to sheet top-left.
+    pub rect_px: (i32, i32, i32, i32),
+    /// Its lines, [`FLOAT_PAD_PX`] inside the box.
+    pub paras: Vec<ResolvedStoryPara>,
+}
+
 /// One physical printed/rendered page sheet.
 pub struct PageSheet {
     pub page_index: usize,
@@ -234,6 +248,8 @@ pub struct PageSheet {
     pub floats: Vec<PageFloat>,
     /// Equations of the body paragraphs on this page.
     pub equations: Vec<PageEquation>,
+    /// Summary cards of the charts of the body paragraphs on this page.
+    pub charts: Vec<PageChart>,
 }
 
 /// Result of hit-testing a stacked Paginated Canvas logical coordinate against body content.
@@ -834,7 +850,8 @@ impl PageLayout {
                     slice.kind,
                     PageSliceKind::Paragraph { block_idx: b, .. } if b == block_idx
                 ) {
-                    if !sheet.floats.is_empty() || !sheet.equations.is_empty() {
+                    let boxes = !sheet.equations.is_empty() || !sheet.charts.is_empty();
+                    if !sheet.floats.is_empty() || boxes {
                         return false;
                     }
                     found += 1;
@@ -1002,6 +1019,39 @@ fn story(
         out.push(para);
     }
     out
+}
+
+/// The lines of the summary card of `chart`: its heading, its categories and its series.
+fn chart_lines(chart: &ChartSummary) -> Vec<String> {
+    let listed = |items: &[String]| {
+        let shown = items.iter().take(CHART_MAX_VALUES);
+        let shown = shown.map(String::as_str).collect::<Vec<_>>().join(", ");
+        match items.len().saturating_sub(CHART_MAX_VALUES) {
+            0 => shown,
+            more => format!("{shown} (+{more} more)"),
+        }
+    };
+    let mut head = "Chart".to_string();
+    if !chart.chart_type.is_empty() {
+        head += &format!(" ({})", chart.chart_type);
+    }
+    if let Some(title) = chart.title.as_deref().filter(|t| !t.is_empty()) {
+        head += &format!(": {title}");
+    }
+    let mut lines = vec![head];
+    if !chart.categories.is_empty() {
+        lines.push(format!("Categories: {}", listed(&chart.categories)));
+    }
+    for (i, series) in chart.series.iter().take(CHART_MAX_SERIES).enumerate() {
+        let name = series.name.clone();
+        let name = name.unwrap_or_else(|| format!("Series {}", i + 1));
+        lines.push(format!("{name}: {}", listed(&series.values)));
+    }
+    if chart.series.len() > CHART_MAX_SERIES {
+        let more = chart.series.len() - CHART_MAX_SERIES;
+        lines.push(format!("+{more} more series"));
+    }
+    lines
 }
 
 fn stack_height(paras: &[ResolvedStoryPara]) -> i32 {
@@ -1282,7 +1332,10 @@ impl Flow<'_> {
     /// Nothing is on the page yet.
     fn blank(&self) -> bool {
         let page = self.out.pages.last();
-        page.is_none_or(|p| p.slices.is_empty() && p.footnotes.is_empty() && p.equations.is_empty())
+        page.is_none_or(|p| {
+            let boxes = p.equations.is_empty() && p.charts.is_empty();
+            p.slices.is_empty() && p.footnotes.is_empty() && boxes
+        })
     }
 
     /// Nothing is in the column yet.
@@ -1310,18 +1363,21 @@ impl Flow<'_> {
         (self.col_used, self.col_break) = (false, false);
     }
 
-    /// The equations of the section on the last page.
-    fn section_equations(&self) -> impl Iterator<Item = &PageEquation> {
+    /// The rects of the equations and the chart cards of the section on the last page.
+    fn section_boxes(&self) -> impl Iterator<Item = (i32, i32, i32, i32)> + '_ {
         let page = self.out.pages.last();
         let equations = page.map_or(&[][..], |p| &p.equations);
-        equations.iter().filter(|e| e.rect_px.1 >= self.col_top)
+        let charts = page.map_or(&[][..], |p| &p.charts);
+        let rects = equations.iter().map(|e| e.rect_px);
+        let rects = rects.chain(charts.iter().map(|c| c.rect_px));
+        rects.filter(|r| r.1 >= self.col_top)
     }
 
-    /// Bottom of what the section has on the last page: its slices and its equations.
+    /// Bottom of what the section has on the last page: its slices, equations and chart cards.
     fn placed_bottom(&self) -> Option<i32> {
         let slices = self.out.pages.last().map_or(&[][..], |p| &p.slices);
         let placed = slices.get(self.sec_from..).unwrap_or(&[]);
-        let equations = self.section_equations().map(|e| e.rect_px.1 + e.rect_px.3);
+        let equations = self.section_boxes().map(|r| r.1 + r.3);
         placed
             .iter()
             .map(|s| s.y_px + s.h_px)
@@ -1384,7 +1440,7 @@ impl Flow<'_> {
         let (n, top) = (self.cols.len(), self.col_top);
         let even = self.cols.iter().all(|c| c.1 == self.cols[0].1);
         let kept = self.col_break || !self.excl.is_empty() || self.docx.no_column_balance();
-        if n < 2 || !even || kept || self.section_equations().next().is_some() {
+        if n < 2 || !even || kept || self.section_boxes().next().is_some() {
             return false;
         }
         let last = self.out.pages.len() - 1;
@@ -1577,6 +1633,7 @@ impl Flow<'_> {
             column_separators: Vec::new(),
             floats: Vec::new(),
             equations: Vec::new(),
+            charts: Vec::new(),
         });
         self.y = g.top;
         self.begin_columns();
@@ -1863,6 +1920,38 @@ impl Flow<'_> {
                 latex: eq.latex.clone(),
             });
             self.y = (self.y + h).max(floor);
+        }
+        // Below them, a summary card for each chart of the paragraph.
+        let charts = docx.charts().iter();
+        for chart in charts.filter(|c| Some(c.para_path.as_str()) == path) {
+            let px = |emu: i64| (emu / EMU_PER_PX as i64) as i32;
+            let w = chart
+                .width_emu
+                .map_or(width, |emu| px(emu).min(width).max(24));
+            let text_w = (w - 2 * FLOAT_PAD_PX).max(1);
+            let (mut paras, mut at) = (Vec::new(), 0);
+            for (nth, text) in chart_lines(chart).into_iter().enumerate() {
+                let run = StyledRunInput {
+                    text,
+                    bold: nth == 0,
+                    ..StyledRunInput::default()
+                };
+                let mut para = story_para(self.fonts, vec![run], ParagraphAlign::Left, text_w);
+                para.y_offset_px = at;
+                at += para.height_px;
+                paras.push(para);
+            }
+            let h = at + 2 * FLOAT_PAD_PX;
+            if h > self.avail() && !self.fresh() {
+                close(self, open, units.len(), left);
+                self.advance();
+                left = self.cols[self.col].0;
+                open = (units.len(), self.y);
+            }
+            self.col_used = true;
+            let rect_px = (left, self.y, w, h);
+            self.page().charts.push(PageChart { rect_px, paras });
+            self.y += h + FLOAT_PAD_PX;
         }
         close(self, open, units.len(), left);
         self.y += px(spacing.and_then(|s| s.after_twips));

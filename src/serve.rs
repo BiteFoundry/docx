@@ -6,7 +6,7 @@
 //! `/api/render/png`, `/api/styles`,
 //! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/fields`,
 //! `/api/merge`, `/api/toc/update`, `/api/toc/insert`, `/api/sdt`, `/api/sdt/insert`, `/api/watermark`, `/api/columns`,
-//! `/api/textboxes`, `/api/textbox`, `/api/equations`, `/api/equation`) plus Streamable HTTP
+//! `/api/textboxes`, `/api/textbox`, `/api/equations`, `/api/equation`, `/api/charts`) plus Streamable HTTP
 //! `/mcp`.
 
 use std::{
@@ -37,9 +37,9 @@ use crate::{
     mcp::{DocxMcp, SERVER_NAME},
     merge_cli::{MergeBatchResult, MergeParams},
     ops::{
-        self, BatchParams, ColumnsParams, CommentEditParams, CompareResult, DeleteBlockParams,
-        EditResult, EquationEditParams, EquationsResult, ExportTextResult, FieldsResult,
-        FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams,
+        self, BatchParams, ChartsResult, ColumnsParams, CommentEditParams, CompareResult,
+        DeleteBlockParams, EditResult, EquationEditParams, EquationsResult, ExportTextResult,
+        FieldsResult, FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams,
         InsertParagraphParams, NewResult, NoteEditParams, OutsideRoot, PageSetupParams, PathScope,
         ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtInsertParams,
         SdtListResult, SdtSetParams, SetParagraphParams, TableEditParams, TextboxListResult,
@@ -313,6 +313,7 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/textbox", post(http_textbox_set))
         .route("/api/equations", get(http_equations))
         .route("/api/equation", post(http_equation_edit))
+        .route("/api/charts", get(http_charts))
         .with_state(AppState {
             scope: Arc::new(scope),
             read_only,
@@ -822,6 +823,14 @@ async fn http_equations(
 ) -> Result<Json<EquationsResult>, ApiError> {
     let path = document(&state, &q.path)?;
     Ok(Json(ops::equations(&path).map_err(op_error)?))
+}
+
+async fn http_charts(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<ChartsResult>, ApiError> {
+    let path = document(&state, &q.path)?;
+    Ok(Json(ops::charts(&path).map_err(op_error)?))
 }
 
 async fn http_equation_edit(

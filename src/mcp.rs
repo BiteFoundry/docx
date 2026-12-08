@@ -7,7 +7,7 @@
 //! `docx_merge`, `docx_toc_update`, `docx_sdt_list`, `docx_watermark_get`, `docx_sdt_set`,
 //! `docx_watermark_set`, `docx_textboxes_list`, `docx_equations_list`, `docx_columns_set`, `docx_textbox_set`,
 //! `docx_equation_edit`, `docx_render_pages`, `docx_insert_paragraph`, `docx_delete_block`, `docx_batch`,
-//! `docx_toc_insert`, `docx_sdt_insert`)
+//! `docx_toc_insert`, `docx_sdt_insert`, `docx_charts_list`)
 //! over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
@@ -233,6 +233,11 @@ impl DocxMcp {
             McpToolDef::read_only(
                 "docx_equations_list",
                 "Equations of the body and its tables: target path (the target docx_equation_edit takes for set), para_path of the paragraph that holds it, index in that paragraph, display (on a line of its own), latex, and nodes, the equation as a tree",
+                path_only(),
+            ),
+            McpToolDef::read_only(
+                "docx_charts_list",
+                "Charts of the body and its tables, from the data each chart caches: target path, para_path of the paragraph that holds it, chart_type (column, bar, line, pie, ...; several kinds joined with +), title, width_emu and height_emu, categories, and series with name and values",
                 path_only(),
             ),
             McpToolDef::write(
@@ -1416,7 +1421,8 @@ impl McpHandler for DocxMcp {
                 "docx_sdt_list"
                 | "docx_watermark_get"
                 | "docx_textboxes_list"
-                | "docx_equations_list" => {
+                | "docx_equations_list"
+                | "docx_charts_list" => {
                     args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     match name {
@@ -1426,6 +1432,9 @@ impl McpHandler for DocxMcp {
                         "docx_equations_list" => ToolCallOutput::json_structured(
                             &ops::equations(&path).map_err(op_error)?,
                         ),
+                        "docx_charts_list" => {
+                            ToolCallOutput::json_structured(&ops::charts(&path).map_err(op_error)?)
+                        }
                         "docx_sdt_list" => {
                             ToolCallOutput::json_structured(&ops::sdts(&path).map_err(op_error)?)
                         }
