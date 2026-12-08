@@ -577,7 +577,7 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_forty_one_tools_and_read_only_hides_and_refuses_writes() {
+async fn mcp_exposes_forty_two_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names[..15], READ_TOOLS);
@@ -609,7 +609,8 @@ async fn mcp_exposes_forty_one_tools_and_read_only_hides_and_refuses_writes() {
             "docx_equation_edit",
             "docx_render_pages",
             "docx_insert_paragraph",
-            "docx_delete_block"
+            "docx_delete_block",
+            "docx_batch"
         ]
     );
     for tool in handler.tools() {
@@ -623,8 +624,8 @@ async fn mcp_exposes_forty_one_tools_and_read_only_hides_and_refuses_writes() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 41);
-    assert_eq!(tool_names(&rw)[15..].len(), 26);
+    assert_eq!(tool_names(&rw).len(), 42);
+    assert_eq!(tool_names(&rw)[15..].len(), 27);
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
             .await
@@ -953,7 +954,7 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 41);
+    assert_eq!(tool_names(&body).len(), 42);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),

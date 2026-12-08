@@ -1,5 +1,6 @@
 //! Hardened loopback HTTP API (`/api/outline`, `/api/stats`, `/api/get`, `/api/diff`,
-//! `/api/revisions`, `/api/comments`, `/api/fill`, `/api/new`, `/api/set`, `/api/table`,
+//! `/api/revisions`, `/api/comments`, `/api/fill`, `/api/new`, `/api/set`, `/api/batch`,
+//! `/api/table`,
 //! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes`,
 //! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`,
 //! `/api/render/png`, `/api/styles`,
@@ -36,13 +37,13 @@ use crate::{
     mcp::{DocxMcp, SERVER_NAME},
     merge_cli::{MergeBatchResult, MergeParams},
     ops::{
-        self, ColumnsParams, CommentEditParams, CompareResult, DeleteBlockParams, EditResult,
-        EquationEditParams, EquationsResult, ExportTextResult, FieldsResult, FillResult, Forced,
-        HeaderFooterParams, ImportMdResult, InsertImageParams, InsertParagraphParams, NewResult,
-        NoteEditParams, OutsideRoot, PageSetupParams, PathScope, ResizeImageParams,
-        ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtListResult, SdtSetParams,
-        SetParagraphParams, TableEditParams, TextboxListResult, TextboxSetParams, WatermarkParams,
-        WatermarkResult,
+        self, BatchParams, ColumnsParams, CommentEditParams, CompareResult, DeleteBlockParams,
+        EditResult, EquationEditParams, EquationsResult, ExportTextResult, FieldsResult,
+        FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams,
+        InsertParagraphParams, NewResult, NoteEditParams, OutsideRoot, PageSetupParams, PathScope,
+        ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtListResult,
+        SdtSetParams, SetParagraphParams, TableEditParams, TextboxListResult, TextboxSetParams,
+        WatermarkParams, WatermarkResult,
     },
     pdf::PdfExportOutcome,
     render_png::RenderPagesOutcome,
@@ -274,6 +275,7 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/set", post(http_set))
         .route("/api/insert", post(http_insert))
         .route("/api/delete", post(http_delete))
+        .route("/api/batch", post(http_batch))
         .route("/api/table", post(http_table))
         .route("/api/image", post(http_image))
         .route("/api/compare", post(http_compare))
@@ -442,6 +444,13 @@ async fn http_delete(
     body: Result<Json<EditBody<DeleteBlockParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
     http_edit(&state, body, ops::delete_block)
+}
+
+async fn http_batch(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<BatchParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::batch)
 }
 
 async fn http_table(

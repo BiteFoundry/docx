@@ -957,6 +957,25 @@ pub struct DeleteArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct BatchArgs {
+    pub file: PathBuf,
+    /// The edits in order: a JSON array such as
+    /// '[{"op":"insert_paragraph","after":"/body/p[1]","text":"New"},{"op":"delete_block","target":"/body/p[3]"}]',
+    /// "-" to read it from stdin, or "@FILE". op is set_paragraph, insert_paragraph, delete_block
+    /// or table, with the fields "docx set", "insert", "delete" and "table" take over MCP and
+    /// HTTP; a path is that of the document as the edits before it left it
+    #[arg(long, value_name = "JSON|-|@FILE")]
+    pub ops: String,
+    /// Record every edit as a tracked change
+    #[arg(long)]
+    pub track_changes: bool,
+    #[command(flatten)]
+    pub save: SaveArgs,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct TableArgs {
     pub file: PathBuf,
     /// Table to change; not used by "insert" and "style-cell"
@@ -1035,6 +1054,8 @@ pub enum Command {
     Insert(Box<InsertArgs>),
     /// Remove one paragraph or one whole table: "/body/p[2]", "/body/tbl[1]"
     Delete(Box<DeleteArgs>),
+    /// Apply several set / insert / delete / table edits and save once: all of them or none
+    Batch(Box<BatchArgs>),
     /// Insert a table ("insert"), style one cell ("style-cell"), or change the table at
     /// <TABLE_PATH> such as "/body/tbl[1]" ("add-row", "del-row", "add-col", "del-col", "merge",
     /// "split")
@@ -1253,6 +1274,7 @@ impl Cli {
             Some(Command::Set(args)) => args.json,
             Some(Command::Insert(args)) => args.json,
             Some(Command::Delete(args)) => args.json,
+            Some(Command::Batch(args)) => args.json,
             Some(Command::New(args)) => args.json,
             Some(Command::Sanitize(args)) => args.json,
             Some(Command::Table(args)) => args.json,
@@ -1454,6 +1476,19 @@ pub async fn run(cli: Cli) -> Result<()> {
                 force_unprotect: a.save.force_unprotect,
             };
             let result = ops::delete_block(&a.file, a.save.output.as_deref(), params)?;
+            print_updated(&result, a.json)
+        }
+        Command::Batch(args) => {
+            let a = *args;
+            let params = ops::BatchParams {
+                ops: serde_json::from_str(&json_arg(&a.ops)?)
+                    .context("--ops is a JSON array of edits")?,
+                track_changes: a.track_changes,
+                author: a.save.author,
+                strip_signatures: a.save.strip_signatures,
+                force_unprotect: a.save.force_unprotect,
+            };
+            let result = ops::batch(&a.file, a.save.output.as_deref(), params)?;
             print_updated(&result, a.json)
         }
         Command::Table(args) => {

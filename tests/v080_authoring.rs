@@ -1,6 +1,7 @@
 //! v0.8.0 authoring: `set --runs` writes a paragraph as several formatted runs, `insert` adds a
-//! paragraph and `delete` removes a paragraph or a whole table, the same over CLI, MCP and
-//! HTTP, with `--read-only` and `--root` enforced.
+//! paragraph, `delete` removes a paragraph or a whole table and `batch` saves several of those
+//! and table edits together or not at all, the same over CLI, MCP and HTTP, with `--read-only`
+//! and `--root` enforced.
 
 use std::{
     fs,
@@ -646,6 +647,11 @@ async fn insert_and_delete_respect_read_only_and_root() {
             "/api/delete",
             json!({ "target": "/body/p[1]" }),
         ),
+        (
+            "docx_batch",
+            "/api/batch",
+            json!({ "ops": [{ "op": "delete_block", "target": "/body/p[1]" }] }),
+        ),
     ];
 
     let (read_only, token) = hardened(&root, true);
@@ -683,4 +689,228 @@ async fn insert_and_delete_respect_read_only_and_root() {
     assert_eq!(fs::read(&doc).unwrap(), before);
     assert_eq!(fs::read(&outside).unwrap(), before_outside);
     assert!(!outer.path().join("out.docx").exists());
+}
+
+// ------------------------------------------------------------------ batch
+
+/// A styled list item, a paragraph rewritten as runs, a second table with one more row, and a
+/// removed paragraph; each path is that of the document as the ops before it left it.
+const OPS: &str = r#"[
+    {"op": "insert_paragraph", "after": "/body/p[1]", "text": "item", "style": "Quote", "list": "bullet"},
+    {"op": "set_paragraph", "target": "/body/p[3]", "runs": [{"text": "Total: "}, {"text": "42", "bold": true}]},
+    {"op": "table", "action": "insert_table", "after": "/body/tbl[1]", "rows": 1, "cols": 2},
+    {"op": "table", "action": "add_row", "target": "/body/tbl[2]", "cells": ["a", "b"]},
+    {"op": "delete_block", "target": "/body/p[4]"}
+]"#;
+
+fn batch(doc: &Path, args: Value) -> anyhow::Result<ops::EditResult> {
+    ops::batch(doc, None, serde_json::from_value(args).unwrap())
+}
+
+#[tokio::test]
+async fn batch_applies_every_op_in_one_save_the_same_on_cli_mcp_and_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let [inline, from_file, by_mcp, by_http] =
+        ["inline.docx", "file.docx", "mcp.docx", "http.docx"].map(|n| sample(dir.path(), n));
+    let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let (app, token) = hardened(dir.path(), false);
+    let ops_file = dir.path().join("ops.json");
+    fs::write(&ops_file, format!("\u{feff}{OPS}")).unwrap();
+    let ops: Value = serde_json::from_str(OPS).unwrap();
+
+    let said = ok(&["batch", s(&inline), "--ops", OPS]);
+    assert!(said.starts_with("Updated "), "{said}");
+    let at_file = format!("@{}", s(&ops_file));
+    let result: Value =
+        serde_json::from_str(&ok(&["batch", s(&from_file), "--ops", &at_file, "--json"])).unwrap();
+    assert_eq!(
+        result["created_paths"],
+        json!(["/body/p[2]", "/body/tbl[2]"])
+    );
+    assert_eq!(result["applied"], 5);
+    let made = mcp_ok(
+        &handler,
+        "docx_batch",
+        json!({ "path": "mcp.docx", "ops": ops }),
+    )
+    .await;
+    assert_eq!(made["created_paths"], result["created_paths"]);
+    assert_eq!(made["applied"], 5);
+    let request = json!({ "path": "http.docx", "ops": ops });
+    let (status, made) = post(&app, &token, "/api/batch", request).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["created_paths"], result["created_paths"]);
+
+    assert_eq!(
+        blocks(&inline),
+        ["p:one", "p:item", "p:Total: 42", "tbl", "tbl"]
+    );
+    let item = paragraph(&inline, "/body/p[2]");
+    assert_eq!(item["style"], "Quote");
+    assert_eq!(item["list"]["ordered"], false);
+    assert_eq!(
+        paragraph(&inline, "/body/p[3]")["segments"][1]["bold"],
+        true
+    );
+    for (cell, text) in [("tc[1]", "a"), ("tc[2]", "b")] {
+        let target = format!("/body/tbl[2]/tr[2]/{cell}/p[1]");
+        assert_eq!(paragraph(&inline, &target)["text"], text);
+    }
+    for other in [&from_file, &by_mcp, &by_http] {
+        assert_eq!(body(&inline), body(other));
+    }
+
+    // the same refusals, and nothing written
+    let before = fs::read(&by_mcp).unwrap();
+    for (args, expected) in [
+        (
+            json!({ "ops": [{ "op": "delete_block", "target": "/body/p[1]" }, { "op": "delete_block", "target": "/body/p[1]/x" }] }),
+            "ops[1]: ",
+        ),
+        (
+            json!({ "ops": [{ "op": "delete_block", "target": "/body/p[1]", "track_changes": true }] }),
+            "ops[0]: track_changes is set once for the whole batch, beside ops",
+        ),
+        (
+            json!({ "track_changes": true, "ops": [{ "op": "delete_block", "target": "/body/tbl[1]" }] }),
+            "ops[0]: tracked changes are not supported when deleting a whole table",
+        ),
+        (
+            json!({ "ops": [{ "op": "insert_image", "image_path": "a.png" }] }),
+            "ops[0]: unknown variant `insert_image`",
+        ),
+    ] {
+        let mut args = args;
+        args["path"] = json!("mcp.docx");
+        let reply = mcp_call(&handler, false, "docx_batch", args.clone()).await;
+        assert!(tool_failed(&reply), "{reply}");
+        assert!(reply.to_string().contains(expected), "{reply}");
+        let (status, reply) = post(&app, &token, "/api/batch", args).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(reply.to_string().contains(expected), "{reply}");
+    }
+    let unknown = json!({ "path": "mcp.docx", "ops": [], "after": "/body/p[1]" });
+    assert!(tool_failed(
+        &mcp_call(&handler, false, "docx_batch", unknown).await
+    ));
+    assert_eq!(fs::read(&by_mcp).unwrap(), before);
+}
+
+#[test]
+fn batch_writes_nothing_when_one_op_fails_and_names_that_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = sample(dir.path(), "a.docx");
+    let before = fs::read(&doc).unwrap();
+    let insert = json!({ "op": "insert_paragraph", "text": "new" });
+
+    // a second op that cannot be read, one that names no block, and one the document lacks
+    for (second, expected) in [
+        (
+            json!({ "op": "delete_block", "target": "/body/p[1]/x" }),
+            "/body/p[1]/x",
+        ),
+        (
+            json!({ "op": "delete_block", "target": "/body" }),
+            "is not a paragraph or a table",
+        ),
+        (
+            json!({ "op": "table", "action": "add_row" }),
+            "needs a target table",
+        ),
+        (
+            json!({ "op": "set_paragraph", "target": "/body/p[1]", "text": "x", "runs": [] }),
+            "pass text or runs, not both",
+        ),
+        (json!({ "op": "delete_block" }), "missing field `target`"),
+        (json!({ "target": "/body/p[1]" }), "missing field `op`"),
+    ] {
+        let ops = json!([insert, second]).to_string();
+        let said = err(&["batch", s(&doc), "--ops", &ops]);
+        assert!(said.starts_with("error: ops[1]: "), "{said}");
+        assert!(said.contains(expected), "{said}");
+    }
+    let missing = json!([insert, { "op": "delete_block", "target": "/body/p[9]" }]).to_string();
+    assert!(err(&["batch", s(&doc), "--ops", &missing]).contains("/body/p[9]"));
+
+    // tracked changes are asked for once for the batch, and then a table cannot be removed
+    let tracked_table = batch(
+        &doc,
+        json!({ "track_changes": true, "ops": [insert, { "op": "delete_block", "target": "/body/tbl[1]" }] }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        format!("{tracked_table:#}"),
+        "ops[1]: tracked changes are not supported when deleting a whole table"
+    );
+
+    // what is set once for the batch is refused inside an op
+    for (key, value) in [
+        ("track_changes", json!(true)),
+        ("author", json!("Kim")),
+        ("strip_signatures", json!(false)),
+        ("force_unprotect", json!(true)),
+        ("path", json!("b.docx")),
+        ("output_path", json!("b.docx")),
+    ] {
+        let mut second = json!({ "op": "set_paragraph", "target": "/body/p[1]", "text": "x" });
+        second[key] = value;
+        let refused = batch(&doc, json!({ "ops": [insert, second] })).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!("ops[1]: {key} is set once for the whole batch, beside ops")
+        );
+    }
+    assert!(err(&["batch", s(&doc), "--ops", "{}"]).contains("--ops is a JSON array of edits"));
+    assert_eq!(fs::read(&doc).unwrap(), before);
+    assert!(!dir.path().join("b.docx").exists());
+}
+
+#[test]
+fn batch_takes_no_ops_and_tracks_every_op_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = sample(dir.path(), "a.docx");
+    let before = blocks(&doc);
+
+    let copy = dir.path().join("copy.docx");
+    let none: Value = serde_json::from_str(&ok(&[
+        "batch",
+        s(&doc),
+        "--ops",
+        "[]",
+        "-o",
+        s(&copy),
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(none["applied"], 0);
+    assert_eq!(blocks(&copy), before);
+    assert_eq!(
+        batch(&doc, json!({ "ops": [] })).unwrap().outcome.applied,
+        0
+    );
+    assert_eq!(blocks(&doc), before);
+
+    let ops = json!([
+        { "op": "insert_paragraph", "after": "/body/p[1]", "text": "added" },
+        { "op": "delete_block", "target": "/body/p[3]" }
+    ])
+    .to_string();
+    let tracked = ["--track-changes", "--author", "Kim", "--json"];
+    let result: Value =
+        serde_json::from_str(&ok(
+            &[&["batch", s(&doc), "--ops", &ops], &tracked[..]].concat()
+        ))
+        .unwrap();
+    assert!(result["tracked_revisions_added"].as_u64().unwrap() >= 2);
+    let kinds = ["/body/p[2]", "/body/p[3]"].map(|target| {
+        let segment = paragraph(&doc, target)["segments"][0].clone();
+        (segment["kind"].clone(), segment["author"].clone())
+    });
+    assert_eq!(
+        kinds,
+        [
+            (json!("inserted"), json!("Kim")),
+            (json!("deleted"), json!("Kim"))
+        ]
+    );
 }

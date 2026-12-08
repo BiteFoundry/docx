@@ -1105,8 +1105,16 @@ fn save_edit(
 pub fn table_edit(
     path: &Path,
     output: Option<&Path>,
-    params: TableEditParams,
+    mut params: TableEditParams,
 ) -> Result<EditResult> {
+    let author = params.author.take();
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edits = table_edit_edits(params)?;
+    save_edit(path, output, edits, author, strip, force, false)
+}
+
+/// The one edit of a `table` action; the save options of `params` are not used.
+pub(crate) fn table_edit_edits(params: TableEditParams) -> Result<Vec<DocEdit>> {
     let table_path = || -> Result<String> {
         let Some(raw) = params.target.as_deref() else {
             bail!("this table action needs a target table such as /body/tbl[1]");
@@ -1187,14 +1195,73 @@ pub fn table_edit(
             col: need(params.col, "col")?,
         },
     };
+    Ok(vec![edit])
+}
+
+/// One step of a `batch`: `op` names it and the other fields are those of its own command.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum BatchOp {
+    SetParagraph(Box<SetParagraphParams>),
+    InsertParagraph(Box<InsertParagraphParams>),
+    DeleteBlock { target: String },
+    Table(Box<TableEditParams>),
+}
+
+/// Several edits saved together, as sent by `docx batch`, MCP and HTTP.
+#[derive(Debug, Deserialize)]
+pub struct BatchParams {
+    /// The steps in order, each `{"op": "set_paragraph" | "insert_paragraph" | "delete_block" |
+    /// "table", ...}`; a step's paths are those of the document as the steps before it left it.
+    pub ops: Vec<Value>,
+    /// Record every step as a tracked change.
+    #[serde(default)]
+    pub track_changes: bool,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+fn batch_op_edits(op: BatchOp, track_changes: bool) -> Result<Vec<DocEdit>> {
+    match op {
+        BatchOp::SetParagraph(params) => set_paragraph_edits(*params),
+        BatchOp::InsertParagraph(params) => insert_paragraph_edits(*params),
+        BatchOp::DeleteBlock { target } => Ok(vec![delete_edit(&target, track_changes)?]),
+        BatchOp::Table(params) => table_edit_edits(*params),
+    }
+}
+
+/// Applies `params.ops` in order and saves once to `output` (default: in place); when one step
+/// fails nothing is written.
+pub fn batch(path: &Path, output: Option<&Path>, params: BatchParams) -> Result<EditResult> {
+    const BATCH_LEVEL: [&str; 6] = [
+        "track_changes",
+        "author",
+        "strip_signatures",
+        "force_unprotect",
+        "path",
+        "output_path",
+    ];
+    let mut edits = Vec::new();
+    for (i, raw) in params.ops.into_iter().enumerate() {
+        if let Some(key) = BATCH_LEVEL.iter().find(|k| raw.get(**k).is_some()) {
+            bail!("ops[{i}]: {key} is set once for the whole batch, beside ops");
+        }
+        let op: BatchOp = serde_json::from_value(raw).with_context(|| format!("ops[{i}]"))?;
+        edits
+            .extend(batch_op_edits(op, params.track_changes).with_context(|| format!("ops[{i}]"))?);
+    }
     save_edit(
         path,
         output,
-        vec![edit],
+        edits,
         params.author,
         params.strip_signatures,
         params.force_unprotect,
-        false,
+        params.track_changes,
     )
 }
 
