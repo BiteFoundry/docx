@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use bitefoundry_docx::{
@@ -46,7 +46,9 @@ use layout::{
 };
 pub use layout::{Focus, MarkupView};
 use paginate::PageLayout;
-use picker::{filter_families, font_families, FontPicker, StylePicker};
+use picker::{
+    filter_commands, filter_families, font_families, FontPicker, PalettePicker, StylePicker,
+};
 use render::{CanvasLook, PageMarks, PageView, PaperPalette, ViewportTransform};
 use undo::{UndoSnapshot, UndoStack};
 
@@ -155,7 +157,8 @@ const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 /// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
 const ZOOM_STOPS: [u16; 6] = [75, 90, 100, 125, 150, 200];
 
-const KEYMAP: [&str; 60] = [
+const KEYMAP: [&str; 62] = [
+    "Ctrl+Shift+P  command palette (F9)",
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
     "Ctrl+Z / Y    undo / redo",
@@ -213,6 +216,7 @@ const KEYMAP: [&str; 60] = [
     "Ctrl+P        export PDF",
     "F2 / S-Space  Hangul 2-beolsik",
     "F6            text viewer",
+    "F10           reload from disk",
     "F1            this help",
     "Esc           close panel",
     "Ctrl+Q        quit",
@@ -226,7 +230,8 @@ const REVISION_BAR: &str = "[Acc] [Rej] [All✓] [All✗]";
 const COMMENT_BAR: &str = "[+Add] [Reply] [Resolve] [Del]";
 const NOTE_BAR: &str = "[+Fn] [+En] [Edit] [Del]";
 
-/// Docked left panel. Only the font and the style picker take over the keyboard.
+/// Docked left panel. Only the font picker, the style picker and the command palette take over
+/// the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Panel {
     Outline,
@@ -235,6 +240,7 @@ pub enum Panel {
     Notes,
     Fonts(FontPicker),
     Styles(StylePicker),
+    Palette(PalettePicker),
     Help,
     Stats,
 }
@@ -294,6 +300,10 @@ pub enum Prompt {
         selector: String,
         value: String,
     },
+    /// `F10` with unsaved edits: `y` drops them and reads the file again.
+    ReloadConfirm,
+    /// `Ctrl+S` after the file changed on disk: `o` overwrites it, `F10` reads it again.
+    OverwriteExternal,
 }
 
 impl Prompt {
@@ -323,7 +333,7 @@ impl Prompt {
                 ..
             } => Some(replace),
             Self::Replace { find, .. } => Some(find),
-            Self::Quit | Self::TableAction => None,
+            Self::Quit | Self::TableAction | Self::ReloadConfirm | Self::OverwriteExternal => None,
         }
     }
 }
@@ -385,6 +395,10 @@ pub struct CanvasApp {
     saved_epoch: u64,
     originally_signed: bool,
     pub path: Option<PathBuf>,
+    /// Modification time and length of the file at `path` when it was last read or saved.
+    disk_stamp: Option<(SystemTime, u64)>,
+    /// The file changed on disk since then; the status bar says so until a reload or a save.
+    pub external_change: bool,
     author: String,
     caps: TerminalGraphicsCaps,
     swash: SwashCache,
@@ -479,6 +493,8 @@ impl CanvasApp {
             working_epoch: u64::from(launch.dirty),
             saved_epoch: 0,
             originally_signed,
+            disk_stamp: disk_stamp(launch.path.as_deref()),
+            external_change: false,
             path: launch.path,
             author: launch.author,
             caps: launch.caps,
@@ -605,22 +621,26 @@ impl CanvasApp {
         true
     }
 
+    fn view_state(&self) -> CanvasViewState {
+        CanvasViewState {
+            focus: self.focus(),
+            caret: self.caret(),
+            view_mode: self.view_mode,
+            zoom_pct: self.zoom_pct,
+            scroll_x_px: self.scroll_x_px,
+            scroll_y_px: self.vt.scroll_y_px,
+            dark_paper: self.dark_paper,
+            show_invisibles: self.show_invisibles,
+        }
+    }
+
     /// Hands the session back to the shell once [`Self::exit`] is set.
     pub fn into_exit(self) -> CanvasExit {
         match self.exit {
             Some(ExitRequest::SwitchToText) => {
                 let pending_edits = diff_to_edits(&self.baseline, &self.doc);
                 let dirty = !pending_edits.is_empty() || self.working_epoch != self.saved_epoch;
-                let view_state = CanvasViewState {
-                    focus: self.focus(),
-                    caret: self.caret(),
-                    view_mode: self.view_mode,
-                    zoom_pct: self.zoom_pct,
-                    scroll_x_px: self.scroll_x_px,
-                    scroll_y_px: self.vt.scroll_y_px,
-                    dark_paper: self.dark_paper,
-                    show_invisibles: self.show_invisibles,
-                };
+                let view_state = self.view_state();
                 CanvasExit::SwitchToText {
                     doc: self.docx,
                     path: self.path,
@@ -774,7 +794,14 @@ impl CanvasApp {
     }
 
     fn modal(&self) -> bool {
-        self.prompt.is_some() || matches!(self.panel, Some(Panel::Fonts(_) | Panel::Styles(_)))
+        self.prompt.is_some() || self.picker_open()
+    }
+
+    fn picker_open(&self) -> bool {
+        matches!(
+            self.panel,
+            Some(Panel::Fonts(_) | Panel::Styles(_) | Panel::Palette(_))
+        )
     }
 
     // ---- undo -------------------------------------------------------------------------------
@@ -2853,6 +2880,20 @@ impl CanvasApp {
                     Some(picker.selected),
                 )
             }
+            Some(Panel::Palette(picker)) => {
+                let items = filter_commands(&picker.query)
+                    .into_iter()
+                    .map(|entry| SidebarItem {
+                        label: format!("{}  {}", entry.title, entry.shortcut),
+                        target: None,
+                    })
+                    .collect();
+                (
+                    format!(" Command: {}_", picker.query),
+                    items,
+                    Some(picker.selected),
+                )
+            }
             Some(Panel::Help) => {
                 let items = KEYMAP
                     .iter()
@@ -2905,7 +2946,8 @@ impl CanvasApp {
         let (row, max) = match &mut self.panel {
             Some(
                 Panel::Fonts(FontPicker { selected, .. })
-                | Panel::Styles(StylePicker { selected, .. }),
+                | Panel::Styles(StylePicker { selected, .. })
+                | Panel::Palette(PalettePicker { selected, .. }),
             ) => (selected, last),
             Some(Panel::Revisions) => (&mut self.rev_selected, last.saturating_sub(1)),
             Some(Panel::Comments) => (&mut self.comment_selected, last.saturating_sub(1)),
@@ -2936,6 +2978,10 @@ impl CanvasApp {
             Some(Panel::Styles(picker)) => {
                 picker.selected = item;
                 return self.pick_style();
+            }
+            Some(Panel::Palette(picker)) => {
+                picker.selected = item;
+                return self.pick_command();
             }
             Some(Panel::Revisions | Panel::Comments | Panel::Notes) if item == 0 => {
                 // The buttons are drawn one column in.
@@ -3008,21 +3054,41 @@ impl CanvasApp {
         self.edit_active(|doc| doc.set_active_style_id(entry.id, entry.heading_level));
     }
 
-    /// Keys of the font and the style picker: both filter a list and pick a row of it.
+    /// `Ctrl+Shift+P` or `F9`: every command of the canvas, to search by name.
+    fn toggle_palette(&mut self) {
+        self.toggle_panel(Panel::Palette(PalettePicker::default()));
+    }
+
+    /// Closes the palette, then presses the shortcut of the picked command.
+    fn pick_command(&mut self) {
+        let Some(Panel::Palette(picker)) = &self.panel else {
+            return;
+        };
+        let chosen = filter_commands(&picker.query).get(picker.selected).copied();
+        self.set_panel(None);
+        if let Some(entry) = chosen {
+            self.handle_key(KeyEvent::new(entry.key.0, entry.key.1));
+        }
+    }
+
+    /// Keys of the font picker, the style picker and the command palette: each filters a list
+    /// and picks a row of it.
     fn picker_key(&mut self, key: KeyEvent) {
-        let (close, matches, styles) = match &self.panel {
+        let (close, matches) = match &self.panel {
             Some(Panel::Fonts(picker)) => {
                 let matches = filter_families(&self.families, &picker.query).len();
-                (KeyCode::F(5), matches, false)
+                (KeyCode::F(5), matches)
             }
-            Some(Panel::Styles(picker)) => (KeyCode::F(7), picker.matches().len(), true),
+            Some(Panel::Styles(picker)) => (KeyCode::F(7), picker.matches().len()),
+            Some(Panel::Palette(picker)) => (KeyCode::F(9), filter_commands(&picker.query).len()),
             _ => return,
         };
         let Some(
             Panel::Fonts(FontPicker { query, selected })
             | Panel::Styles(StylePicker {
                 query, selected, ..
-            }),
+            })
+            | Panel::Palette(PalettePicker { query, selected }),
         ) = &mut self.panel
         else {
             return;
@@ -3030,8 +3096,11 @@ impl CanvasApp {
         match key.code {
             KeyCode::Esc => self.set_panel(None),
             code if code == close => self.set_panel(None),
-            KeyCode::Enter if styles => self.pick_style(),
-            KeyCode::Enter => self.pick_font(),
+            KeyCode::Enter => match self.panel {
+                Some(Panel::Styles(_)) => self.pick_style(),
+                Some(Panel::Palette(_)) => self.pick_command(),
+                _ => self.pick_font(),
+            },
             KeyCode::Up => *selected = selected.saturating_sub(1),
             KeyCode::Down => *selected = (*selected + 1).min(matches.saturating_sub(1)),
             _ => {
@@ -3070,10 +3139,8 @@ impl CanvasApp {
         match (self.prompt.take(), key.code) {
             (Some(Prompt::Quit), KeyCode::Char('s' | 'S')) => match self.path.clone() {
                 Some(path) => {
-                    self.save(path);
-                    if !self.dirty() {
-                        self.exit = Some(ExitRequest::Quit);
-                    }
+                    self.quit_after_save = true;
+                    self.save_in_place(path);
                 }
                 None => {
                     self.quit_after_save = true;
@@ -3084,6 +3151,20 @@ impl CanvasApp {
             (Some(Prompt::Quit), KeyCode::Esc) => {}
             (Some(Prompt::Quit), _) => self.prompt = Some(Prompt::Quit),
             (Some(_), KeyCode::Esc) => self.quit_after_save = false,
+            (Some(Prompt::ReloadConfirm), KeyCode::Char('y' | 'Y')) => self.reload(),
+            (Some(Prompt::OverwriteExternal), KeyCode::Char('o' | 'O')) => {
+                if let Some(path) = self.path.clone() {
+                    self.save(path);
+                    self.quit_if_saved();
+                }
+            }
+            (Some(Prompt::OverwriteExternal), KeyCode::F(10)) => {
+                self.quit_after_save = false;
+                self.reload_from_disk();
+            }
+            (Some(Prompt::ReloadConfirm | Prompt::OverwriteExternal), _) => {
+                self.quit_after_save = false;
+            }
             (Some(Prompt::SaveAs(name)), KeyCode::Enter) => {
                 if name.trim().is_empty() {
                     self.prompt = Some(Prompt::SaveAs(name));
@@ -3513,6 +3594,8 @@ impl CanvasApp {
                 self.saved_epoch = self.working_epoch;
                 self.originally_signed = self.docx.outline().digitally_signed;
                 self.path = Some(dst);
+                self.disk_stamp = disk_stamp(self.path.as_deref());
+                self.external_change = false;
                 self.clamp_focus();
                 if let Some(p) = self.para_mut() {
                     p.set_caret(caret);
@@ -3526,6 +3609,80 @@ impl CanvasApp {
             }
             Err(err) => self.status = format!("Save failed: {err}"),
         }
+    }
+
+    /// Whether the file changed on disk since it was read or saved, as of this call: `true`
+    /// once for each change, which also raises [`Self::external_change`]. A file that cannot be
+    /// read right now, as in the middle of another program's save, counts as unchanged.
+    pub fn disk_changed(&mut self) -> bool {
+        let now = disk_stamp(self.path.as_deref());
+        if now.is_none() || now == self.disk_stamp {
+            return false;
+        }
+        self.disk_stamp = now;
+        self.external_change = true;
+        true
+    }
+
+    /// `Ctrl+S`: saves to the file of the document, after asking when another program changed
+    /// that file, since the save would write over that change.
+    fn save_in_place(&mut self, path: PathBuf) {
+        self.disk_changed();
+        if self.external_change {
+            self.end_composition();
+            self.prompt = Some(Prompt::OverwriteExternal);
+        } else {
+            self.save(path);
+            self.quit_if_saved();
+        }
+    }
+
+    /// Quits when the save that `S` of the quit prompt asked for went through.
+    fn quit_if_saved(&mut self) {
+        if std::mem::take(&mut self.quit_after_save) && !self.dirty() {
+            self.exit = Some(ExitRequest::Quit);
+        }
+    }
+
+    /// `F10`: reads the file again, after asking when that drops unsaved edits.
+    fn reload_from_disk(&mut self) {
+        self.end_composition();
+        if self.dirty() {
+            self.prompt = Some(Prompt::ReloadConfirm);
+        } else {
+            self.reload();
+        }
+    }
+
+    /// Starts over from the file on disk with the view, the caret and the clipboard kept. A
+    /// file that does not open leaves the document as it is.
+    fn reload(&mut self) {
+        let Some(path) = self.path.clone() else {
+            self.status = "Nothing to reload: the document has no file yet".to_string();
+            return;
+        };
+        let docx = match DocxDocument::open(&path) {
+            Ok(docx) => docx,
+            Err(err) => {
+                self.status = format!("Reload failed: {err}");
+                return;
+            }
+        };
+        let launch = CanvasLaunch {
+            path: Some(path),
+            author: self.author.clone(),
+            caps: self.caps,
+            pending_edits: Vec::new(),
+            hangul_mode: self.hangul_mode,
+            dirty: false,
+            view_state: Some(self.view_state()),
+        };
+        let mut app = Self::new(docx, launch, (self.vt.term_w, self.vt.term_h));
+        std::mem::swap(&mut app.clipboard, &mut self.clipboard);
+        // The tracker knows which Kitty images are up; the first frame clears and resends them.
+        std::mem::swap(&mut app.tracker, &mut self.tracker);
+        app.status = "Reloaded from disk".to_string();
+        *self = app;
     }
 
     /// Copies the selected text with its formatting, one clipboard paragraph per paragraph.
@@ -3571,7 +3728,8 @@ impl CanvasApp {
             Panel::Fonts(FontPicker { query, selected })
             | Panel::Styles(StylePicker {
                 query, selected, ..
-            }),
+            })
+            | Panel::Palette(PalettePicker { query, selected }),
         ) = &mut self.panel
         {
             self.prompt_composer.flush();
@@ -3593,7 +3751,7 @@ impl CanvasApp {
         if self.prompt.is_some() {
             return self.prompt_key(key);
         }
-        if matches!(self.panel, Some(Panel::Fonts(_) | Panel::Styles(_))) {
+        if self.picker_open() {
             return self.picker_key(key);
         }
         // A content control that has the keyboard takes Space and Enter before the text does.
@@ -3622,7 +3780,12 @@ impl CanvasApp {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Char(ch) if ctrl => self.ctrl_key(ch.to_ascii_lowercase(), shift),
+            // The Kitty keyboard protocol reports `Ctrl+Shift+P` as `P` without Shift. On
+            // Windows Caps Lock gives `P` as well, so only Unix reads the case.
+            KeyCode::Char(ch) if ctrl => {
+                let shift = shift || (cfg!(unix) && ch.is_ascii_uppercase());
+                self.ctrl_key(ch.to_ascii_lowercase(), shift);
+            }
             KeyCode::Char('o' | 'O') if alt => self.toggle_panel(Panel::Outline),
             KeyCode::Char('c' | 'C') if alt && shift => self.begin_comment(),
             KeyCode::Char('c' | 'C') if alt => self.toggle_panel(Panel::Comments),
@@ -3712,6 +3875,8 @@ impl CanvasApp {
             KeyCode::F(4) => self.resize_font(2),
             KeyCode::F(5) => self.toggle_fonts(),
             KeyCode::F(7) => self.toggle_styles(),
+            KeyCode::F(9) => self.toggle_palette(),
+            KeyCode::F(10) => self.reload_from_disk(),
             KeyCode::F(6) => {
                 self.end_composition();
                 self.format_painter = None;
@@ -3829,7 +3994,7 @@ impl CanvasApp {
             }
             ('s', false) if self.path.is_some() => {
                 if let Some(path) = self.path.clone() {
-                    self.save(path);
+                    self.save_in_place(path);
                 }
             }
             ('s', _) => {
@@ -3853,7 +4018,8 @@ impl CanvasApp {
                 });
             }
             ('g', true) => self.toggle_panel(Panel::Stats),
-            ('p', _) => {
+            ('p', true) => self.toggle_palette(),
+            ('p', false) => {
                 self.end_composition();
                 let pdf = self.path.as_ref().map(|p| p.with_extension("pdf"));
                 let pdf = pdf.map_or("document.pdf".to_string(), |p| p.display().to_string());
@@ -4147,6 +4313,12 @@ impl CanvasApp {
             Some(Prompt::SdtValue { value, .. }) => {
                 format!(" Control value: {value}_   (Enter set · Esc cancel)")
             }
+            Some(Prompt::ReloadConfirm) => {
+                " Unsaved edits — press y to reload from disk, any other key to keep".into()
+            }
+            Some(Prompt::OverwriteExternal) => {
+                " File changed on disk — o overwrite, F10 reload, Esc cancel".into()
+            }
             None => {
                 let stats = self.doc_stats();
                 // The page in the middle of the print view, and its zoom.
@@ -4160,8 +4332,14 @@ impl CanvasApp {
                     "" => String::new(),
                     said => format!("{said} │ "),
                 };
+                // Stays until a reload or a save, whatever is said after it.
+                let changed = if self.external_change {
+                    "File changed on disk — F10 reload │ "
+                } else {
+                    ""
+                };
                 format!(
-                    " {}자 · {}단어 │ {said}{}{} · render {:.1}ms · encode {:.1}ms · {}/{} rows",
+                    " {}자 · {}단어 │ {changed}{said}{}{} · render {:.1}ms · encode {:.1}ms · {}/{} rows",
                     stats.chars_with_spaces,
                     stats.words,
                     page.unwrap_or_default(),
@@ -4329,6 +4507,12 @@ impl CanvasApp {
         flush_kitty_cleanup_if_used(out, self.tracker.was_kitty_used())?;
         out.flush()
     }
+}
+
+/// Modification time and length of the file at `path`; `None` when there is none to read.
+fn disk_stamp(path: Option<&Path>) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path?).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// Applies one key to a single-line prompt input. With `hangul` set, letters compose 2-beolsik
@@ -4512,6 +4696,18 @@ pub fn run_canvas(doc: DocxDocument, launch: CanvasLaunch) -> Result<CanvasExit>
         app.emit_frame(&mut out)?;
         out.flush()?;
         sync.finish()?;
+        // An idle second looks at the file on disk and paints only when it has just changed.
+        let changed = loop {
+            if event::poll(Duration::from_secs(1))? {
+                break false;
+            }
+            if app.disk_changed() {
+                break true;
+            }
+        };
+        if changed {
+            continue;
+        }
         app.handle_event(event::read()?);
         // Drain what is already queued so fast typing or dragging paints once.
         while app.exit.is_none() && event::poll(Duration::ZERO)? {
