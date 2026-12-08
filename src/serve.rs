@@ -1,7 +1,8 @@
 //! Hardened loopback HTTP API (`/api/outline`, `/api/stats`, `/api/get`, `/api/diff`,
 //! `/api/revisions`, `/api/comments`, `/api/fill`, `/api/new`, `/api/set`, `/api/table`,
 //! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes`,
-//! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`, `/api/styles`,
+//! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`,
+//! `/api/render/png`, `/api/styles`,
 //! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/fields`,
 //! `/api/merge`, `/api/toc/update`, `/api/sdt`, `/api/watermark`, `/api/columns`,
 //! `/api/textboxes`, `/api/textbox`, `/api/equations`, `/api/equation`) plus Streamable HTTP
@@ -43,6 +44,7 @@ use crate::{
         TextboxSetParams, WatermarkParams, WatermarkResult,
     },
     pdf::PdfExportOutcome,
+    render_png::RenderPagesOutcome,
     toc_update::TocUpdateResult,
 };
 
@@ -167,6 +169,15 @@ struct EditBody<P> {
 struct ExportBody {
     path: String,
     output_path: String,
+    markup: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenderBody {
+    path: String,
+    out_dir: String,
+    pages: Option<String>,
+    markup: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -270,6 +281,7 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/page-setup", post(http_page_setup))
         .route("/api/header-footer", post(http_header_footer))
         .route("/api/export/pdf", post(http_export_pdf))
+        .route("/api/render/png", post(http_render_png))
         .route("/api/styles", get(http_styles))
         .route("/api/sanitize", post(http_sanitize))
         .route("/api/import/md", post(http_import_md))
@@ -569,7 +581,24 @@ async fn http_export_pdf(
     let body = writable(&state, body)?;
     let path = document(&state, &body.path)?;
     let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
-    Ok(Json(ops::export_pdf(&path, &output).map_err(op_error)?))
+    let markup = ops::markup_view(body.markup.as_deref()).map_err(op_error)?;
+    Ok(Json(
+        ops::export_pdf_as(&path, &output, markup).map_err(op_error)?,
+    ))
+}
+
+async fn http_render_png(
+    State(state): State<AppState>,
+    body: Result<Json<RenderBody>, JsonRejection>,
+) -> Result<Json<RenderPagesOutcome>, ApiError> {
+    let body = writable(&state, body)?;
+    let path = document(&state, &body.path)?;
+    let out_dir = state.scope.resolve(&body.out_dir).map_err(forbidden)?;
+    let markup = ops::markup_view(body.markup.as_deref()).map_err(op_error)?;
+    let pages = body.pages.as_deref();
+    Ok(Json(
+        ops::render_pages(&path, &out_dir, pages, markup).map_err(op_error)?,
+    ))
 }
 
 async fn http_styles(

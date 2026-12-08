@@ -21,7 +21,9 @@ use krilla::color::rgb;
 use krilla::destination::{Destination, XyzDestination};
 use krilla::geom::{PathBuilder, Point, Rect, Size, Transform};
 use krilla::image::Image as KrillaImage;
+use krilla::metadata::Metadata;
 use krilla::num::NormalizedF32;
+use krilla::outline::{Outline, OutlineNode};
 use krilla::page::{Page, PageSettings};
 use krilla::paint::{Fill, FillRule, Stroke};
 use krilla::surface::Surface;
@@ -30,13 +32,14 @@ use krilla::{Data, Document};
 use serde::Serialize;
 
 use crate::canvas::layout::{
-    glyph_highlight, glyph_shading, run_leaders, shown_text, watermark_buffer, BoxPaint,
-    CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind, MarkupView, DEFAULT_FONT, INK,
+    glyph_highlight, glyph_shading, run_leaders, watermark_buffer, BoxPaint, CanvasBlock,
+    CanvasDoc, InlineAnchor, InlineAnchorKind, MarkupView, ParaBlock, DEFAULT_FONT, DELETED_COLOR,
+    INK,
 };
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
-    paginate, PageLayout, PageSheet, PageSliceKind, PaginatedTable, ResolvedStoryPara,
-    CELL_PAD_X_PX, EQUATION_PAD_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
+    extras, paginate, shown, PageLayout, PageSheet, PageSliceKind, PaginatedTable,
+    ResolvedStoryPara, CELL_PAD_X_PX, EQUATION_PAD_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
 };
 use crate::canvas::table::TableBlock;
 
@@ -344,9 +347,29 @@ struct Painter<'a> {
     links: Vec<(Rect, String)>,
     /// Text watermark behind every page.
     watermark: Option<&'a WatermarkSpec>,
+    /// How tracked changes print.
+    markup: MarkupView,
 }
 
+/// The text a buffer was shaped from: its runs, the note references in them and, for a paragraph
+/// of the body or of a cell, the paragraph with whether its page breaks are line breaks.
+type TextSource<'a> = (
+    &'a [StyledRunInput],
+    &'a [InlineAnchor],
+    Option<(&'a ParaBlock, bool)>,
+);
+
 impl Painter<'_> {
+    /// The bar left of a paragraph with tracked changes, 3 px wide from `x`, as the canvas
+    /// draws it.
+    fn revision_bar(&self, surface: &mut Surface<'_>, p: &ParaBlock, (x, y, h): (i32, i32, i32)) {
+        if p.has_revisions && self.markup != MarkupView::NoMarkup {
+            let (r, g, b, a) = DELETED_COLOR.as_rgba_tuple();
+            let pt = |v: i32| v as f32 * PX_TO_PT;
+            fill_rect_pt(surface, pt(x), pt(y), pt(3), pt(h), [r, g, b, a]);
+        }
+    }
+
     /// Draws the watermark about the centre of `sheet`, turned up to the right when it is
     /// diagonal. It is drawn before the page's own content, which so lies over it.
     fn watermark(&mut self, surface: &mut Surface<'_>, sheet: &PageSheet) -> Result<()> {
@@ -406,37 +429,33 @@ impl Painter<'_> {
     /// Draws visual lines `lines` of `buffer`, whose top-left is at `(ox, oy)` px on the page:
     /// highlights, glyphs, underlines, strike-throughs and the marks of the note references in
     /// `anchors`. The links of `runs`, the text the buffer was shaped from, are kept for the page.
+    /// The buffer also holds what [`extras`] lists, which the offsets of links and marks skip.
     fn text(
         &mut self,
         surface: &mut Surface<'_>,
         buffer: &Buffer,
-        (runs, anchors): (&[StyledRunInput], &[InlineAnchor]),
+        (runs, anchors, own): TextSource<'_>,
         lines: Range<usize>,
         (ox, oy): (f32, f32),
     ) -> Result<()> {
-        // The buffer's text is what is drawn for the runs, with a line break more at each page
-        // break.
-        let (src, mut shaped, mut starts) = (shown_text(runs), String::new(), Vec::new());
+        // Where each line of the buffer starts in its text, the lines joined by line breaks.
+        let (mut starts, mut len) = (Vec::new(), 0);
         for line in &buffer.lines {
-            starts.push(shaped.len());
-            shaped.push_str(line.text());
-            shaped.push('\n');
+            starts.push(len);
+            len += line.text().len() + 1;
         }
-        let to_shaped = |at: usize| {
-            let (src, shaped) = (src.as_bytes(), shaped.as_bytes());
-            let (mut i, mut j) = (0, 0);
-            while i < at.min(src.len()) && j < shaped.len() {
-                i += usize::from(src[i] == shaped[j]);
-                j += 1;
-            }
-            j
-        };
+        let extra = own.map_or_else(Vec::new, |(p, breaks)| {
+            extras(p, len.saturating_sub(1), breaks)
+        });
+        let to_shaped = |at: usize| shown(&extra, at);
         let (mut links, mut at) = (Vec::new(), 0);
         for run in runs {
-            if let Some(target) = &run.hyperlink {
-                links.push((to_shaped(at), to_shaped(at + run.text.len()), target));
+            let end = at + run.text.len();
+            if let Some(target) = run.hyperlink.as_ref().filter(|_| end > at) {
+                // The link ends with its last byte: a deletion after it is not part of it.
+                links.push((to_shaped(at), to_shaped(end - 1) + 1, target));
             }
-            at += run.text.len();
+            at = end;
         }
         let marks = anchors.iter().filter_map(|a| match &a.kind {
             InlineAnchorKind::NoteRef { display_mark, .. } => {
@@ -530,7 +549,8 @@ impl Painter<'_> {
     ) -> Result<()> {
         for para in paras {
             let at = (x as f32, (y + para.y_offset_px) as f32);
-            self.text(surface, &para.buffer, (&para.runs, &[]), 0..usize::MAX, at)?;
+            let src = (&para.runs[..], &[][..], None);
+            self.text(surface, &para.buffer, src, 0..usize::MAX, at)?;
         }
         Ok(())
     }
@@ -590,12 +610,13 @@ impl Painter<'_> {
                 let width = edge(right) - CELL_PAD_X_PX - x;
                 let rect = (x, y, width, para.height_px);
                 draw_box(surface, &p.box_paint(rect, (true, true), p.join));
+                self.revision_bar(surface, p, (edge(f.col_start) + 3, y, para.height_px));
                 let (x, y) = (x as f32, y as f32);
                 if let Some(list) = &p.list {
                     let metrics = para.buffer.metrics();
                     self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
                 }
-                let src = (&p.runs[..], &p.inline_anchors[..]);
+                let src = (&p.runs[..], &p.inline_anchors[..], Some((p, false)));
                 self.text(surface, &para.buffer, src, 0..usize::MAX, (x, y))?;
             }
             surface.pop();
@@ -728,11 +749,13 @@ impl Painter<'_> {
                     if let Some(paint) = layout.para_box(sheet, nth, blocks) {
                         draw_box(surface, &paint);
                     }
+                    let bar_x = slice.x_px - para.left_indent_px - 12;
+                    self.revision_bar(surface, src, (bar_x, slice.y_px, slice.h_px));
                     if let Some(list) = src.list.as_ref().filter(|_| *is_first) {
                         let metrics = para.buffer.metrics();
                         self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
                     }
-                    let text = (&src.runs[..], &src.inline_anchors[..]);
+                    let text = (&src.runs[..], &src.inline_anchors[..], Some((src, true)));
                     self.text(surface, &para.buffer, text, *line_start..*line_end, (x, y))?;
                     let images = src.images.iter().zip(&para.image_rects);
                     // A floating drawing is drawn with the floats of its page.
@@ -819,15 +842,82 @@ impl Painter<'_> {
     }
 }
 
-/// Exports `docx` as it is saved to a searchable PDF at `output_path`; see
-/// [`export_canvas_draft_to_pdf`].
+/// The headings of the body as PDF bookmarks, each under the nearest heading of a lower level
+/// before it; a heading without text gets none. `None` for a document without headings.
+fn outline(layout: &PageLayout, blocks: &[CanvasBlock]) -> Option<Outline> {
+    let (mut out, mut open) = (Outline::new(), Vec::<(u8, OutlineNode)>::new());
+    let mut any = false;
+    // Closes the open headings of `level` and deeper, each into the heading above it.
+    let close = |open: &mut Vec<(u8, OutlineNode)>, out: &mut Outline, level: u8| {
+        while let Some((_, node)) = open.pop_if(|(l, _)| *l >= level) {
+            match open.last_mut() {
+                Some((_, parent)) => parent.push_child(node),
+                None => out.push_child(node),
+            }
+        }
+    };
+    for (page, sheet) in layout.pages.iter().enumerate() {
+        for slice in &sheet.slices {
+            let PageSliceKind::Paragraph {
+                block_idx,
+                is_first: true,
+                ..
+            } = &slice.kind
+            else {
+                continue;
+            };
+            let Some(CanvasBlock::Paragraph(p)) = blocks.get(*block_idx) else {
+                continue;
+            };
+            let (Some(level), text) = (p.heading_level, p.text()) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            close(&mut open, &mut out, level);
+            let top = Point::from_xy(0.0, slice.y_px as f32 * PX_TO_PT);
+            let node = OutlineNode::new(text.trim().to_string(), XyzDestination::new(page, top));
+            open.push((level, node));
+            any = true;
+        }
+    }
+    close(&mut open, &mut out, 0);
+    any.then_some(out)
+}
+
+/// The document properties a PDF viewer shows, from the core properties of `docx`.
+fn metadata(docx: &DocxDocument) -> Metadata {
+    let props = docx.core_properties();
+    Metadata::new()
+        .title(props.title.unwrap_or_default())
+        .authors(props.creator.into_iter().collect())
+        .description(props.subject.or(props.description).unwrap_or_default())
+        .keywords(props.keywords.into_iter().collect())
+        .creator("BiteFoundry docx".into())
+}
+
+/// Exports `docx` as it is saved to a searchable PDF at `output_path`, as if every tracked
+/// change was accepted; see [`export_canvas_draft_to_pdf`].
 pub fn export_docx_to_pdf(
     docx: &DocxDocument,
     source_path: Option<&Path>,
     output_path: &Path,
 ) -> Result<PdfExportOutcome> {
+    export_docx_to_pdf_with_markup(docx, source_path, output_path, MarkupView::NoMarkup)
+}
+
+/// [`export_docx_to_pdf`] with tracked changes printed as `markup` says: a bar beside each
+/// changed paragraph, and with [`MarkupView::All`] the insertions and deletions marked too.
+pub fn export_docx_to_pdf_with_markup(
+    docx: &DocxDocument,
+    source_path: Option<&Path>,
+    output_path: &Path,
+    markup: MarkupView,
+) -> Result<PdfExportOutcome> {
     let (mut doc, _) = CanvasDoc::from_docx(FontSystem::new(), docx, 600.0);
-    export_canvas_draft_to_pdf(&mut doc.fonts, &doc.blocks, docx, source_path, output_path)
+    let paths = (source_path, output_path);
+    export_draft(&mut doc.fonts, &doc.blocks, docx, paths, markup)
 }
 
 /// Exports the live Canvas draft (including unsaved typing, without mutating `dirty()` or undo
@@ -841,6 +931,17 @@ pub fn export_canvas_draft_to_pdf(
     source_path: Option<&Path>,
     output_path: &Path,
 ) -> Result<PdfExportOutcome> {
+    let paths = (source_path, output_path);
+    export_draft(fonts, blocks, docx, paths, MarkupView::NoMarkup)
+}
+
+fn export_draft(
+    fonts: &mut FontSystem,
+    blocks: &[CanvasBlock],
+    docx: &DocxDocument,
+    (source_path, output_path): (Option<&Path>, &Path),
+    markup: MarkupView,
+) -> Result<PdfExportOutcome> {
     let resolved = canonicalize_existing_ancestor(output_path);
     if source_path.is_some_and(|src| canonicalize_existing_ancestor(src) == resolved) {
         bail!(
@@ -848,7 +949,7 @@ pub fn export_canvas_draft_to_pdf(
             output_path.display()
         );
     }
-    let layout = paginate(fonts, blocks, docx, MarkupView::NoMarkup);
+    let layout = paginate(fonts, blocks, docx, markup);
     let first_endnote = docx.notes().iter().find(|n| n.kind == NoteKind::Endnote);
     let first_endnote = first_endnote.map(|n| n.id);
     let mut painter = Painter {
@@ -856,8 +957,13 @@ pub fn export_canvas_draft_to_pdf(
         cache: PdfFontCache::default(),
         links: Vec::new(),
         watermark: docx.watermark(),
+        markup,
     };
     let mut pdf_doc = Document::new();
+    pdf_doc.set_metadata(metadata(docx));
+    if let Some(outline) = outline(&layout, blocks) {
+        pdf_doc.set_outline(outline);
+    }
     for sheet in &layout.pages {
         let mut page = start_page(&mut pdf_doc, sheet.width_pt, sheet.height_pt)?;
         let mut surface = page.surface();

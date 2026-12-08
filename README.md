@@ -44,6 +44,8 @@ while the document is open.
 | :--- | :--- |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / save as |
 | `Ctrl+P` | Export current document to PDF |
+| `Ctrl+Shift+P` / `F9` | Command palette: find and run any command by name |
+| `F10` | Reload the document from disk after another program changed it |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+B` `Ctrl+I` `Ctrl+U` / `Ctrl+Shift+X` (`Alt+S`) | Bold, italic, underline, strikethrough |
 | `Ctrl+L` `Ctrl+E` `Ctrl+R` `Ctrl+J` | Align left, centre, right, justify |
@@ -145,7 +147,8 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 | `docx fill <template> --data <vars.json> -o <out.docx>` | Replace `{{key}}` placeholders from a JSON object into one output file |
 | `docx merge <template> --data <records.csv\|.json> --out-dir <dir> [--name-field <col>] [--date <ISO8601>] [--allow-missing]` | Mail-merge one document per CSV (UTF-8 / Excel BOM) or JSON record, replacing `{{key}}` placeholders and Word `MERGEFIELD` fields across body, tables, headers and footers |
 | `docx toc update <file> [-o <out.docx>]` | Rebuild an existing TOC field's entries and converged paginated page numbers |
-| `docx export <file> -o <out.pdf>` (alias: `export-pdf`) | Export paginated document to searchable PDF with embedded subset fonts |
+| `docx export <file> -o <out.pdf> [--markup none\|simple\|all]` (alias: `export-pdf`) | Export paginated document to searchable PDF with embedded subset fonts, heading bookmarks and the document's title, author, subject and keywords. `--markup simple` adds a bar beside each paragraph with tracked changes; `all` also shows insertions and deletions (default `none`: as if every change was accepted) |
+| `docx render <file> --out-dir <dir> [--pages 1,3-5] [--markup none\|simple\|all]` | Render pages as 96 dpi PNGs (`page-001.png`, ...), each as it prints |
 | `docx import-md <file.md> -o <out.docx>` | Create a styled `.docx` from GitHub-flavored Markdown |
 | `docx export-md <file> [-o <out.md>] [--revisions accepted\|original\|marked]` | Export clean GitHub-flavored Markdown |
 | `docx export-rtf <file> [-o <out.rtf>]` | Export Word-compatible RTF (with CJK/Unicode escapes) |
@@ -173,21 +176,22 @@ Runtime failures exit `1`. With `--json`, command errors are printed to stdout a
 }
 ```
 
-The MCP server exposes **38 tools** (15 read-only, 23 write) with `structuredContent` on every
+The MCP server exposes **39 tools** (15 read-only, 24 write) with `structuredContent` on every
 successful result:
 
 - **Read-only (15):** `docx_outline`, `docx_get`, `docx_stats`, `docx_diff`, `docx_styles_list`,
   `docx_revisions_list`, `docx_comments_list`, `docx_notes_list`, `docx_fields_list`,
   `docx_sdt_list`, `docx_watermark_get`, `docx_textboxes_list`, `docx_equations_list`,
   `docx_export_md`, `docx_export_rtf`
-- **Create / transform to new file (9):** `docx_new`, `docx_fill`, `docx_compare`, `docx_sanitize`,
-  `docx_merge`, `docx_export_pdf`, `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`
+- **Create / transform to new file (10):** `docx_new`, `docx_fill`, `docx_compare`, `docx_sanitize`,
+  `docx_merge`, `docx_export_pdf`, `docx_render_pages`, `docx_import_md`, `docx_export_md_file`,
+  `docx_export_rtf_file`
 - **Edit document in place or `-o` copy (14):** `docx_set_paragraph`, `docx_table_edit`,
   `docx_image_insert`, `docx_revisions_review`, `docx_comments_edit`, `docx_page_setup`,
   `docx_header_footer`, `docx_notes_edit`, `docx_toc_update`, `docx_sdt_set`,
   `docx_watermark_set`, `docx_columns_set`, `docx_textbox_set`, `docx_equation_edit`
 
-`--read-only` hides all 23 write tools and refuses calls to them. `--root <dir>` restricts every
+`--read-only` hides all 24 write tools and refuses calls to them. `--root <dir>` restricts every
 input and output path inside that directory. `--max-output-chars <N>` truncates oversized responses
 cleanly to valid JSON.
 
@@ -199,11 +203,12 @@ on stderr. Authenticate every request with `Authorization: Bearer <token>`.
 - **GET (15):** `/api/outline`, `/api/stats`, `/api/get`, `/api/diff`, `/api/styles`,
   `/api/revisions`, `/api/comments`, `/api/notes`, `/api/fields`, `/api/sdt`, `/api/watermark`,
   `/api/textboxes`, `/api/equations`, `/api/export/md`, `/api/export/rtf`
-- **POST (20 + `/mcp`):** `/api/new`, `/api/fill`, `/api/set`, `/api/table`, `/api/image`,
+- **POST (21 + `/mcp`):** `/api/new`, `/api/fill`, `/api/set`, `/api/table`, `/api/image`,
   `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes/edit`,
-  `/api/page-setup`, `/api/header-footer`, `/api/sanitize`, `/api/export/pdf`, `/api/import/md`,
-  `/api/export/md`, `/api/export/rtf`, `/api/merge`, `/api/toc/update`, `/api/sdt`,
-  `/api/watermark`, `/api/columns`, `/api/textbox`, `/api/equation`, and Streamable HTTP `POST /mcp`
+  `/api/page-setup`, `/api/header-footer`, `/api/sanitize`, `/api/export/pdf`, `/api/render/png`,
+  `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/merge`, `/api/toc/update`,
+  `/api/sdt`, `/api/watermark`, `/api/columns`, `/api/textbox`, `/api/equation`, and Streamable
+  HTTP `POST /mcp`
 
 Status codes: `401` missing/invalid bearer token; `403` write route under `--read-only` or path
 outside `--root`; `404` missing file or target; `400` validation error (invalid path, unknown

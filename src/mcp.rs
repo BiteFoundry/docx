@@ -6,7 +6,7 @@
 //! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`, `docx_fields_list`,
 //! `docx_merge`, `docx_toc_update`, `docx_sdt_list`, `docx_watermark_get`, `docx_sdt_set`,
 //! `docx_watermark_set`, `docx_textboxes_list`, `docx_equations_list`, `docx_columns_set`, `docx_textbox_set`,
-//! `docx_equation_edit`) over stdio and HTTP `/mcp`.
+//! `docx_equation_edit`, `docx_render_pages`) over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
@@ -56,6 +56,7 @@ impl DocxMcp {
         let output_path =
             json!({ "type": "string", "description": "Save a copy here instead of in place" });
         let author = json!({ "type": "string", "description": "Tracked-change author (default: OS user name)" });
+        let markup = json!({ "type": "string", "enum": ["none", "simple", "all"], "default": "none", "description": "Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all also marks insertions and deletions" });
         let strip_signatures = json!({
             "type": "boolean",
             "default": false,
@@ -426,7 +427,8 @@ impl DocxMcp {
                 schema(
                     json!({
                         "path": path,
-                        "output_path": { "type": "string", "description": "Where to write the PDF" }
+                        "output_path": { "type": "string", "description": "Where to write the PDF" },
+                        "markup": markup
                     }),
                     &["path", "output_path"],
                 ),
@@ -661,6 +663,19 @@ impl DocxMcp {
                         "strip_signatures": strip_signatures
                     }),
                     &["path", "action", "target", "latex"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_render_pages",
+                "Write pages of the document as PNG images at 96 dpi into out_dir (created when missing), named page-001.png, page-002.png, ... by page number: each page as it prints, with its watermark, header, footer, tables, images, equations and notes. Returns total_pages and, for each page written, its path, pixel size and bytes",
+                schema(
+                    json!({
+                        "path": path,
+                        "out_dir": { "type": "string", "description": "Directory the PNGs go to" },
+                        "pages": { "type": "string", "description": "Pages to render, 1-based, such as \"1,3-5\" (default: every page)" },
+                        "markup": markup
+                    }),
+                    &["path", "out_dir"],
                 ),
             ),
         ];
@@ -1033,11 +1048,25 @@ impl McpHandler for DocxMcp {
                     ToolCallOutput::json_structured(&result.map_err(op_error)?)
                 }
                 "docx_export_pdf" => {
-                    args.reject_unknown(&["path", "output_path"])?;
+                    args.reject_unknown(&["path", "output_path", "markup"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.path(&args.required_str("output_path")?)?;
+                    let markup = args.optional_str("markup")?;
+                    let markup = ops::markup_view(markup.as_deref()).map_err(op_error)?;
                     ToolCallOutput::json_structured(
-                        &ops::export_pdf(&path, &output).map_err(op_error)?,
+                        &ops::export_pdf_as(&path, &output, markup).map_err(op_error)?,
+                    )
+                }
+                "docx_render_pages" => {
+                    args.reject_unknown(&["path", "out_dir", "pages", "markup"])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let out_dir = self.path(&args.required_str("out_dir")?)?;
+                    let pages = args.optional_str("pages")?;
+                    let markup = args.optional_str("markup")?;
+                    let markup = ops::markup_view(markup.as_deref()).map_err(op_error)?;
+                    ToolCallOutput::json_structured(
+                        &ops::render_pages(&path, &out_dir, pages.as_deref(), markup)
+                            .map_err(op_error)?,
                     )
                 }
                 "docx_sanitize" => {
