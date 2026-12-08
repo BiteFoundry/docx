@@ -36,12 +36,13 @@ use crate::{
     mcp::{DocxMcp, SERVER_NAME},
     merge_cli::{MergeBatchResult, MergeParams},
     ops::{
-        self, ColumnsParams, CommentEditParams, CompareResult, EditResult, EquationEditParams,
-        EquationsResult, ExportTextResult, FieldsResult, FillResult, Forced, HeaderFooterParams,
-        ImportMdResult, InsertImageParams, NewResult, NoteEditParams, OutsideRoot, PageSetupParams,
-        PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SanitizeResult,
-        SdtListResult, SdtSetParams, SetParagraphParams, TableEditParams, TextboxListResult,
-        TextboxSetParams, WatermarkParams, WatermarkResult,
+        self, ColumnsParams, CommentEditParams, CompareResult, DeleteBlockParams, EditResult,
+        EquationEditParams, EquationsResult, ExportTextResult, FieldsResult, FillResult, Forced,
+        HeaderFooterParams, ImportMdResult, InsertImageParams, InsertParagraphParams, NewResult,
+        NoteEditParams, OutsideRoot, PageSetupParams, PathScope, ResizeImageParams,
+        ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtListResult, SdtSetParams,
+        SetParagraphParams, TableEditParams, TextboxListResult, TextboxSetParams, WatermarkParams,
+        WatermarkResult,
     },
     pdf::PdfExportOutcome,
     render_png::RenderPagesOutcome,
@@ -271,6 +272,8 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/fill", post(http_fill))
         .route("/api/new", post(http_new))
         .route("/api/set", post(http_set))
+        .route("/api/insert", post(http_insert))
+        .route("/api/delete", post(http_delete))
         .route("/api/table", post(http_table))
         .route("/api/image", post(http_image))
         .route("/api/compare", post(http_compare))
@@ -425,6 +428,20 @@ async fn http_set(
     Ok(Json(
         ops::set_paragraph(&path, output.as_deref(), body.params).map_err(op_error)?,
     ))
+}
+
+async fn http_insert(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<InsertParagraphParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::insert_paragraph)
+}
+
+async fn http_delete(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<DeleteBlockParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::delete_block)
 }
 
 async fn http_table(

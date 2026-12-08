@@ -46,6 +46,22 @@ fn parse_choice<T: DeserializeOwned>(raw: &str) -> Result<T, serde_json::Error> 
     serde_json::from_value(raw.into())
 }
 
+/// JSON given as an argument: `-` reads stdin, `@path` reads that file, anything else is the JSON
+/// itself. A byte order mark, as Windows PowerShell writes one, is dropped.
+pub(crate) fn json_arg(raw: &str) -> Result<String> {
+    let text = match raw.strip_prefix('@') {
+        _ if raw == "-" => std::io::read_to_string(std::io::stdin()).context("cannot read stdin"),
+        Some(path) => std::fs::read_to_string(path).with_context(|| format!("cannot read {path}")),
+        None => Ok(raw.to_string()),
+    }?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+/// `--runs`: a JSON array such as `[{"text":"Total: "},{"text":"42","bold":true}]`.
+fn parse_runs(raw: &str) -> Result<Vec<ops::RunInput>> {
+    serde_json::from_str(&json_arg(raw)?).context("--runs is a JSON array of runs")
+}
+
 /// `plain-center` or `page-of-total`.
 fn parse_page_numbers(raw: &str) -> Result<PageNumberStyle, serde_json::Error> {
     parse_choice(&raw.replace('-', "_"))
@@ -823,6 +839,11 @@ pub struct SetArgs {
     /// New paragraph text; without it the existing text and its formatting are kept
     #[arg(long)]
     pub text: Option<String>,
+    /// New text as runs with their own formatting, instead of --text: a JSON array such as
+    /// '[{"text":"Total: "},{"text":"42","bold":true,"color":"C00000"}]', "-" to read it from
+    /// stdin, or "@FILE"
+    #[arg(long, value_name = "JSON|-|@FILE")]
+    pub runs: Option<String>,
     /// Font family name, e.g. "Batang"
     #[arg(long)]
     pub font: Option<String>,
@@ -875,6 +896,62 @@ pub struct SetArgs {
     /// Output document (default: save in place)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct InsertArgs {
+    pub file: PathBuf,
+    /// Block to insert after, e.g. "/body/p[2]" (default: start of the body)
+    #[arg(long)]
+    pub after: Option<String>,
+    /// Paragraph text; without --text and --runs the paragraph is empty
+    #[arg(long)]
+    pub text: Option<String>,
+    /// Text as runs with their own formatting, instead of --text: a JSON array such as
+    /// '[{"text":"Total: "},{"text":"42","bold":true,"color":"C00000"}]', "-" to read it from
+    /// stdin, or "@FILE"
+    #[arg(long, value_name = "JSON|-|@FILE")]
+    pub runs: Option<String>,
+    /// Make it a heading of this level
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=9))]
+    pub heading: Option<u8>,
+    /// Paragraph style: a style id or name from "docx styles", or a built-in such as Quote
+    #[arg(long)]
+    pub style: Option<String>,
+    /// left, center, right or justify
+    #[arg(long, value_parser = parse_choice::<ParagraphAlign>)]
+    pub align: Option<ParagraphAlign>,
+    /// bullet, decimal or ganada to make it a list item
+    #[arg(long)]
+    pub list: Option<String>,
+    /// 0-based nesting level inside --list
+    #[arg(long)]
+    pub list_level: Option<u8>,
+    /// Continue the list with this number id instead of starting a new one
+    #[arg(long)]
+    pub list_num_id: Option<i32>,
+    /// Record the insertion as a tracked change
+    #[arg(long)]
+    pub track_changes: bool,
+    #[command(flatten)]
+    pub save: SaveArgs,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DeleteArgs {
+    pub file: PathBuf,
+    /// Paragraph or whole table to remove: "/body/p[2]", "/body/tbl[1]/tr[1]/tc[2]/p[1]",
+    /// "/body/tbl[1]"
+    pub target: String,
+    /// Record the removal of a paragraph as a tracked change; a table cannot be removed that way
+    #[arg(long)]
+    pub track_changes: bool,
+    #[command(flatten)]
+    pub save: SaveArgs,
     #[arg(long)]
     pub json: bool,
 }
@@ -953,6 +1030,11 @@ pub enum Command {
     /// spacing, indent, fill, borders, tab stops and list: "/body/p[2]",
     /// "/body/tbl[1]/tr[1]/tc[2]/p[1]"
     Set(Box<SetArgs>),
+    /// Insert a paragraph after --after (default: at the start of the body) and print its path;
+    /// spacing, indent, fill, borders and tab stops go on with "docx set"
+    Insert(Box<InsertArgs>),
+    /// Remove one paragraph or one whole table: "/body/p[2]", "/body/tbl[1]"
+    Delete(Box<DeleteArgs>),
     /// Insert a table ("insert"), style one cell ("style-cell"), or change the table at
     /// <TABLE_PATH> such as "/body/tbl[1]" ("add-row", "del-row", "add-col", "del-col", "merge",
     /// "split")
@@ -1169,6 +1251,8 @@ impl Cli {
                 | Command::Notes { json: true, .. },
             ) => true,
             Some(Command::Set(args)) => args.json,
+            Some(Command::Insert(args)) => args.json,
+            Some(Command::Delete(args)) => args.json,
             Some(Command::New(args)) => args.json,
             Some(Command::Sanitize(args)) => args.json,
             Some(Command::Table(args)) => args.json,
@@ -1263,6 +1347,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 file,
                 target,
                 text,
+                runs,
                 font,
                 size,
                 color,
@@ -1296,6 +1381,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             let params = ops::SetParagraphParams {
                 target,
                 text,
+                runs: runs.as_deref().map(parse_runs).transpose()?,
                 font,
                 size_pt: size,
                 color,
@@ -1336,6 +1422,39 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             print_edit(&shown_target, &result.output, &result.outcome);
             Ok(())
+        }
+        Command::Insert(args) => {
+            let a = *args;
+            let params = ops::InsertParagraphParams {
+                after: a.after,
+                text: a.text,
+                runs: a.runs.as_deref().map(parse_runs).transpose()?,
+                heading_level: a.heading,
+                align: a.align,
+                style: a.style,
+                list: a.list,
+                list_level: a.list_level,
+                list_num_id: a.list_num_id,
+                track_changes: a.track_changes,
+                author: a.save.author,
+                strip_signatures: a.save.strip_signatures,
+                force_unprotect: a.save.force_unprotect,
+                ..ops::InsertParagraphParams::default()
+            };
+            let result = ops::insert_paragraph(&a.file, a.save.output.as_deref(), params)?;
+            print_updated(&result, a.json)
+        }
+        Command::Delete(args) => {
+            let a = *args;
+            let params = ops::DeleteBlockParams {
+                target: a.target,
+                track_changes: a.track_changes,
+                author: a.save.author,
+                strip_signatures: a.save.strip_signatures,
+                force_unprotect: a.save.force_unprotect,
+            };
+            let result = ops::delete_block(&a.file, a.save.output.as_deref(), params)?;
+            print_updated(&result, a.json)
         }
         Command::Table(args) => {
             let TableArgs {
