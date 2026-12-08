@@ -577,7 +577,7 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 // ---------------------------------------------------------------- MCP
 
 #[tokio::test]
-async fn mcp_exposes_thirty_eight_tools_and_read_only_hides_and_refuses_writes() {
+async fn mcp_exposes_thirty_nine_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
     let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names[..15], READ_TOOLS);
@@ -606,7 +606,8 @@ async fn mcp_exposes_thirty_eight_tools_and_read_only_hides_and_refuses_writes()
             "docx_watermark_set",
             "docx_columns_set",
             "docx_textbox_set",
-            "docx_equation_edit"
+            "docx_equation_edit",
+            "docx_render_pages"
         ]
     );
     for tool in handler.tools() {
@@ -620,8 +621,8 @@ async fn mcp_exposes_thirty_eight_tools_and_read_only_hides_and_refuses_writes()
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(tool_names(&rw).len(), 38);
-    assert_eq!(tool_names(&rw)[15..].len(), 23);
+    assert_eq!(tool_names(&rw).len(), 39);
+    assert_eq!(tool_names(&rw)[15..].len(), 24);
     let ro: Value = serde_json::from_str(
         &handle_json_line(&list, &mcp::config(true), &handler)
             .await
@@ -950,7 +951,7 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 38);
+    assert_eq!(tool_names(&body).len(), 39);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),
@@ -2178,4 +2179,123 @@ fn tui_f6_requests_the_canvas_only_when_the_terminal_supports_it() {
     );
     app.handle_key(key(KeyCode::Char('q')));
     assert!(app.quit);
+}
+
+// ---------------------------------------------------------------- render pages / PDF markup
+
+#[tokio::test]
+async fn render_and_pdf_markup_are_the_same_on_cli_mcp_and_http() {
+    let (dir, doc) = fixture(CONTRACT);
+    let png = |name: &str| dir.path().join(name).join("page-001.png");
+
+    // CLI: --markup defaults to none on both commands and takes only the three names.
+    match parse(&["render", "a.docx", "--out-dir", "pages", "--pages", "1,3-5"])
+        .unwrap()
+        .command
+    {
+        Some(Command::Render(args)) => {
+            assert_eq!(args.pages.as_deref(), Some("1,3-5"));
+            assert_eq!((args.markup.as_str(), args.json), ("none", false));
+        }
+        other => panic!("{other:?}"),
+    }
+    match parse(&["export", "a.docx", "-o", "a.pdf"]).unwrap().command {
+        Some(Command::Export(args)) => assert_eq!(args.markup, "none"),
+        other => panic!("{other:?}"),
+    }
+    assert!(parse(&["render", "a.docx"]).is_err());
+    assert!(parse(&["export", "a.docx", "-o", "a.pdf", "--markup", "red"]).is_err());
+    let out = docx(&[
+        "render",
+        doc.to_str().unwrap(),
+        "--out-dir",
+        dir.path().join("cli").to_str().unwrap(),
+        "--pages",
+        "1",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cli_png = fs::read(png("cli")).unwrap();
+    assert_eq!(cli["pages"][0]["bytes_written"], cli_png.len());
+
+    // MCP: the same page, inside --root only, and not at all under --read-only.
+    let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let render =
+        |out_dir: &str| json!({ "path": "contract.docx", "out_dir": out_dir, "pages": "1" });
+    let reply = mcp_call(&handler, false, "docx_render_pages", render("mcp")).await;
+    let result = &reply["result"]["structuredContent"];
+    assert_eq!(result["total_pages"], cli["total_pages"], "{reply}");
+    assert_eq!(result["pages"][0]["width_px"], cli["pages"][0]["width_px"]);
+    assert_eq!(fs::read(png("mcp")).unwrap(), cli_png);
+    let blocked = mcp_call(&handler, true, "docx_render_pages", render("blocked")).await;
+    assert!(tool_failed(&blocked), "{blocked}");
+    assert!(!dir.path().join("blocked").exists());
+    for args in [
+        render("../escaped"),
+        json!({ "path": "../contract.docx", "out_dir": "pages" }),
+    ] {
+        let escaped = mcp_call(&handler, false, "docx_render_pages", args).await;
+        assert!(escaped.to_string().contains("outside --root"), "{escaped}");
+    }
+    for args in [
+        json!({ "path": "contract.docx", "out_dir": "bad", "pages": "99" }),
+        json!({ "path": "contract.docx", "out_dir": "bad", "markup": "red" }),
+        json!({ "path": "contract.docx", "out_dir": "bad", "dpi": 300 }),
+    ] {
+        let refused = mcp_call(&handler, false, "docx_render_pages", args).await;
+        assert!(tool_failed(&refused), "{refused}");
+    }
+    assert!(!dir.path().join("bad").exists());
+    let pdf = |markup: Value| json!({ "path": "contract.docx", "output_path": "m.pdf", "markup": markup });
+    let reply = mcp_call(&handler, false, "docx_export_pdf", pdf(json!("all"))).await;
+    assert!(!tool_failed(&reply), "{reply}");
+    let refused = mcp_call(&handler, false, "docx_export_pdf", pdf(json!("red"))).await;
+    assert!(tool_failed(&refused), "{refused}");
+
+    // HTTP: the same page again; 403 under --read-only and outside --root; 400 for bad input.
+    let (app, token) = hardened(dir.path(), true);
+    let post = request(
+        "POST",
+        "/api/render/png",
+        Some(token.as_str()),
+        Some(render("ro")),
+    );
+    let (status, body) = send(&app, post).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.to_string().contains("--read-only"), "{body}");
+    assert!(!dir.path().join("ro").exists());
+
+    let (app, token) = hardened(dir.path(), false);
+    let t = Some(token.as_str());
+    let post = |route: &'static str, body: Value| send_owned(app.clone(), route, t, body);
+    let (status, body) = post("/api/render/png", render("http")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pages"][0]["page"], 1);
+    assert_eq!(fs::read(png("http")).unwrap(), cli_png);
+    let (status, _) = post("/api/render/png", render("../escaped")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let missing = json!({ "path": "missing.docx", "out_dir": "pages" });
+    assert_eq!(
+        post("/api/render/png", missing).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut out_of_range = render("bad");
+    out_of_range["pages"] = json!("99");
+    let (status, body) = post("/api/render/png", out_of_range).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.to_string().contains("page 99 is out of range"),
+        "{body}"
+    );
+    let (status, body) = post("/api/export/pdf", pdf(json!("simple"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        post("/api/export/pdf", pdf(json!("red"))).await.0,
+        StatusCode::BAD_REQUEST
+    );
 }

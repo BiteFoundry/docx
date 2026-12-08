@@ -1471,6 +1471,46 @@ pub fn paint_paginated_canvas(
     };
 }
 
+/// Page `page_index` of `layout` alone, as it prints: `(width, height, RGBA)` at 96 dpi on
+/// light paper, without desk, caret or formatting marks. The print view paints it, looking at
+/// exactly that sheet.
+pub fn paint_page_rgba(
+    layout: &PageLayout,
+    page_index: usize,
+    doc: &mut CanvasDoc,
+    swash: &mut SwashCache,
+    watermark: Option<&WatermarkSpec>,
+) -> (u32, u32, Vec<u8>) {
+    let page = &layout.pages[page_index];
+    let (w, h) = (page.width_px as u32, page.height_px as u32);
+    // The print view reads only the pixel size of the viewport.
+    let mut vt = ViewportTransform::new((0, 0), (0, 0), false, 0);
+    (vt.px_w, vt.px_h) = (w, h);
+    let view = PageView {
+        vt,
+        scale: 1.0,
+        x0: (layout.max_page_w_px - page.width_px) / 2,
+        y0: page.sheet_y_px,
+        max_scroll_x: 0,
+        max_scroll_y: 0,
+    };
+    let marks = PageMarks {
+        watermark,
+        control: false,
+    };
+    let mut rgba = Vec::new();
+    paint_paginated_canvas(
+        layout,
+        doc,
+        swash,
+        &view,
+        (Focus::Paragraph(0), false),
+        (CanvasLook::default(), marks),
+        &mut rgba,
+    );
+    (w, h, rgba)
+}
+
 fn gcd(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         (a, b) = (b, a % b);

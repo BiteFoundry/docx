@@ -331,6 +331,25 @@ pub struct ExportArgs {
     /// PDF to write (must differ from the document)
     #[arg(short, long)]
     pub output: PathBuf,
+    /// Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all also marks insertions and deletions
+    #[arg(long, value_parser = ["none", "simple", "all"], default_value = "none")]
+    pub markup: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RenderArgs {
+    pub file: PathBuf,
+    /// Directory the PNGs go to, created when missing: page-001.png, page-002.png, ...
+    #[arg(long)]
+    pub out_dir: PathBuf,
+    /// Pages to render, 1-based, such as "1,3-5" (default: every page)
+    #[arg(long)]
+    pub pages: Option<String>,
+    /// Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all also marks insertions and deletions
+    #[arg(long, value_parser = ["none", "simple", "all"], default_value = "none")]
+    pub markup: String,
     #[arg(long)]
     pub json: bool,
 }
@@ -1052,9 +1071,11 @@ pub enum Command {
     /// Equations: docx equation <FILE> list | insert <PATH> --latex <EXPR> | set <TARGET> --latex
     /// <EXPR>
     Equation(Box<EquationArgs>),
-    /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf>
+    /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf> [--markup none|simple|all]
     #[command(alias = "export-pdf")]
     Export(Box<ExportArgs>),
+    /// Render pages as PNG images at 96 dpi: docx render <FILE> --out-dir <DIR> [--pages 1,3-5]
+    Render(Box<RenderArgs>),
     /// Create a document from a Markdown file: docx import-md <FILE> -o <OUT>
     ImportMd(ImportMdArgs),
     /// Print the document as clean GitHub-flavored Markdown, or write it with -o
@@ -1087,7 +1108,8 @@ pub enum Command {
         /// docx_comments_edit, docx_page_setup, docx_header_footer, docx_notes_edit,
         /// docx_export_pdf, docx_sanitize, docx_import_md, docx_export_md_file,
         /// docx_export_rtf_file, docx_merge, docx_toc_update, docx_sdt_set,
-        /// docx_watermark_set, docx_columns_set, docx_textbox_set, docx_equation_edit)
+        /// docx_watermark_set, docx_columns_set, docx_textbox_set, docx_equation_edit,
+        /// docx_render_pages)
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
@@ -1100,7 +1122,7 @@ pub enum Command {
     /// Run the HTTP API (/api/outline, /api/stats, /api/get, /api/diff, /api/revisions,
     /// /api/comments, /api/fill, /api/new, /api/set, /api/table, /api/image, /api/compare,
     /// /api/revisions/review, /api/comments/edit, /api/notes, /api/notes/edit, /api/page-setup,
-    /// /api/header-footer, /api/export/pdf, /api/styles, /api/sanitize, /api/import/md,
+    /// /api/header-footer, /api/export/pdf, /api/render/png, /api/styles, /api/sanitize, /api/import/md,
     /// /api/export/md, /api/export/rtf, /api/fields, /api/merge, /api/toc/update, /api/sdt,
     /// /api/watermark, /api/columns, /api/textboxes, /api/textbox, /api/equations,
     /// /api/equation, /mcp)
@@ -1141,6 +1163,7 @@ impl Cli {
             Some(Command::Sanitize(args)) => args.json,
             Some(Command::Table(args)) => args.json,
             Some(Command::Export(args)) => args.json,
+            Some(Command::Render(args)) => args.json,
             Some(Command::Merge(args)) => args.json,
             Some(Command::Toc {
                 action: TocAction::Update(args),
@@ -1429,7 +1452,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             print_updated(&result, json)
         }
         Command::Export(args) => {
-            let result = ops::export_pdf(&args.file, &args.output)?;
+            let markup = ops::markup_view(Some(&args.markup))?;
+            let result = ops::export_pdf_as(&args.file, &args.output, markup)?;
             if args.json {
                 return print_json(&result);
             }
@@ -1438,6 +1462,21 @@ pub async fn run(cli: Cli) -> Result<()> {
                 clean(&result.output),
                 result.pages,
                 result.bytes_written
+            );
+            Ok(())
+        }
+        Command::Render(args) => {
+            let markup = ops::markup_view(Some(&args.markup))?;
+            let pages = args.pages.as_deref();
+            let result = ops::render_pages(&args.file, &args.out_dir, pages, markup)?;
+            if args.json {
+                return print_json(&result);
+            }
+            println!(
+                "Rendered {} of {} page(s) into {}",
+                result.pages.len(),
+                result.total_pages,
+                clean(&result.out_dir)
             );
             Ok(())
         }

@@ -7,6 +7,7 @@ pub mod md_import;
 pub mod merge_cli;
 pub mod ops;
 pub mod pdf;
+pub mod render_png;
 pub mod serve;
 pub mod toc_update;
 pub mod tui;

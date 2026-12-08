@@ -677,7 +677,7 @@ fn break_offsets(p: &ParaBlock) -> Vec<usize> {
 /// Start and length, in the shaped text `shaped_len` bytes long, of what it holds beyond the
 /// text of `p`: the line break of each page break (when `breaks`) and, when the paragraph was
 /// shaped with all markup, its tracked deletions.
-fn extras(p: &ParaBlock, shaped_len: usize, breaks: bool) -> Vec<(usize, usize)> {
+pub(crate) fn extras(p: &ParaBlock, shaped_len: usize, breaks: bool) -> Vec<(usize, usize)> {
     let offsets = if breaks { break_offsets(p) } else { Vec::new() };
     let plain: Vec<(usize, usize)> = offsets
         .iter()
@@ -709,7 +709,7 @@ fn extras(p: &ParaBlock, shaped_len: usize, breaks: bool) -> Vec<(usize, usize)>
 }
 
 /// Where offset `at` of a paragraph's own text is in its shaped text.
-fn shown(extras: &[(usize, usize)], at: usize) -> usize {
+pub(crate) fn shown(extras: &[(usize, usize)], at: usize) -> usize {
     let pass = |at, &(start, len): &(usize, usize)| if start <= at { at + len } else { at };
     extras.iter().fold(at, pass)
 }

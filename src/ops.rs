@@ -24,9 +24,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
+    canvas::layout::MarkupView,
     md_import,
     merge_cli::{self, MergeBatchResult, MergeParams},
     pdf::{self, PdfExportOutcome},
+    render_png::{self, RenderPagesOutcome},
     toc_update::{self, TocUpdateResult},
 };
 
@@ -955,8 +957,42 @@ pub fn insert_image(
 /// Writes the document at `path` as a PDF to `output`. A signed document exports like any
 /// other: it is only read.
 pub fn export_pdf(path: &Path, output: &Path) -> Result<PdfExportOutcome> {
-    let mut outcome = pdf::export_docx_to_pdf(&open(path)?, Some(path), output)?;
+    export_pdf_as(path, output, MarkupView::NoMarkup)
+}
+
+/// [`export_pdf`] with tracked changes printed as `markup` says.
+pub fn export_pdf_as(path: &Path, output: &Path, markup: MarkupView) -> Result<PdfExportOutcome> {
+    let docx = open(path)?;
+    let mut outcome = pdf::export_docx_to_pdf_with_markup(&docx, Some(path), output, markup)?;
     outcome.output = shown(output);
+    Ok(outcome)
+}
+
+/// How `docx export` and `docx render` print tracked changes, as the CLI, MCP and HTTP name it:
+/// `none` (also when unset) as if every change was accepted, `simple` with a bar beside each
+/// changed paragraph, `all` with the insertions and deletions marked too.
+pub fn markup_view(raw: Option<&str>) -> Result<MarkupView> {
+    match raw {
+        None | Some("none") => Ok(MarkupView::NoMarkup),
+        Some("simple") => Ok(MarkupView::Simple),
+        Some("all") => Ok(MarkupView::All),
+        Some(other) => bail!("markup {other:?} is not none, simple or all"),
+    }
+}
+
+/// Writes the pages of the document at `path` that `pages` selects (`"1,3-5"`; all without it)
+/// to `out_dir` as `page-001.png`, ...; see [`render_png::render_pages`].
+pub fn render_pages(
+    path: &Path,
+    out_dir: &Path,
+    pages: Option<&str>,
+    markup: MarkupView,
+) -> Result<RenderPagesOutcome> {
+    let mut outcome = render_png::render_pages(&open(path)?, out_dir, pages, markup)?;
+    outcome.out_dir = shown(out_dir);
+    for page in &mut outcome.pages {
+        page.path = shown(Path::new(&page.path));
+    }
     Ok(outcome)
 }
 
