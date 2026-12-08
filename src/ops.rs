@@ -77,6 +77,133 @@ pub struct CompareResult {
     pub outcome: CompareOutcome,
 }
 
+/// Font size in points as the half-points a run stores.
+fn half_pt(size_pt: f32) -> Result<u16> {
+    if !(1.0..=1600.0).contains(&size_pt) {
+        bail!("font size {size_pt} is outside 1..=1600 pt");
+    }
+    Ok((size_pt * 2.0).round() as u16)
+}
+
+/// One run of a paragraph's `runs`: its text and character formatting.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunInput {
+    pub text: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub strike: bool,
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub size_pt: Option<f32>,
+    /// `RRGGBB`
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Highlight color name, e.g. `yellow`
+    #[serde(default)]
+    pub highlight: Option<String>,
+    #[serde(default)]
+    pub vert_align: Option<VertAlign>,
+    /// URL or `#bookmark` the run links to.
+    #[serde(default)]
+    pub hyperlink: Option<String>,
+    /// Background fill of the run as `RRGGBB` (`run_shading` of the single-run fields).
+    #[serde(default)]
+    pub shading: Option<String>,
+    #[serde(default)]
+    pub caps: bool,
+    #[serde(default)]
+    pub small_caps: bool,
+}
+
+impl RunInput {
+    pub fn into_styled(self) -> Result<StyledRunInput> {
+        Ok(StyledRunInput {
+            text: self.text,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strike: self.strike,
+            font: self.font,
+            font_size_half_pt: self.size_pt.map(half_pt).transpose()?,
+            color: self.color,
+            highlight: self.highlight,
+            vert_align: self.vert_align,
+            hyperlink: self.hyperlink,
+            shading: self.shading,
+            caps: self.caps,
+            small_caps: self.small_caps,
+        })
+    }
+}
+
+/// The runs of a paragraph: `text` as one run formatted like `style` (whose own text is not
+/// used), or `runs` as they are; `None` when neither is given.
+fn paragraph_runs(
+    text: Option<String>,
+    runs: Option<Vec<RunInput>>,
+    style: RunInput,
+) -> Result<Option<Vec<StyledRunInput>>> {
+    let size = style.size_pt.map(half_pt).transpose()?;
+    let styles_run = style.bold
+        || style.caps
+        || style.small_caps
+        || style.italic
+        || style.underline
+        || style.strike
+        || size.is_some()
+        || style.vert_align.is_some()
+        || [
+            &style.font,
+            &style.color,
+            &style.highlight,
+            &style.hyperlink,
+            &style.shading,
+        ]
+        .iter()
+        .any(|v| v.is_some());
+    match (text, runs) {
+        (Some(_), Some(_)) => bail!("pass text or runs, not both"),
+        (None, Some(_)) if styles_run => bail!("with runs, put bold, font and color on each run"),
+        (None, Some(runs)) => runs
+            .into_iter()
+            .map(RunInput::into_styled)
+            .collect::<Result<_>>()
+            .map(Some),
+        (Some(text), None) => Ok(Some(vec![RunInput { text, ..style }.into_styled()?])),
+        (None, None) if styles_run => bail!("font, color and other text formatting need text"),
+        (None, None) => Ok(None),
+    }
+}
+
+/// `list` (`bullet`, `decimal`, `ganada`, or `none` for no list) with its level and the list
+/// it continues; the outer `None` when no list was asked for.
+fn list_spec(
+    list: Option<&str>,
+    level: Option<u8>,
+    num_id: Option<i32>,
+) -> Result<Option<Option<ListSpec>>> {
+    Ok(match list {
+        Some("none") => Some(None),
+        Some(kind) => Some(Some(ListSpec {
+            kind: serde_json::from_value::<ListKind>(kind.into())
+                .context("list must be bullet, decimal, ganada or none")?,
+            level: level.unwrap_or(0),
+            num_id,
+        })),
+        None if level.is_some() || num_id.is_some() => {
+            bail!("list_level and list_num_id need list")
+        }
+        None => None,
+    })
+}
+
 /// One paragraph's replacement text, run style and paragraph properties, as sent by `docx set`,
 /// MCP and HTTP.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -87,6 +214,9 @@ pub struct SetParagraphParams {
     /// the existing runs stay as they are.
     #[serde(default)]
     pub text: Option<String>,
+    /// New text as several runs, each with its own formatting, instead of `text`.
+    #[serde(default)]
+    pub runs: Option<Vec<RunInput>>,
     #[serde(default)]
     pub font: Option<String>,
     #[serde(default)]
@@ -522,15 +652,34 @@ pub fn sanitize(path: &Path, output: &Path, params: SanitizeParams) -> Result<Sa
     })
 }
 
-/// Replaces one paragraph's text with a single styled run, or with no `text` changes only its
-/// paragraph properties and list membership, and saves to `output` (default: in place).
+/// Replaces one paragraph's text with a single styled run or with `runs`, or with neither changes
+/// only its paragraph properties and list membership, and saves to `output` (default: in place).
 /// Paragraphs that already carry tracked changes, and every paragraph with `track_changes`,
 /// record the edit as a tracked change.
 pub fn set_paragraph(
     path: &Path,
     output: Option<&Path>,
-    params: SetParagraphParams,
+    mut params: SetParagraphParams,
 ) -> Result<EditResult> {
+    let author = params.author.take();
+    let (strip, force, track) = (
+        params.strip_signatures,
+        params.force_unprotect,
+        params.track_changes,
+    );
+    save_edit(
+        path,
+        output,
+        set_paragraph_edits(params)?,
+        author,
+        strip,
+        force,
+        track,
+    )
+}
+
+/// The edits of one `set`; the save options of `params` are not used.
+pub(crate) fn set_paragraph_edits(params: SetParagraphParams) -> Result<Vec<DocEdit>> {
     let target = DocTarget::parse(&params.target)?;
     if !matches!(
         target,
@@ -541,11 +690,6 @@ pub fn set_paragraph(
             params.target
         );
     }
-    let font_size_half_pt = match params.size_pt {
-        Some(pt) if (1.0..=1600.0).contains(&pt) => Some((pt * 2.0).round() as u16),
-        Some(pt) => bail!("font size {pt} is outside 1..=1600 pt"),
-        None => None,
-    };
     let twips = |value, name, min, max| scaled(value, name, min, max, 20.0);
     let before = twips(params.space_before_pt, "space before (pt)", 0.0, 1584.0)?;
     let after = twips(params.space_after_pt, "space after (pt)", 0.0, 1584.0)?;
@@ -575,55 +719,35 @@ pub fn set_paragraph(
     };
     let tabs = prop_change(params.tabs, params.clear_tabs);
     let mut props = (params.align, spacing, indent, params.page_break_before);
-    let styles_run = params.bold
-        || params.caps
-        || params.small_caps
-        || params.italic
-        || params.underline
-        || params.strike
-        || font_size_half_pt.is_some()
-        || params.vert_align.is_some()
-        || [
-            &params.font,
-            &params.color,
-            &params.highlight,
-            &params.hyperlink,
-            &params.run_shading,
-        ]
-        .iter()
-        .any(|v| v.is_some());
+    let style = RunInput {
+        text: String::new(),
+        bold: params.bold,
+        italic: params.italic,
+        underline: params.underline,
+        strike: params.strike,
+        font: params.font,
+        size_pt: params.size_pt,
+        color: params.color,
+        highlight: params.highlight,
+        vert_align: params.vert_align,
+        hyperlink: params.hyperlink,
+        shading: params.run_shading,
+        caps: params.caps,
+        small_caps: params.small_caps,
+    };
     let mut edits = Vec::new();
-    match params.text {
-        Some(text) => {
-            let (align, spacing, indent, page_break_before) = std::mem::take(&mut props);
-            edits.push(DocEdit::SetParagraph {
-                path: path_string.clone(),
-                edit_hyperlinks: params.hyperlink.is_some(),
-                runs: vec![StyledRunInput {
-                    text,
-                    bold: params.bold,
-                    italic: params.italic,
-                    underline: params.underline,
-                    strike: params.strike,
-                    font: params.font,
-                    font_size_half_pt,
-                    color: params.color,
-                    highlight: params.highlight,
-                    vert_align: params.vert_align,
-                    hyperlink: params.hyperlink,
-                    shading: params.run_shading,
-                    caps: params.caps,
-                    small_caps: params.small_caps,
-                }],
-                align,
-                spacing,
-                indent,
-                page_break_before,
-                preserve_base_style: false,
-            })
-        }
-        None if styles_run => bail!("font, color and other text formatting need text"),
-        None => {}
+    if let Some(runs) = paragraph_runs(params.text, params.runs, style)? {
+        let (align, spacing, indent, page_break_before) = std::mem::take(&mut props);
+        edits.push(DocEdit::SetParagraph {
+            path: path_string.clone(),
+            edit_hyperlinks: runs.iter().any(|r| r.hyperlink.is_some()),
+            runs,
+            align,
+            spacing,
+            indent,
+            page_break_before,
+            preserve_base_style: false,
+        })
     }
     // What `SetParagraph` did not take: everything without text, the box properties with it.
     let (align, spacing, indent, page_break_before) = props;
@@ -651,32 +775,191 @@ pub fn set_paragraph(
             style_id,
         });
     }
-    let list = match params.list.as_deref() {
-        Some("none") => Some(None),
-        Some(kind) => Some(Some(ListSpec {
-            kind: serde_json::from_value::<ListKind>(kind.into())
-                .context("list must be bullet, decimal, ganada or none")?,
-            level: params.list_level.unwrap_or(0),
-            num_id: params.list_num_id,
-        })),
-        None if params.list_level.is_some() || params.list_num_id.is_some() => {
-            bail!("list_level and list_num_id need list")
-        }
-        None => None,
-    };
-    if let Some(list) = list {
+    if let Some(list) = list_spec(
+        params.list.as_deref(),
+        params.list_level,
+        params.list_num_id,
+    )? {
         edits.push(DocEdit::SetParagraphList {
             path: path_string,
             list,
         });
     }
     if edits.is_empty() {
-        bail!("nothing to set: pass text, a style, a paragraph property or list");
+        bail!("nothing to set: pass text, runs, a style, a paragraph property or list");
     }
+    Ok(edits)
+}
+
+/// One new paragraph, as sent by `docx insert`, MCP and HTTP.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct InsertParagraphParams {
+    /// Block the paragraph goes after; without it the paragraph starts the body.
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Text as one run with the formatting below; without `text` and `runs` the paragraph is empty.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Text as several runs, each with its own formatting, instead of `text`.
+    #[serde(default)]
+    pub runs: Option<Vec<RunInput>>,
+    #[serde(default)]
+    pub font: Option<String>,
+    #[serde(default)]
+    pub size_pt: Option<f32>,
+    /// `RRGGBB`
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub strike: bool,
+    #[serde(default)]
+    pub hyperlink: Option<String>,
+    #[serde(default)]
+    pub highlight: Option<String>,
+    #[serde(default)]
+    pub vert_align: Option<VertAlign>,
+    #[serde(default)]
+    pub run_shading: Option<String>,
+    #[serde(default)]
+    pub caps: bool,
+    #[serde(default)]
+    pub small_caps: bool,
+    /// 1..=9 makes the paragraph a heading of that level.
+    #[serde(default)]
+    pub heading_level: Option<u8>,
+    #[serde(default)]
+    pub align: Option<ParagraphAlign>,
+    /// Paragraph style: a style id or name of the document, or a built-in such as `Quote`.
+    #[serde(default)]
+    pub style: Option<String>,
+    /// `bullet`, `decimal` or `ganada` makes the paragraph a list item.
+    #[serde(default)]
+    pub list: Option<String>,
+    #[serde(default)]
+    pub list_level: Option<u8>,
+    #[serde(default)]
+    pub list_num_id: Option<i32>,
+    /// Record the insertion as a tracked change.
+    #[serde(default)]
+    pub track_changes: bool,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// The one edit of an `insert`; the save options of `params` are not used.
+pub(crate) fn insert_paragraph_edits(params: InsertParagraphParams) -> Result<Vec<DocEdit>> {
+    if params.heading_level.is_some_and(|n| !(1..=9).contains(&n)) {
+        bail!("heading level is 1..=9");
+    }
+    let style = RunInput {
+        text: String::new(),
+        bold: params.bold,
+        italic: params.italic,
+        underline: params.underline,
+        strike: params.strike,
+        font: params.font,
+        size_pt: params.size_pt,
+        color: params.color,
+        highlight: params.highlight,
+        vert_align: params.vert_align,
+        hyperlink: params.hyperlink,
+        shading: params.run_shading,
+        caps: params.caps,
+        small_caps: params.small_caps,
+    };
+    let list = list_spec(
+        params.list.as_deref(),
+        params.list_level,
+        params.list_num_id,
+    )?;
+    Ok(vec![DocEdit::InsertParagraphAfter {
+        after_path: after_path(params.after.as_deref())?,
+        runs: paragraph_runs(params.text, params.runs, style)?.unwrap_or_default(),
+        heading_level: params.heading_level,
+        align: params.align,
+        style_id: params.style,
+        list: list.flatten(),
+    }])
+}
+
+/// Inserts one paragraph after `after` (default: at the start of the body) and saves to `output`
+/// (default: in place). The result's `created_paths` holds the new paragraph's path.
+pub fn insert_paragraph(
+    path: &Path,
+    output: Option<&Path>,
+    mut params: InsertParagraphParams,
+) -> Result<EditResult> {
+    let author = params.author.take();
+    let (strip, force, track) = (
+        params.strip_signatures,
+        params.force_unprotect,
+        params.track_changes,
+    );
     save_edit(
         path,
         output,
-        edits,
+        insert_paragraph_edits(params)?,
+        author,
+        strip,
+        force,
+        track,
+    )
+}
+
+/// One paragraph or whole table to remove, as sent by `docx delete`, MCP and HTTP.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeleteBlockParams {
+    /// `/body/p[N]`, `/body/tbl[T]/tr[R]/tc[C]/p[P]` or `/body/tbl[T]`
+    pub target: String,
+    /// Record a paragraph's removal as a tracked change; a table cannot be removed that way.
+    #[serde(default)]
+    pub track_changes: bool,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// The edit that removes the paragraph or table at `target`.
+pub(crate) fn delete_edit(target: &str, track_changes: bool) -> Result<DocEdit> {
+    let parsed = DocTarget::parse(target)?;
+    let path = parsed.to_path_string();
+    Ok(match parsed {
+        DocTarget::Paragraph(_) | DocTarget::CellParagraph { .. } => {
+            DocEdit::DeleteParagraph { path }
+        }
+        DocTarget::Table { .. } if track_changes => {
+            bail!("tracked changes are not supported when deleting a whole table")
+        }
+        DocTarget::Table { .. } => DocEdit::DeleteTable { path },
+        _ => bail!(
+            "{target} is not a paragraph or a table; rows and columns go with docx table del-row / del-col"
+        ),
+    })
+}
+
+/// Removes one paragraph or whole table and saves to `output` (default: in place).
+pub fn delete_block(
+    path: &Path,
+    output: Option<&Path>,
+    params: DeleteBlockParams,
+) -> Result<EditResult> {
+    save_edit(
+        path,
+        output,
+        vec![delete_edit(&params.target, params.track_changes)?],
         params.author,
         params.strip_signatures,
         params.force_unprotect,

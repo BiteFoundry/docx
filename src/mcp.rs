@@ -6,7 +6,8 @@
 //! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`, `docx_fields_list`,
 //! `docx_merge`, `docx_toc_update`, `docx_sdt_list`, `docx_watermark_get`, `docx_sdt_set`,
 //! `docx_watermark_set`, `docx_textboxes_list`, `docx_equations_list`, `docx_columns_set`, `docx_textbox_set`,
-//! `docx_equation_edit`, `docx_render_pages`) over stdio and HTTP `/mcp`.
+//! `docx_equation_edit`, `docx_render_pages`, `docx_insert_paragraph`, `docx_delete_block`) over
+//! stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
@@ -20,10 +21,10 @@ use serde_json::{json, Value};
 
 use crate::merge_cli::MergeParams;
 use crate::ops::{
-    self, ColumnsParams, CommentEditParams, EquationEditParams, Forced, HeaderFooterParams,
-    InsertImageParams, NoteEditParams, PageSetupParams, PathScope, ResizeImageParams,
-    ReviewRevisionsParams, SanitizeParams, SdtSetParams, SetParagraphParams, TableEditParams,
-    TextboxSetParams, WatermarkParams,
+    self, ColumnsParams, CommentEditParams, DeleteBlockParams, EquationEditParams, Forced,
+    HeaderFooterParams, InsertImageParams, InsertParagraphParams, NoteEditParams, PageSetupParams,
+    PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SdtSetParams,
+    SetParagraphParams, TableEditParams, TextboxSetParams, WatermarkParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
@@ -79,6 +80,31 @@ impl DocxMcp {
         });
         let path_only = || schema(json!({ "path": path }), &["path"]);
         let revisions = json!({ "type": "string", "enum": ["accepted", "original", "marked"], "default": "accepted", "description": "Tracked changes: accepted shows insertions and leaves deletions out, original the reverse, marked shows insertions as {++text++} and deletions as ~~text~~" });
+        let runs = json!({
+            "type": "array",
+            "description": "The text as runs, each with its own formatting, instead of text and the single-run properties (font, size_pt, color, bold, ...)",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "bold": { "type": "boolean", "default": false },
+                    "italic": { "type": "boolean", "default": false },
+                    "underline": { "type": "boolean", "default": false },
+                    "strike": { "type": "boolean", "default": false },
+                    "font": { "type": "string", "description": "Font family name" },
+                    "size_pt": { "type": "number", "description": "Font size in points" },
+                    "color": { "type": "string", "description": "Text color as RRGGBB" },
+                    "highlight": { "type": "string", "description": "Highlight color name, e.g. yellow" },
+                    "vert_align": { "type": "string", "enum": ["baseline", "superscript", "subscript"] },
+                    "hyperlink": { "type": "string", "description": "URL or #bookmark the run links to" },
+                    "shading": { "type": "string", "description": "Background fill of this run as RRGGBB (the run_shading of a single-run text); not the paragraph fill" },
+                    "caps": { "type": "boolean", "default": false },
+                    "small_caps": { "type": "boolean", "default": false }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }
+        });
         // The look properties of docx_set_paragraph, apart from the rest: one `json!` object with
         // all of them is past the macro recursion limit.
         let set_look = json!({
@@ -111,7 +137,8 @@ impl DocxMcp {
             "run_shading": { "type": "string", "description": "Background fill of the new text as RRGGBB" },
             "caps": { "type": "boolean", "default": false, "description": "Show the new text in capitals" },
             "small_caps": { "type": "boolean", "default": false, "description": "Show the new text in small capitals" },
-            "force_unprotect": force_unprotect
+            "force_unprotect": force_unprotect,
+            "runs": runs
         });
         let tools = vec![
             McpToolDef::read_only(
@@ -238,7 +265,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_set_paragraph",
-                "Replace one paragraph's text with a single styled run, or without text change only its style and paragraph properties (align, spacing, indent, page_break_before, shading, borders, tabs) and list while keeping the existing runs, and save in place, or to output_path when given. style alone changes nothing but the paragraph style. A paragraph that already has tracked changes, or any paragraph when track_changes is true, records the edit as a tracked change by author. Fails without writing on a digitally signed document unless strip_signatures is true",
+                "Replace one paragraph's text with a single styled run or with runs, or without both change only its style and paragraph properties (align, spacing, indent, page_break_before, shading, borders, tabs) and list while keeping the existing runs, and save in place, or to output_path when given. style alone changes nothing but the paragraph style. A paragraph that already has tracked changes, or any paragraph when track_changes is true, records the edit as a tracked change by author. Fails without writing on a digitally signed document unless strip_signatures is true",
                 schema(
                     merged(json!({
                         "path": path,
@@ -681,6 +708,59 @@ impl DocxMcp {
                     &["path", "out_dir"],
                 ),
             ),
+            McpToolDef::write(
+                "docx_insert_paragraph",
+                "Insert one paragraph after the block at after (default: at the start of the body) and save in place, or to output_path when given. Its text is text as one run with the single-run properties, or runs; without both the paragraph is empty. Returns the new paragraph's path in created_paths; spacing, indent, fill, borders and tab stops go on with docx_set_paragraph on that path. With track_changes the insertion is recorded as a tracked change by author",
+                schema(
+                    json!({
+                        "path": path,
+                        "after": { "type": "string", "description": "Block to insert after, e.g. \"/body/p[2]\", \"/body/tbl[1]\" or \"/body/tbl[1]/tr[1]/tc[2]/p[1]\"" },
+                        "text": { "type": "string" },
+                        "runs": runs,
+                        "font": { "type": "string", "description": "Font family name" },
+                        "size_pt": { "type": "number", "description": "Font size in points" },
+                        "color": { "type": "string", "description": "Text color as RRGGBB" },
+                        "bold": { "type": "boolean", "default": false },
+                        "italic": { "type": "boolean", "default": false },
+                        "underline": { "type": "boolean", "default": false },
+                        "strike": { "type": "boolean", "default": false },
+                        "hyperlink": { "type": "string", "description": "Make the text a link to this URL or #bookmark" },
+                        "highlight": { "type": "string", "description": "Highlight color name, e.g. yellow" },
+                        "vert_align": { "type": "string", "enum": ["baseline", "superscript", "subscript"] },
+                        "run_shading": { "type": "string", "description": "Background fill of the text as RRGGBB" },
+                        "caps": { "type": "boolean", "default": false },
+                        "small_caps": { "type": "boolean", "default": false },
+                        "heading_level": { "type": "integer", "minimum": 1, "maximum": 9, "description": "Make it a heading of this level" },
+                        "align": { "type": "string", "enum": ["left", "center", "right", "justify"] },
+                        "style": { "type": "string", "description": "Paragraph style: an id or name from docx_styles_list, or a built-in such as Quote" },
+                        "list": { "type": "string", "enum": ["bullet", "decimal", "ganada"], "description": "Make the paragraph a list item" },
+                        "list_level": { "type": "integer", "minimum": 0, "maximum": 8, "description": "0-based nesting level inside list" },
+                        "list_num_id": { "type": "integer", "description": "Continue the list with this num_id instead of starting a new one" },
+                        "track_changes": { "type": "boolean", "default": false },
+                        "author": author,
+                        "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
+                        "output_path": output_path
+                    }),
+                    &["path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_delete_block",
+                "Remove one paragraph or one whole table and save in place, or to output_path when given. With track_changes a paragraph's removal is recorded as a tracked change by author; a table cannot be removed as a tracked change. Rows and columns go with docx_table_edit",
+                schema(
+                    json!({
+                        "path": path,
+                        "target": { "type": "string", "description": "\"/body/p[2]\", \"/body/tbl[1]/tr[1]/tc[2]/p[1]\" or \"/body/tbl[1]\"" },
+                        "track_changes": { "type": "boolean", "default": false },
+                        "author": author,
+                        "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
+                        "output_path": output_path
+                    }),
+                    &["path", "target"],
+                ),
+            ),
         ];
         Self { scope, tools }
     }
@@ -876,6 +956,7 @@ impl McpHandler for DocxMcp {
                         "path",
                         "target",
                         "text",
+                        "runs",
                         "output_path",
                         "font",
                         "size_pt",
@@ -921,6 +1002,62 @@ impl McpHandler for DocxMcp {
                         .map_err(|e| McpError::invalid_params(e.to_string()))?;
                     ToolCallOutput::json_structured(
                         &ops::set_paragraph(&path, output.as_deref(), params).map_err(op_error)?,
+                    )
+                }
+                "docx_insert_paragraph" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "after",
+                        "text",
+                        "runs",
+                        "font",
+                        "size_pt",
+                        "color",
+                        "bold",
+                        "italic",
+                        "underline",
+                        "strike",
+                        "hyperlink",
+                        "highlight",
+                        "vert_align",
+                        "run_shading",
+                        "caps",
+                        "small_caps",
+                        "heading_level",
+                        "align",
+                        "style",
+                        "list",
+                        "list_level",
+                        "list_num_id",
+                        "track_changes",
+                        "author",
+                        "strip_signatures",
+                        "force_unprotect",
+                        "output_path",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let params: InsertParagraphParams = params(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::insert_paragraph(&path, output.as_deref(), params)
+                            .map_err(op_error)?,
+                    )
+                }
+                "docx_delete_block" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "target",
+                        "track_changes",
+                        "author",
+                        "strip_signatures",
+                        "force_unprotect",
+                        "output_path",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let params: DeleteBlockParams = params(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::delete_block(&path, output.as_deref(), params).map_err(op_error)?,
                     )
                 }
                 "docx_table_edit" => {
