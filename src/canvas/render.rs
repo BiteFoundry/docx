@@ -25,8 +25,9 @@ use super::layout::{
 };
 use super::math_layout::paint_math_box_rgba;
 use super::paginate::{
-    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, ResolvedStoryPara,
-    CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
+    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, PaginatedTable,
+    ResolvedStoryPara, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
+    FOOTNOTE_RULE_GAP_PX,
 };
 use super::table::{TableBlock, TableCellBlock};
 
@@ -727,16 +728,18 @@ impl Painter<'_> {
     /// Draws every cell of `t` with its fill, borders and text; `active` is the focused cell
     /// and paragraph, which gets the caret when `show_caret` is set. A merged cell is drawn
     /// once, over all the rows and columns it spans. What the cell does not set itself comes
-    /// from its table style.
+    /// from its table style. The table's left edge is at document x `left`; a table nested in a
+    /// cell is drawn with the cell.
     fn table(
         &mut self,
         t: &mut TableBlock,
+        left: i32,
         active: Option<(usize, usize, usize)>,
         show_caret: bool,
         markup: MarkupView,
     ) {
         let (w, h) = self.size;
-        let (ox, oy) = self.vt.doc_to_canvas(0, t.y_top);
+        let (ox, oy) = self.vt.doc_to_canvas(left, t.y_top);
         let focused =
             active.filter(|&(r, c, _)| t.rows.get(r).is_some_and(|row| c < row.cells.len()));
         let focused = focused.map(|(r, c, _)| t.master(r, c));
@@ -772,6 +775,10 @@ impl Painter<'_> {
                     fill_rect(self.rgba, w, h, (x + cw - 7, py + 4, 4, 8), COMMENT_MARK);
                 }
                 self.para(p, caret.is_some_and(|a| a.2 == idx), None);
+            }
+            let text_left = left + t.cell_rect(&f).0 + CELL_PAD_X_PX;
+            for nested in &mut t.rows[at.0].cells[at.1].nested_tables {
+                self.table(nested, text_left, None, false, markup);
             }
             self.ink = self.pal.ink;
         }
@@ -1133,6 +1140,48 @@ impl Painter<'_> {
         }
     }
 
+    /// Every cell of `t`, a table nested in a cell, with its top-left at canvas `(x, y)`: its
+    /// fill, borders and text, and the tables nested in it. It is drawn whole; the clip band of
+    /// the row that holds it shows the part on this page.
+    fn page_nested(&mut self, (t, src): (&PaginatedTable, &TableBlock), (x, y): (i32, i32)) {
+        for f in &t.footprints {
+            let at = (f.physical_row, f.physical_col);
+            let cell = &src.rows[at.0].cells[at.1];
+            let (left, right) = (t.edge(f.col_start), t.edge(f.col_start + f.col_span));
+            let height: i32 = t.row_hs[f.row_start..f.row_start + f.row_span].iter().sum();
+            let rect = (
+                x + left,
+                y + t.row_ys[f.row_start],
+                right - left + 1,
+                height + 1,
+            );
+            let fill = cell_fill(cell, at.0 == 0, self.pal.header);
+            if let Some(fill) = fill {
+                self.fill(rect, fill);
+            }
+            let cell_ink = self.pal.ink_on(fill);
+            for (line, color) in cell_borders(src, f, rect, self.pal.border) {
+                self.fill(line, color);
+            }
+            let text_x = x + left + CELL_PAD_X_PX;
+            for (shaped, p) in t.cells[at.0][at.1].iter().zip(&cell.paras) {
+                let (px, py) = (text_x + shaped.left_indent_px, y + shaped.y_offset_px);
+                let width = x + right - CELL_PAD_X_PX - px;
+                let paint = p.box_paint((px, py, width, shaped.height_px), (true, true), p.join);
+                self.ink = cell_ink;
+                self.ink = self.boxed(&paint, (0, 0));
+                if let Some(list) = &p.list {
+                    self.label(&list.marker, shaped.buffer.metrics(), (px - 6, py), 1.0);
+                }
+                self.text(&shaped.buffer, (px, py), 0..usize::MAX, None);
+            }
+            let nested = t.nested_tables[at.0][at.1].iter().zip(&cell.nested_tables);
+            for ((top, shaped), nested) in nested {
+                self.page_nested((shaped, nested), (text_x, y + top));
+            }
+        }
+    }
+
     /// The rows of a table that `slice` puts on this page, each in its own clip band: a row
     /// that a page cuts shows only its part, and a merged cell shows in every row it spans.
     fn page_table(&mut self, cx: &PageCx, slice: &PageSlice) {
@@ -1240,6 +1289,10 @@ impl Painter<'_> {
                     if self.show_invisibles {
                         self.invisibles(&shaped.buffer, (px, py), 0..usize::MAX);
                     }
+                }
+                let nested = t.nested_tables[at.0][at.1].iter().zip(&cell.nested_tables);
+                for ((top, shaped), nested) in nested {
+                    self.page_nested((shaped, nested), (x + text_x, table_top + top));
                 }
                 self.ink = self.pal.ink;
             }
@@ -1363,7 +1416,7 @@ pub fn paint_canvas_as(
                     } if block == idx => Some((row, col, para)),
                     _ => None,
                 };
-                painter.table(t, active, show_caret, *markup);
+                painter.table(t, 0, active, show_caret, *markup);
             }
         }
     }
