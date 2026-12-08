@@ -70,6 +70,8 @@ fn two_pages() -> DocxDocument {
         runs: run(text),
         heading_level: None,
         align: None,
+        style_id: None,
+        list: None,
     };
     let story = |kind, action| DocEdit::SetHeaderFooter {
         section_index: None,

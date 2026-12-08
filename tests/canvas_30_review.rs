@@ -100,6 +100,8 @@ fn doc_of(paras: &[Vec<StyledRunInput>]) -> DocxDocument {
             runs: Vec::new(),
             heading_level: None,
             align: None,
+            style_id: None,
+            list: None,
         });
         edits.push(DocEdit::SetParagraph {
             path: format!("/body/p[{}]", i + 1),
