@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
     CellVAlign, DiffKind, EditOutcome, FieldKind, FillOutcome, HeaderFooterKind, HeaderFooterSlot,
     MarkdownRevisionView, NoteKind, PageNumberStyle, ParagraphAlign, RevisionKind, SdtKind,
-    TabAlign, TabLeader, TabStop, VertAlign,
+    SdtOption, TabAlign, TabLeader, TabStop, VertAlign,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
 use clap::{Args, Parser, Subcommand};
@@ -139,13 +139,34 @@ pub struct TocUpdateArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct TocInsertArgs {
+    pub file: PathBuf,
+    /// Block the table of contents goes after, such as "/body/p[1]" (default: the start of the body)
+    #[arg(long)]
+    pub after: Option<String>,
+    /// First heading level listed
+    #[arg(long, default_value_t = 1)]
+    pub min_level: u8,
+    /// Last heading level listed
+    #[arg(long, default_value_t = 3)]
+    pub max_level: u8,
+    /// Entries that do not link to their headings
+    #[arg(long)]
+    pub no_hyperlinks: bool,
+    #[command(flatten)]
+    pub save: EditSaveArgs,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TocAction {
     /// Rebuild the entries and page numbers of the existing table of contents
     Update(TocUpdateArgs),
+    /// Add a table of contents, with the page number each heading is on
+    Insert(TocInsertArgs),
 }
 
-/// Where `watermark`, `sdt`, `columns`, `textbox` and `equation` save their edit.
+/// Where `toc insert`, `watermark`, `sdt`, `columns`, `textbox` and `equation` save their edit.
 #[derive(Debug, Args)]
 pub struct EditSaveArgs {
     /// Output document (default: save in place)
@@ -236,6 +257,57 @@ pub struct SdtSetArgs {
     pub save: EditSaveArgs,
 }
 
+#[derive(Debug, Args)]
+pub struct SdtInsertArgs {
+    /// checkbox, dropdown, combobox, date, plain-text or rich-text
+    #[arg(long)]
+    pub kind: String,
+    /// Put the control in a new paragraph after this block (default: at the start of the body)
+    #[arg(long, conflicts_with = "in_paragraph")]
+    pub after: Option<String>,
+    /// Put the control among the text of this paragraph, such as "/body/p[2]"
+    #[arg(long = "in", value_name = "PARA_PATH")]
+    pub in_paragraph: Option<String>,
+    /// With --in: the character the control goes before (default: the end of the paragraph)
+    #[arg(long, requires = "in_paragraph")]
+    pub at_char: Option<usize>,
+    /// Title of the control
+    #[arg(long)]
+    pub alias: Option<String>,
+    /// Tag to find the control by: "tag:<TAG>"
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// Text shown while the control has no value
+    #[arg(long)]
+    pub placeholder: Option<String>,
+    /// Item of a dropdown or combobox, DISPLAY or DISPLAY=VALUE; repeat for more
+    #[arg(long = "option", value_name = "DISPLAY[=VALUE]")]
+    pub options: Vec<String>,
+    /// How a date control shows its date (default: yyyy-MM-dd)
+    #[arg(long)]
+    pub date_format: Option<String>,
+    /// What stays fixed: the content, the control itself (sdt) or both
+    #[arg(long, value_parser = ["unlocked", "content", "sdt", "both"])]
+    pub lock: Option<String>,
+    /// First value of a checkbox: true or false
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub checked: Option<bool>,
+    /// First value of a dropdown or combobox: an item's value or display text
+    #[arg(long)]
+    pub dropdown: Option<String>,
+    /// First value of a date control: YYYY-MM-DD
+    #[arg(long)]
+    pub date: Option<String>,
+    /// With --date: text shown instead of the date in the control's own format
+    #[arg(long, requires = "date")]
+    pub display_text: Option<String>,
+    /// First value of a plain or rich text control
+    #[arg(long)]
+    pub text: Option<String>,
+    #[command(flatten)]
+    pub save: EditSaveArgs,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SdtAction {
     /// List the content controls with their path, kind and text
@@ -245,6 +317,8 @@ pub enum SdtAction {
     },
     /// Set the value of one content control
     Set(SdtSetArgs),
+    /// Add a content control, in a paragraph of its own or among the text of one
+    Insert(Box<SdtInsertArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -1167,7 +1241,7 @@ pub enum Command {
     /// Word MERGEFIELD fields across body, tables, headers and footers; --pdf also writes each
     /// as a PDF, --pdf-only the PDFs alone
     Merge(Box<MailMergeArgs>),
-    /// Table of contents: docx toc update <FILE>
+    /// Table of contents: docx toc update <FILE> | insert <FILE> [--after <TARGET>]
     Toc {
         #[command(subcommand)]
         action: TocAction,
@@ -1175,7 +1249,7 @@ pub enum Command {
     /// Text watermark behind the pages: docx watermark <FILE> get | set <TEXT> | clear
     Watermark(Box<WatermarkArgs>),
     /// Content controls (checkbox, drop-down list, date picker, text): docx sdt <FILE> list | set
-    /// <SELECTOR>
+    /// <SELECTOR> | insert --kind <KIND>
     Sdt(Box<SdtArgs>),
     /// Text columns of a section: docx columns <FILE> --num <N>
     Columns(Box<ColumnsArgs>),
@@ -1281,9 +1355,10 @@ impl Cli {
             Some(Command::Export(args)) => args.json,
             Some(Command::Render(args)) => args.json,
             Some(Command::Merge(args)) => args.json,
-            Some(Command::Toc {
-                action: TocAction::Update(args),
-            }) => args.json,
+            Some(Command::Toc { action }) => match action {
+                TocAction::Update(args) => args.json,
+                TocAction::Insert(args) => args.save.json,
+            },
             Some(Command::Watermark(args)) => match &args.action {
                 WatermarkAction::Get { json } => *json,
                 WatermarkAction::Set(a) => a.save.json,
@@ -1292,6 +1367,7 @@ impl Cli {
             Some(Command::Sdt(args)) => match &args.action {
                 SdtAction::List { json } => *json,
                 SdtAction::Set(a) => a.save.json,
+                SdtAction::Insert(a) => a.save.json,
             },
             Some(Command::Columns(args)) => args.save.json,
             Some(Command::Textbox(args)) => match &args.action {
@@ -2063,6 +2139,26 @@ pub async fn run(cli: Cli) -> Result<()> {
             println!("Updated TOC of {output}: {entries} entries in {passes} passes");
             Ok(())
         }
+        Command::Toc {
+            action: TocAction::Insert(args),
+        } => {
+            let params = ops::TocInsertParams {
+                after: args.after,
+                min_level: args.min_level,
+                max_level: args.max_level,
+                use_hyperlinks: !args.no_hyperlinks,
+                strip_signatures: args.save.strip_signatures,
+                force_unprotect: args.save.force_unprotect,
+            };
+            let result = ops::toc_insert(&args.file, args.save.output.as_deref(), params)?;
+            if args.save.json {
+                return print_json(&result);
+            }
+            let (at, entries) = (&result.created_path, result.entries);
+            let output = clean(&result.output);
+            println!("Inserted TOC at {at} of {output}: {entries} entries");
+            Ok(())
+        }
         Command::Watermark(args) => watermark(*args),
         Command::Sdt(args) => sdt(*args),
         Command::Columns(args) => columns(*args),
@@ -2244,6 +2340,36 @@ fn sdt(args: SdtArgs) -> Result<()> {
                 );
             }
             return Ok(());
+        }
+        SdtAction::Insert(a) => {
+            let option = |raw: &String| {
+                let (display, value) = raw.split_once('=').unwrap_or((raw, raw));
+                SdtOption {
+                    display_text: display.to_string(),
+                    value: value.to_string(),
+                }
+            };
+            let params = ops::SdtInsertParams {
+                kind: a.kind,
+                after: a.after,
+                in_paragraph: a.in_paragraph,
+                at_char: a.at_char,
+                alias: a.alias,
+                tag: a.tag,
+                placeholder: a.placeholder,
+                options: a.options.iter().map(option).collect(),
+                date_format: a.date_format,
+                lock: a.lock,
+                checked: a.checked,
+                dropdown: a.dropdown,
+                date: a.date,
+                display_text: a.display_text,
+                text: a.text,
+                strip_signatures: a.save.strip_signatures,
+                force_unprotect: a.save.force_unprotect,
+            };
+            let result = ops::sdt_insert(&args.file, a.save.output.as_deref(), params)?;
+            return print_updated(&result, a.save.json);
         }
         SdtAction::Set(a) => a,
     };

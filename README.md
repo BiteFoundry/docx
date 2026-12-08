@@ -29,7 +29,12 @@ $ docx comments contract.docx add /body/p[2] --text "Confirm payment deadline"
 $ docx sanitize contract.docx -o contract_clean.docx
 
 # 3. Mail-merge a template ({{key}} placeholders and Word MERGEFIELD fields) from CSV or JSON
-$ docx merge template.docx --data clients.csv --out-dir ./out --name-field company
+$ docx merge template.docx --data clients.csv --out-dir ./out --name-field company --pdf
+
+# 4. Write a report: headings and mixed-format paragraphs, then a table of contents
+$ docx insert report.docx --after /body/p[1] --text "Results" --heading 1
+$ docx insert report.docx --after /body/p[2] --runs '[{"text":"Total: "},{"text":"42","bold":true}]'
+$ docx toc insert report.docx --after /body/p[1]
 ```
 
 ## Editor
@@ -112,6 +117,10 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 | :--- | :--- |
 | `docx new [file] [--from <template.dotx\|.dotm>] [--no-open] [--json]` | Create a blank A4 document or instantiate a template (`.docm` keeps macros) |
 | `docx set <file> <path> [--text <text>] [--style <id\|name>] [--shading RRGGBB\|clear] [--border-box STYLE[:SZ[:RGB]]\|clear] [--tab POS_MM:ALIGN[:LEADER]] [--clear-tabs] [--font ...] [--size ...] [--color ...] [--bold\|--italic\|--underline\|--strike] [--highlight ...] [--run-shading RRGGBB] [--caps\|--small-caps] [--align ...] [--list ...] [--track-changes]` | Replace a paragraph's text and formatting, or omit `--text` to change only paragraph style, borders, shading, tabs, spacing, indent or list while preserving existing runs |
+| `docx set <file> <path> --runs <JSON\|-\|@file>` | Replace a paragraph's text with several runs, each with its own formatting: `[{"text":"Total: "},{"text":"42","bold":true,"color":"C00000"}]` (instead of `--text` and the single-run flags) |
+| `docx insert <file> [--after <path>] [--text <text>\|--runs <JSON>] [--heading <N>] [--style <id\|name>] [--align ...] [--list bullet\|decimal\|ganada] [--track-changes]` | Insert one paragraph after a block (default: start of the body) and print its path; spacing, borders and tabs go on with `docx set` |
+| `docx delete <file> <path> [--track-changes]` | Remove one paragraph or one whole table (a table cannot be removed as a tracked change) |
+| `docx batch <file> --ops <JSON\|-\|@file> [--track-changes]` | Apply several edits in order and save once, all or none: each op is `{"op": "set_paragraph"\|"insert_paragraph"\|"delete_block"\|"table", ...}` with that command's arguments; a failing op is named as `ops[i]` |
 | `docx table <file> insert [--after <path>] --rows <R> --cols <C>` | Insert an empty table |
 | `docx table <file> style-cell <cell_path> [--shading RRGGBB\|--clear-shading] [--v-align top\|center\|bottom] [--border-style <ST_Border>] [--border-color RRGGBB\|auto]` | Style one table cell |
 | `docx table <file> <tbl_path> add-row\|del-row\|add-col\|del-col\|merge\|split` | Modify table structure or merge/split cell regions |
@@ -136,6 +145,7 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 | `docx notes <file> list\|add\|edit\|delete [--kind footnote\|endnote]` | Manage footnotes and endnotes |
 | `docx watermark <file> get\|set <TEXT> [--font ...] [--color RRGGBB] [--horizontal] [--opaque]\|clear` | Inspect, set (preserving existing letterhead) or clear text watermarks |
 | `docx sdt <file> list\|set <selector> (--checked\|--dropdown\|--date\|--text)` | List or fill content controls (`path`, `id:<N>` or `tag:<name>`) |
+| `docx sdt <file> insert --kind checkbox\|dropdown\|combobox\|date\|plain-text\|rich-text [--after <path>\|--in <para_path> [--at-char <N>]] [--alias ...] [--tag ...] [--placeholder ...] [--option <display[=value]>...] [--date-format ...] [--lock unlocked\|content\|sdt\|both] [--checked\|--dropdown\|--date [--display-text]\|--text]` | Add a content control in a new paragraph after a block, or among the text of a paragraph (`--in`, before character `--at-char`), optionally with its first value; prints the control's path |
 | `docx columns <file> --num <1..12> [--space-mm <N>] [--sep] [--widths-mm W1,W2,...]` | Configure single- or multi-column section layouts |
 | `docx textbox <file> list\|set <target> --text <para>...` | List or update text boxes (synchronising DrawingML and VML branches) |
 | `docx equation <file> list\|insert <path> --latex <expr> [--display]\|set <target> --latex <expr>` | List, insert or replace Office Math (OMML) equations from LaTeX |
@@ -145,7 +155,8 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 | Command | What it does |
 | :--- | :--- |
 | `docx fill <template> --data <vars.json> -o <out.docx>` | Replace `{{key}}` placeholders from a JSON object into one output file |
-| `docx merge <template> --data <records.csv\|.json> --out-dir <dir> [--name-field <col>] [--date <ISO8601>] [--allow-missing]` | Mail-merge one document per CSV (UTF-8 / Excel BOM) or JSON record, replacing `{{key}}` placeholders and Word `MERGEFIELD` fields across body, tables, headers and footers |
+| `docx merge <template> --data <records.csv\|.json> --out-dir <dir> [--name-field <col>] [--date <ISO8601>] [--allow-missing] [--pdf\|--pdf-only] [--markup none\|simple\|all]` | Mail-merge one document per CSV (UTF-8 / Excel BOM) or JSON record, replacing `{{key}}` placeholders and Word `MERGEFIELD` fields across body, tables, headers and footers. `--pdf` also writes each record as a PDF beside its document, `--pdf-only` the PDFs alone; `--markup` is as in `docx export` |
+| `docx toc insert <file> [--after <path>] [--min-level 1] [--max-level 3] [--no-hyperlinks] [-o <out.docx>]` | Add a table of contents (default: at the start of the body) listing the headings of those levels with the page each one is on; refused when the document already has one |
 | `docx toc update <file> [-o <out.docx>]` | Rebuild an existing TOC field's entries and converged paginated page numbers |
 | `docx export <file> -o <out.pdf> [--markup none\|simple\|all]` (alias: `export-pdf`) | Export paginated document to searchable PDF with embedded subset fonts, heading bookmarks and the document's title, author, subject and keywords. `--markup simple` adds a bar beside each paragraph with tracked changes; `all` also shows insertions and deletions (default `none`: as if every change was accepted) |
 | `docx render <file> --out-dir <dir> [--pages 1,3-5] [--markup none\|simple\|all]` | Render pages as 96 dpi PNGs (`page-001.png`, ...), each as it prints |
@@ -176,7 +187,7 @@ Runtime failures exit `1`. With `--json`, command errors are printed to stdout a
 }
 ```
 
-The MCP server exposes **39 tools** (15 read-only, 24 write) with `structuredContent` on every
+The MCP server exposes **44 tools** (15 read-only, 29 write) with `structuredContent` on every
 successful result:
 
 - **Read-only (15):** `docx_outline`, `docx_get`, `docx_stats`, `docx_diff`, `docx_styles_list`,
@@ -186,12 +197,16 @@ successful result:
 - **Create / transform to new file (10):** `docx_new`, `docx_fill`, `docx_compare`, `docx_sanitize`,
   `docx_merge`, `docx_export_pdf`, `docx_render_pages`, `docx_import_md`, `docx_export_md_file`,
   `docx_export_rtf_file`
-- **Edit document in place or `-o` copy (14):** `docx_set_paragraph`, `docx_table_edit`,
-  `docx_image_insert`, `docx_revisions_review`, `docx_comments_edit`, `docx_page_setup`,
-  `docx_header_footer`, `docx_notes_edit`, `docx_toc_update`, `docx_sdt_set`,
+- **Edit document in place or `-o` copy (19):** `docx_set_paragraph`, `docx_insert_paragraph`,
+  `docx_delete_block`, `docx_batch`, `docx_table_edit`, `docx_image_insert`,
+  `docx_revisions_review`, `docx_comments_edit`, `docx_page_setup`, `docx_header_footer`,
+  `docx_notes_edit`, `docx_toc_insert`, `docx_toc_update`, `docx_sdt_insert`, `docx_sdt_set`,
   `docx_watermark_set`, `docx_columns_set`, `docx_textbox_set`, `docx_equation_edit`
 
-`--read-only` hides all 24 write tools and refuses calls to them. `--root <dir>` restricts every
+`docx_set_paragraph` and `docx_insert_paragraph` take `runs` in place of `text`; `docx_merge`
+takes `pdf`, `pdf_only` and `markup`.
+
+`--read-only` hides all 29 write tools and refuses calls to them. `--root <dir>` restricts every
 input and output path inside that directory. `--max-output-chars <N>` truncates oversized responses
 cleanly to valid JSON.
 
@@ -203,12 +218,13 @@ on stderr. Authenticate every request with `Authorization: Bearer <token>`.
 - **GET (15):** `/api/outline`, `/api/stats`, `/api/get`, `/api/diff`, `/api/styles`,
   `/api/revisions`, `/api/comments`, `/api/notes`, `/api/fields`, `/api/sdt`, `/api/watermark`,
   `/api/textboxes`, `/api/equations`, `/api/export/md`, `/api/export/rtf`
-- **POST (21 + `/mcp`):** `/api/new`, `/api/fill`, `/api/set`, `/api/table`, `/api/image`,
-  `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes/edit`,
-  `/api/page-setup`, `/api/header-footer`, `/api/sanitize`, `/api/export/pdf`, `/api/render/png`,
-  `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/merge`, `/api/toc/update`,
-  `/api/sdt`, `/api/watermark`, `/api/columns`, `/api/textbox`, `/api/equation`, and Streamable
-  HTTP `POST /mcp`
+- **POST (29 + `/mcp`):** `/api/new`, `/api/fill`, `/api/set`, `/api/insert`, `/api/delete`,
+  `/api/batch`, `/api/table`, `/api/image`, `/api/compare`, `/api/revisions/review`,
+  `/api/comments/edit`, `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`,
+  `/api/sanitize`, `/api/export/pdf`, `/api/render/png`, `/api/import/md`, `/api/export/md`,
+  `/api/export/rtf`, `/api/merge`, `/api/toc/insert`, `/api/toc/update`, `/api/sdt`,
+  `/api/sdt/insert`, `/api/watermark`, `/api/columns`, `/api/textbox`, `/api/equation`, and
+  Streamable HTTP `POST /mcp`
 
 Status codes: `401` missing/invalid bearer token; `403` write route under `--read-only` or path
 outside `--root`; `404` missing file or target; `400` validation error (invalid path, unknown

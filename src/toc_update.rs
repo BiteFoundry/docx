@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use bitefoundry_docx::{
-    BodyBlock, DocxDocument, EditOptions, HeadingItem, OpcConfig, TocEntryInput, TocInfo,
+    BodyBlock, DocEdit, DocxDocument, EditOptions, HeadingItem, OpcConfig, TocEntryInput, TocInfo,
 };
 use cosmic_text::FontSystem;
 use serde::Serialize;
@@ -31,6 +31,17 @@ pub struct TocUpdateResult {
     pub entries: usize,
     pub iterations: usize,
     pub converged: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TocInsertResult {
+    pub output: String,
+    /// Path of the paragraph that holds the new table of contents.
+    pub created_path: String,
+    pub entries: usize,
+    pub iterations: usize,
+    pub converged: bool,
+    pub signature_stripped: bool,
 }
 
 /// Bookmark names of every paragraph by its path, table cells included.
@@ -101,15 +112,17 @@ fn page_labels(
     Ok((labels, canvas.fonts))
 }
 
-/// Rewrites the entries of the table of contents of `src` and saves to `dst` (which may be
-/// `src`) once the page numbers agree with the pages of the document that holds them. A document
-/// without a TOC field, or one whose numbers do not settle, leaves `dst` untouched.
-pub fn update_toc(src: &Path, dst: &Path, opts: &EditOptions) -> Result<TocUpdateResult> {
-    let doc = ops::open(src)?;
+/// `doc` with the entries of its table of contents rewritten, as `(bytes, entries, passes)`,
+/// once the page numbers agree with the pages of the document that holds them. Fails on a
+/// document without a TOC field and on numbers that do not settle.
+pub fn converge_toc_bytes(
+    doc: &DocxDocument,
+    opts: &EditOptions,
+) -> Result<(Vec<u8>, usize, usize)> {
     let toc = doc
         .inspect_toc()
         .ok_or_else(|| anyhow!("document has no existing TOC field to update"))?;
-    let headings = listed(&doc, &toc);
+    let headings = listed(doc, &toc);
     let mut by_path = HashMap::new();
     bookmarks(doc.blocks(), &mut by_path);
     let used: HashSet<&str> = by_path
@@ -162,15 +175,55 @@ pub fn update_toc(src: &Path, dst: &Path, opts: &EditOptions) -> Result<TocUpdat
             );
         }
         if next == labels {
-            ops::write_replacing(dst, &bytes)?;
-            return Ok(TocUpdateResult {
-                output: shown(dst),
-                entries: count,
-                iterations: iteration,
-                converged: true,
-            });
+            return Ok((bytes, count, iteration));
         }
         labels = next;
     }
     bail!("TOC page numbers did not settle in {MAX_PASSES} passes; nothing written")
+}
+
+/// Rewrites the entries of the table of contents of `src` and saves to `dst` (which may be
+/// `src`). A document without a TOC field, or one whose numbers do not settle, leaves `dst`
+/// untouched.
+pub fn update_toc(src: &Path, dst: &Path, opts: &EditOptions) -> Result<TocUpdateResult> {
+    let (bytes, entries, iterations) = converge_toc_bytes(&ops::open(src)?, opts)?;
+    ops::write_replacing(dst, &bytes)?;
+    Ok(TocUpdateResult {
+        output: shown(dst),
+        entries,
+        iterations,
+        converged: true,
+    })
+}
+
+/// Adds a table of contents for heading levels `min_level` to `max_level` after the block at
+/// `after_path` (`None`: at the start of the body), fills it as [`update_toc`] does and saves
+/// to `dst` (which may be `src`). Any failure leaves `dst` untouched.
+pub fn insert_toc(
+    src: &Path,
+    dst: &Path,
+    after_path: Option<String>,
+    min_level: u8,
+    max_level: u8,
+    use_hyperlinks: bool,
+    opts: &EditOptions,
+) -> Result<TocInsertResult> {
+    let edit = DocEdit::InsertToc {
+        after_path,
+        min_level,
+        max_level,
+        use_hyperlinks,
+    };
+    let (bytes, outcome) = ops::open(src)?.apply_edits_bytes(&[edit], opts)?;
+    let inserted = DocxDocument::from_bytes(bytes, OpcConfig::default())?;
+    let (bytes, entries, iterations) = converge_toc_bytes(&inserted, opts)?;
+    ops::write_replacing(dst, &bytes)?;
+    Ok(TocInsertResult {
+        output: shown(dst),
+        created_path: outcome.created_paths.concat(),
+        entries,
+        iterations,
+        converged: true,
+        signature_stripped: outcome.signature_stripped,
+    })
 }

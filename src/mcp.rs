@@ -6,7 +6,8 @@
 //! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`, `docx_fields_list`,
 //! `docx_merge`, `docx_toc_update`, `docx_sdt_list`, `docx_watermark_get`, `docx_sdt_set`,
 //! `docx_watermark_set`, `docx_textboxes_list`, `docx_equations_list`, `docx_columns_set`, `docx_textbox_set`,
-//! `docx_equation_edit`, `docx_render_pages`, `docx_insert_paragraph`, `docx_delete_block`, `docx_batch`)
+//! `docx_equation_edit`, `docx_render_pages`, `docx_insert_paragraph`, `docx_delete_block`, `docx_batch`,
+//! `docx_toc_insert`, `docx_sdt_insert`)
 //! over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
@@ -24,7 +25,8 @@ use crate::ops::{
     self, BatchParams, ColumnsParams, CommentEditParams, DeleteBlockParams, EquationEditParams,
     Forced, HeaderFooterParams, InsertImageParams, InsertParagraphParams, NoteEditParams,
     PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams,
-    SdtSetParams, SetParagraphParams, TableEditParams, TextboxSetParams, WatermarkParams,
+    SdtInsertParams, SdtSetParams, SetParagraphParams, TableEditParams, TextboxSetParams,
+    TocInsertParams, WatermarkParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
@@ -787,6 +789,63 @@ impl DocxMcp {
                     &["path", "ops"],
                 ),
             ),
+            McpToolDef::write(
+                "docx_toc_insert",
+                "Add a table of contents after the block at after (default: at the start of the body) and save in place, or to output_path when given. It lists the headings of min_level to max_level with the page number each one is on once the table itself is in place; created_path is its paragraph. Fails without writing on a document that already has one: docx_toc_update rebuilds that",
+                schema(
+                    json!({
+                        "path": path,
+                        "after": { "type": "string", "description": "Block the table of contents goes after, e.g. \"/body/p[1]\"" },
+                        "min_level": { "type": "integer", "minimum": 1, "maximum": 9, "default": 1 },
+                        "max_level": { "type": "integer", "minimum": 1, "maximum": 9, "default": 3 },
+                        "use_hyperlinks": { "type": "boolean", "default": true, "description": "Each entry links to its heading" },
+                        "output_path": output_path,
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path"],
+                ),
+            ),
+            McpToolDef::write(
+                "docx_sdt_insert",
+                "Add one content control and save in place, or to output_path when given: in a new paragraph after the block at after (default: at the start of the body), or among the text of the paragraph in_paragraph, before character at_char (default: at its end). Returns the control's path in created_paths, the selector docx_sdt_set takes. At most one of checked, dropdown, date and text gives its first value, as in docx_sdt_set; without one it shows placeholder",
+                schema(
+                    json!({
+                        "path": path,
+                        "kind": { "type": "string", "enum": ["checkbox", "dropdown", "combobox", "date", "plain_text", "rich_text"] },
+                        "after": { "type": "string", "description": "Block the control's new paragraph goes after, e.g. \"/body/p[1]\"; not with in_paragraph" },
+                        "in_paragraph": { "type": "string", "description": "Paragraph the control goes in, e.g. \"/body/p[2]\"" },
+                        "at_char": { "type": "integer", "minimum": 0, "description": "With in_paragraph: the character the control goes before" },
+                        "alias": { "type": "string", "description": "Title of the control" },
+                        "tag": { "type": "string", "description": "Tag to select the control by: \"tag:<w:tag>\"" },
+                        "placeholder": { "type": "string", "description": "Text shown while the control has no value" },
+                        "options": {
+                            "type": "array",
+                            "description": "Items of a dropdown or combobox",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "display_text": { "type": "string" },
+                                    "value": { "type": "string" }
+                                },
+                                "required": ["display_text", "value"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "date_format": { "type": "string", "description": "How a date control shows its date (default yyyy-MM-dd)" },
+                        "lock": { "type": "string", "enum": ["unlocked", "content", "sdt", "both"], "default": "unlocked", "description": "What stays fixed: the content, the control itself (sdt) or both" },
+                        "checked": { "type": "boolean", "description": "First value of a checkbox" },
+                        "dropdown": { "type": "string", "description": "First value of a dropdown or combobox: an item's value or display text" },
+                        "date": { "type": "string", "description": "First value of a date control: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ" },
+                        "display_text": { "type": "string", "description": "With date: text shown instead of the date in the control's own format" },
+                        "text": { "type": "string", "description": "First value of a plain or rich text control" },
+                        "output_path": output_path,
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
+                    }),
+                    &["path", "kind"],
+                ),
+            ),
         ];
         Self { scope, tools }
     }
@@ -1101,6 +1160,53 @@ impl McpHandler for DocxMcp {
                     let params: BatchParams = params(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::batch(&path, output.as_deref(), params).map_err(op_error)?,
+                    )
+                }
+                "docx_toc_insert" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "after",
+                        "min_level",
+                        "max_level",
+                        "use_hyperlinks",
+                        "output_path",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let params: TocInsertParams = params(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::toc_insert(&path, output.as_deref(), params).map_err(op_error)?,
+                    )
+                }
+                "docx_sdt_insert" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "kind",
+                        "after",
+                        "in_paragraph",
+                        "at_char",
+                        "alias",
+                        "tag",
+                        "placeholder",
+                        "options",
+                        "date_format",
+                        "lock",
+                        "checked",
+                        "dropdown",
+                        "date",
+                        "display_text",
+                        "text",
+                        "output_path",
+                        "force_unprotect",
+                        "strip_signatures",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let params: SdtInsertParams = params(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::sdt_insert(&path, output.as_deref(), params).map_err(op_error)?,
                     )
                 }
                 "docx_table_edit" => {

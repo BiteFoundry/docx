@@ -16,8 +16,9 @@ use bitefoundry_docx::{
     HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind, ListSpec, MarkdownRevisionView,
     MathEquation, NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders,
     ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome,
-    SdtControl, SdtValue, SectionColumns, StyleSummary, StyledRunInput, TabStop, TableData,
-    TextboxItem, TocInfo, VertAlign, WatermarkAction, WatermarkSpec,
+    SdtControl, SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionColumns, StyleSummary,
+    StyledRunInput, TabStop, TableData, TextboxItem, TocInfo, VertAlign, WatermarkAction,
+    WatermarkSpec,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,7 @@ use crate::{
     merge_cli::{self, MergeBatchResult, MergeParams},
     pdf::{self, PdfExportOutcome},
     render_png::{self, RenderPagesOutcome},
-    toc_update::{self, TocUpdateResult},
+    toc_update::{self, TocInsertResult, TocUpdateResult},
 };
 
 /// Target read by `get` when none is given.
@@ -1825,6 +1826,61 @@ pub fn toc_update(
     toc_update::update_toc(path, output.unwrap_or(path), &opts)
 }
 
+fn toc_min() -> u8 {
+    1
+}
+
+fn toc_max() -> u8 {
+    3
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A new table of contents, as sent by `docx toc insert`, MCP and HTTP.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TocInsertParams {
+    /// Block the table of contents goes after; at the start of the body without one.
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Heading levels listed, 1 to 9.
+    #[serde(default = "toc_min")]
+    pub min_level: u8,
+    #[serde(default = "toc_max")]
+    pub max_level: u8,
+    /// Whether each entry links to its heading.
+    #[serde(default = "yes")]
+    pub use_hyperlinks: bool,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// Adds a table of contents with its entries and page numbers and saves to `output` (default:
+/// in place). See [`toc_update::insert_toc`].
+pub fn toc_insert(
+    path: &Path,
+    output: Option<&Path>,
+    params: TocInsertParams,
+) -> Result<TocInsertResult> {
+    let opts = EditOptions {
+        force_unprotect: params.force_unprotect,
+        strip_signatures: params.strip_signatures,
+        ..EditOptions::default()
+    };
+    toc_update::insert_toc(
+        path,
+        output.unwrap_or(path),
+        after_path(params.after.as_deref())?,
+        params.min_level,
+        params.max_level,
+        params.use_hyperlinks,
+        &opts,
+    )
+}
+
 /// The text watermark of the document, or `null` without one.
 #[derive(Debug, Serialize)]
 pub struct WatermarkResult {
@@ -2083,13 +2139,19 @@ pub struct SdtSetParams {
     pub force_unprotect: bool,
 }
 
-/// Sets the value of one content control and saves to `output` (default: in place).
-pub fn set_sdt(path: &Path, output: Option<&Path>, params: SdtSetParams) -> Result<EditResult> {
-    let display_text = params.display_text;
-    if display_text.is_some() && params.date.is_none() {
+/// The value the value fields of `sdt set` and `sdt insert` name, or `None` without any.
+fn sdt_value(
+    checked: Option<bool>,
+    dropdown: Option<String>,
+    date: Option<String>,
+    display_text: Option<String>,
+    text: Option<String>,
+) -> Result<Option<SdtValue>> {
+    if display_text.is_some() && date.is_none() {
         bail!("display_text goes with date");
     }
-    let value = match (params.checked, params.dropdown, params.date, params.text) {
+    Ok(Some(match (checked, dropdown, date, text) {
+        (None, None, None, None) => return Ok(None),
         (Some(checked), None, None, None) => SdtValue::Checkbox(checked),
         (None, Some(item), None, None) => SdtValue::Dropdown(item),
         (None, None, Some(full_date), None) => SdtValue::Date {
@@ -2097,11 +2159,109 @@ pub fn set_sdt(path: &Path, output: Option<&Path>, params: SdtSetParams) -> Resu
             display_text,
         },
         (None, None, None, Some(text)) => SdtValue::Text(text),
-        _ => bail!("pass exactly one of checked, dropdown, date and text"),
-    };
+        _ => bail!("pass only one of checked, dropdown, date and text"),
+    }))
+}
+
+/// Sets the value of one content control and saves to `output` (default: in place).
+pub fn set_sdt(path: &Path, output: Option<&Path>, params: SdtSetParams) -> Result<EditResult> {
+    let (date, shown_as) = (params.date, params.display_text);
+    let value = sdt_value(params.checked, params.dropdown, date, shown_as, params.text)?
+        .context("pass exactly one of checked, dropdown, date and text")?;
     let edit = DocEdit::SetSdtValue {
         selector: params.selector,
         value,
+    };
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    save_edit(path, output, vec![edit], None, strip, force, false)
+}
+
+/// A new content control, as sent by `docx sdt insert`, MCP and HTTP. It goes in a paragraph
+/// of its own after the block at `after` (default: at the start of the body), or among the
+/// text of the paragraph at `in_paragraph`, before character `at_char` (default: at its end).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SdtInsertParams {
+    /// `checkbox`, `dropdown`, `combobox`, `date`, `plain_text` or `rich_text`.
+    pub kind: String,
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub in_paragraph: Option<String>,
+    #[serde(default)]
+    pub at_char: Option<usize>,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Text the control shows while it has no value.
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    /// Items of a `dropdown` or `combobox`.
+    #[serde(default)]
+    pub options: Vec<SdtOption>,
+    /// How a `date` control shows its date (default: `yyyy-MM-dd`).
+    #[serde(default)]
+    pub date_format: Option<String>,
+    /// `unlocked` (the default), `content`, `sdt` or `both`.
+    #[serde(default)]
+    pub lock: Option<String>,
+    /// The first value, as in [`SdtSetParams`]; without one the control shows its placeholder.
+    #[serde(default)]
+    pub checked: Option<bool>,
+    #[serde(default)]
+    pub dropdown: Option<String>,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub display_text: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// Adds one content control and saves to `output` (default: in place). The result's
+/// `created_paths` holds the control's path, the selector `sdt set` takes.
+pub fn sdt_insert(
+    path: &Path,
+    output: Option<&Path>,
+    params: SdtInsertParams,
+) -> Result<EditResult> {
+    let (options, format) = (params.options, params.date_format);
+    let list = |combo_box| SdtInsertKind::Dropdown { options, combo_box };
+    let kind = match params.kind.replace('-', "_").as_str() {
+        "checkbox" => SdtInsertKind::Checkbox,
+        "dropdown" => list(false),
+        "combobox" => list(true),
+        "date" => SdtInsertKind::Date { format },
+        "plain_text" => SdtInsertKind::PlainText,
+        "rich_text" => SdtInsertKind::RichText,
+        other => {
+            bail!(
+                "kind {other:?} is not checkbox, dropdown, combobox, date, plain_text or rich_text"
+            )
+        }
+    };
+    let lock = match params.lock.as_deref() {
+        None | Some("unlocked") => SdtLock::Unlocked,
+        Some("content") => SdtLock::ContentLocked,
+        Some("sdt") => SdtLock::SdtLocked,
+        Some("both") => SdtLock::SdtContentLocked,
+        Some(other) => bail!("lock {other:?} is not unlocked, content, sdt or both"),
+    };
+    let (date, shown_as) = (params.date, params.display_text);
+    let edit = DocEdit::InsertSdt {
+        after_path: after_path(params.after.as_deref())?,
+        in_paragraph: after_path(params.in_paragraph.as_deref())?,
+        at_char: params.at_char,
+        kind,
+        alias: params.alias,
+        tag: params.tag,
+        placeholder: params.placeholder,
+        lock,
+        value: sdt_value(params.checked, params.dropdown, date, shown_as, params.text)?,
     };
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
     save_edit(path, output, vec![edit], None, strip, force, false)
