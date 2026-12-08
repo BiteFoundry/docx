@@ -8,11 +8,12 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use bitefoundry_docx::{EditOptions, MergeOptions, MergeOutcome};
+use bitefoundry_docx::{DocxDocument, EditOptions, MergeOptions, MergeOutcome, OpcConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ops::{self, same_file, shown};
+use crate::pdf::{PdfExportOutcome, PdfExporter};
 
 pub type Record = BTreeMap<String, String>;
 
@@ -28,6 +29,12 @@ pub struct MergeParams {
     pub strict_missing: bool,
     pub force_unprotect: bool,
     pub strip_signatures: bool,
+    /// Write a PDF beside each merged document.
+    pub pdf: bool,
+    /// Write the PDFs alone, without the merged documents.
+    pub pdf_only: bool,
+    /// How the PDFs print tracked changes: `none`, `simple` or `all`. Goes with `pdf`.
+    pub markup: Option<String>,
 }
 
 impl Default for MergeParams {
@@ -38,13 +45,20 @@ impl Default for MergeParams {
             strict_missing: true,
             force_unprotect: false,
             strip_signatures: false,
+            pdf: false,
+            pdf_only: false,
+            markup: None,
         }
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct MergeRecordResult {
-    pub output: String,
+    /// The merged document; absent with `pdf_only`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<PdfExportOutcome>,
     #[serde(flatten)]
     pub outcome: MergeOutcome,
 }
@@ -185,8 +199,10 @@ pub fn resolve_merge_output_names(
 
 /// Merges `template` once per record into `out_dir` (created when missing). Every record is
 /// merged in memory and every output path checked before the first file is written, so a batch
-/// that cannot be merged writes nothing. `data` is the file the records came from, which no
-/// output may replace.
+/// with a record that cannot be merged writes nothing. With `pdf` or `pdf_only` each record is
+/// also written as a PDF named like its document; a PDF that cannot be written stops the batch
+/// at that record and the files of the records before it stay. `data` is the file the records
+/// came from, which no output may replace.
 pub fn run_merge(
     template: &Path,
     data: Option<&Path>,
@@ -197,6 +213,11 @@ pub fn run_merge(
     if records.is_empty() {
         bail!("no records to merge");
     }
+    let want_pdf = params.pdf || params.pdf_only;
+    if params.markup.is_some() && !want_pdf {
+        bail!("markup goes with pdf");
+    }
+    let markup = ops::markup_view(params.markup.as_deref())?;
     let doc = ops::open(template)?;
     let opts = MergeOptions {
         strict_missing: params.strict_missing,
@@ -240,12 +261,26 @@ pub fn run_merge(
         total_placeholders: 0,
         total_mergefields: 0,
     };
-    for (dst, record) in targets.iter().zip(records) {
-        let outcome = doc.merge_record_save(dst, record, &opts)?;
+    let mut exporter = want_pdf.then(PdfExporter::new);
+    for (i, (dst, record)) in targets.iter().zip(records).enumerate() {
+        let ctx = || format!("record {}", i + 1);
+        let (bytes, outcome) = doc.merge_record_bytes(record, &opts).with_context(ctx)?;
+        if !params.pdf_only {
+            ops::write_replacing(dst, &bytes).with_context(ctx)?;
+        }
+        let mut pdf = None;
+        if let Some(exporter) = exporter.as_mut() {
+            let merged = DocxDocument::from_bytes(bytes, OpcConfig::default()).with_context(ctx)?;
+            let path = dst.with_extension("pdf");
+            let mut written = exporter.export(&merged, &path, markup).with_context(ctx)?;
+            written.output = shown(&path);
+            pdf = Some(written);
+        }
         result.total_placeholders += outcome.placeholder_replacements;
         result.total_mergefields += outcome.mergefield_replacements;
         result.outputs.push(MergeRecordResult {
-            output: shown(dst),
+            output: (!params.pdf_only).then(|| shown(dst)),
+            pdf,
             outcome,
         });
     }

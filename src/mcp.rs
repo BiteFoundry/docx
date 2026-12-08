@@ -543,7 +543,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_merge",
-                "Mail merge: write one document per record into out_dir (created when missing), replacing {{key}} placeholders and MERGEFIELD results in the body, tables, headers and footers. Records come from data_path (CSV with a header row, or a .json array of objects) or from records: exactly one of the two. Files are named 0001.docx, 0002.docx, ... or after name_field, made safe as a file name. Writes nothing when any record cannot be merged",
+                "Mail merge: write one document per record into out_dir (created when missing), replacing {{key}} placeholders and MERGEFIELD results in the body, tables, headers and footers. Records come from data_path (CSV with a header row, or a .json array of objects) or from records: exactly one of the two. Files are named 0001.docx, 0002.docx, ... or after name_field, made safe as a file name. pdf also writes each merged document as a PDF of the same name beside it; pdf_only writes the PDFs alone. Writes nothing when any record cannot be merged; when a PDF cannot be written the batch stops at that record and the files of the records before it stay",
                 schema(
                     json!({
                         "path": { "type": "string", "description": "Template document (.docx or .docm)" },
@@ -557,6 +557,9 @@ impl DocxMcp {
                         "name_field": { "type": "string", "description": "Column whose value names each document" },
                         "eval_date_utc": { "type": "string", "description": "Timestamp every DATE field is set to, e.g. 2026-01-31T09:00:00Z" },
                         "strict_missing": { "type": "boolean", "default": true, "description": "Refuse the batch when a record lacks a value the template asks for; false leaves that field empty" },
+                        "pdf": { "type": "boolean", "default": false, "description": "Also write each merged document as a PDF beside it" },
+                        "pdf_only": { "type": "boolean", "default": false, "description": "Write only the PDFs, without the merged documents" },
+                        "markup": { "type": "string", "enum": ["none", "simple", "all"], "description": "Only with pdf or pdf_only: tracked changes in the PDFs, none (when absent) as if every change was accepted, simple with a bar beside each changed paragraph, all with insertions and deletions marked too" },
                         "force_unprotect": force_unprotect,
                         "strip_signatures": strip_signatures
                     }),
@@ -1250,6 +1253,9 @@ impl McpHandler for DocxMcp {
                         "strict_missing",
                         "force_unprotect",
                         "strip_signatures",
+                        "pdf",
+                        "pdf_only",
+                        "markup",
                     ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let out_dir = self.path(&args.required_str("out_dir")?)?;

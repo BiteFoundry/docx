@@ -94,6 +94,15 @@ pub struct MailMergeArgs {
     /// Remove digital signatures instead of refusing a signed template
     #[arg(long)]
     pub strip_signatures: bool,
+    /// Also write each merged document as a PDF beside it
+    #[arg(long)]
+    pub pdf: bool,
+    /// Write only the PDFs, without the merged documents
+    #[arg(long)]
+    pub pdf_only: bool,
+    /// With --pdf or --pdf-only, tracked changes in the PDFs: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all also marks insertions and deletions
+    #[arg(long, value_parser = ["none", "simple", "all"])]
+    pub markup: Option<String>,
     #[arg(long)]
     pub json: bool,
 }
@@ -1052,7 +1061,8 @@ pub enum Command {
         json: bool,
     },
     /// Mail merge: one document per CSV or JSON record, substituting {{key}} placeholders and
-    /// Word MERGEFIELD fields across body, tables, headers and footers
+    /// Word MERGEFIELD fields across body, tables, headers and footers; --pdf also writes each
+    /// as a PDF, --pdf-only the PDFs alone
     Merge(Box<MailMergeArgs>),
     /// Table of contents: docx toc update <FILE>
     Toc {
@@ -1862,6 +1872,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 strict_missing: !args.allow_missing,
                 force_unprotect: args.force_unprotect,
                 strip_signatures: args.strip_signatures,
+                pdf: args.pdf,
+                pdf_only: args.pdf_only,
+                markup: args.markup,
             };
             let result = ops::merge(
                 &args.template,
@@ -1873,8 +1886,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             if args.json {
                 return print_json(&result);
             }
-            for output in &result.outputs {
-                println!("{}", clean(&output.output));
+            for record in &result.outputs {
+                let pdf = record.pdf.as_ref().map(|pdf| &pdf.output);
+                for path in record.output.iter().chain(pdf) {
+                    println!("{}", clean(path));
+                }
             }
             let (count, dir) = (result.outputs.len(), clean(&result.out_dir));
             println!("Merged {count} documents into {dir}");
