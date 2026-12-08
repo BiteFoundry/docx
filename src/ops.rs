@@ -240,6 +240,13 @@ pub struct SetParagraphParams {
     pub align: Option<ParagraphAlign>,
     #[serde(default)]
     pub page_break_before: Option<bool>,
+    /// `w:keepNext`, `w:keepLines` and `w:widowControl`; `false` writes the element off.
+    #[serde(default)]
+    pub keep_next: Option<bool>,
+    #[serde(default)]
+    pub keep_lines: Option<bool>,
+    #[serde(default)]
+    pub widow_control: Option<bool>,
     /// `bullet`, `decimal` or `ganada` puts the paragraph in a list; `none` takes it out.
     #[serde(default)]
     pub list: Option<String>,
@@ -753,7 +760,10 @@ pub(crate) fn set_paragraph_edits(params: SetParagraphParams) -> Result<Vec<DocE
     // What `SetParagraph` did not take: everything without text, the box properties with it.
     let (align, spacing, indent, page_break_before) = props;
     let keeps_box = tabs.is_keep() && borders.is_keep() && shading.is_keep();
+    let (keep_next, keep_lines, widow_control) =
+        (params.keep_next, params.keep_lines, params.widow_control);
     if !keeps_box
+        || keep_next.or(keep_lines).or(widow_control).is_some()
         || align.is_some()
         || spacing.is_some()
         || indent.is_some()
@@ -765,9 +775,9 @@ pub(crate) fn set_paragraph_edits(params: SetParagraphParams) -> Result<Vec<DocE
             spacing,
             indent,
             page_break_before,
-            keep_next: None,
-            keep_lines: None,
-            widow_control: None,
+            keep_next,
+            keep_lines,
+            widow_control,
             tabs,
             borders,
             shading,

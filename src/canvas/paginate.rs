@@ -15,7 +15,7 @@ use cosmic_text::{Buffer, Cursor, Edit, FontSystem};
 use super::image::{ImageItem, EMU_PER_PX, IMAGE_GAP};
 use super::layout::{
     normalize_runs, runs_from_segments, twips_to_px, BlockId, BoxJoin, BoxPaint, CanvasBlock,
-    Focus, InlineAnchorKind, MarkupView, ParaBlock,
+    Focus, InlineAnchorKind, MarkupView, ParaBlock, ParaFlow,
 };
 use super::math_layout::{layout_equation, MathBox};
 use super::table::{TableBlock, TableCellBlock, TableRowBlock};
@@ -1183,6 +1183,20 @@ fn para_units(para: &PaginatedPara) -> Vec<(i32, i32)> {
     lines.chain(para.image_rects.iter().map(room)).collect()
 }
 
+/// Height of the lines of `para` that start on one page: all of them for `keepLines`; under
+/// widow control the first two, or all of up to three; else the first.
+fn head_need(flow: ParaFlow, para: &PaginatedPara) -> i32 {
+    let lines = para.lines.len();
+    let together = match flow {
+        _ if flow.keep_lines => lines,
+        _ if flow.widow_control && lines > 3 => 2,
+        _ if flow.widow_control => lines,
+        _ => 1,
+    };
+    let heights = para_units(para).into_iter().map(|u| u.1);
+    heights.take(together.max(1)).sum()
+}
+
 /// Floating drawing `a` where it lies on a page of geometry `g`, anchored to a paragraph whose
 /// top is at `para_y` in the column `(left, width)`, with what it keeps text out of. `images`
 /// are the pictures of that paragraph.
@@ -1280,6 +1294,7 @@ struct Pending {
 /// The pages being filled, top to bottom.
 struct Flow<'a> {
     fonts: &'a mut FontSystem,
+    blocks: &'a [CanvasBlock],
     docx: &'a DocxDocument,
     secs: &'a [SectionSetup],
     markup: MarkupView,
@@ -1427,8 +1442,10 @@ impl Flow<'_> {
     /// `<w:noColumnBalance/>` does. Returns whether the columns were evened out.
     fn balance(&mut self) -> bool {
         /// One line, image or table part: its slice, its place and top in its paragraph, the
-        /// lines of that paragraph, the gap above it, its height and its indent in the column.
+        /// lines of that paragraph, the gap above it, its height and its indent in the column,
+        /// and whether `keepNext`, `keepLines` and widow control let a column start with it.
         struct Unit {
+            can_break_before: bool,
             slice: usize,
             at: usize,
             lines: usize,
@@ -1457,6 +1474,22 @@ impl Flow<'_> {
             let gap = (s.y_px - above).max(0);
             let dx = s.x_px - self.cols[col].0;
             prev = Some((col, s.y_px + s.h_px));
+            let (block, starts) = match &s.kind {
+                PageSliceKind::Paragraph { block_idx, .. } => (*block_idx, true),
+                PageSliceKind::Table {
+                    block_idx, rows, ..
+                } => (
+                    *block_idx,
+                    rows.first()
+                        .is_some_and(|r| (r.row_idx, r.clip_y_start) == (0, 0)),
+                ),
+            };
+            let flow_of = |b: usize| match self.blocks.get(b) {
+                Some(CanvasBlock::Paragraph(p)) => Some(p.flow),
+                _ => None,
+            };
+            let above = block.checked_sub(1).and_then(flow_of);
+            let follows = starts && above.is_some_and(|f| f.keep_next);
             let part = match &s.kind {
                 PageSliceKind::Paragraph {
                     block_idx,
@@ -1474,6 +1507,7 @@ impl Flow<'_> {
             };
             let Some((para, range)) = part else {
                 units.push(Unit {
+                    can_break_before: !follows,
                     slice,
                     at: 0,
                     lines: 0,
@@ -1485,8 +1519,16 @@ impl Flow<'_> {
                 continue;
             };
             let all = para_units(para);
+            let lines = para.lines.len();
+            let held = |f: ParaFlow, at: usize| {
+                at < lines && (f.keep_lines || (f.widow_control && (at == 1 || at + 1 == lines)))
+            };
             for at in range.clone() {
                 units.push(Unit {
+                    can_break_before: match at {
+                        0 => !follows,
+                        _ => !flow_of(block).is_some_and(|f| held(f, at)),
+                    },
                     slice,
                     at,
                     lines: para.lines.len(),
@@ -1499,11 +1541,18 @@ impl Flow<'_> {
         }
         // The units of each column, each with the gap it keeps, and the tallest column, when no
         // column but the last is filled past `target`.
+        // Height of each unit with the units after it that no column may start with.
+        let held: Vec<i32> = (0..units.len())
+            .map(|i| {
+                let rest = units[i + 1..].iter().take_while(|u| !u.can_break_before);
+                units[i].gap + units[i].h + rest.map(|u| u.gap + u.h).sum::<i32>()
+            })
+            .collect();
         let fill = |target: i32| {
             let (mut col, mut used, mut tallest) = (0, 0, 0);
             let mut cols = vec![Vec::new(); n];
             for (i, u) in units.iter().enumerate() {
-                if used > 0 && used + u.gap + u.h > target && col + 1 < n {
+                if u.can_break_before && used > 0 && used + held[i] > target && col + 1 < n {
                     (col, used) = (col + 1, 0);
                 }
                 // The top of a column the text moved to starts without the gap.
@@ -1733,6 +1782,54 @@ impl Flow<'_> {
             .or_insert(at);
     }
 
+    /// Height that must be free where paragraph `idx`, shaped as `para`, starts: its lines that
+    /// start together and, with `keepNext` when `chained`, the rest of it and the start of each
+    /// block it is kept with. What is taller than a page is not kept together.
+    fn start_need(
+        &mut self,
+        idx: usize,
+        src: &ParaBlock,
+        para: &PaginatedPara,
+        width: i32,
+        chained: bool,
+    ) -> Option<i32> {
+        let px = |twips: Option<u32>| twips.map_or(0, |t| twips_to_px(t as i32));
+        let all = |p: &PaginatedPara| para_units(p).iter().map(|u| u.1).sum::<i32>();
+        let own = head_need(src.flow, para);
+        let unkept = ParaFlow {
+            keep_lines: false,
+            ..src.flow
+        };
+        // `above`: the paragraphs of the chain so far, whole, with the space between them.
+        let (blocks, mut kept, mut above, mut last) = (self.blocks, own, all(para), src);
+        for next in blocks.get(idx + 1..).unwrap_or(&[]) {
+            let ends_section =
+                last.orig_path.is_some() && last.orig_path == self.secs[self.sec].end_para_path;
+            if !(chained && last.flow.keep_next) || ends_section {
+                break;
+            }
+            above += px(last.spacing.as_ref().and_then(|s| s.after_twips));
+            match next {
+                CanvasBlock::Paragraph(p) if !p.page_break_before => {
+                    let shaped = self.shape(p, width, &[]);
+                    above += px(p.spacing.as_ref().and_then(|s| s.before_twips));
+                    kept = above + head_need(p.flow, &shaped);
+                    (above, last) = (above + all(&shaped), p);
+                }
+                CanvasBlock::Paragraph(_) => break,
+                CanvasBlock::Table(t) => {
+                    let rows = shape_table(self.fonts, t, width, self.markup).row_hs;
+                    kept = above + rows.first().copied().unwrap_or(0);
+                    break;
+                }
+            }
+        }
+        let page = self.geom.content_h;
+        [kept, own, head_need(unkept, para)]
+            .into_iter()
+            .find(|need| *need <= page)
+    }
+
     fn paragraph(&mut self, idx: usize, src: &ParaBlock) {
         let docx = self.docx;
         let path = src.orig_path.as_deref();
@@ -1752,18 +1849,36 @@ impl Flow<'_> {
         }
         let (mut left, mut width) = self.cols[self.col];
         let mut para = self.shape(src, width, &floating);
+        let extra = extras(src, para.text.len(), true);
+        // Where a line must start a page: right after the line break of a page break.
+        let is_break =
+            |&&(at, len): &&(usize, usize)| len == 1 && para.text[at..].starts_with('\n');
+        let breaks: Vec<usize> = extra.iter().filter(is_break).map(|e| e.0 + 1).collect();
+        // Where a line must start a column: right after the line feed of a column break.
+        let text = src.text();
+        let feed = |c: usize| {
+            let (byte, ch) = text.char_indices().nth(c)?;
+            (ch == '\n').then(|| shown(&extra, byte) + 1)
+        };
+        let col_breaks: Vec<usize> = match path.filter(|_| self.cols.len() > 1) {
+            Some(path) => docx.paragraph_column_breaks(path),
+            None => Vec::new(),
+        }
+        .into_iter()
+        .filter_map(feed)
+        .collect();
         self.y += px(spacing.and_then(|s| s.before_twips));
         // A paragraph is shaped for the column it starts in, and its drawings lie on the page
-        // it starts on: a first line that does not fit moves on before either is settled.
-        if self.cols.len() > 1 || !anchors.is_empty() {
-            let first = para_units(&para).first().map_or(0, |u| u.1);
-            if first > self.avail() && !self.fresh() {
-                self.advance();
-                let was = width;
-                (left, width) = self.cols[self.col];
-                if width != was {
-                    para = self.shape(src, width, &floating);
-                }
+        // it starts on: when what must start with it does not fit, it moves on before either
+        // is settled.
+        let chained = breaks.is_empty() && col_breaks.is_empty();
+        let need = self.start_need(idx, src, &para, width, chained);
+        if need.is_some_and(|need| need > self.avail()) && !self.fresh() {
+            self.advance();
+            let was = width;
+            (left, width) = self.cols[self.col];
+            if width != was {
+                para = self.shape(src, width, &floating);
             }
         }
         for a in &anchors {
@@ -1797,24 +1912,6 @@ impl Flow<'_> {
                 self.y = self.y.max(e.y1);
             }
         }
-        let extra = extras(src, para.text.len(), true);
-        // Where a line must start a page: right after the line break of a page break.
-        let is_break =
-            |&&(at, len): &&(usize, usize)| len == 1 && para.text[at..].starts_with('\n');
-        let breaks: Vec<usize> = extra.iter().filter(is_break).map(|e| e.0 + 1).collect();
-        // Where a line must start a column: right after the line feed of a column break.
-        let text = src.text();
-        let feed = |c: usize| {
-            let (byte, ch) = text.char_indices().nth(c)?;
-            (ch == '\n').then(|| shown(&extra, byte) + 1)
-        };
-        let col_breaks: Vec<usize> = match path.filter(|_| self.cols.len() > 1) {
-            Some(path) => docx.paragraph_column_breaks(path),
-            None => Vec::new(),
-        }
-        .into_iter()
-        .filter_map(feed)
-        .collect();
         let units = para_units(&para);
         let (lines, indent) = (para.lines.len(), para.left_indent_px);
         // Pushes units `from.0..to`, whose first is at sheet height `from.1`, as one slice of
@@ -1864,7 +1961,14 @@ impl Flow<'_> {
                 open = (i, self.y);
             }
             let mut forced = i > 0 && line.is_some_and(|l| breaks.contains(&l.byte_start));
+            // Widow control: the line before the last goes on with it when the last does not
+            // fit, while a line of the paragraph stays behind.
+            let mut widow = src.flow.widow_control
+                && (breaks.is_empty() && col_breaks.is_empty())
+                && (i + 2 == lines && i > open.0)
+                && h + units[i + 1].1 + self.notes_need(&notes) > self.avail();
             while forced
+                || widow
                 || (h + self.notes_need(&notes) > self.avail() && !(self.fresh() && open.0 == i))
             {
                 close(self, open, i, left);
@@ -1875,7 +1979,7 @@ impl Flow<'_> {
                 }
                 left = self.cols[self.col].0;
                 open = (i, self.y);
-                forced = false;
+                (forced, widow) = (false, false);
             }
             if i == 0 {
                 for name in &src.bookmarks {
@@ -2212,6 +2316,7 @@ pub fn paginate(
     };
     let mut flow = Flow {
         fonts,
+        blocks,
         docx,
         secs,
         markup,

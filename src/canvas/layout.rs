@@ -723,7 +723,7 @@ type CellStyle = (
 #[derive(Default)]
 struct SavedProps {
     /// List, page break and bookmark names of each paragraph, in the body or in a cell.
-    paras: HashMap<BlockId, (Option<ListSpec>, bool, Vec<String>)>,
+    paras: HashMap<BlockId, (Option<ListSpec>, bool, Vec<String>, ParaFlow)>,
     /// Segments of each paragraph that has tracked changes.
     revisions: HashMap<BlockId, Vec<InlineSegment>>,
     cells: HashMap<BlockId, CellStyle>,
@@ -814,6 +814,23 @@ fn inline_anchors(segments: &[InlineSegment]) -> Vec<InlineAnchor> {
     anchors
 }
 
+/// What a paragraph asks of the page breaks around it (`w:keepNext`, `w:keepLines`,
+/// `w:widowControl`), as the file resolves them. The canvas does not edit them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParaFlow {
+    pub keep_next: bool,
+    pub keep_lines: bool,
+    pub widow_control: bool,
+}
+
+fn flow_of(p: &ParagraphData) -> ParaFlow {
+    ParaFlow {
+        keep_next: p.keep_next,
+        keep_lines: p.keep_lines,
+        widow_control: p.widow_control,
+    }
+}
+
 /// One editable paragraph: `runs` is the data that gets saved, `editor` is its laid-out cache.
 pub struct ParaBlock {
     pub id: BlockId,
@@ -833,6 +850,7 @@ pub struct ParaBlock {
     /// Names of the bookmarks that start in the paragraph, which `#name` links jump to.
     pub bookmarks: Vec<String>,
     pub page_break_before: bool,
+    pub flow: ParaFlow,
     /// Where the file has page breaks, note references and images in the text, as loaded.
     pub inline_anchors: Vec<InlineAnchor>,
     pub runs: Vec<StyledRunInput>,
@@ -991,6 +1009,12 @@ impl ParaBlock {
             list: None,
             bookmarks: Vec::new(),
             page_break_before: false,
+            // What a paragraph without the three elements has in the file.
+            flow: ParaFlow {
+                keep_next: false,
+                keep_lines: false,
+                widow_control: true,
+            },
             inline_anchors: Vec::new(),
             runs,
             cell_style: None,
@@ -2040,7 +2064,7 @@ pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> 
             CanvasBlock::Paragraph(p) => {
                 let list = p.list.as_ref().map(CanvasList::spec);
                 let (old_list, old_break) = match doc.saved.paras.get(&p.id) {
-                    Some((list, page_break, _)) => (list.clone(), *page_break),
+                    Some((list, page_break, ..)) => (list.clone(), *page_break),
                     None => (None, false),
                 };
                 BlockView::Paragraph {
@@ -2276,6 +2300,7 @@ impl CanvasDoc {
         block.comment_ids.clone_from(&p.comment_ids);
         block.list = p.list.as_ref().map(CanvasList::from);
         block.bookmarks.clone_from(&p.bookmark_names);
+        block.flow = flow_of(p);
         block.inline_anchors = inline_anchors(&p.segments);
         block
     }
@@ -2286,7 +2311,12 @@ impl CanvasDoc {
         let mut saved = SavedProps::default();
         let para = |saved: &mut SavedProps, id: BlockId, p: &ParagraphData| {
             let list = p.list.as_ref().map(|lm| CanvasList::from(lm).spec());
-            let props = (list, p.page_break_before, p.bookmark_names.clone());
+            let props = (
+                list,
+                p.page_break_before,
+                p.bookmark_names.clone(),
+                flow_of(p),
+            );
             saved.paras.insert(id, props);
             if p.has_revisions {
                 saved.revisions.insert(id, p.segments.clone());
@@ -3130,8 +3160,9 @@ impl CanvasDoc {
         block.comment_ids = comments.to_vec();
         let segments = self.saved.revisions.get(&block.id).cloned();
         block.revision_segments = segments.unwrap_or_default();
-        if let Some((_, _, bookmarks)) = self.saved.paras.get(&block.id) {
+        if let Some((_, _, bookmarks, flow)) = self.saved.paras.get(&block.id) {
             block.bookmarks.clone_from(bookmarks);
+            block.flow = *flow;
         }
     }
 
