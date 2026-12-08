@@ -597,6 +597,14 @@ impl Painter<'_> {
             let first_link = self.links.len();
             let paras = t.cells[f.physical_row][f.physical_col].iter();
             for (para, p) in paras.zip(&cell.paras) {
+                // Only the lines on this part of the row: a clip hides glyphs but leaves their
+                // text in the page.
+                let boxes = || para.lines(t.row_ys[row]);
+                let first = boxes().take_while(|line| line.1 <= clip.0).count();
+                let lines = first..boxes().take_while(|line| line.0 < clip.1).count();
+                if lines.is_empty() {
+                    continue;
+                }
                 let (x, y) = (
                     edge(f.col_start) + CELL_PAD_X_PX + para.left_indent_px,
                     table_top + para.y_offset_px,
@@ -606,12 +614,12 @@ impl Painter<'_> {
                 draw_box(surface, &p.box_paint(rect, (true, true), p.join));
                 self.revision_bar(surface, p, (edge(f.col_start) + 3, y, para.height_px));
                 let (x, y) = (x as f32, y as f32);
-                if let Some(list) = &p.list {
+                if let Some(list) = p.list.as_ref().filter(|_| first == 0) {
                     let metrics = para.buffer.metrics();
                     self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
                 }
                 let src = (&p.runs[..], &p.inline_anchors[..], Some((p, false)));
-                self.text(surface, &para.buffer, src, 0..usize::MAX, (x, y))?;
+                self.text(surface, &para.buffer, src, lines, (x, y))?;
             }
             surface.pop();
             // A link outside this part of the row belongs to another part.
