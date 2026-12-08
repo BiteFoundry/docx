@@ -313,13 +313,13 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_table_edit",
-                "Insert a table, add / delete one row or column, style one cell, or merge / split cells of an existing table, and save in place, or to output_path when given. Row and column numbers are 1-based. Returns the paths it created. Adding or deleting rows and columns fails without writing on a table with merged cells; every action fails on a digitally signed document unless strip_signatures is true",
+                "Insert a table, add / delete one row or column, style one cell, merge / split cells, set the width of an existing table and its columns, or set whether a row stays on one page or repeats as a header, and save in place, or to output_path when given. Row and column numbers are 1-based. Returns the paths it created. Adding or deleting rows and columns fails without writing on a table with merged cells; every action fails on a digitally signed document unless strip_signatures is true",
                 schema(
                     json!({
                         "path": path,
                         "action": {
                             "type": "string",
-                            "enum": ["insert_table", "add_row", "delete_row", "add_col", "delete_col", "style_cell", "merge", "split"]
+                            "enum": ["insert_table", "add_row", "delete_row", "add_col", "delete_col", "style_cell", "merge", "split", "set_widths", "row_props"]
                         },
                         "target": {
                             "type": "string",
@@ -336,7 +336,7 @@ impl DocxMcp {
                         "start_col": { "type": "integer", "minimum": 1, "description": "merge: first column of the region" },
                         "end_row": { "type": "integer", "minimum": 1, "description": "merge: last row of the region" },
                         "end_col": { "type": "integer", "minimum": 1, "description": "merge: last column of the region" },
-                        "row": { "type": "integer", "minimum": 1, "description": "split: a row inside the merged cell" },
+                        "row": { "type": "integer", "minimum": 1, "description": "split: a row inside the merged cell. row_props: the row to change" },
                         "col": { "type": "integer", "minimum": 1, "description": "split: a column inside the merged cell" },
                         "after": {
                             "type": "string",
@@ -354,6 +354,15 @@ impl DocxMcp {
                             "items": { "type": "string" },
                             "description": "add_row: text of the new row's cells, left to right"
                         },
+                        "width_mm": { "type": "number", "description": "set_widths: table width in millimetres; not together with width_pct" },
+                        "width_pct": { "type": "number", "description": "set_widths: table width in percent of the text width, above 0 and at most 100" },
+                        "col_widths_mm": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "description": "set_widths: a fixed width in millimetres for every column, left to right"
+                        },
+                        "cant_split": { "type": "boolean", "description": "row_props: the row never splits between pages" },
+                        "repeat_header": { "type": "boolean", "description": "row_props: the row repeats as a header on every page" },
                         "author": author,
                         "strip_signatures": strip_signatures,
                         "force_unprotect": force_unprotect,
@@ -1243,6 +1252,11 @@ impl McpHandler for DocxMcp {
                         "cols",
                         "at",
                         "cells",
+                        "width_mm",
+                        "width_pct",
+                        "col_widths_mm",
+                        "cant_split",
+                        "repeat_header",
                         "author",
                         "strip_signatures",
                         "force_unprotect",

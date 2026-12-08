@@ -2,11 +2,13 @@
 
 use bitefoundry_docx::{
     resolve_table_footprints, CellBorders, CellFootprint, CellVAlign, ParagraphAlign,
-    TableCellData, TableCellResolvedStyle, TableData, TableRowData, VMerge,
+    TableCellData, TableCellResolvedStyle, TableData, TableRowData, TableWidth, VMerge,
 };
 use cosmic_text::FontSystem;
 
-use super::layout::{join_boxes, BlockId, CanvasBlock, CanvasDoc, MarkupView, ParaBlock};
+use super::layout::{
+    join_boxes, twips_to_px, BlockId, CanvasBlock, CanvasDoc, MarkupView, ParaBlock,
+};
 
 pub const CELL_PAD_X: i32 = 8;
 pub const CELL_PAD_Y: i32 = 5;
@@ -43,6 +45,8 @@ pub struct TableRowBlock {
     pub grid_before: u16,
     /// The row repeats as a header on every page.
     pub tbl_header: bool,
+    /// The row never splits between pages.
+    pub cant_split: bool,
     pub cells: Vec<TableCellBlock>,
 }
 
@@ -50,6 +54,8 @@ pub struct TableBlock {
     pub id: BlockId,
     pub orig_path: Option<String>,
     pub grid_cols_dxa: Vec<u32>,
+    /// The width the file gives the table; without one it fills the text width.
+    pub width: Option<TableWidth>,
     /// Identity of each grid column, so a save can tell an added column from an edited one.
     pub col_ids: Vec<BlockId>,
     pub rows: Vec<TableRowBlock>,
@@ -158,9 +164,26 @@ impl TableBlock {
         Some((row, col, para.min(paras.len() - 1)))
     }
 
-    /// Lays the table out `text_w` pixels wide with its top at document height `y_top`. With
-    /// all `markup` on, the tracked changes of each paragraph are laid out too.
-    pub fn layout(&mut self, fonts: &mut FontSystem, text_w: f32, y_top: i32, markup: MarkupView) {
+    /// Lays the table out in a text area `text_w` pixels wide with its top at document height
+    /// `y_top`. The table takes the share of that width its file gives it, an absolute width
+    /// being a share of `page_text_px`, the text width `text_w` stands for on the page. With all
+    /// `markup` on, the tracked changes of each paragraph are laid out too.
+    pub fn layout(
+        &mut self,
+        fonts: &mut FontSystem,
+        text_w: f32,
+        page_text_px: i32,
+        y_top: i32,
+        markup: MarkupView,
+    ) {
+        let share = match self.width {
+            Some(TableWidth::Pct(p)) => p.min(5000) as f32 / 5000.0,
+            Some(TableWidth::Dxa(w)) => {
+                (twips_to_px(w as i32) as f32 / page_text_px.max(1) as f32).min(1.0)
+            }
+            None => 1.0,
+        };
+        let table_w = ((text_w.floor() * share).round() as u64).max(24);
         let n = self.col_ids.len();
         // Saved widths that do not describe these columns give way to equal widths.
         let dxa: Vec<u64> = if self.grid_cols_dxa.len() == n && !self.grid_cols_dxa.contains(&0) {
@@ -173,7 +196,7 @@ impl TableBlock {
         let mut edges = vec![0];
         edges.extend(dxa.iter().map(|w| {
             acc += w;
-            (acc * text_w as u64 / total) as i32
+            (acc * table_w / total) as i32
         }));
         self.col_xs = edges[..n].to_vec();
         self.col_ws = edges.windows(2).map(|e| e[1] - e[0]).collect();
@@ -309,12 +332,14 @@ impl CanvasDoc {
             id: self.fresh_id(),
             orig_path: None,
             grid_cols_dxa: Vec::new(),
+            width: None,
             col_ids: (0..cols).map(|_| self.fresh_id()).collect(),
             rows: (0..rows)
                 .map(|_| TableRowBlock {
                     id: self.fresh_id(),
                     grid_before: 0,
                     tbl_header: false,
+                    cant_split: false,
                     cells: (0..cols).map(|_| self.empty_cell(1)).collect(),
                 })
                 .collect(),
@@ -347,6 +372,7 @@ impl CanvasDoc {
             id: self.fresh_id(),
             grid_before: 0,
             tbl_header: false,
+            cant_split: false,
             cells: spans.into_iter().map(|s| self.empty_cell(s)).collect(),
         };
         if let Some(table) = self.table_mut(block) {

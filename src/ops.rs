@@ -17,7 +17,7 @@ use bitefoundry_docx::{
     MarkdownRevisionView, MathEquation, NoteItem, NoteKind, PageNumberStyle, ParagraphAlign,
     ParagraphBorders, ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem,
     SanitizeOutcome, SdtControl, SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionColumns,
-    StyleSummary, StyledRunInput, TabStop, TableData, TextboxItem, TocInfo, VertAlign,
+    StyleSummary, StyledRunInput, TabStop, TableData, TableWidth, TextboxItem, TocInfo, VertAlign,
     WatermarkAction, WatermarkSpec,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
@@ -993,6 +993,8 @@ pub enum TableEditAction {
     StyleCell,
     Merge,
     Split,
+    SetWidths,
+    RowProps,
 }
 
 /// One table edit, as sent by `docx table`, MCP and HTTP. Row and column numbers are 1-based.
@@ -1030,7 +1032,7 @@ pub struct TableEditParams {
     pub end_row: Option<usize>,
     #[serde(default)]
     pub end_col: Option<usize>,
-    /// `split`: a row and column inside the merged cell to split.
+    /// `split`: a row and column inside the merged cell to split. `row_props`: the row to change.
     #[serde(default)]
     pub row: Option<usize>,
     #[serde(default)]
@@ -1049,6 +1051,19 @@ pub struct TableEditParams {
     /// `add_row`: text of the new row's cells, left to right.
     #[serde(default)]
     pub cells: Vec<String>,
+    /// `set_widths`: the table's width in millimetres, or in percent of the text width.
+    #[serde(default)]
+    pub width_mm: Option<f64>,
+    #[serde(default)]
+    pub width_pct: Option<f64>,
+    /// `set_widths`: a fixed width in millimetres for every column, left to right.
+    #[serde(default)]
+    pub col_widths_mm: Option<Vec<f64>>,
+    /// `row_props`: whether the row stays on one page, and whether it repeats as a header.
+    #[serde(default)]
+    pub cant_split: Option<bool>,
+    #[serde(default)]
+    pub repeat_header: Option<bool>,
     /// Author recorded on tracked changes; defaults to [`default_author`].
     #[serde(default)]
     pub author: Option<String>,
@@ -1207,6 +1222,32 @@ pub(crate) fn table_edit_edits(params: TableEditParams) -> Result<Vec<DocEdit>> 
             table_path: table_path()?,
             row: need(params.row, "row")?,
             col: need(params.col, "col")?,
+        },
+        TableEditAction::SetWidths => {
+            let dxa = |mm: f64| (mm * 1440.0 / 25.4).round() as u32;
+            let width = match (params.width_mm, params.width_pct) {
+                (Some(_), Some(_)) => bail!("pass width_mm or width_pct, not both"),
+                (Some(mm), None) if mm > 0.0 => Some(TableWidth::Dxa(dxa(mm))),
+                (None, Some(pct)) if pct > 0.0 && pct <= 100.0 => {
+                    Some(TableWidth::Pct((pct * 50.0).round() as u32))
+                }
+                (Some(mm), None) => bail!("width_mm must be above 0, got {mm}"),
+                (None, Some(pct)) => bail!("width_pct must be above 0 and at most 100, got {pct}"),
+                (None, None) => None,
+            };
+            DocEdit::SetTableLayout {
+                table_path: table_path()?,
+                width,
+                col_widths_dxa: params
+                    .col_widths_mm
+                    .map(|cols| cols.into_iter().map(dxa).collect()),
+            }
+        }
+        TableEditAction::RowProps => DocEdit::SetTableRowProps {
+            table_path: table_path()?,
+            row: need(params.row, "row")?,
+            cant_split: params.cant_split,
+            tbl_header: params.repeat_header,
         },
     };
     Ok(vec![edit])

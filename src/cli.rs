@@ -684,6 +684,36 @@ pub enum TableAction {
         #[arg(long)]
         col: usize,
     },
+    /// Set the table's width and, with --col-widths-mm, fixed column widths
+    SetWidths(TableSetWidthsArgs),
+    /// Keep a row on one page or repeat it as a header on every page
+    RowProps(TableRowPropsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TableSetWidthsArgs {
+    /// Table width in millimetres
+    #[arg(long)]
+    pub width_mm: Option<f64>,
+    /// Table width in percent of the text width
+    #[arg(long)]
+    pub width_pct: Option<f64>,
+    /// One width in millimetres per column, e.g. 40,60,60
+    #[arg(long, value_delimiter = ',', value_name = "W1,W2,...")]
+    pub col_widths_mm: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Args)]
+pub struct TableRowPropsArgs {
+    /// Row to change (1-based)
+    #[arg(long)]
+    pub row: usize,
+    /// The row never splits between pages (bare flag means true)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    pub cant_split: Option<bool>,
+    /// The row repeats as a header on every page (bare flag means true)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    pub repeat_header: Option<bool>,
 }
 
 // The v0.3.0 arguments live in their own `Args` structs: clap builds every argument written
@@ -1141,7 +1171,7 @@ pub enum Command {
     Batch(Box<BatchArgs>),
     /// Insert a table ("insert"), style one cell ("style-cell"), or change the table at
     /// <TABLE_PATH> such as "/body/tbl[1]" ("add-row", "del-row", "add-col", "del-col", "merge",
-    /// "split")
+    /// "split", "set-widths", "row-props")
     Table(Box<TableArgs>),
     /// Insert an image: docx image <FILE> insert <IMAGE>; resize one: docx image <FILE> resize
     /// <TARGET>
@@ -1662,6 +1692,18 @@ pub async fn run(cli: Cli) -> Result<()> {
                     row: Some(row),
                     col: Some(col),
                     ..on(A::Split)
+                },
+                TableAction::SetWidths(w) => ops::TableEditParams {
+                    width_mm: w.width_mm,
+                    width_pct: w.width_pct,
+                    col_widths_mm: w.col_widths_mm,
+                    ..on(A::SetWidths)
+                },
+                TableAction::RowProps(p) => ops::TableEditParams {
+                    row: Some(p.row),
+                    cant_split: p.cant_split,
+                    repeat_header: p.repeat_header,
+                    ..on(A::RowProps)
                 },
             };
             print_updated(&ops::table_edit(&file, output.as_deref(), params)?, json)

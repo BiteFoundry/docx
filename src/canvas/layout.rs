@@ -8,7 +8,8 @@ use bitefoundry_docx::{
     BodyBlock, BorderSpec, CellBorders, CellVAlign, DocEdit, DocStats, DocTarget, DocxDocument,
     InlineSegment, ListKind, ListMarker, ListSpec, ParagraphAlign, ParagraphBorders, ParagraphData,
     ParagraphIndent, ParagraphSpacing, PropChange, StyledRunInput, TabAlign, TabLeader, TabStop,
-    TableCellData, TableCellResolvedStyle, TableData, TableRowData, VertAlign, WatermarkSpec,
+    TableCellData, TableCellResolvedStyle, TableData, TableRowData, TableWidth, VertAlign,
+    WatermarkSpec,
 };
 use cosmic_text::{
     Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family,
@@ -17,6 +18,7 @@ use cosmic_text::{
 };
 
 use super::image::{ImageItem, IMAGE_GAP};
+use super::paginate::first_text_px;
 use super::table::{TableBlock, TableCellBlock, TableRowBlock};
 use super::undo::{UndoBlockData, UndoCell, UndoCellPara, UndoPara, UndoRow};
 
@@ -727,10 +729,10 @@ struct SavedProps {
     /// Segments of each paragraph that has tracked changes.
     revisions: HashMap<BlockId, Vec<InlineSegment>>,
     cells: HashMap<BlockId, CellStyle>,
-    /// `gridBefore` and `tblHeader` of each row.
-    rows: HashMap<BlockId, (u16, bool)>,
-    /// Borders of each table.
-    tables: HashMap<BlockId, Option<CellBorders>>,
+    /// `gridBefore`, `tblHeader` and `cantSplit` of each row.
+    rows: HashMap<BlockId, (u16, bool, bool)>,
+    /// Borders and width of each table.
+    tables: HashMap<BlockId, (Option<CellBorders>, Option<TableWidth>)>,
 }
 
 /// A paragraph laid out with its tracked deletions in it, for [`MarkupView::All`]. It is only
@@ -2151,6 +2153,8 @@ pub struct CanvasDoc {
     pub fonts: FontSystem,
     pub blocks: Vec<CanvasBlock>,
     pub text_w: f32,
+    /// Text width of the first section's page, which `text_w` stands for.
+    page_text_px: i32,
     /// Total laid-out height in pixels.
     pub height: i32,
     /// How tracked changes are drawn; [`Self::set_markup`] changes it.
@@ -2172,6 +2176,7 @@ impl CanvasDoc {
             fonts,
             blocks: Vec::new(),
             text_w,
+            page_text_px: 0,
             height: 0,
             markup: MarkupView::default(),
             default_tab_stop_twips: 720,
@@ -2188,6 +2193,7 @@ impl CanvasDoc {
     fn load(&mut self, docx: &DocxDocument, old: Vec<CanvasBlock>) -> SavedBaseline {
         let mut baseline = SavedBaseline::default();
         self.default_tab_stop_twips = docx.default_tab_stop_twips();
+        self.page_text_px = first_text_px(docx);
         self.blocks.clear();
         for (i, body) in docx.blocks().iter().enumerate() {
             let id = match old.get(i) {
@@ -2326,9 +2332,9 @@ impl CanvasDoc {
             match (body, &block.table) {
                 (BodyBlock::Paragraph(p), _) => para(&mut saved, block.id, p),
                 (BodyBlock::Table(t), Some(ids)) => {
-                    saved.tables.insert(block.id, t.borders.clone());
+                    saved.tables.insert(block.id, (t.borders.clone(), t.width));
                     for (row_ids, row) in ids.rows.iter().zip(&t.rows) {
-                        let row_props = (row.grid_before, row.tbl_header);
+                        let row_props = (row.grid_before, row.tbl_header, row.cant_split);
                         saved.rows.insert(row_ids.id, row_props);
                         for (cell_ids, cell) in row_ids.cells.iter().zip(&row.cells) {
                             let resolved = cell.resolved_style.as_deref().cloned();
@@ -2447,6 +2453,7 @@ impl CanvasDoc {
                 id: row_id,
                 grid_before: row.grid_before,
                 tbl_header: row.tbl_header,
+                cant_split: row.cant_split,
                 cells,
             });
         }
@@ -2461,6 +2468,7 @@ impl CanvasDoc {
             id,
             orig_path: Some(data.path.clone()),
             grid_cols_dxa: data.grid_cols_dxa.clone(),
+            width: data.width,
             col_ids,
             has_merged_cells: rows.iter().any(merged),
             rows,
@@ -2544,7 +2552,9 @@ impl CanvasDoc {
                     }
                     y += before + after;
                 }
-                CanvasBlock::Table(t) => t.layout(&mut self.fonts, text_w, y, self.markup),
+                CanvasBlock::Table(t) => {
+                    t.layout(&mut self.fonts, text_w, self.page_text_px, y, self.markup);
+                }
             }
             y += block.height() + BLOCK_GAP;
         }
@@ -3229,22 +3239,25 @@ impl CanvasDoc {
                             });
                         }
                         let row_props = self.saved.rows.get(&row.id).copied();
-                        let (grid_before, tbl_header) = row_props.unwrap_or_default();
+                        let (grid_before, tbl_header, cant_split) = row_props.unwrap_or_default();
                         restored.push(TableRowBlock {
                             id: row.id,
                             grid_before,
                             tbl_header,
+                            cant_split,
                             cells: row_cells,
                         });
                     }
+                    let (borders, width) = self.saved.tables.get(id).cloned().unwrap_or_default();
                     self.blocks.push(CanvasBlock::Table(TableBlock {
                         id: *id,
                         orig_path: saved.map(|b| b.path.clone()),
                         grid_cols_dxa: grid_cols_dxa.clone(),
+                        width,
                         col_ids: col_ids.clone(),
                         rows: restored,
                         has_merged_cells: *has_merged_cells,
-                        borders: self.saved.tables.get(id).cloned().flatten(),
+                        borders,
                         footprints: Vec::new(),
                         y_top: 0,
                         height: 0,

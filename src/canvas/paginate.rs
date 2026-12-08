@@ -154,6 +154,18 @@ pub struct PaginatedCellPara {
     pub left_indent_px: i32,
 }
 
+impl PaginatedCellPara {
+    /// Top and bottom of each visual line in whole px, below the top of a row that starts
+    /// `row_y` px below the table's top.
+    pub fn lines(&self, row_y: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
+        let top = (self.y_offset_px - row_y) as f32;
+        self.buffer.layout_runs().map(move |run| {
+            let (y0, y1) = (top + run.line_top, top + run.line_top + run.line_height);
+            (y0.round() as i32, y1.round() as i32)
+        })
+    }
+}
+
 /// Physically shaped table at its section's content width.
 pub struct PaginatedTable {
     pub col_xs: Vec<i32>,
@@ -908,6 +920,7 @@ fn shape_table(
             id: row.id,
             grid_before: row.grid_before,
             tbl_header: row.tbl_header,
+            cant_split: row.cant_split,
             cells,
         });
     }
@@ -915,6 +928,7 @@ fn shape_table(
         id: t.id,
         orig_path: None,
         grid_cols_dxa: t.grid_cols_dxa.clone(),
+        width: t.width,
         col_ids: t.col_ids.clone(),
         rows,
         has_merged_cells: t.has_merged_cells,
@@ -927,7 +941,7 @@ fn shape_table(
         row_ys: Vec::new(),
         row_hs: Vec::new(),
     };
-    copy.layout(fonts, width as f32, 0, markup);
+    copy.layout(fonts, width as f32, width, 0, markup);
     let mut cells = Vec::with_capacity(copy.rows.len());
     for r in 0..copy.rows.len() {
         let mut row_cells = Vec::with_capacity(copy.rows[r].cells.len());
@@ -956,6 +970,25 @@ fn shape_table(
         total_h_px: copy.height,
         footprints: copy.footprints,
     }
+}
+
+/// Where row `r` of `t`, cut `clip` px below its top, can end with `avail` px left for it: the
+/// lowest line bottom that fits, cuts through no line of any cell and leaves a line below it.
+fn row_split_cut(t: &PaginatedTable, r: usize, clip: i32, avail: i32) -> Option<i32> {
+    let paras = t.cells[r].iter().flatten();
+    let lines: Vec<(i32, i32)> = paras.flat_map(|p| p.lines(t.row_ys[r])).collect();
+    let clean = |y: i32| {
+        lines.iter().all(|&(top, bottom)| y <= top || bottom <= y)
+            && lines.iter().any(|&(top, _)| y <= top)
+    };
+    let fits = |y: &i32| clip < *y && *y <= clip + avail && clean(*y);
+    lines.iter().map(|&(_, bottom)| bottom).filter(fits).max()
+}
+
+/// Text width of the first section's page.
+pub(super) fn first_text_px(docx: &DocxDocument) -> i32 {
+    let first = docx.sections().first().cloned().unwrap_or_default();
+    Geom::of(&first).content_w
 }
 
 fn story_para(
@@ -2105,13 +2138,21 @@ impl Flow<'_> {
                 .collect();
             let anchors = paras.iter().flat_map(|(.., p)| &p.inline_anchors);
             let mut notes = self.pending(anchors.map(|a| &a.kind));
+            // A row that never splits, a header row and a row of a vertical merge move whole.
+            let merged = |f: &CellFootprint| f.row_start <= r && r < f.row_start + f.row_span;
+            let merged = t.footprints.iter().any(|f| f.row_span > 1 && merged(f));
+            let splits = !src.rows[r].cant_split && r >= heads && !merged;
             let mut clip = 0;
             loop {
                 let (rest, avail) = (h - clip, self.avail());
                 let fresh = self.fresh() && rows.is_empty();
                 let page_h = g.content_h - if repeat && r >= heads { head_h } else { 0 };
-                let part = if rest + self.notes_need(&notes) <= avail || (fresh && rest <= avail) {
+                // The row's footnotes go on the page of its first part, with all of them.
+                let room = avail - self.notes_need(&notes);
+                let part = if rest <= room || (fresh && rest <= avail) {
                     rest
+                } else if let Some(y) = row_split_cut(&t, r, clip, room).filter(|_| splits) {
+                    y - clip
                 } else if !fresh && rest <= page_h {
                     0
                 } else {
