@@ -25,8 +25,8 @@ use super::layout::{
 };
 use super::math_layout::paint_math_box_rgba;
 use super::paginate::{
-    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, CELL_PAD_X_PX,
-    EQUATION_PAD_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
+    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, ResolvedStoryPara,
+    CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
 };
 use super::table::{TableBlock, TableCellBlock};
 
@@ -850,21 +850,43 @@ impl Painter<'_> {
             if !float.textbox {
                 continue;
             }
-            let rgba = |[r, g, b]: [u8; 3]| [r, g, b, 0xFF];
-            let fill = float.fill_rgb.map_or(self.pal.paper, rgba);
-            self.fill(rect, fill);
-            let line = float.border_rgb.map_or(self.pal.border, rgba);
-            stroke_rect(self.rgba, self.size, rect, 1, line);
-            let paper_ink = std::mem::replace(&mut self.ink, self.pal.ink_on(Some(fill)));
-            for para in &float.textbox_paras {
-                let at = (
-                    rect.0 + FLOAT_PAD_PX,
-                    rect.1 + FLOAT_PAD_PX + para.y_offset_px,
-                );
-                self.text(&para.buffer, at, 0..usize::MAX, None);
-            }
-            self.ink = paper_ink;
+            let (fill, line) = (float.fill_rgb, float.border_rgb);
+            self.boxed_story(rect, fill, line, &float.textbox_paras);
         }
+    }
+
+    /// Paints the summary cards of the charts of `page`, whose sheet is at `(left, top)`.
+    fn charts(&mut self, page: &PageSheet, (left, top): (i32, i32)) {
+        for chart in &page.charts {
+            let (x, y, w, h) = chart.rect_px;
+            let rect = (left + x, top + y, w, h);
+            self.boxed_story(rect, Some(CHART_FILL_RGB), None, &chart.paras);
+        }
+    }
+
+    /// Paints a box at `rect` with its fill and outline, the paper and the border colour where
+    /// it names none, and its text [`FLOAT_PAD_PX`] inside.
+    fn boxed_story(
+        &mut self,
+        rect: (i32, i32, i32, i32),
+        fill: Option<[u8; 3]>,
+        line: Option<[u8; 3]>,
+        paras: &[ResolvedStoryPara],
+    ) {
+        let rgba = |[r, g, b]: [u8; 3]| [r, g, b, 0xFF];
+        let fill = fill.map_or(self.pal.paper, rgba);
+        self.fill(rect, fill);
+        let line = line.map_or(self.pal.border, rgba);
+        stroke_rect(self.rgba, self.size, rect, 1, line);
+        let paper_ink = std::mem::replace(&mut self.ink, self.pal.ink_on(Some(fill)));
+        for para in paras {
+            let at = (
+                rect.0 + FLOAT_PAD_PX,
+                rect.1 + FLOAT_PAD_PX + para.y_offset_px,
+            );
+            self.text(&para.buffer, at, 0..usize::MAX, None);
+        }
+        self.ink = paper_ink;
     }
 
     /// Paints the equations of `page`, whose sheet is at `(left, top)`, in the ink of the paper.
@@ -1434,6 +1456,7 @@ pub fn paint_paginated_canvas(
             painter.page_table(&cx, slice);
         }
         painter.equations(page, (left, top));
+        painter.charts(page, (left, top));
         for &(x, y0, y1) in &page.column_separators {
             painter.fill((left + x, top + y0, 1, y1 - y0), pal.border);
         }

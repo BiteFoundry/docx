@@ -329,7 +329,9 @@ impl App {
             None => body,
         };
         frame.render_stateful_widget(
-            DocViewer::new(self.doc.blocks(), self.styles.tokens()).comments(self.doc.comments()),
+            DocViewer::new(self.doc.blocks(), self.styles.tokens())
+                .charts(self.doc.charts())
+                .comments(self.doc.comments()),
             canvas,
             &mut self.state,
         );

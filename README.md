@@ -110,6 +110,7 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 | `docx styles <file> [--json]` | List paragraph styles with heading level, font, size and colour |
 | `docx fields <file> [--json]` | List fields (`MERGEFIELD`, `DATE`, `TOC`, `PAGE`, ...) and TOC metadata |
 | `docx diff <old> <new> [--json]` | List paragraphs and table cells that differ between two documents |
+| `docx charts <file> [--json]` | List charts with their type, title, categories and series, from the data each chart caches |
 
 ### Create, edit & style
 
@@ -123,7 +124,10 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 | `docx batch <file> --ops <JSON\|-\|@file> [--track-changes]` | Apply several edits in order and save once, all or none: each op is `{"op": "set_paragraph"\|"insert_paragraph"\|"delete_block"\|"table", ...}` with that command's arguments; a failing op is named as `ops[i]` |
 | `docx table <file> insert [--after <path>] --rows <R> --cols <C>` | Insert an empty table |
 | `docx table <file> style-cell <cell_path> [--shading RRGGBB\|--clear-shading] [--v-align top\|center\|bottom] [--border-style <ST_Border>] [--border-color RRGGBB\|auto]` | Style one table cell |
+| `docx set <file> <path> [--keep-next [BOOL]] [--keep-lines [BOOL]] [--widow-control [BOOL]]` | Keep a paragraph on the page of the next one, keep its lines on one page, or switch widow/orphan control (a bare flag means `true`); pages break accordingly |
 | `docx table <file> <tbl_path> add-row\|del-row\|add-col\|del-col\|merge\|split` | Modify table structure or merge/split cell regions |
+| `docx table <file> <tbl_path> set-widths [--width-mm <N>\|--width-pct <N>] [--col-widths-mm W1,W2,...]` | Set the width of a table and of its columns |
+| `docx table <file> <tbl_path> row-props --row <R> [--cant-split [BOOL]] [--repeat-header [BOOL]]` | Keep a row on one page, or repeat it as a header row on each page |
 | `docx image <file> insert <image> [--after <path>] [--width-mm <N>] [--alt <name>]` | Insert an inline image |
 | `docx image <file> resize <target> [--index <N>] [--width-mm <N>] [--height-mm <N>]` | Resize an inline image (preserving aspect ratio when one dimension is given) |
 
@@ -164,6 +168,11 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 | `docx export-md <file> [-o <out.md>] [--revisions accepted\|original\|marked]` | Export clean GitHub-flavored Markdown |
 | `docx export-rtf <file> [-o <out.rtf>]` | Export Word-compatible RTF (with CJK/Unicode escapes) |
 
+The page view of the editor, `docx render` and `docx export` draw a table nested in a table cell
+in its place between the cell's paragraphs, and each chart of a body paragraph as a summary card
+below it: `Chart (column): Quarterly Sales`, its categories, and its first 6 series with their
+first 8 values each. The chart is not plotted.
+
 ### Servers
 
 | Command | What it does |
@@ -187,13 +196,13 @@ Runtime failures exit `1`. With `--json`, command errors are printed to stdout a
 }
 ```
 
-The MCP server exposes **44 tools** (15 read-only, 29 write) with `structuredContent` on every
+The MCP server exposes **45 tools** (16 read-only, 29 write) with `structuredContent` on every
 successful result:
 
-- **Read-only (15):** `docx_outline`, `docx_get`, `docx_stats`, `docx_diff`, `docx_styles_list`,
+- **Read-only (16):** `docx_outline`, `docx_get`, `docx_stats`, `docx_diff`, `docx_styles_list`,
   `docx_revisions_list`, `docx_comments_list`, `docx_notes_list`, `docx_fields_list`,
   `docx_sdt_list`, `docx_watermark_get`, `docx_textboxes_list`, `docx_equations_list`,
-  `docx_export_md`, `docx_export_rtf`
+  `docx_charts_list`, `docx_export_md`, `docx_export_rtf`
 - **Create / transform to new file (10):** `docx_new`, `docx_fill`, `docx_compare`, `docx_sanitize`,
   `docx_merge`, `docx_export_pdf`, `docx_render_pages`, `docx_import_md`, `docx_export_md_file`,
   `docx_export_rtf_file`
@@ -215,9 +224,9 @@ cleanly to valid JSON.
 `docx serve` binds to `127.0.0.1` by default and prints its address and a fresh random bearer token
 on stderr. Authenticate every request with `Authorization: Bearer <token>`.
 
-- **GET (15):** `/api/outline`, `/api/stats`, `/api/get`, `/api/diff`, `/api/styles`,
+- **GET (16):** `/api/outline`, `/api/stats`, `/api/get`, `/api/diff`, `/api/styles`,
   `/api/revisions`, `/api/comments`, `/api/notes`, `/api/fields`, `/api/sdt`, `/api/watermark`,
-  `/api/textboxes`, `/api/equations`, `/api/export/md`, `/api/export/rtf`
+  `/api/textboxes`, `/api/equations`, `/api/charts`, `/api/export/md`, `/api/export/rtf`
 - **POST (29 + `/mcp`):** `/api/new`, `/api/fill`, `/api/set`, `/api/insert`, `/api/delete`,
   `/api/batch`, `/api/table`, `/api/image`, `/api/compare`, `/api/revisions/review`,
   `/api/comments/edit`, `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`,

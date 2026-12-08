@@ -10,15 +10,15 @@ use anyhow::{bail, Context, Result};
 /// What `sanitize` removes: the engine's options, as sent by `docx sanitize`, MCP and HTTP.
 pub use bitefoundry_docx::SanitizeOptions as SanitizeParams;
 use bitefoundry_docx::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, CleanMarkdownOptions, ColumnSpec, CommentItem,
-    CompareOutcome, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
-    DocxDocument, EditOptions, EditOutcome, FieldItem, FillOutcome, GetContent, HeaderFooterAction,
-    HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind, ListSpec, MarkdownRevisionView,
-    MathEquation, NoteItem, NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders,
-    ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, SanitizeOutcome,
-    SdtControl, SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionColumns, StyleSummary,
-    StyledRunInput, TabStop, TableData, TextboxItem, TocInfo, VertAlign, WatermarkAction,
-    WatermarkSpec,
+    BodyBlock, BorderSpec, CellBorders, CellVAlign, ChartSummary, CleanMarkdownOptions, ColumnSpec,
+    CommentItem, CompareOutcome, DocDiff, DocEdit, DocOutline, DocStats, DocTarget,
+    DocumentProtection, DocxDocument, EditOptions, EditOutcome, FieldItem, FillOutcome, GetContent,
+    HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, InlineSegment, ListKind, ListSpec,
+    MarkdownRevisionView, MathEquation, NoteItem, NoteKind, PageNumberStyle, ParagraphAlign,
+    ParagraphBorders, ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem,
+    SanitizeOutcome, SdtControl, SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionColumns,
+    StyleSummary, StyledRunInput, TabStop, TableData, TextboxItem, TocInfo, VertAlign,
+    WatermarkAction, WatermarkSpec,
 };
 use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
 use serde::{Deserialize, Serialize};
@@ -2056,6 +2056,18 @@ pub struct EquationsResult {
 pub fn equations(path: &Path) -> Result<EquationsResult> {
     Ok(EquationsResult {
         equations: open(path)?.equations().to_vec(),
+    })
+}
+
+/// The charts of the body and its tables, in document order.
+#[derive(Debug, Serialize)]
+pub struct ChartsResult {
+    pub charts: Vec<ChartSummary>,
+}
+
+pub fn charts(path: &Path) -> Result<ChartsResult> {
+    Ok(ChartsResult {
+        charts: open(path)?.charts().to_vec(),
     })
 }
 

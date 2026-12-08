@@ -39,7 +39,8 @@ use crate::canvas::layout::{
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
     extras, paginate, shown, PageLayout, PageSheet, PageSliceKind, PaginatedTable,
-    ResolvedStoryPara, CELL_PAD_X_PX, EQUATION_PAD_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
+    ResolvedStoryPara, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
+    FOOTNOTE_RULE_GAP_PX,
 };
 use crate::canvas::table::TableBlock;
 
@@ -685,22 +686,34 @@ impl Painter<'_> {
             if !float.textbox {
                 continue;
             }
-            let [r, g, b] = float.fill_rgb.unwrap_or([0xFF; 3]);
-            fill_rect_pt(surface, pt(x), pt(y), pt(w), pt(h), [r, g, b, 0xFF]);
+            let fill = float.fill_rgb.unwrap_or([0xFF; 3]);
             let line = float.border_rgb.unwrap_or(LINE_RGB);
-            let (x0, y0, x1, y1) = (pt(x), pt(y), pt(x + w), pt(y + h));
-            for (ax, ay, bx, by) in [
-                (x0, y0, x1, y0),
-                (x1, y0, x1, y1),
-                (x1, y1, x0, y1),
-                (x0, y1, x0, y0),
-            ] {
-                stroke_line_pt(surface, ax, ay, bx, by, PX_TO_PT, line);
-            }
-            let at = (x + FLOAT_PAD_PX, y + FLOAT_PAD_PX);
-            self.story(surface, &float.textbox_paras, at)?;
+            self.boxed_story(surface, float.rect_px, fill, line, &float.textbox_paras)?;
         }
         Ok(())
+    }
+
+    /// Draws a box at `rect` px with its fill and outline, and its text [`FLOAT_PAD_PX`] inside.
+    fn boxed_story(
+        &mut self,
+        surface: &mut Surface<'_>,
+        (x, y, w, h): (i32, i32, i32, i32),
+        [r, g, b]: [u8; 3],
+        line: [u8; 3],
+        paras: &[ResolvedStoryPara],
+    ) -> Result<()> {
+        let pt = |v: i32| v as f32 * PX_TO_PT;
+        fill_rect_pt(surface, pt(x), pt(y), pt(w), pt(h), [r, g, b, 0xFF]);
+        let (x0, y0, x1, y1) = (pt(x), pt(y), pt(x + w), pt(y + h));
+        for (ax, ay, bx, by) in [
+            (x0, y0, x1, y0),
+            (x1, y0, x1, y1),
+            (x1, y1, x0, y1),
+            (x0, y1, x0, y0),
+        ] {
+            stroke_line_pt(surface, ax, ay, bx, by, PX_TO_PT, line);
+        }
+        self.story(surface, paras, (x + FLOAT_PAD_PX, y + FLOAT_PAD_PX))
     }
 
     /// Draws what the document prints on `sheet`: header, footer, body and notes.
@@ -793,6 +806,15 @@ impl Painter<'_> {
         for eq in &sheet.equations {
             let at = (eq.rect_px.0 as f32, (eq.rect_px.1 + EQUATION_PAD_PX) as f32);
             paint_math_box_pdf(surface, self.fonts, self.cache, &eq.math_box, at, INK)?;
+        }
+        for chart in &sheet.charts {
+            self.boxed_story(
+                surface,
+                chart.rect_px,
+                CHART_FILL_RGB,
+                LINE_RGB,
+                &chart.paras,
+            )?;
         }
         for &(x, y0, y1) in &sheet.column_separators {
             let (x, y0, y1) = (

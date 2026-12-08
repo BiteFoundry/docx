@@ -1237,6 +1237,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List the charts with their target, type, title, number of series and first series
+    Charts {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Mail merge: one document per CSV or JSON record, substituting {{key}} placeholders and
     /// Word MERGEFIELD fields across body, tables, headers and footers; --pdf also writes each
     /// as a PDF, --pdf-only the PDFs alone
@@ -1312,7 +1318,7 @@ pub enum Command {
     /// /api/header-footer, /api/export/pdf, /api/render/png, /api/styles, /api/sanitize, /api/import/md,
     /// /api/export/md, /api/export/rtf, /api/fields, /api/merge, /api/toc/update, /api/sdt,
     /// /api/watermark, /api/columns, /api/textboxes, /api/textbox, /api/equations,
-    /// /api/equation, /mcp)
+    /// /api/equation, /api/charts, /mcp)
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -1341,6 +1347,7 @@ impl Cli {
                 | Command::Comments { json: true, .. }
                 | Command::Fill { json: true, .. }
                 | Command::Fields { json: true, .. }
+                | Command::Charts { json: true, .. }
                 | Command::Styles { json: true, .. }
                 | Command::Image { json: true, .. }
                 | Command::Notes { json: true, .. },
@@ -2077,6 +2084,21 @@ pub async fn run(cli: Cli) -> Result<()> {
                 return print_json(&result);
             }
             print_fill(&result.output, &result.outcome);
+            Ok(())
+        }
+        Command::Charts { file, json } => {
+            let result = ops::charts(&file)?;
+            if json {
+                return print_json(&result);
+            }
+            for c in &result.charts {
+                let (title, n) = (opt(&c.title), c.series.len());
+                let preview = c.series.first().map_or_else(String::new, |s| {
+                    format!("{}: {}", opt(&s.name), clean(&s.values.join(", ")))
+                });
+                let kind = clean(&c.chart_type);
+                println!("{}\t{kind}\t{title}\t{n}\t{preview}", clean(&c.target));
+            }
             Ok(())
         }
         Command::Fields { file, json } => {
