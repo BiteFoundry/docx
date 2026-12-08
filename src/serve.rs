@@ -5,7 +5,7 @@
 //! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`,
 //! `/api/render/png`, `/api/styles`,
 //! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/fields`,
-//! `/api/merge`, `/api/toc/update`, `/api/sdt`, `/api/watermark`, `/api/columns`,
+//! `/api/merge`, `/api/toc/update`, `/api/toc/insert`, `/api/sdt`, `/api/sdt/insert`, `/api/watermark`, `/api/columns`,
 //! `/api/textboxes`, `/api/textbox`, `/api/equations`, `/api/equation`) plus Streamable HTTP
 //! `/mcp`.
 
@@ -41,13 +41,13 @@ use crate::{
         EditResult, EquationEditParams, EquationsResult, ExportTextResult, FieldsResult,
         FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams,
         InsertParagraphParams, NewResult, NoteEditParams, OutsideRoot, PageSetupParams, PathScope,
-        ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtListResult,
-        SdtSetParams, SetParagraphParams, TableEditParams, TextboxListResult, TextboxSetParams,
-        WatermarkParams, WatermarkResult,
+        ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtInsertParams,
+        SdtListResult, SdtSetParams, SetParagraphParams, TableEditParams, TextboxListResult,
+        TextboxSetParams, TocInsertParams, WatermarkParams, WatermarkResult,
     },
     pdf::PdfExportOutcome,
     render_png::RenderPagesOutcome,
-    toc_update::TocUpdateResult,
+    toc_update::{TocInsertResult, TocUpdateResult},
 };
 
 #[derive(Clone)]
@@ -301,7 +301,9 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/fields", get(http_fields))
         .route("/api/merge", post(http_merge))
         .route("/api/toc/update", post(http_toc_update))
+        .route("/api/toc/insert", post(http_toc_insert))
         .route("/api/sdt", get(http_sdts).post(http_sdt_set))
+        .route("/api/sdt/insert", post(http_sdt_insert))
         .route(
             "/api/watermark",
             get(http_watermark).post(http_watermark_set),
@@ -743,6 +745,18 @@ async fn http_toc_update(
     ))
 }
 
+async fn http_toc_insert(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<TocInsertParams>>, JsonRejection>,
+) -> Result<Json<TocInsertResult>, ApiError> {
+    let body = writable(&state, body)?;
+    let path = document(&state, &body.path)?;
+    let output = output(&state, body.output_path.as_deref())?;
+    Ok(Json(
+        ops::toc_insert(&path, output.as_deref(), body.params).map_err(op_error)?,
+    ))
+}
+
 async fn http_sdts(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
@@ -756,6 +770,13 @@ async fn http_sdt_set(
     body: Result<Json<EditBody<SdtSetParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
     http_edit(&state, body, ops::set_sdt)
+}
+
+async fn http_sdt_insert(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<SdtInsertParams>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::sdt_insert)
 }
 
 async fn http_watermark(
