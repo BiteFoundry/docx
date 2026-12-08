@@ -342,7 +342,7 @@ fn draw_box(surface: &mut Surface<'_>, paint: &BoxPaint) {
 /// What one export paints with, and the links of the page being painted.
 struct Painter<'a> {
     fonts: &'a mut FontSystem,
-    cache: PdfFontCache,
+    cache: &'a mut PdfFontCache,
     /// Rectangle in points and target of each link on the page.
     links: Vec<(Rect, String)>,
     /// Text watermark behind every page.
@@ -391,14 +391,7 @@ impl Painter<'_> {
         let mut drawn = Ok(());
         for run in buffer.layout_runs() {
             let at = (-w / 2.0, -h / 2.0);
-            drawn = drawn.and(draw_run(
-                surface,
-                self.fonts,
-                &mut self.cache,
-                &run,
-                at,
-                ink,
-            ));
+            drawn = drawn.and(draw_run(surface, self.fonts, self.cache, &run, at, ink));
         }
         surface.pop();
         surface.pop();
@@ -421,7 +414,7 @@ impl Painter<'_> {
         label.shape_until_scroll(self.fonts, false);
         for run in label.layout_runs() {
             let x = if right { x - run.line_w } else { x };
-            draw_layout_run(surface, self.fonts, &mut self.cache, &run, x, y, INK)?;
+            draw_layout_run(surface, self.fonts, self.cache, &run, x, y, INK)?;
         }
         Ok(())
     }
@@ -479,7 +472,7 @@ impl Painter<'_> {
                     fill_rect_pt(surface, x, top * PX_TO_PT, w, line_h * PX_TO_PT, color);
                 }
             }
-            draw_layout_run(surface, self.fonts, &mut self.cache, &run, ox, oy, INK)?;
+            draw_layout_run(surface, self.fonts, self.cache, &run, ox, oy, INK)?;
             for span in run_leaders(&run, i) {
                 let (r, g, b, a) = span.color.unwrap_or(INK).as_rgba_tuple();
                 for (x, y, w, h) in span.marks() {
@@ -799,7 +792,7 @@ impl Painter<'_> {
         }
         for eq in &sheet.equations {
             let at = (eq.rect_px.0 as f32, (eq.rect_px.1 + EQUATION_PAD_PX) as f32);
-            paint_math_box_pdf(surface, self.fonts, &mut self.cache, &eq.math_box, at, INK)?;
+            paint_math_box_pdf(surface, self.fonts, self.cache, &eq.math_box, at, INK)?;
         }
         for &(x, y0, y1) in &sheet.column_separators {
             let (x, y0, y1) = (
@@ -917,7 +910,8 @@ pub fn export_docx_to_pdf_with_markup(
 ) -> Result<PdfExportOutcome> {
     let (mut doc, _) = CanvasDoc::from_docx(FontSystem::new(), docx, 600.0);
     let paths = (source_path, output_path);
-    export_draft(&mut doc.fonts, &doc.blocks, docx, paths, markup)
+    let cache = &mut PdfFontCache::default();
+    export_draft(&mut doc.fonts, &doc.blocks, docx, paths, markup, cache)
 }
 
 /// Exports the live Canvas draft (including unsaved typing, without mutating `dirty()` or undo
@@ -932,7 +926,41 @@ pub fn export_canvas_draft_to_pdf(
     output_path: &Path,
 ) -> Result<PdfExportOutcome> {
     let paths = (source_path, output_path);
-    export_draft(fonts, blocks, docx, paths, MarkupView::NoMarkup)
+    let cache = &mut PdfFontCache::default();
+    export_draft(fonts, blocks, docx, paths, MarkupView::NoMarkup, cache)
+}
+
+/// Exports one document after another with the fonts loaded once: the system fonts and the faces
+/// already embedded are kept from one export to the next.
+#[derive(Default)]
+pub struct PdfExporter {
+    fonts: Option<FontSystem>,
+    /// Faces by their id in `fonts`, so it is only ever used with that font system.
+    cache: PdfFontCache,
+}
+
+impl PdfExporter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Writes `docx` as a PDF to `out`, with tracked changes printed as `markup` says.
+    pub fn export(
+        &mut self,
+        docx: &DocxDocument,
+        out: &Path,
+        markup: MarkupView,
+    ) -> Result<PdfExportOutcome> {
+        let fonts = self.fonts.take().unwrap_or_else(|| {
+            self.cache = PdfFontCache::default();
+            FontSystem::new()
+        });
+        let (mut canvas, _) = CanvasDoc::from_docx(fonts, docx, 602.0);
+        let (fonts, blocks) = (&mut canvas.fonts, &canvas.blocks);
+        let result = export_draft(fonts, blocks, docx, (None, out), markup, &mut self.cache);
+        self.fonts = Some(canvas.fonts);
+        result
+    }
 }
 
 fn export_draft(
@@ -941,6 +969,7 @@ fn export_draft(
     docx: &DocxDocument,
     (source_path, output_path): (Option<&Path>, &Path),
     markup: MarkupView,
+    cache: &mut PdfFontCache,
 ) -> Result<PdfExportOutcome> {
     let resolved = canonicalize_existing_ancestor(output_path);
     if source_path.is_some_and(|src| canonicalize_existing_ancestor(src) == resolved) {
@@ -954,7 +983,7 @@ fn export_draft(
     let first_endnote = first_endnote.map(|n| n.id);
     let mut painter = Painter {
         fonts,
-        cache: PdfFontCache::default(),
+        cache,
         links: Vec::new(),
         watermark: docx.watermark(),
         markup,
