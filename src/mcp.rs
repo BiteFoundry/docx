@@ -6,8 +6,8 @@
 //! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`, `docx_fields_list`,
 //! `docx_merge`, `docx_toc_update`, `docx_sdt_list`, `docx_watermark_get`, `docx_sdt_set`,
 //! `docx_watermark_set`, `docx_textboxes_list`, `docx_equations_list`, `docx_columns_set`, `docx_textbox_set`,
-//! `docx_equation_edit`, `docx_render_pages`, `docx_insert_paragraph`, `docx_delete_block`) over
-//! stdio and HTTP `/mcp`.
+//! `docx_equation_edit`, `docx_render_pages`, `docx_insert_paragraph`, `docx_delete_block`, `docx_batch`)
+//! over stdio and HTTP `/mcp`.
 
 use std::path::{Path, PathBuf};
 
@@ -21,10 +21,10 @@ use serde_json::{json, Value};
 
 use crate::merge_cli::MergeParams;
 use crate::ops::{
-    self, ColumnsParams, CommentEditParams, DeleteBlockParams, EquationEditParams, Forced,
-    HeaderFooterParams, InsertImageParams, InsertParagraphParams, NoteEditParams, PageSetupParams,
-    PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SdtSetParams,
-    SetParagraphParams, TableEditParams, TextboxSetParams, WatermarkParams,
+    self, BatchParams, ColumnsParams, CommentEditParams, DeleteBlockParams, EquationEditParams,
+    Forced, HeaderFooterParams, InsertImageParams, InsertParagraphParams, NoteEditParams,
+    PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams,
+    SdtSetParams, SetParagraphParams, TableEditParams, TextboxSetParams, WatermarkParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
@@ -761,6 +761,32 @@ impl DocxMcp {
                     &["path", "target"],
                 ),
             ),
+            McpToolDef::write(
+                "docx_batch",
+                "Apply several edits in order and save once, in place or to output_path when given: all of them, or none when one fails (the error names it as ops[i]). Each item of ops is {\"op\": ...} plus that edit's own arguments: set_paragraph takes those of docx_set_paragraph, insert_paragraph those of docx_insert_paragraph, delete_block target, table those of docx_table_edit. path, output_path, track_changes, author, strip_signatures and force_unprotect go here once, not inside an op. An op's paths are those of the document as the ops before it left it; created_paths lists the new blocks in order",
+                schema(
+                    json!({
+                        "path": path,
+                        "ops": {
+                            "type": "array",
+                            "description": "e.g. [{\"op\":\"insert_paragraph\",\"after\":\"/body/p[1]\",\"text\":\"New\",\"list\":\"bullet\"},{\"op\":\"table\",\"action\":\"add_row\",\"target\":\"/body/tbl[1]\",\"cells\":[\"a\",\"b\"]},{\"op\":\"delete_block\",\"target\":\"/body/p[4]\"}]",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "op": { "type": "string", "enum": ["set_paragraph", "insert_paragraph", "delete_block", "table"] }
+                                },
+                                "required": ["op"]
+                            }
+                        },
+                        "track_changes": { "type": "boolean", "default": false, "description": "Record every op as a tracked change by author; a whole table cannot be removed that way" },
+                        "author": author,
+                        "strip_signatures": strip_signatures,
+                        "force_unprotect": force_unprotect,
+                        "output_path": output_path
+                    }),
+                    &["path", "ops"],
+                ),
+            ),
         ];
         Self { scope, tools }
     }
@@ -1058,6 +1084,23 @@ impl McpHandler for DocxMcp {
                     let params: DeleteBlockParams = params(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::delete_block(&path, output.as_deref(), params).map_err(op_error)?,
+                    )
+                }
+                "docx_batch" => {
+                    args.reject_unknown(&[
+                        "path",
+                        "output_path",
+                        "ops",
+                        "track_changes",
+                        "author",
+                        "strip_signatures",
+                        "force_unprotect",
+                    ])?;
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let params: BatchParams = params(&raw)?;
+                    ToolCallOutput::json_structured(
+                        &ops::batch(&path, output.as_deref(), params).map_err(op_error)?,
                     )
                 }
                 "docx_table_edit" => {
