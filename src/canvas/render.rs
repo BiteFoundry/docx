@@ -1556,6 +1556,58 @@ pub fn encode_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     Ok(png)
 }
 
+/// Terminal rows of one Kitty image band; the last band of a canvas holds the rows left over.
+pub const KITTY_BAND_ROWS: u16 = 4;
+/// Kitty image id of band `0`. The media crate numbers its own images from 4242.
+pub const KITTY_BAND_ID0: u32 = 4300;
+
+/// Writes the bands of `cur` that differ from `prev` as Kitty images, each at its terminal
+/// position under an id of its own, so that sending a band again replaces it. A `prev` of
+/// another size (first frame, resize) sends every band. Records `cur` in `prev` and returns the
+/// canvas rows sent and the bytes written.
+pub fn emit_kitty_bands<W: Write>(
+    out: &mut W,
+    cur: &[u8],
+    prev: &mut Vec<u8>,
+    vt: &ViewportTransform,
+) -> Result<(u16, usize)> {
+    let row_bytes = (vt.px_w as usize) * (vt.cell_h as usize) * 4;
+    let all = prev.len() != cur.len();
+    let (mut sent_rows, mut written) = (0, 0);
+    let starts = (0..vt.canvas_rows).step_by(usize::from(KITTY_BAND_ROWS));
+    for (band, row0) in starts.enumerate() {
+        let rows = KITTY_BAND_ROWS.min(vt.canvas_rows - row0);
+        let span = usize::from(row0) * row_bytes..usize::from(row0 + rows) * row_bytes;
+        if !all && cur[span.clone()] == prev[span.clone()] {
+            continue;
+        }
+        let png = encode_png(&cur[span], vt.px_w, u32::from(rows) * vt.cell_h)?;
+        let data = super::base64(&png);
+        let mut seq = format!("\x1b[{};{}H", row0 + 2, vt.canvas_col0 + 1).into_bytes();
+        let mut chunks = data.as_bytes().chunks(4096).peekable();
+        let mut keys = format!(
+            "f=100,a=T,q=2,i={},c={},r={rows},C=1,",
+            KITTY_BAND_ID0 + band as u32,
+            vt.canvas_cols
+        );
+        while let Some(chunk) = chunks.next() {
+            let more = u8::from(chunks.peek().is_some());
+            write!(seq, "\x1b_G{keys}m={more};")?;
+            seq.extend_from_slice(chunk);
+            seq.extend_from_slice(b"\x1b\\");
+            keys = "q=2,".to_string();
+        }
+        out.write_all(&seq)?;
+        sent_rows += rows;
+        written += seq.len();
+    }
+    if sent_rows > 0 {
+        prev.clear();
+        prev.extend_from_slice(cur);
+    }
+    Ok((sent_rows, written))
+}
+
 /// Whole canvas frame as a Kitty or iTerm2 escape payload (per `caps.protocol`).
 pub fn pixel_frame_payload(
     rgba: &[u8],

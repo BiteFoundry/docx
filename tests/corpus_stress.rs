@@ -15,7 +15,9 @@ use cosmic_text::FontSystem;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use docx_cli::canvas::layout::{CanvasDoc, MarkupView};
 use docx_cli::canvas::paginate::paginate;
-use docx_cli::canvas::render::{dirty_strip, emit_sixel_strip, ViewportTransform};
+use docx_cli::canvas::render::{
+    dirty_strip, emit_kitty_bands, emit_sixel_strip, pixel_frame_payload, ViewportTransform,
+};
 use docx_cli::canvas::{CanvasApp, CanvasLaunch, ViewMode};
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
@@ -393,6 +395,37 @@ fn run_actions(app: &mut CanvasApp, frames: usize, stages: bool) -> Vec<ActionRu
     runs.into()
 }
 
+/// One frame of [`kitty_bands`]: the canvas rows sent, the bytes written and the milliseconds of
+/// `emit_kitty_bands` (PNG, base64 and the write), then the bytes and milliseconds of the same
+/// frame as the single whole-canvas image that was sent before there were bands.
+type BandFrame = (u16, usize, f64, usize, f64);
+
+/// Does `action` `frames` times and sends each frame as Kitty bands, the cold frame first.
+fn kitty_bands(app: &mut CanvasApp, action: &str, frames: usize) -> Vec<BandFrame> {
+    let (mut out, vt) = (Vec::new(), app.vt);
+    let caps = TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Kitty,
+        cell_px: CELL_PX,
+        cell_px_exact: true,
+    };
+    let mut shown = app.paint().to_vec();
+    let frames = (0..frames).map(|nth| {
+        match action {
+            "single_char_edit" => press(app, KeyCode::Char('x'), NONE),
+            _ => act(app, action, nth),
+        }
+        let cur = app.paint().to_vec();
+        out.clear();
+        let started = Instant::now();
+        let (rows, bytes) = emit_kitty_bands(&mut out, &cur, &mut shown, &vt).unwrap();
+        let bands_ms = ms(started);
+        let started = Instant::now();
+        let whole = pixel_frame_payload(&cur, &vt, caps).unwrap().len();
+        (rows, bytes, bands_ms, whole, ms(started))
+    });
+    frames.collect()
+}
+
 /// Median and 95th percentile (nearest rank) of `samples`.
 fn median_p95(samples: &[f64]) -> (f64, f64) {
     let mut sorted = samples.to_vec();
@@ -548,6 +581,29 @@ fn stress_corpus_release_benchmark_10_30_50_pages() {
                         run.action, encode.0, encode.1, total.0, total.1
                     ));
                 }
+            }
+        }
+    }
+    println!("\n### Kitty bands: a single-character edit against a full-frame scroll\n");
+    println!(
+        "| fixture | view | action | rows sent | band bytes | kitty_bands ms | whole-frame bytes \
+         | whole-frame ms |"
+    );
+    println!("|---|---|---|---:|---:|---:|---:|---:|");
+    for (name, _, bytes) in &fixtures {
+        for view in [ViewMode::Continuous, ViewMode::Paginated] {
+            let mut app = launch(bytes, view);
+            for action in ["single_char_edit", "scroll"] {
+                let mut frames = kitty_bands(&mut app, action, WARM + 1);
+                let bands: Vec<f64> = frames.iter().map(|frame| frame.2).collect();
+                let whole: Vec<f64> = frames.iter().map(|frame| frame.4).collect();
+                frames.sort_unstable_by_key(|frame| frame.1);
+                let (rows, sent, _, whole_bytes, _) = frames[frames.len() / 2];
+                println!(
+                    "| {name} | {view:?} | {action} | {rows} | {sent} | {} | {whole_bytes} | {} |",
+                    cell(&bands),
+                    cell(&whole)
+                );
             }
         }
     }

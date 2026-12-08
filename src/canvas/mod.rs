@@ -4281,6 +4281,21 @@ impl CanvasApp {
             if let Some(strip) = strip {
                 render::emit_sixel_strip(out, &self.cur_rgba, &mut self.prev_rgba, &vt, strip)?;
             }
+        } else if self.caps.protocol == TerminalImageProtocol::Kitty {
+            let (rows, bytes) =
+                render::emit_kitty_bands(out, &self.cur_rgba, &mut self.prev_rgba, &vt)?;
+            self.stats.dirty_rows = rows;
+            if rows > 0 {
+                // The tracker remembers that Kitty images are up, so they are deleted on a
+                // resize and on leaving.
+                let placed = ActivePixelGraphic::new(
+                    "canvas",
+                    Rect::new(vt.canvas_col0, 1, vt.canvas_cols, vt.canvas_rows),
+                    self.caps.protocol,
+                    bytes,
+                );
+                self.tracker.commit(vec![placed], (vt.term_w, vt.term_h));
+            }
         } else if self.cur_rgba != self.prev_rgba {
             let payload =
                 render::pixel_frame_payload_on(&self.cur_rgba, &vt, self.caps, palette.desk)?;
