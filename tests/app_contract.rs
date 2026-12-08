@@ -2185,7 +2185,22 @@ fn tui_f6_requests_the_canvas_only_when_the_terminal_supports_it() {
 
 #[tokio::test]
 async fn render_and_pdf_markup_are_the_same_on_cli_mcp_and_http() {
-    let (dir, doc) = fixture(CONTRACT);
+    // ASCII document so `docx_export_pdf` succeeds on CI hosts without CJK fonts.
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("contract.docx");
+    ops::create_new(&doc).unwrap();
+    let seed = docx(&[
+        "set",
+        doc.to_str().unwrap(),
+        "/body/p[1]",
+        "--text",
+        "Supply Agreement: payment is due in sixty days.",
+    ]);
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
     let png = |name: &str| dir.path().join(name).join("page-001.png");
 
     // CLI: --markup defaults to none on both commands and takes only the three names.
