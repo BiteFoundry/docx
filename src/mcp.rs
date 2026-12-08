@@ -136,6 +136,9 @@ impl DocxMcp {
                 }
             },
             "clear_tabs": { "type": "boolean", "default": false },
+            "keep_next": { "type": "boolean", "description": "Keep the paragraph on the page of the one after it" },
+            "keep_lines": { "type": "boolean", "description": "Keep all lines of the paragraph on one page" },
+            "widow_control": { "type": "boolean", "description": "Never leave one line of the paragraph alone on a page; false allows it" },
             "run_shading": { "type": "string", "description": "Background fill of the new text as RRGGBB" },
             "caps": { "type": "boolean", "default": false, "description": "Show the new text in capitals" },
             "small_caps": { "type": "boolean", "default": false, "description": "Show the new text in small capitals" },
@@ -272,7 +275,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_set_paragraph",
-                "Replace one paragraph's text with a single styled run or with runs, or without both change only its style and paragraph properties (align, spacing, indent, page_break_before, shading, borders, tabs) and list while keeping the existing runs, and save in place, or to output_path when given. style alone changes nothing but the paragraph style. A paragraph that already has tracked changes, or any paragraph when track_changes is true, records the edit as a tracked change by author. Fails without writing on a digitally signed document unless strip_signatures is true",
+                "Replace one paragraph's text with a single styled run or with runs, or without both change only its style and paragraph properties (align, spacing, indent, page_break_before, keep_next, keep_lines, widow_control, shading, borders, tabs) and list while keeping the existing runs, and save in place, or to output_path when given. style alone changes nothing but the paragraph style. A paragraph that already has tracked changes, or any paragraph when track_changes is true, records the edit as a tracked change by author. Fails without writing on a digitally signed document unless strip_signatures is true",
                 schema(
                     merged(json!({
                         "path": path,
@@ -1058,6 +1061,9 @@ impl McpHandler for DocxMcp {
                         "hyperlink",
                         "align",
                         "page_break_before",
+                        "keep_next",
+                        "keep_lines",
+                        "widow_control",
                         "list",
                         "list_level",
                         "list_num_id",

@@ -765,6 +765,15 @@ pub struct ParagraphArgs {
     /// Start the paragraph on a new page ("--page-break-before false" removes the break)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub page_break_before: Option<bool>,
+    /// Keep the paragraph on the page of the one after it ("--keep-next false" turns it off)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub keep_next: Option<bool>,
+    /// Keep all lines of the paragraph on one page
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub keep_lines: Option<bool>,
+    /// Never leave one line of the paragraph alone on a page ("--widow-control false" allows it)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    pub widow_control: Option<bool>,
     /// bullet, decimal or ganada to make it a list item; none to take it out of its list
     #[arg(long)]
     pub list: Option<String>,
@@ -1463,6 +1472,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                     ParagraphArgs {
                         align,
                         page_break_before,
+                        keep_next,
+                        keep_lines,
+                        widow_control,
                         list,
                         list_level,
                         list_num_id,
@@ -1497,6 +1509,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 hyperlink,
                 align,
                 page_break_before,
+                keep_next,
+                keep_lines,
+                widow_control,
                 list,
                 list_level,
                 list_num_id,
