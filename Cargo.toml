@@ -1,6 +1,6 @@
 [package]
 name = "docx-cli"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 description = "ISO/IEC 29500 (.docx/.docm) terminal document workspace & AI agent toolkit — tracked changes, comments, split-run fill, CLI, TUI, HTTP API & MCP"
 license = "MIT"
