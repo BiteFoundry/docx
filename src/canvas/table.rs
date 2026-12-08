@@ -16,6 +16,13 @@ pub const CELL_PAD_Y: i32 = 5;
 pub const CELL_PARA_GAP: i32 = 4;
 const MIN_ROW_H: i32 = 28;
 
+/// One thing stacked in a cell: paragraph or nested table, by its index among its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellChild {
+    Para(usize),
+    Table(usize),
+}
+
 pub struct TableCellBlock {
     pub id: BlockId,
     pub grid_span: u16,
@@ -27,15 +34,32 @@ pub struct TableCellBlock {
     /// What the table style gives the cell. It is only drawn: it never reaches the runs, the
     /// cell's own properties above, the baseline or a save.
     pub resolved_style: Option<TableCellResolvedStyle>,
-    /// The cell's paragraphs, never empty. A nested table stays in the file untouched.
+    /// The cell's paragraphs, never empty: what is edited and saved.
     pub paras: Vec<ParaBlock>,
+    /// The tables nested in the cell. They are only drawn and stay in the file untouched.
+    pub nested_tables: Vec<TableBlock>,
+    /// Where the file has the paragraphs and the nested tables, top to bottom.
+    pub order: Vec<CellChild>,
 }
 
 impl TableCellBlock {
-    /// Height of the paragraphs stacked with their gaps.
+    /// The paragraphs and nested tables top to bottom: `order`, with a paragraph it does not
+    /// know, one typed since the file was read, below the rest.
+    pub fn stack(&self) -> Vec<CellChild> {
+        let n = self.paras.len();
+        let known = |child: &&CellChild| !matches!(child, CellChild::Para(i) if *i >= n);
+        let mut stack: Vec<CellChild> = self.order.iter().filter(known).copied().collect();
+        let is_para = |child: &&CellChild| matches!(child, CellChild::Para(_));
+        let listed = stack.iter().filter(is_para).count();
+        stack.extend((listed..n).map(CellChild::Para));
+        stack
+    }
+
+    /// Height of the paragraphs and nested tables stacked with their gaps.
     fn content_height(&self) -> i32 {
-        let gaps = CELL_PARA_GAP * (self.paras.len() as i32 - 1);
-        self.paras.iter().map(|p| p.height).sum::<i32>() + gaps
+        let gaps = CELL_PARA_GAP * ((self.paras.len() + self.nested_tables.len()) as i32 - 1);
+        let tables = self.nested_tables.iter().map(|t| t.height).sum::<i32>();
+        self.paras.iter().map(|p| p.height).sum::<i32>() + tables + gaps
     }
 }
 
@@ -164,6 +188,17 @@ impl TableBlock {
         Some((row, col, para.min(paras.len() - 1)))
     }
 
+    /// Moves the table, laid out at the origin, with all it holds by `(dx, dy)`.
+    fn shift(&mut self, dx: i32, dy: i32) {
+        self.y_top += dy;
+        for cell in self.rows.iter_mut().flat_map(|row| &mut row.cells) {
+            for p in &mut cell.paras {
+                (p.x_left, p.y_top) = (p.x_left + dx, p.y_top + dy);
+            }
+            cell.nested_tables.iter_mut().for_each(|t| t.shift(dx, dy));
+        }
+    }
+
     /// Lays the table out in a text area `text_w` pixels wide with its top at document height
     /// `y_top`. The table takes the share of that width its file gives it, an absolute width
     /// being a share of `page_text_px`, the text width `text_w` stands for on the page. With all
@@ -247,6 +282,10 @@ impl TableBlock {
                     para.project(fonts);
                 }
             }
+            // A nested table is as wide as the cell's text; it is moved to its place below.
+            for nested in &mut cell.nested_tables {
+                nested.layout(fonts, text_w as f32, text_w, 0, markup);
+            }
             let need = cell.content_height() + 2 * CELL_PAD_Y;
             if f.row_span == 1 {
                 self.row_hs[f.row_start] = self.row_hs[f.row_start].max(need);
@@ -267,7 +306,7 @@ impl TableBlock {
             y += row_h;
         }
         for f in self.footprints.clone() {
-            let (_, top, _, height) = self.cell_rect(&f);
+            let (x, top, _, height) = self.cell_rect(&f);
             let cell = &mut self.rows[f.physical_row].cells[f.physical_col];
             let free = height - cell.content_height() - 2 * CELL_PAD_Y;
             let styled = cell.resolved_style.as_ref().and_then(|s| s.v_align);
@@ -276,13 +315,28 @@ impl TableBlock {
                 Some(CellVAlign::Bottom) => free,
                 _ => 0,
             };
-            // The paragraphs move together, one below the other.
+            // The paragraphs and nested tables move together, one below the other.
             let mut y = y_top + top + CELL_PAD_Y + down;
-            for para in &mut cell.paras {
-                para.y_top = y;
-                y += para.height + CELL_PARA_GAP;
+            let stack = cell.stack();
+            for child in &stack {
+                let height = match *child {
+                    CellChild::Para(i) => {
+                        cell.paras[i].y_top = y;
+                        cell.paras[i].height
+                    }
+                    CellChild::Table(i) => {
+                        cell.nested_tables[i].shift(x + CELL_PAD_X, y);
+                        cell.nested_tables[i].height
+                    }
+                };
+                y += height + CELL_PARA_GAP;
             }
-            join_boxes(cell.paras.iter_mut().map(Some));
+            // Paragraphs with a nested table between them keep their own boxes.
+            let mut paras = cell.paras.iter_mut();
+            join_boxes(stack.iter().map(|child| match child {
+                CellChild::Para(_) => paras.next(),
+                CellChild::Table(_) => None,
+            }));
         }
         // One more pixel for the bottom border.
         self.height = y + 1;
@@ -323,6 +377,8 @@ impl CanvasDoc {
                 None,
                 text_w,
             )],
+            nested_tables: Vec::new(),
+            order: Vec::new(),
         }
     }
 

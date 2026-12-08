@@ -176,14 +176,29 @@ pub struct PaginatedTable {
     pub footprints: Vec<CellFootprint>,
     /// Indexed `[row_idx][cell_idx][para_idx]`.
     pub cells: Vec<Vec<Vec<PaginatedCellPara>>>,
+    /// The tables nested in each cell, indexed `[row_idx][cell_idx]`, each with its top
+    /// relative to this table's top. Its left edge is the cell's padded left edge.
+    pub nested_tables: Vec<Vec<Vec<(i32, PaginatedTable)>>>,
 }
 
 impl PaginatedTable {
     /// Left edge of grid column `g`; the right edge of the table past the last column.
-    fn edge(&self, g: usize) -> i32 {
+    pub fn edge(&self, g: usize) -> i32 {
         let end = self.col_xs.last().zip(self.col_ws.last());
         let end = end.map_or(0, |(x, w)| x + w);
         self.col_xs.get(g).copied().unwrap_or(end)
+    }
+
+    /// Top and bottom of every text line of the cells of row `r`, those of their nested tables
+    /// too, with the table's top at `top`.
+    fn row_lines(&self, r: usize, top: i32) -> Vec<(i32, i32)> {
+        let paras = self.cells[r].iter().flatten();
+        let mut lines: Vec<(i32, i32)> = paras.flat_map(|p| p.lines(-top)).collect();
+        for (y, nested) in self.nested_tables[r].iter().flatten() {
+            let rows = 0..nested.cells.len();
+            lines.extend(rows.flat_map(|row| nested.row_lines(row, top + y)));
+        }
+        lines
     }
 }
 
@@ -894,17 +909,14 @@ fn take_buffer(p: &mut ParaBlock) -> Buffer {
     }
 }
 
-fn shape_table(
-    fonts: &mut FontSystem,
-    t: &TableBlock,
-    width: i32,
-    markup: MarkupView,
-) -> PaginatedTable {
+/// A copy of `t`, the tables nested in it too, that a page width can lay out.
+fn copy_table(fonts: &mut FontSystem, t: &TableBlock, markup: MarkupView) -> TableBlock {
     let mut rows = Vec::with_capacity(t.rows.len());
     for row in &t.rows {
         let mut cells = Vec::with_capacity(row.cells.len());
         for cell in &row.cells {
             let paras = cell.paras.iter();
+            let nested = cell.nested_tables.iter();
             cells.push(TableCellBlock {
                 id: cell.id,
                 grid_span: cell.grid_span,
@@ -914,6 +926,8 @@ fn shape_table(
                 borders: None,
                 resolved_style: cell.resolved_style.clone(),
                 paras: paras.map(|p| copy_para(fonts, p, markup, false)).collect(),
+                nested_tables: nested.map(|n| copy_table(fonts, n, markup)).collect(),
+                order: cell.order.clone(),
             });
         }
         rows.push(TableRowBlock {
@@ -924,7 +938,7 @@ fn shape_table(
             cells,
         });
     }
-    let mut copy = TableBlock {
+    TableBlock {
         id: t.id,
         orig_path: None,
         grid_cols_dxa: t.grid_cols_dxa.clone(),
@@ -940,29 +954,51 @@ fn shape_table(
         col_ws: Vec::new(),
         row_ys: Vec::new(),
         row_hs: Vec::new(),
-    };
+    }
+}
+
+fn shape_table(
+    fonts: &mut FontSystem,
+    t: &TableBlock,
+    width: i32,
+    markup: MarkupView,
+) -> PaginatedTable {
+    let mut copy = copy_table(fonts, t, markup);
     copy.layout(fonts, width as f32, width, 0, markup);
+    shaped_table(copy, 0)
+}
+
+/// What the pages need of `copy`, a laid-out table with its left edge at `left`.
+fn shaped_table(mut copy: TableBlock, left: i32) -> PaginatedTable {
     let mut cells = Vec::with_capacity(copy.rows.len());
+    let mut nested_tables = Vec::with_capacity(copy.rows.len());
     for r in 0..copy.rows.len() {
         let mut row_cells = Vec::with_capacity(copy.rows[r].cells.len());
+        let mut row_nested = Vec::with_capacity(copy.rows[r].cells.len());
         for c in 0..copy.rows[r].cells.len() {
-            let cell_left = copy.cell_span(r, c).0;
-            let shaped_paras = copy.rows[r].cells[c]
+            let (top, text_left) = (copy.y_top, left + copy.cell_span(r, c).0 + CELL_PAD_X_PX);
+            let cell = &mut copy.rows[r].cells[c];
+            let shaped_paras = cell
                 .paras
                 .iter_mut()
                 .map(|p| PaginatedCellPara {
-                    y_offset_px: p.y_top,
+                    y_offset_px: p.y_top - top,
                     height_px: p.height,
-                    left_indent_px: p.x_left - cell_left - CELL_PAD_X_PX,
+                    left_indent_px: p.x_left - text_left,
                     buffer: take_buffer(p),
                 })
                 .collect();
             row_cells.push(shaped_paras);
+            let nested = std::mem::take(&mut cell.nested_tables).into_iter();
+            let shaped = nested.map(|n| (n.y_top - top, shaped_table(n, text_left)));
+            row_nested.push(shaped.collect());
         }
         cells.push(row_cells);
+        nested_tables.push(row_nested);
     }
     PaginatedTable {
         cells,
+        nested_tables,
         col_xs: copy.col_xs,
         col_ws: copy.col_ws,
         row_ys: copy.row_ys,
@@ -975,8 +1011,7 @@ fn shape_table(
 /// Where row `r` of `t`, cut `clip` px below its top, can end with `avail` px left for it: the
 /// lowest line bottom that fits, cuts through no line of any cell and leaves a line below it.
 fn row_split_cut(t: &PaginatedTable, r: usize, clip: i32, avail: i32) -> Option<i32> {
-    let paras = t.cells[r].iter().flatten();
-    let lines: Vec<(i32, i32)> = paras.flat_map(|p| p.lines(t.row_ys[r])).collect();
+    let lines = t.row_lines(r, -t.row_ys[r]);
     let clean = |y: i32| {
         lines.iter().all(|&(top, bottom)| y <= top || bottom <= y)
             && lines.iter().any(|&(top, _)| y <= top)

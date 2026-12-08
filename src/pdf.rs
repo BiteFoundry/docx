@@ -621,6 +621,19 @@ impl Painter<'_> {
                 let src = (&p.runs[..], &p.inline_anchors[..], Some((p, false)));
                 self.text(surface, &para.buffer, src, lines, (x, y))?;
             }
+            // Of each row of a nested table, the part on this part of the row that holds it.
+            let band = (t.row_ys[row] + clip.0, t.row_ys[row] + clip.1);
+            let nested = t.nested_tables[f.physical_row][f.physical_col].iter();
+            for ((y, shaped), nested) in nested.zip(&cell.nested_tables) {
+                for (r, (ry, rh)) in shaped.row_ys.iter().zip(&shaped.row_hs).enumerate() {
+                    let (from, to) = ((y + ry).max(band.0), (y + ry + rh).min(band.1));
+                    if from < to {
+                        let part = (from - y - ry, to - y - ry);
+                        let at = (edge(f.col_start) + CELL_PAD_X_PX, table_top + from);
+                        self.table_row(surface, (shaped, nested), r, part, at)?;
+                    }
+                }
+            }
             surface.pop();
             // A link outside this part of the row belongs to another part.
             let mut at = 0;

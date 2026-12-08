@@ -19,7 +19,7 @@ use cosmic_text::{
 
 use super::image::{ImageItem, IMAGE_GAP};
 use super::paginate::first_text_px;
-use super::table::{TableBlock, TableCellBlock, TableRowBlock};
+use super::table::{CellChild, TableBlock, TableCellBlock, TableRowBlock};
 use super::undo::{UndoBlockData, UndoCell, UndoCellPara, UndoPara, UndoRow};
 
 /// Identity of a block that survives edits, undo and saves; paths are derived from it at save.
@@ -729,6 +729,9 @@ struct SavedProps {
     /// Segments of each paragraph that has tracked changes.
     revisions: HashMap<BlockId, Vec<InlineSegment>>,
     cells: HashMap<BlockId, CellStyle>,
+    /// The tables nested in each cell that has any, and where they are among its paragraphs.
+    /// A cell rebuilt by an undo step draws them again from here.
+    nested: HashMap<BlockId, (Vec<TableData>, Vec<CellChild>)>,
     /// `gridBefore`, `tblHeader` and `cantSplit` of each row.
     rows: HashMap<BlockId, (u16, bool, bool)>,
     /// Borders and width of each table.
@@ -2124,6 +2127,25 @@ fn cell_paragraphs(cell: &TableCellData) -> impl Iterator<Item = &ParagraphData>
     })
 }
 
+/// The tables nested in a file cell, and its paragraphs and tables in the order the file has
+/// them.
+fn cell_nested(cell: &TableCellData) -> (Vec<TableData>, Vec<CellChild>) {
+    let (mut tables, mut order, mut paras) = (Vec::new(), Vec::new(), 0);
+    for block in &cell.blocks {
+        match block {
+            BodyBlock::Paragraph(_) => {
+                order.push(CellChild::Para(paras));
+                paras += 1;
+            }
+            BodyBlock::Table(t) => {
+                order.push(CellChild::Table(tables.len()));
+                tables.push(t.clone());
+            }
+        }
+    }
+    (tables, order)
+}
+
 fn image_count(p: &ParagraphData) -> usize {
     let is_image = |seg: &&InlineSegment| matches!(seg, InlineSegment::Image { .. });
     p.segments.iter().filter(is_image).count()
@@ -2341,6 +2363,9 @@ impl CanvasDoc {
                             let (shading, borders) = (cell.shading.clone(), cell.borders.clone());
                             let style = (shading, cell.v_align, borders, resolved);
                             saved.cells.insert(cell_ids.id, style);
+                            if cell.blocks.iter().any(|b| matches!(b, BodyBlock::Table(_))) {
+                                saved.nested.insert(cell_ids.id, cell_nested(cell));
+                            }
                             for (ids, p) in cell_ids.paras.iter().zip(cell_paragraphs(cell)) {
                                 para(&mut saved, ids.id, p);
                             }
@@ -2353,8 +2378,19 @@ impl CanvasDoc {
         self.saved = saved;
     }
 
+    /// The blocks that draw the tables `nested` in a cell. They have no baseline: nothing in
+    /// them is edited or saved.
+    fn load_nested(&mut self, nested: &[TableData]) -> Vec<TableBlock> {
+        let mut tables = Vec::with_capacity(nested.len());
+        for data in nested {
+            let id = self.fresh_id();
+            tables.push(self.load_table(data, id, None).0);
+        }
+        tables
+    }
+
     /// Builds the table block for `data`. Each cell shows and edits its paragraphs; a table
-    /// nested in it stays in the file untouched.
+    /// nested in it is shown between them and stays in the file untouched.
     fn load_table(
         &mut self,
         data: &TableData,
@@ -2434,6 +2470,7 @@ impl CanvasDoc {
                     id: cell_id,
                     paras: saved_paras,
                 });
+                let (nested, order) = cell_nested(cell);
                 cells.push(TableCellBlock {
                     id: cell_id,
                     grid_span: cell.grid_span,
@@ -2443,6 +2480,8 @@ impl CanvasDoc {
                     borders: cell.borders.clone(),
                     resolved_style: cell.resolved_style.as_deref().cloned(),
                     paras,
+                    nested_tables: self.load_nested(&nested),
+                    order,
                 });
             }
             saved.rows.push(BaselineRow {
@@ -3227,6 +3266,8 @@ impl CanvasDoc {
                             let style = self.saved.cells.get(&cell.id).cloned();
                             let (shading, v_align, borders, resolved_style) =
                                 style.unwrap_or_default();
+                            let (nested, order) =
+                                self.saved.nested.get(&cell.id).cloned().unwrap_or_default();
                             row_cells.push(TableCellBlock {
                                 id: cell.id,
                                 grid_span: cell.grid_span,
@@ -3236,6 +3277,8 @@ impl CanvasDoc {
                                 borders,
                                 resolved_style,
                                 paras: cell_paras,
+                                nested_tables: self.load_nested(&nested),
+                                order,
                             });
                         }
                         let row_props = self.saved.rows.get(&row.id).copied();
