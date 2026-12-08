@@ -477,6 +477,8 @@ fn painter_doc() -> DocxDocument {
         runs,
         heading_level: None,
         align: None,
+        style_id: None,
+        list: None,
     };
     let styled = StyledRunInput {
         bold: true,

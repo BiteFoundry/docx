@@ -370,6 +370,8 @@ fn all_markup_draws_cell_revisions_and_the_review_panels_jump_into_the_cell() {
         runs: Vec::new(),
         heading_level: None,
         align: None,
+        style_id: None,
+        list: None,
     };
     let doc = table_doc(&[set(&first, "one"), below, set(second, "old text")]);
     let doc = edited(&doc, &[set(second, "new text")], true);

@@ -237,12 +237,16 @@ fn diff_inserts_use_the_path_at_the_time_of_each_edit() {
                 runs: vec![run("new1")],
                 heading_level: None,
                 align: None,
+                style_id: None,
+                list: None,
             },
             DocEdit::InsertParagraphAfter {
                 after_path: Some("/body/p[3]".to_string()),
                 runs: vec![run("new2")],
                 heading_level: None,
                 align: None,
+                style_id: None,
+                list: None,
             },
         ]
     );

@@ -1757,6 +1757,8 @@ fn diff_cells(
                             runs: para.runs.to_vec(),
                             heading_level: None,
                             align: (para.align != ParagraphAlign::Left).then_some(para.align),
+                            style_id: None,
+                            list: None,
                         });
                         prop_edits(edits, &p_path(at), &blank, &para.props);
                         live.insert(at, (para.id, para.runs, para.align, &para.props));
@@ -1978,6 +1980,8 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                             runs: runs.to_vec(),
                             heading_level: *heading_level,
                             align,
+                            style_id: None,
+                            list: None,
                         });
                         fill = false;
                     }
@@ -3394,6 +3398,7 @@ impl CanvasDoc {
                     runs,
                     heading_level,
                     align,
+                    ..
                 } => {
                     let id = self.fresh_id();
                     let block = ParaBlock::new(
