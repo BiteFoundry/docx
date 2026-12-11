@@ -40,6 +40,7 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
+use crate::index::DocIndex;
 use clipboard::{RichClip, RichClipboard};
 use hangul::HangulComposer;
 use layout::{
@@ -48,8 +49,8 @@ use layout::{
 pub use layout::{Focus, MarkupView};
 use paginate::PageLayout;
 use picker::{
-    filter_commands, filter_families, font_families, FilePicker, FontPicker, PalettePicker,
-    StylePicker,
+    filter_commands, filter_families, font_families, FilePicker, FilePickerMode, FontPicker,
+    PalettePicker, StylePicker,
 };
 use render::{CanvasLook, PageMarks, PageView, PaperPalette, ViewportTransform};
 use undo::{UndoSnapshot, UndoStack};
@@ -466,6 +467,7 @@ pub struct CanvasApp {
     stats_cache: Cell<Option<DocStats>>,
     pub panel: Option<Panel>,
     file_picker: Option<FilePicker>,
+    index: Option<DocIndex>,
     /// First row shown of a panel that has no picked row, which the wheel and `PageUp` and
     /// `PageDown` move.
     sidebar_scroll: usize,
@@ -546,6 +548,7 @@ impl CanvasApp {
             stats_cache: Cell::new(None),
             panel: None,
             file_picker: None,
+            index: None,
             sidebar_scroll: 0,
             prompt: None,
             quit_after_save: false,
@@ -2751,11 +2754,29 @@ impl CanvasApp {
         };
     }
 
+    pub fn set_index(&mut self, index: Option<DocIndex>) {
+        self.index = index;
+    }
+
+    pub fn file_scan_active(&self) -> bool {
+        self.file_picker
+            .as_ref()
+            .is_some_and(FilePicker::is_scanning)
+    }
+
+    pub fn poll_file_scan(&mut self) -> bool {
+        if let Some(status) = self.file_picker.as_mut().and_then(FilePicker::poll_scan) {
+            self.status = status;
+            return true;
+        }
+        false
+    }
+
     fn set_panel(&mut self, panel: Option<Panel>) {
         let was_open = self.panel.is_some();
         self.prompt_composer.flush();
-        self.file_picker =
-            (panel == Some(Panel::Files)).then(|| FilePicker::for_path(self.path.as_deref()));
+        self.file_picker = (panel == Some(Panel::Files))
+            .then(|| FilePicker::for_path_with_index(self.path.as_deref(), self.index.clone()));
         self.panel = panel;
         self.sidebar_scroll = 0;
         if was_open != self.panel.is_some() {
@@ -2806,11 +2827,27 @@ impl CanvasApp {
                         target: None,
                     })
                     .collect();
-                (
-                    format!(" Files: {}_", sanitize_terminal_inline(&picker.query)),
-                    items,
-                    Some(picker.selected),
-                )
+                let query = sanitize_terminal_inline(&picker.query);
+                let title = match picker.mode {
+                    FilePickerMode::Search => format!(" Search [Tab:Dir]: {query}_"),
+                    FilePickerMode::Browse if self.index.is_some() => {
+                        let prefix = " Open [Tab:Search]: ";
+                        let dir = picker
+                            .dir
+                            .file_name()
+                            .unwrap_or(picker.dir.as_os_str())
+                            .to_string_lossy();
+                        let room = usize::from(self.vt.sidebar_w)
+                            .saturating_sub(prefix.len() + query.width() + 2);
+                        let dir = bitefoundry_tui_chrome::truncate_width(
+                            &sanitize_terminal_inline(&dir),
+                            room,
+                        );
+                        format!("{prefix}{dir} {query}_")
+                    }
+                    FilePickerMode::Browse => format!(" Files: {query}_"),
+                };
+                (title, items, Some(picker.selected))
             }
             Some(Panel::Outline) => {
                 // Bookmarks come after the headings; Word's own hidden ones (`_Toc..`) do not.
@@ -3109,6 +3146,9 @@ impl CanvasApp {
                     "Opened {}",
                     sanitize_terminal_inline(&crate::ops::shown(&path))
                 );
+                if let Some(index) = &self.index {
+                    let _ = index.record_open(&path);
+                }
                 self.replace_document(docx, path, view, status);
             }
             Err(err) => {
@@ -3190,7 +3230,19 @@ impl CanvasApp {
                 let Some(p) = &mut self.file_picker else {
                     return;
                 };
-                if key.code == KeyCode::Backspace && p.query.is_empty() {
+                if key.code == KeyCode::Tab {
+                    self.prompt_composer.flush();
+                    return p.toggle_mode();
+                }
+                if matches!(key.code, KeyCode::Char('r' | 'R'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    return p.trigger_index_dir();
+                }
+                if key.code == KeyCode::Backspace
+                    && p.query.is_empty()
+                    && p.mode == FilePickerMode::Browse
+                {
                     self.prompt_composer.flush();
                     return p.up();
                 }
@@ -3235,6 +3287,9 @@ impl CanvasApp {
             _ => {
                 edit_line(query, key, &mut self.prompt_composer, self.hangul_mode);
                 *selected = 0;
+                if let Some(picker) = &mut self.file_picker {
+                    picker.refresh_search();
+                }
             }
         }
     }
@@ -3727,6 +3782,9 @@ impl CanvasApp {
                 }
                 self.saved_epoch = self.working_epoch;
                 self.originally_signed = self.docx.outline().digitally_signed;
+                if let Some(index) = &self.index {
+                    let _ = index.upsert_file(&dst);
+                }
                 self.path = Some(dst);
                 self.disk_stamp = disk_stamp(self.path.as_deref());
                 self.external_change = false;
@@ -3828,6 +3886,7 @@ impl CanvasApp {
             view_state: Some(view),
         };
         let mut app = Self::new(docx, launch, (self.vt.term_w, self.vt.term_h));
+        app.index = self.index.take();
         std::mem::swap(&mut app.clipboard, &mut self.clipboard);
         // The tracker knows which Kitty images are up; the first frame clears and resends them.
         std::mem::swap(&mut app.tracker, &mut self.tracker);
@@ -3878,6 +3937,7 @@ impl CanvasApp {
             self.prompt_composer.flush();
             picker.query.push_str(line);
             picker.selected = 0;
+            picker.refresh_search();
         } else if let Some(
             Panel::Fonts(FontPicker { query, selected })
             | Panel::Styles(StylePicker {
@@ -4423,7 +4483,9 @@ impl CanvasApp {
     pub fn status_text(&self) -> String {
         if self.prompt.is_none() {
             if let Some(picker) = &self.file_picker {
-                return sanitize_terminal_inline(&picker.location()).into_owned();
+                return picker
+                    .selected_preview()
+                    .unwrap_or_else(|| "No matching files".into());
             }
         }
         let line = match &self.prompt {
@@ -4878,8 +4940,17 @@ fn base64(bytes: &[u8]) -> String {
 
 /// Runs the interactive WYSIWYG pixel canvas editor until quit or `F6` mode switch.
 pub fn run_canvas(doc: DocxDocument, launch: CanvasLaunch) -> Result<CanvasExit> {
+    run_canvas_with_index(doc, launch, None)
+}
+
+pub fn run_canvas_with_index(
+    doc: DocxDocument,
+    launch: CanvasLaunch,
+    index: Option<DocIndex>,
+) -> Result<CanvasExit> {
     let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
     let mut app = CanvasApp::new(doc, launch, crossterm::terminal::size()?);
+    app.set_index(index);
     app.enable_os_clipboard();
     let mut out = BufWriter::with_capacity(256 * 1024, io::stdout());
     while app.exit.is_none() {
@@ -4889,7 +4960,11 @@ pub fn run_canvas(doc: DocxDocument, launch: CanvasLaunch) -> Result<CanvasExit>
         sync.finish()?;
         // An idle second looks at the file on disk and paints only when it has just changed.
         let changed = loop {
-            if event::poll(Duration::from_secs(1))? {
+            if app.poll_file_scan() {
+                break true;
+            }
+            let timeout = Duration::from_millis(if app.file_scan_active() { 100 } else { 1000 });
+            if event::poll(timeout)? {
                 break false;
             }
             if app.disk_changed() {

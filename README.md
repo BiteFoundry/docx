@@ -43,7 +43,14 @@ $ docx toc insert report.docx --after /body/p[1]
 interactive terminal; use subcommands or `docx new <file> --no-open` in scripts). On terminals that
 draw pixels (Sixel, Kitty or iTerm2 graphics) the document appears as a WYSIWYG A4 page set in real
 fonts. Other terminals use the text editor, which you can also select with `--text-ui`.
-When the canvas is available, `F6` switches editors and carries your edits across.
+On pixel-capable terminals, `F6` carries the document, unsaved edits and current paragraph or table
+cell between Canvas and Text. Starting with `--text-ui` keeps the session text-only.
+
+Press `Ctrl+O` or click the filename (or `Open` in Canvas) to open the file browser. `Tab`
+switches between browsing the current directory and searching indexed filenames and document text.
+Type a query in Canvas, or press `/` in Text to type it. Select a result to preview its matching
+text and folder, then click it or press `Enter` to open it. The browser indexes the current
+directory in the background on opening. Refresh it with `Ctrl+R` in Canvas or `r` in Text.
 
 | Key | Action |
 | :--- | :--- |
@@ -111,6 +118,8 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 | Command | What it does |
 | :--- | :--- |
 | `docx [file] [--text-ui] [--ko] [--author <name>]` / `docx open <file>` | Open the interactive editor |
+| `docx index [dir] [--depth <N>]` | Index local documents for search. Use `--status` to show index counts |
+| `docx search <query> [--dir <dir>] [--limit <N>] [--json]` | Search indexed names, paths and document text |
 | `docx outline <file> [--json]` | Headings, counts, digital-signature and document-protection status |
 | `docx stats <file> [--json]` | Paragraph, word, character (with/without spaces), Hangul and table counts |
 | `docx get <file> [path] [--text\|--json\|--annotated-md]` | Read the body or one element (`--md` alias for `--annotated-md`) |
@@ -206,7 +215,7 @@ Runtime failures exit `1`. With `--json`, command errors are printed to stdout a
 The MCP server exposes **46 tools** (17 read-only, 29 write) with `structuredContent` on every
 successful result:
 
-- **Read-only (16):** `docx_outline`, `docx_get`, `docx_stats`, `docx_diff`, `docx_styles_list`,
+- **Read-only (17):** `docx_search`, `docx_outline`, `docx_get`, `docx_stats`, `docx_diff`, `docx_styles_list`,
   `docx_revisions_list`, `docx_comments_list`, `docx_notes_list`, `docx_fields_list`,
   `docx_sdt_list`, `docx_watermark_get`, `docx_textboxes_list`, `docx_equations_list`,
   `docx_charts_list`, `docx_export_md`, `docx_export_rtf`
@@ -231,7 +240,7 @@ cleanly to valid JSON.
 `docx serve` binds to `127.0.0.1` by default and prints its address and a fresh random bearer token
 on stderr. Authenticate every request with `Authorization: Bearer <token>`.
 
-- **GET (16):** `/api/outline`, `/api/stats`, `/api/get`, `/api/diff`, `/api/styles`,
+- **GET (17):** `/api/search?q=<query>`, `/api/outline`, `/api/stats`, `/api/get`, `/api/diff`, `/api/styles`,
   `/api/revisions`, `/api/comments`, `/api/notes`, `/api/fields`, `/api/sdt`, `/api/watermark`,
   `/api/textboxes`, `/api/equations`, `/api/charts`, `/api/export/md`, `/api/export/rtf`
 - **POST (29 + `/mcp`):** `/api/new`, `/api/fill`, `/api/set`, `/api/insert`, `/api/delete`,
