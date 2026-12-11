@@ -35,6 +35,8 @@ use super::table::{TableBlock, TableCellBlock};
 const FOCUS_BORDER: [u8; 4] = [0x25, 0x63, 0xEB, 0xFF];
 const REVISION_BAR: [u8; 4] = [0xB9, 0x1C, 0x1C, 0xFF];
 const COMMENT_MARK: [u8; 4] = [0xF5, 0x9E, 0x0B, 0xFF];
+/// Wash over a table row with a pending tracked deletion, while all markup shows.
+const DELETED_ROW_WASH: Color = Color::rgba(0xB9, 0x1C, 0x1C, 0x30);
 
 /// The colours of the desk, the paper and what the canvas itself draws on it. They are only
 /// painted: no colour of a palette reaches the document or a PDF.
@@ -828,6 +830,10 @@ impl Painter<'_> {
             }
             self.ink = self.pal.ink;
         }
+        let table_w = t.col_ws.iter().sum();
+        for (r, _) in t.rows.iter().enumerate().filter(|(_, row)| row.deleted) {
+            self.deleted_row(markup, (ox, oy + t.row_ys[r], table_w, t.row_hs[r]));
+        }
         if let Some(rect) = focus_rect {
             stroke_rect(self.rgba, self.size, rect, 2, FOCUS_BORDER);
         }
@@ -964,6 +970,17 @@ impl Painter<'_> {
     fn blend(&mut self, rect: (i32, i32, i32, i32), color: Color) {
         let (w, h) = self.size;
         blend_rect(self.rgba, w, h, clip_rect(rect, self.clip), color);
+    }
+
+    /// The marks of a table row with a pending tracked deletion that takes `(x, y, w, h)`: the
+    /// revision bar left of it and, with all markup, a wash over it.
+    fn deleted_row(&mut self, markup: MarkupView, (x, y, w, h): (i32, i32, i32, i32)) {
+        if markup != MarkupView::NoMarkup {
+            self.fill((x - 6, y, 3, h), REVISION_BAR);
+        }
+        if markup == MarkupView::All {
+            self.blend((x, y, w, h), DELETED_ROW_WASH);
+        }
     }
 
     /// Draws the visual lines `lines` of the shaped `buffer`, whose top-left is at `(ox, oy)`.
@@ -1195,7 +1212,12 @@ impl Painter<'_> {
     /// Every cell of `t`, a table nested in a cell, with its top-left at canvas `(x, y)`: its
     /// fill, borders and text, and the tables nested in it. It is drawn whole; the clip band of
     /// the row that holds it shows the part on this page.
-    fn page_nested(&mut self, (t, src): (&PaginatedTable, &TableBlock), (x, y): (i32, i32)) {
+    fn page_nested(
+        &mut self,
+        (t, src): (&PaginatedTable, &TableBlock),
+        (x, y): (i32, i32),
+        markup: MarkupView,
+    ) {
         let outer_ink = self.ink;
         for f in &t.footprints {
             let at = (f.physical_row, f.physical_col);
@@ -1232,8 +1254,14 @@ impl Painter<'_> {
             }
             let nested = t.nested_tables[at.0][at.1].iter().zip(&cell.nested_tables);
             for ((top, shaped), nested) in nested {
-                self.page_nested((shaped, nested), (text_x, y + top));
+                self.page_nested((shaped, nested), (text_x, y + top), markup);
             }
+        }
+        for (r, _) in src.rows.iter().enumerate().filter(|(_, row)| row.deleted) {
+            self.deleted_row(
+                markup,
+                (x, y + t.row_ys[r], t.edge(usize::MAX), t.row_hs[r]),
+            );
         }
         self.ink = outer_ink;
     }
@@ -1350,9 +1378,12 @@ impl Painter<'_> {
                 }
                 let nested = t.nested_tables[at.0][at.1].iter().zip(&cell.nested_tables);
                 for ((top, shaped), nested) in nested {
-                    self.page_nested((shaped, nested), (x + text_x, table_top + top));
+                    self.page_nested((shaped, nested), (x + text_x, table_top + top), cx.markup);
                 }
                 self.ink = self.pal.ink;
+            }
+            if src.rows[row].deleted {
+                self.deleted_row(cx.markup, (x, band_top, right_end, to - from));
             }
             if let Some((fx, fy, fw, fh)) = focus_rect {
                 for side in [
@@ -1583,7 +1614,7 @@ fn paint_pages(
                         shaped,
                         source,
                     } => {
-                        painter.page_nested((shaped, source), (x, y + y_offset_px));
+                        painter.page_nested((shaped, source), (x, y + y_offset_px), doc.markup);
                         continue;
                     }
                 };

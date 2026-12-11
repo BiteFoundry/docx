@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::canvas::layout::{CanvasBlock, CanvasDoc, MarkupView};
 use crate::canvas::paginate::paginate;
 use crate::canvas::render::{encode_png, paint_page_rgba};
+use crate::canvas::table::strip_deleted_table_rows;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RenderedPageInfo {
@@ -76,6 +77,10 @@ pub fn render_pages(
                     .for_each(|p| p.comment_ids.clear());
             }
         }
+    }
+    // Without markup a table row with a pending deletion is not printed.
+    if markup == MarkupView::NoMarkup {
+        strip_deleted_table_rows(&mut doc.blocks);
     }
     let layout = paginate(&mut doc.fonts, &doc.blocks, docx, markup);
     let total_pages = layout.pages.len();
