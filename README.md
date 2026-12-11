@@ -207,6 +207,8 @@ below it: `Chart (column): Quarterly Sales`, its categories, and its first 6 ser
 first 8 values each. The chart is not plotted. PDF and PNG export use installed system fonts
 with runtime fallback. If no font covers a character, export continues with the missing glyph
 (`.notdef`). Both formats omit tables and images in headers and footers, and images in table cells.
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the reproducible Open XML SDK, OPC raw-copy and
+LibreOffice cross-verification baseline.
 
 ### Servers
 
