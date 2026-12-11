@@ -20,8 +20,8 @@ use unicode_width::UnicodeWidthChar;
 use super::image::{blit, ImageItem};
 use super::layout::{
     glyph_highlight, glyph_shading, leader_spans, parse_hex_color, run_leaders, watermark_buffer,
-    BoxPaint, CanvasBlock, CanvasDoc, Focus, InlineAnchorKind, LeaderSpan, MarkupView, ParaBlock,
-    DEFAULT_FONT, INK, META_BOLD, META_TAB, PAGE_BREAK_H,
+    BoxPaint, CanvasBlock, CanvasDoc, Focus, InlineAnchorKind, InstalledFonts, LeaderSpan,
+    MarkupView, ParaBlock, INK, META_BOLD, META_TAB, PAGE_BREAK_H,
 };
 use super::math_layout::paint_math_box_rgba;
 use super::paginate::{
@@ -347,14 +347,14 @@ fn clip_rect((x, y, w, h): (i32, i32, i32, i32), clip: (i32, i32)) -> (i32, i32,
     (x, top, w, (y + h).min(clip.1) - top)
 }
 
-/// Fill of `cell`: its own shading, else its table style's, else the header tint in the first
-/// row.
-fn cell_fill(cell: &TableCellBlock, first_row: bool, header: [u8; 4]) -> Option<[u8; 4]> {
+/// Fill of `cell`: its own shading, else its table style's, else the tint `header` in the
+/// first row, which the canvas gives and a printed page does not.
+fn cell_fill(cell: &TableCellBlock, first_row: bool, header: Option<[u8; 4]>) -> Option<[u8; 4]> {
     let styled = cell.resolved_style.as_ref();
     let shading = cell.shading.as_deref();
     let shading = shading.or_else(|| styled.and_then(|s| s.shading.as_deref()));
     let fill = shading.and_then(parse_hex_color).map(|c| c.as_rgba());
-    fill.or(first_row.then_some(header))
+    fill.or(header.filter(|_| first_row))
 }
 
 /// The border lines, inside `rect`, of the cell of `t` with footprint `f`: the cell's own
@@ -522,9 +522,20 @@ struct Painter<'a> {
     /// Ink of text that sets no colour, on what is being painted: the paper or a cell's fill.
     ink: Color,
     show_invisibles: bool,
+    /// Painting a page as it prints: only what the document says is drawn.
+    print_mode: bool,
 }
 
 impl Painter<'_> {
+    /// The tint of the first row of a table that sets no fill, on the canvas only.
+    fn header(&self) -> Option<[u8; 4]> {
+        (!self.print_mode).then_some(self.pal.header)
+    }
+
+    fn family(&self, font: Option<&str>) -> Family<'static> {
+        InstalledFonts::of(self.fonts).family(font)
+    }
+
     /// Paints the box of a paragraph, `paint` moved by `(dx, dy)`: its shading, then its
     /// borders. Returns the ink of the text on it.
     fn boxed(&mut self, paint: &BoxPaint, (dx, dy): (i32, i32)) -> Color {
@@ -671,12 +682,18 @@ impl Painter<'_> {
         self.ink = paper_ink;
     }
 
-    /// Draws one line of `text` with its top at `y`. `anchor` says which point of the line is
-    /// at `x`: `0.0` its left end, `0.5` its centre, `1.0` its right end.
-    fn label(&mut self, text: &str, metrics: Metrics, (x, y): (i32, i32), anchor: f32) {
+    /// Draws one line of `text`, set in `font`, with its top at `y`. `anchor` says which point
+    /// of the line is at `x`: `0.0` its left end, `0.5` its centre, `1.0` its right end.
+    fn label(
+        &mut self,
+        (text, font): (&str, Option<&str>),
+        metrics: Metrics,
+        (x, y): (i32, i32),
+        anchor: f32,
+    ) {
         let (w, h) = self.size;
         let mut label = Buffer::new(self.fonts, metrics);
-        let attrs = Attrs::new().family(Family::Name(DEFAULT_FONT));
+        let attrs = Attrs::new().family(self.family(font));
         label.set_text(text, &attrs, Shaping::Advanced, None);
         label.shape_until_scroll(self.fonts, false);
         let width = label.layout_runs().next().map_or(0.0, |run| run.line_w);
@@ -700,7 +717,12 @@ impl Painter<'_> {
                 fill_rect(self.rgba, w, h, dash, self.pal.border);
             }
         }
-        self.label("Page Break", Metrics::new(11.0, 14.0), (centre, y + 4), 0.5);
+        self.label(
+            ("Page Break", None),
+            Metrics::new(11.0, 14.0),
+            (centre, y + 4),
+            0.5,
+        );
     }
 
     /// A labelled box in place of an image that cannot be shown.
@@ -710,7 +732,7 @@ impl Painter<'_> {
         stroke_rect(self.rgba, self.size, rect, 1, self.pal.border);
         let mut label = Buffer::new(self.fonts, Metrics::new(13.0, 18.0));
         label.set_size(Some((rect.2 - 12).max(24) as f32), Some(rect.3 as f32));
-        let attrs = Attrs::new().family(Family::Name(DEFAULT_FONT));
+        let attrs = Attrs::new().family(self.family(None));
         label.set_text(&image.label(), &attrs, Shaping::Advanced, None);
         label.shape_until_scroll(self.fonts, false);
         let rgba = &mut *self.rgba;
@@ -749,7 +771,7 @@ impl Painter<'_> {
             // One pixel wider and taller, so neighbouring cells share their border line.
             let (x, y, cw, ch) = (ox + x, oy + y, cw + 1, ch + 1);
             let at = (f.physical_row, f.physical_col);
-            let fill = cell_fill(&t.rows[at.0].cells[at.1], at.0 == 0, self.pal.header);
+            let fill = cell_fill(&t.rows[at.0].cells[at.1], at.0 == 0, self.header());
             if let Some(fill) = fill {
                 fill_rect(self.rgba, w, h, (x, y, cw, ch), fill);
             }
@@ -765,7 +787,7 @@ impl Painter<'_> {
                 let (px, py) = self.vt.doc_to_canvas(p.x_left, p.y_top);
                 if let Some(list) = &p.list {
                     let metrics = p.editor.with_buffer(Buffer::metrics);
-                    self.label(&list.marker, metrics, (px - 6, py), 1.0);
+                    self.label((&list.marker, p.font_at(0)), metrics, (px - 6, py), 1.0);
                 }
                 // The marks of the paragraph sit inside the cell: revisions left, comments right.
                 if p.has_revisions && markup != MarkupView::NoMarkup {
@@ -1099,7 +1121,12 @@ impl Painter<'_> {
             self.invisibles(&shaped.buffer, (x, top), *line_start..*line_end);
         }
         if let Some(list) = src.list.as_ref().filter(|_| *is_first) {
-            self.label(&list.marker, shaped.buffer.metrics(), (x - 6, y), 1.0);
+            self.label(
+                (&list.marker, src.font_at(0)),
+                shaped.buffer.metrics(),
+                (x - 6, y),
+                1.0,
+            );
         }
         for anchor in &src.inline_anchors {
             let InlineAnchorKind::NoteRef { display_mark, .. } = &anchor.kind else {
@@ -1108,7 +1135,8 @@ impl Painter<'_> {
             let mark = cx.layout.caret_in_pages(at, anchor.byte_offset, cx.blocks);
             if let Some(c) = mark.filter(|c| c.page_index == cx.page) {
                 let at = (cx.origin.0 + c.sheet_x_px, cx.origin.1 + c.sheet_y_px - 2);
-                self.label(display_mark, Metrics::new(9.0, 11.0), at, 0.0);
+                let font = src.font_at(anchor.byte_offset);
+                self.label((display_mark, font), Metrics::new(9.0, 11.0), at, 0.0);
             }
         }
         if src.has_revisions && cx.markup != MarkupView::NoMarkup {
@@ -1144,6 +1172,7 @@ impl Painter<'_> {
     /// fill, borders and text, and the tables nested in it. It is drawn whole; the clip band of
     /// the row that holds it shows the part on this page.
     fn page_nested(&mut self, (t, src): (&PaginatedTable, &TableBlock), (x, y): (i32, i32)) {
+        let outer_ink = self.ink;
         for f in &t.footprints {
             let at = (f.physical_row, f.physical_col);
             let cell = &src.rows[at.0].cells[at.1];
@@ -1155,7 +1184,7 @@ impl Painter<'_> {
                 right - left + 1,
                 height + 1,
             );
-            let fill = cell_fill(cell, at.0 == 0, self.pal.header);
+            let fill = cell_fill(cell, at.0 == 0, self.header());
             if let Some(fill) = fill {
                 self.fill(rect, fill);
             }
@@ -1171,7 +1200,8 @@ impl Painter<'_> {
                 self.ink = cell_ink;
                 self.ink = self.boxed(&paint, (0, 0));
                 if let Some(list) = &p.list {
-                    self.label(&list.marker, shaped.buffer.metrics(), (px - 6, py), 1.0);
+                    let marker = (list.marker.as_str(), p.font_at(0));
+                    self.label(marker, shaped.buffer.metrics(), (px - 6, py), 1.0);
                 }
                 self.text(&shaped.buffer, (px, py), 0..usize::MAX, None);
             }
@@ -1180,6 +1210,7 @@ impl Painter<'_> {
                 self.page_nested((shaped, nested), (text_x, y + top));
             }
         }
+        self.ink = outer_ink;
     }
 
     /// The rows of a table that `slice` puts on this page, each in its own clip band: a row
@@ -1238,7 +1269,7 @@ impl Painter<'_> {
                 // One pixel wider and taller, so neighbouring cells share their border line.
                 let cell_top = table_top + t.row_ys[f.row_start];
                 let rect = (x + left, cell_top, right - left + 1, height + 1);
-                let fill = cell_fill(cell, at.0 == 0, self.pal.header);
+                let fill = cell_fill(cell, at.0 == 0, self.header());
                 if let Some(fill) = fill {
                     self.fill(rect, fill);
                 }
@@ -1274,7 +1305,8 @@ impl Painter<'_> {
                     self.ink = self.boxed(&paint, (0, 0));
                     self.page_selection(cx, at, p.selection(), text_box);
                     if let Some(list) = &p.list {
-                        self.label(&list.marker, shaped.buffer.metrics(), (px - 6, py), 1.0);
+                        let marker = (list.marker.as_str(), p.font_at(0));
+                        self.label(marker, shaped.buffer.metrics(), (px - 6, py), 1.0);
                     }
                     // The marks of the paragraph sit inside the cell, as on the continuous
                     // canvas: revisions left, comments right.
@@ -1377,6 +1409,7 @@ pub fn paint_canvas_as(
         pal,
         ink: pal.ink,
         show_invisibles: look.show_invisibles,
+        print_mode: false,
     };
     for (idx, block) in blocks.iter_mut().enumerate() {
         let (ox, oy) = vt.doc_to_canvas(0, block.y_top());
@@ -1391,7 +1424,8 @@ pub fn paint_canvas_as(
                 if let Some(list) = &p.list {
                     // The marker ends a little left of the first line of the text.
                     let metrics = p.editor.with_buffer(Buffer::metrics);
-                    painter.label(&list.marker, metrics, (ox + p.x_left - 6, oy), 1.0);
+                    let marker = (list.marker.as_str(), p.font_at(0));
+                    painter.label(marker, metrics, (ox + p.x_left - 6, oy), 1.0);
                 }
                 if p.has_revisions && *markup != MarkupView::NoMarkup {
                     fill_rect(painter.rgba, w, h, (ox - 12, oy, 3, p.height), REVISION_BAR);
@@ -1444,6 +1478,28 @@ pub fn paint_paginated_canvas(
     (look, marks): (CanvasLook, PageMarks<'_>),
     rgba: &mut Vec<u8>,
 ) {
+    paint_pages(
+        layout,
+        doc,
+        swash,
+        view,
+        (focus, show_caret),
+        (look, marks, false),
+        rgba,
+    );
+}
+
+/// [`paint_paginated_canvas`], or with `print_mode` the pages as they print: a table row has
+/// only the fill the document gives it, and a header or footer its own colours.
+fn paint_pages(
+    layout: &PageLayout,
+    doc: &mut CanvasDoc,
+    swash: &mut SwashCache,
+    view: &PageView,
+    (focus, show_caret): (Focus, bool),
+    (look, marks, print_mode): (CanvasLook, PageMarks<'_>, bool),
+    rgba: &mut Vec<u8>,
+) {
     let pal = PaperPalette::of(look.dark_paper);
     let (px_w, px_h) = (view.vt.px_w, view.vt.px_h);
     let zoomed = view.scale != 1.0;
@@ -1475,7 +1531,9 @@ pub fn paint_paginated_canvas(
         pal,
         ink: pal.ink,
         show_invisibles: look.show_invisibles,
+        print_mode,
     };
+    let story_ink = (!print_mode).then_some(pal.muted);
     for page in &layout.pages {
         let (left, top) = origin(page);
         if top + page.height_px + 5 < 0 || top > h {
@@ -1493,7 +1551,7 @@ pub fn paint_paginated_canvas(
             let (x, y) = (left + story.rect_px.0, top + story.rect_px.1);
             for para in &story.paragraphs {
                 let at = (x, y + para.y_offset_px);
-                painter.text(&para.buffer, at, 0..usize::MAX, Some(pal.muted));
+                painter.text(&para.buffer, at, 0..usize::MAX, story_ink);
             }
         }
         let cx = PageCx {
@@ -1575,13 +1633,13 @@ pub fn paint_page_rgba(
         control: false,
     };
     let mut rgba = Vec::new();
-    paint_paginated_canvas(
+    paint_pages(
         layout,
         doc,
         swash,
         &view,
         (Focus::Paragraph(0), false),
-        (CanvasLook::default(), marks),
+        (CanvasLook::default(), marks, true),
         &mut rgba,
     );
     (w, h, rgba)

@@ -4,10 +4,10 @@
 
 use anyhow::Result;
 use bitefoundry_docx::MathNode;
-use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache};
+use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache};
 use krilla::surface::Surface;
 
-use super::layout::DEFAULT_FONT;
+use super::layout::InstalledFonts;
 use crate::pdf::{draw_layout_run, stroke_line_pt, PdfFontCache, PX_TO_PT};
 
 /// Height of a line of text above and below its baseline, as parts of the font size.
@@ -127,7 +127,7 @@ pub fn glyph_safe_text(text: &str, has_glyph: impl Fn(char) -> bool) -> String {
 
 fn shape(fonts: &mut FontSystem, text: &str, size_px: f32) -> Buffer {
     let mut buffer = Buffer::new(fonts, Metrics::new(size_px, size_px * 1.25));
-    let attrs = Attrs::new().family(Family::Name(DEFAULT_FONT));
+    let attrs = Attrs::new().family(InstalledFonts::of(fonts).family(None));
     buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(fonts, false);
     buffer
