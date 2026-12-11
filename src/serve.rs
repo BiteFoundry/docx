@@ -264,6 +264,7 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         Arc::new(DocxMcp::new(scope.clone())),
     );
     Router::new()
+        .route("/api/search", get(http_search))
         .route("/api/outline", get(http_outline))
         .route("/api/stats", get(http_stats))
         .route("/api/get", get(http_get))
@@ -319,6 +320,33 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
             read_only,
         })
         .merge(mcp)
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    dir: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn http_search(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Vec<crate::index::SearchHit>>, ApiError> {
+    crate::index::search_default(
+        &query.q,
+        &state.scope,
+        query.dir.as_deref(),
+        query.limit.unwrap_or(20),
+    )
+    .map(Json)
+    .map_err(|e| {
+        if e.is::<OutsideRoot>() {
+            ApiError::forbidden(e.to_string())
+        } else {
+            op_error(e)
+        }
+    })
 }
 
 async fn http_outline(

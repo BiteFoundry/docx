@@ -203,7 +203,7 @@ Runtime failures exit `1`. With `--json`, command errors are printed to stdout a
 }
 ```
 
-The MCP server exposes **45 tools** (16 read-only, 29 write) with `structuredContent` on every
+The MCP server exposes **46 tools** (17 read-only, 29 write) with `structuredContent` on every
 successful result:
 
 - **Read-only (16):** `docx_outline`, `docx_get`, `docx_stats`, `docx_diff`, `docx_styles_list`,

@@ -375,7 +375,15 @@ pub(crate) fn shown(path: &Path) -> String {
 }
 
 pub fn open(path: &Path) -> Result<DocxDocument> {
-    DocxDocument::open(path).with_context(|| format!("cannot open {}", shown(path)))
+    open_with_config(path, bitefoundry_docx::OpcConfig::default())
+}
+
+pub(crate) fn open_with_config(
+    path: &Path,
+    config: bitefoundry_docx::OpcConfig,
+) -> Result<DocxDocument> {
+    DocxDocument::open_with_config(path, config)
+        .with_context(|| format!("cannot open {}", shown(path)))
 }
 
 pub fn outline(path: &Path) -> Result<DocOutline> {
@@ -2410,6 +2418,11 @@ pub struct PathScope {
 }
 
 impl PathScope {
+    /// The canonical root configured for this caller.
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
     pub fn new(root: Option<&Path>) -> Result<Self> {
         let root = root
             .map(|r| {
