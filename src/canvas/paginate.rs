@@ -154,6 +154,8 @@ pub struct PaginatedCellPara {
     pub height_px: i32,
     /// Left text inset relative to the cell's padded left edge (`x_left - cell_left - CELL_PAD_X_PX`).
     pub left_indent_px: i32,
+    /// `(x, y, w, h)` inside the paragraph for each of its images; a floating one has no width.
+    pub image_rects: Vec<(i32, i32, i32, i32)>,
 }
 
 impl PaginatedCellPara {
@@ -166,7 +168,27 @@ impl PaginatedCellPara {
             (y0.round() as i32, y1.round() as i32)
         })
     }
+
+    /// Top and bottom of each image, as [`Self::lines`] gives those of the lines.
+    pub fn image_spans(&self, row_y: i32) -> Vec<(i32, i32)> {
+        let top = self.y_offset_px - row_y;
+        let shown = self.image_rects.iter().filter(|r| r.2 > 0);
+        shown.map(|r| (top + r.1, top + r.1 + r.3)).collect()
+    }
+
+    /// What a page may not cut through: the lines and the images. A paragraph of images alone
+    /// has no line, as the empty one the editor keeps for the caret is not printed.
+    pub fn split_units(&self, row_y: i32) -> Vec<(i32, i32)> {
+        let images = self.image_spans(row_y);
+        let no_text = self.buffer.lines.iter().all(|line| line.text().is_empty());
+        let bare = no_text && !images.is_empty();
+        let lines = self.lines(row_y).filter(|_| !bare);
+        lines.chain(images).collect()
+    }
 }
+
+/// What [`PaginatedTable::row_spans`] collects of a cell paragraph.
+type SpansOf = fn(&PaginatedCellPara, i32) -> Vec<(i32, i32)>;
 
 /// Physically shaped table at its section's content width.
 pub struct PaginatedTable {
@@ -191,16 +213,21 @@ impl PaginatedTable {
         self.col_xs.get(g).copied().unwrap_or(end)
     }
 
-    /// Top and bottom of every text line of the cells of row `r`, those of their nested tables
-    /// too, with the table's top at `top`.
-    fn row_lines(&self, r: usize, top: i32) -> Vec<(i32, i32)> {
+    /// Top and bottom of what `of` gives for every paragraph of the cells of row `r`, those of
+    /// their nested tables too, with the table's top at `top`.
+    fn row_spans(&self, r: usize, top: i32, of: SpansOf) -> Vec<(i32, i32)> {
         let paras = self.cells[r].iter().flatten();
-        let mut lines: Vec<(i32, i32)> = paras.flat_map(|p| p.lines(-top)).collect();
+        let mut spans: Vec<(i32, i32)> = paras.flat_map(|p| of(p, -top)).collect();
         for (y, nested) in self.nested_tables[r].iter().flatten() {
             let rows = 0..nested.cells.len();
-            lines.extend(rows.flat_map(|row| nested.row_lines(row, top + y)));
+            spans.extend(rows.flat_map(|row| nested.row_spans(row, top + y, of)));
         }
-        lines
+        spans
+    }
+
+    /// Top and bottom of every text line and image of row `r`, with the table's top at `top`.
+    pub fn row_split_units(&self, r: usize, top: i32) -> Vec<(i32, i32)> {
+        self.row_spans(r, top, PaginatedCellPara::split_units)
     }
 }
 
@@ -912,14 +939,37 @@ fn take_buffer(p: &mut ParaBlock) -> Buffer {
     }
 }
 
-/// A copy of `t`, the tables nested in it too, that a page width can lay out.
-fn copy_table(fonts: &mut FontSystem, t: &TableBlock, markup: MarkupView) -> TableBlock {
+/// Whether image `i` of `p` is one of the floating drawings `anchors`, which takes no room in
+/// its paragraph.
+fn floats(anchors: &[FloatingAnchor], p: &ParaBlock, i: usize) -> bool {
+    let (path, drawing) = (p.orig_path.as_deref(), p.images[i].drawing_index);
+    let own = |a: &FloatingAnchor| Some(a.anchor_path.as_str()) == path;
+    anchors.iter().any(|a| own(a) && a.drawing_index == drawing)
+}
+
+/// A copy of `t`, the tables nested in it too, that a page width can lay out. The floating
+/// drawings `anchors` are not among the images of its cells.
+fn copy_table(
+    fonts: &mut FontSystem,
+    t: &TableBlock,
+    markup: MarkupView,
+    anchors: &[FloatingAnchor],
+) -> TableBlock {
     let mut rows = Vec::with_capacity(t.rows.len());
     for row in &t.rows {
         let mut cells = Vec::with_capacity(row.cells.len());
         for cell in &row.cells {
-            let paras = cell.paras.iter();
+            let paras = cell.paras.iter().map(|p| {
+                let (mut copy, mut nth) = (copy_para(fonts, p, markup, false), 0);
+                copy.images.retain(|_| {
+                    nth += 1;
+                    !floats(anchors, p, nth - 1)
+                });
+                copy
+            });
+            let paras = paras.collect();
             let nested = cell.nested_tables.iter();
+            let nested = nested.map(|n| copy_table(fonts, n, markup, anchors));
             cells.push(TableCellBlock {
                 id: cell.id,
                 grid_span: cell.grid_span,
@@ -928,8 +978,8 @@ fn copy_table(fonts: &mut FontSystem, t: &TableBlock, markup: MarkupView) -> Tab
                 v_align: cell.v_align,
                 borders: None,
                 resolved_style: cell.resolved_style.clone(),
-                paras: paras.map(|p| copy_para(fonts, p, markup, false)).collect(),
-                nested_tables: nested.map(|n| copy_table(fonts, n, markup)).collect(),
+                paras,
+                nested_tables: nested.collect(),
                 order: cell.order.clone(),
             });
         }
@@ -965,14 +1015,20 @@ fn shape_table(
     t: &TableBlock,
     width: i32,
     markup: MarkupView,
+    anchors: &[FloatingAnchor],
 ) -> PaginatedTable {
-    let mut copy = copy_table(fonts, t, markup);
+    let mut copy = copy_table(fonts, t, markup, anchors);
     copy.layout(fonts, width as f32, width, 0, markup);
-    shaped_table(copy, 0)
+    shaped_table(copy, t, 0, anchors)
 }
 
-/// What the pages need of `copy`, a laid-out table with its left edge at `left`.
-fn shaped_table(mut copy: TableBlock, left: i32) -> PaginatedTable {
+/// What the pages need of `copy`, the laid-out copy of `src` with its left edge at `left`.
+fn shaped_table(
+    mut copy: TableBlock,
+    src: &TableBlock,
+    left: i32,
+    anchors: &[FloatingAnchor],
+) -> PaginatedTable {
     let mut cells = Vec::with_capacity(copy.rows.len());
     let mut nested_tables = Vec::with_capacity(copy.rows.len());
     for r in 0..copy.rows.len() {
@@ -980,20 +1036,29 @@ fn shaped_table(mut copy: TableBlock, left: i32) -> PaginatedTable {
         let mut row_nested = Vec::with_capacity(copy.rows[r].cells.len());
         for c in 0..copy.rows[r].cells.len() {
             let (top, text_left) = (copy.y_top, left + copy.cell_span(r, c).0 + CELL_PAD_X_PX);
-            let cell = &mut copy.rows[r].cells[c];
-            let shaped_paras = cell
-                .paras
-                .iter_mut()
-                .map(|p| PaginatedCellPara {
+            let (cell, src) = (&mut copy.rows[r].cells[c], &src.rows[r].cells[c]);
+            let shaped_para = |(p, src): (&mut ParaBlock, &ParaBlock)| {
+                // One rect for each image of the paragraph, as the painters count them.
+                let mut inline = p.images.iter();
+                let mut rect = |i: usize| match floats(anchors, src, i) {
+                    true => None,
+                    false => inline.next().map(|image| image.rect),
+                };
+                let rects = (0..src.images.len()).map(|i| rect(i).unwrap_or_default());
+                PaginatedCellPara {
                     y_offset_px: p.y_top - top,
                     height_px: p.height,
                     left_indent_px: p.x_left - text_left,
+                    image_rects: rects.collect(),
                     buffer: take_buffer(p),
-                })
-                .collect();
-            row_cells.push(shaped_paras);
+                }
+            };
+            let paras = cell.paras.iter_mut().zip(&src.paras);
+            row_cells.push(paras.map(shaped_para).collect());
             let nested = std::mem::take(&mut cell.nested_tables).into_iter();
-            let shaped = nested.map(|n| (n.y_top - top, shaped_table(n, text_left)));
+            let nested = nested.zip(&src.nested_tables);
+            let shaped =
+                nested.map(|(n, src)| (n.y_top - top, shaped_table(n, src, text_left, anchors)));
             row_nested.push(shaped.collect());
         }
         cells.push(row_cells);
@@ -1012,9 +1077,10 @@ fn shaped_table(mut copy: TableBlock, left: i32) -> PaginatedTable {
 }
 
 /// Where row `r` of `t`, cut `clip` px below its top, can end with `avail` px left for it: the
-/// lowest line bottom that fits, cuts through no line of any cell and leaves a line below it.
+/// lowest bottom of a line or an image that fits, cuts through none of any cell and leaves one
+/// below it.
 fn row_split_cut(t: &PaginatedTable, r: usize, clip: i32, avail: i32) -> Option<i32> {
-    let lines = t.row_lines(r, -t.row_ys[r]);
+    let lines = t.row_split_units(r, -t.row_ys[r]);
     let clean = |y: i32| {
         lines.iter().all(|&(top, bottom)| y <= top || bottom <= y)
             && lines.iter().any(|&(top, _)| y <= top)
@@ -2093,7 +2159,8 @@ impl Flow<'_> {
                 }
                 CanvasBlock::Paragraph(_) => break,
                 CanvasBlock::Table(t) => {
-                    let rows = shape_table(self.fonts, t, width, self.markup).row_hs;
+                    let anchors = self.docx.floating_anchors();
+                    let rows = shape_table(self.fonts, t, width, self.markup, anchors).row_hs;
                     kept = above + rows.first().copied().unwrap_or(0);
                     break;
                 }
@@ -2342,7 +2409,13 @@ impl Flow<'_> {
         while let Some(below) = self.band_end(1) {
             self.y = below;
         }
-        let t = shape_table(self.fonts, src, width, self.markup);
+        let t = shape_table(
+            self.fonts,
+            src,
+            width,
+            self.markup,
+            self.docx.floating_anchors(),
+        );
         let heads = src.rows.iter().take_while(|r| r.tbl_header).count();
         let head_h: i32 = t.row_hs[..heads].iter().sum();
         // The header rows repeat while they leave half the page to the rows below them.
@@ -2392,11 +2465,17 @@ impl Flow<'_> {
                 let page_h = self.sheet_geom().content_h - if repeat { head_h } else { 0 };
                 // The row's footnotes go on the page of its first part, with all of them.
                 let room = avail - self.notes_need(&notes);
+                // An image that the end of the page would cut and that fits on the next one.
+                let images = || t.row_spans(r, -t.row_ys[r], PaginatedCellPara::image_spans);
+                let cut = clip + avail;
+                let waits = |(top, bottom): (i32, i32)| {
+                    top < cut && cut < bottom && bottom - clip <= page_h
+                };
                 let part = if rest <= room || (fresh && rest <= avail) {
                     rest
                 } else if let Some(y) = row_split_cut(&t, r, clip, room).filter(|_| splits) {
                     y - clip
-                } else if !fresh && rest <= page_h {
+                } else if !fresh && (rest <= page_h || images().into_iter().any(waits)) {
                     0
                 } else {
                     // A row taller than a page is cut where the page ends.

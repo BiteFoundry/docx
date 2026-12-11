@@ -349,7 +349,7 @@ fn the_flags_of_a_loaded_paragraph_survive_undo() {
     let snapshot = doc.snapshot();
     doc.blocks.remove(0);
     assert_eq!(doc.para(0).unwrap().flow, plain);
-    doc.restore(&snapshot, &baseline);
+    doc.restore(&snapshot, &baseline, &docx);
     assert_eq!(doc.para(0).unwrap().flow, loaded);
     assert_eq!(doc.para(1).unwrap().flow, plain);
     assert!(diff_to_edits(&baseline, &doc).is_empty());

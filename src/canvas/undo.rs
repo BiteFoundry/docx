@@ -69,6 +69,8 @@ pub struct UndoCellPara {
     pub id: BlockId,
     pub runs: Vec<StyledRunInput>,
     pub align: ParagraphAlign,
+    /// The handles of the images the paragraph shows, as in a body paragraph.
+    pub images: Vec<ImageItem>,
     pub props: UndoPara,
 }
 

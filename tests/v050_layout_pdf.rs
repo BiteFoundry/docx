@@ -622,12 +622,12 @@ fn a_paragraph_style_is_an_edit_of_its_own_through_replay_undo_and_save() {
 
     // Undo takes the style off, redo puts it back.
     let after = doc.snapshot();
-    doc.restore(&before, &baseline);
+    doc.restore(&before, &baseline, &docx);
     assert_eq!(
         (doc.active_style_id(), diff_to_edits(&baseline, &doc)),
         (None, Vec::new())
     );
-    doc.restore(&after, &baseline);
+    doc.restore(&after, &baseline, &docx);
     assert_eq!(doc.active_style_id(), Some("Heading1"));
     assert_eq!(diff_to_edits(&baseline, &doc), edits);
 

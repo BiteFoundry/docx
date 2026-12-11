@@ -204,11 +204,24 @@ impl ImageItem {
 /// Draws `image` scaled (nearest neighbour) into `rect` of the `w` x `h` canvas `rgba`,
 /// blending transparent pixels over what is already there.
 pub fn blit(rgba: &mut [u8], w: i32, h: i32, rect: (i32, i32, i32, i32), image: &DecodedImage) {
+    blit_clipped(rgba, w, h, rect, (0, h), image);
+}
+
+/// As [`blit`], painting only the canvas rows `clip.0..clip.1`: the picture is cropped there,
+/// not scaled to what is left of `rect`.
+pub fn blit_clipped(
+    rgba: &mut [u8],
+    w: i32,
+    h: i32,
+    rect: (i32, i32, i32, i32),
+    clip: (i32, i32),
+    image: &DecodedImage,
+) {
     let (x, y, rw, rh) = rect;
     if rw <= 0 || rh <= 0 || image.width == 0 || image.height == 0 {
         return;
     }
-    for py in y.max(0)..(y + rh).min(h) {
+    for py in y.max(clip.0).max(0)..(y + rh).min(clip.1).min(h) {
         let sy = ((py - y) as u64 * u64::from(image.height) / rh as u64) as usize;
         let src_row = sy * image.width as usize * 4;
         let dst_row = py as usize * w as usize * 4;
