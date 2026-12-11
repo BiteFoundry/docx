@@ -1819,12 +1819,15 @@ fn prop_edits(edits: &mut Vec<DocEdit>, path: &str, old: &UndoPara, now: &UndoPa
 /// Edits for the paragraphs of the cells of the table at `path` that differ from `old` (every
 /// cell with text when the table is new). Cell paths are the current positions, so these run
 /// after the table's rows and columns are in place; each paragraph path is its position in the
-/// cell at the moment that edit runs.
+/// cell at the moment that edit runs. `file_rows` are the rows the file has by then, which a
+/// tracked save still counts the deleted ones among, as it does a cell's deleted paragraphs.
 fn diff_cells(
     edits: &mut Vec<DocEdit>,
     path: &str,
     old: Option<&BaselineTable>,
     rows: &[RowView<'_>],
+    file_rows: &[BlockId],
+    track_changes: bool,
 ) {
     let saved: HashMap<BlockId, &BaselineCell> = old
         .iter()
@@ -1833,6 +1836,7 @@ fn diff_cells(
         .collect();
     let blank = UndoPara::default();
     for (r, row) in rows.iter().enumerate() {
+        let r = file_rows.iter().position(|id| *id == row.id).unwrap_or(r);
         for (c, cell) in row.cells.iter().enumerate() {
             let p_path = |n: usize| format!("{path}/tr[{}]/tc[{}]/p[{}]", r + 1, c + 1, n + 1);
             let now = |id: BlockId| cell.paras.iter().find(|p| p.id == id);
@@ -1855,16 +1859,29 @@ fn diff_cells(
             let mut kept = 0;
             live.retain(|p| {
                 let stays = now(p.0).is_some();
-                if stays {
-                    kept += 1;
-                } else {
+                if !stays {
                     edits.push(DocEdit::DeleteParagraph { path: p_path(kept) });
                 }
-                stays
+                kept += usize::from(stays || track_changes);
+                stays || track_changes
             });
             for (idx, (id, runs, align, props)) in live.iter().enumerate() {
                 let Some(para) = now(*id) else { continue };
-                if para.runs != *runs || para.align != *align {
+                if para.runs == *runs && para.align != *align {
+                    edits.push(DocEdit::SetParagraphProps {
+                        path: p_path(idx),
+                        align: Some(para.align),
+                        spacing: None,
+                        indent: None,
+                        page_break_before: None,
+                        keep_next: None,
+                        keep_lines: None,
+                        widow_control: None,
+                        tabs: PropChange::Keep,
+                        borders: PropChange::Keep,
+                        shading: PropChange::Keep,
+                    });
+                } else if para.runs != *runs {
                     edits.push(DocEdit::SetParagraph {
                         path: p_path(idx),
                         runs: para.runs.to_vec(),
@@ -1902,13 +1919,15 @@ fn diff_cells(
 }
 
 /// Edits that turn the saved table `old` at `path` into `cols` x `rows`. Rows and columns are
-/// added before any is deleted, so the table never loses its last row or column on the way.
+/// added before any is deleted, so the table never loses its last row or column on the way. A
+/// tracked save marks a deleted row and leaves it in the file.
 fn diff_table(
     edits: &mut Vec<DocEdit>,
     path: &str,
     old: &BaselineTable,
     cols: &[BlockId],
     rows: &[RowView<'_>],
+    track_changes: bool,
 ) {
     let table_path = || path.to_string();
     let mut live: Vec<BlockId> = old.rows.iter().map(|row| row.id).collect();
@@ -1949,7 +1968,9 @@ fn diff_table(
                 table_path: table_path(),
                 row: idx + 1,
             });
-            live.remove(idx);
+            if !track_changes {
+                live.remove(idx);
+            }
         }
     }
     for col in &old.cols {
@@ -1962,12 +1983,23 @@ fn diff_table(
             live_cols.remove(idx);
         }
     }
-    diff_cells(edits, path, Some(old), rows);
+    diff_cells(edits, path, Some(old), rows, &live, track_changes);
 }
 
 /// Edits that turn the saved document into `current`. Each path is the block's path at the moment
 /// that edit runs, so an earlier delete or insert never shifts a later target.
 pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<DocEdit> {
+    diff_blocks_with(baseline, current, false)
+}
+
+/// [`diff_blocks`] for a save that tracks changes when `track_changes` is set: a deleted
+/// paragraph, table, row or cell paragraph is then marked and stays in the file, so the paths
+/// of what follows it keep counting it.
+pub fn diff_blocks_with(
+    baseline: &SavedBaseline,
+    current: &[BlockView<'_>],
+    track_changes: bool,
+) -> Vec<DocEdit> {
     let mut edits = Vec::new();
     let mut live: Vec<(BlockId, bool)> = baseline
         .blocks
@@ -1986,18 +2018,22 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
         let path = live_path(&live, idx);
         match &block.table {
             None => edits.push(DocEdit::DeleteParagraph { path }),
+            Some(_) if track_changes => edits.push(DocEdit::DeleteTable { path }),
             // Deleting its last row removes the table from the file.
             Some(table) => edits.extend(table.rows.iter().map(|_| DocEdit::TableDeleteRow {
                 table_path: path.clone(),
                 row: 1,
             })),
         }
-        live.remove(idx);
+        if !track_changes {
+            live.remove(idx);
+        }
     }
 
     for (idx, (id, _)) in live.iter().enumerate() {
+        let Some(view) = now.get(id) else { continue };
         let path = live_path(&live, idx);
-        match (now[id], &saved[id].para, &saved[id].table) {
+        match (*view, &saved[id].para, &saved[id].table) {
             (
                 BlockView::Paragraph {
                     runs,
@@ -2029,21 +2065,36 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                 let indent =
                     (old.indent != **indent).then(|| (*indent).clone().unwrap_or_default());
                 let has_link = |runs: &[StyledRunInput]| runs.iter().any(|r| r.hyperlink.is_some());
-                if old.runs != *runs
-                    || old.align != *align
-                    || spacing.is_some()
-                    || indent.is_some()
-                    || page_break_before.is_some()
-                {
+                let align = (old.align != *align).then_some(*align);
+                if old.runs != *runs {
                     edits.push(DocEdit::SetParagraph {
                         path: path.clone(),
                         runs: runs.to_vec(),
-                        align: (old.align != *align).then_some(*align),
+                        align,
                         spacing,
                         indent,
                         page_break_before: *page_break_before,
                         preserve_base_style: true,
                         edit_hyperlinks: has_link(&old.runs) || has_link(runs),
+                    });
+                } else if align.is_some()
+                    || spacing.is_some()
+                    || indent.is_some()
+                    || page_break_before.is_some()
+                {
+                    // The runs stay as the file has them: only the paragraph is reformatted.
+                    edits.push(DocEdit::SetParagraphProps {
+                        path: path.clone(),
+                        align,
+                        spacing,
+                        indent,
+                        page_break_before: *page_break_before,
+                        keep_next: None,
+                        keep_lines: None,
+                        widow_control: None,
+                        tabs: PropChange::Keep,
+                        borders: PropChange::Keep,
+                        shading: PropChange::Keep,
                     });
                 }
                 prop_edits(&mut edits, &path, &old.props, props);
@@ -2055,7 +2106,7 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                 }
             }
             (BlockView::Table { cols, rows, .. }, _, Some(old)) => {
-                diff_table(&mut edits, &path, old, cols, rows);
+                diff_table(&mut edits, &path, old, cols, rows, track_changes);
             }
             _ => {}
         }
@@ -2152,7 +2203,14 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
                     rows: rows.len(),
                     cols: cols.len(),
                 });
-                diff_cells(&mut edits, &live_path(&live, cursor), None, rows);
+                diff_cells(
+                    &mut edits,
+                    &live_path(&live, cursor),
+                    None,
+                    rows,
+                    &[],
+                    false,
+                );
             }
         }
         cursor += 1;
@@ -2161,6 +2219,15 @@ pub fn diff_blocks(baseline: &SavedBaseline, current: &[BlockView<'_>]) -> Vec<D
 }
 
 pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> {
+    diff_to_edits_with(baseline, doc, false)
+}
+
+/// The edits of a save, which tracks changes when `track_changes` is set.
+pub fn diff_to_edits_with(
+    baseline: &SavedBaseline,
+    doc: &CanvasDoc,
+    track_changes: bool,
+) -> Vec<DocEdit> {
     let views: Vec<BlockView<'_>> = doc
         .blocks
         .iter()
@@ -2215,7 +2282,7 @@ pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> 
             },
         })
         .collect();
-    diff_blocks(baseline, &views)
+    diff_blocks_with(baseline, &views, track_changes)
 }
 
 /// The paragraphs of a file cell; a nested table is not one of them.

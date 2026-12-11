@@ -44,7 +44,8 @@ use crate::index::DocIndex;
 use clipboard::{RichClip, RichClipboard};
 use hangul::HangulComposer;
 use layout::{
-    diff_to_edits, CanvasBlock, CanvasDoc, CanvasList, ParaBlock, SavedBaseline, DEFAULT_HALF_PT,
+    diff_to_edits, diff_to_edits_with, CanvasBlock, CanvasDoc, CanvasList, ParaBlock,
+    SavedBaseline, DEFAULT_HALF_PT,
 };
 pub use layout::{Focus, MarkupView};
 use paginate::PageLayout;
@@ -885,7 +886,7 @@ impl CanvasApp {
         self.end_composition();
         let keep_image = matches!(edit, DocEdit::ResizeImage { .. });
         let prev_image = if keep_image { self.image } else { None };
-        let mut edits = diff_to_edits(&self.baseline, &self.doc);
+        let mut edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         edits.push(edit);
         let opts = EditOptions {
             author: self.author.clone(),
@@ -1784,14 +1785,7 @@ impl CanvasApp {
 
     /// The comments in thread order: each top-level comment, then its replies.
     fn threads(&self) -> Vec<&CommentItem> {
-        let all = self.docx.comments();
-        let mut threads = Vec::with_capacity(all.len());
-        for root in all.iter().filter(|c| c.parent_id.is_none()) {
-            let reply = |c: &&CommentItem| c.parent_id.as_deref() == Some(root.id.as_str());
-            threads.push(root);
-            threads.extend(all.iter().filter(reply));
-        }
-        threads
+        thread_order(self.docx.comments())
     }
 
     /// `Alt+Shift+C` or `[+Add]`: asks for the text of a comment on the selection, or else on
@@ -2923,9 +2917,17 @@ impl CanvasApp {
                         RevisionKind::SectionPropsChange => "§~",
                     };
                     let author = r.author.as_deref().unwrap_or("?");
+                    // A revision of a whole row is at the row's first cell paragraph.
+                    let in_row = |p: &ParaBlock| {
+                        let rest = p.orig_path.as_deref()?.strip_prefix(r.path.as_str())?;
+                        Some(rest.starts_with("/tc["))
+                    };
+                    let target = self
+                        .focus_of_orig_path(&r.path)
+                        .or_else(|| self.doc.find_para(|p| in_row(p) == Some(true)));
                     SidebarItem {
                         label: format!("#{} {sign} {author}: {}", r.id, r.text),
-                        target: self.focus_of_orig_path(&r.path),
+                        target,
                     }
                 });
                 (
@@ -3801,7 +3803,7 @@ impl CanvasApp {
     /// nothing: the edits and the previous baseline stay.
     pub fn save(&mut self, dst: PathBuf) {
         self.end_composition();
-        let edits = diff_to_edits(&self.baseline, &self.doc);
+        let edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         let opts = EditOptions {
             author: self.author.clone(),
             timestamp_utc: None,
@@ -4953,6 +4955,31 @@ fn word_span(text: &str, caret: usize) -> Option<(usize, usize)> {
     let end = text[caret..].find(char::is_whitespace);
     let end = end.map_or(text.len(), |at| caret + at);
     (start < end).then_some((start, end))
+}
+
+/// `all` in thread order: each thread's first comment, then every reply under it however deep.
+/// A reply whose parent is not in `all`, or whose parent links loop, starts a thread itself.
+pub fn thread_order(all: &[CommentItem]) -> Vec<&CommentItem> {
+    fn root<'a>(all: &'a [CommentItem], c: &'a CommentItem) -> &'a str {
+        let mut at = c;
+        for _ in 0..all.len() {
+            let parent = at.parent_id.as_deref();
+            match parent.and_then(|id| all.iter().find(|p| p.id == id)) {
+                Some(parent) => at = parent,
+                None => return &at.id,
+            }
+        }
+        &c.id
+    }
+    let roots: Vec<&str> = all.iter().map(|c| root(all, c)).collect();
+    let mut threads = Vec::with_capacity(all.len());
+    for (first, _) in all.iter().zip(&roots).filter(|(c, root)| c.id == **root) {
+        threads.push(first);
+        let replies = all.iter().zip(&roots);
+        let replies = replies.filter(|(c, root)| c.id != first.id && **root == first.id);
+        threads.extend(replies.map(|(c, _)| c));
+    }
+    threads
 }
 
 pub fn label_span(line: &str, label: &str) -> std::ops::Range<usize> {
