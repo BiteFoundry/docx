@@ -349,8 +349,66 @@ impl TableBlock {
                 CellChild::Table(_) => None,
             }));
         }
-        // One more pixel for the bottom border.
-        self.height = y + 1;
+        // One more pixel for the bottom border; a table with no row takes no room.
+        self.height = if self.rows.is_empty() { 0 } else { y + 1 };
+    }
+
+    /// Takes the rows with a pending tracked deletion out, those of the nested tables too. A
+    /// vertical merge that started on such a row starts on the row below it.
+    fn strip_deleted_rows(&mut self) {
+        let starts = |row: &TableRowBlock| {
+            let mut g = usize::from(row.grid_before);
+            let start = |cell: &TableCellBlock| {
+                g += usize::from(cell.grid_span.max(1));
+                g - usize::from(cell.grid_span.max(1))
+            };
+            row.cells.iter().map(start).collect::<Vec<usize>>()
+        };
+        for r in 1..self.rows.len() {
+            let (above, below) = self.rows.split_at_mut(r);
+            let (above, below) = (&above[r - 1], &mut below[0]);
+            let restarts = |cell: &TableCellBlock| cell.v_merge == Some(VMerge::Restart);
+            let from: Vec<usize> = (starts(above).into_iter().zip(&above.cells))
+                .filter(|(_, cell)| above.deleted && restarts(cell))
+                .map(|(g, _)| g)
+                .collect();
+            for (g, cell) in starts(below).into_iter().zip(&mut below.cells) {
+                if cell.v_merge == Some(VMerge::Continue) && from.contains(&g) {
+                    cell.v_merge = Some(VMerge::Restart);
+                }
+            }
+        }
+        self.rows.retain(|row| !row.deleted);
+        let cells = self.rows.iter_mut().flat_map(|row| &mut row.cells);
+        cells
+            .flat_map(|cell| &mut cell.nested_tables)
+            .for_each(Self::strip_deleted_rows);
+    }
+
+    fn has_deleted_rows(&self) -> bool {
+        let nested = |row: &TableRowBlock| {
+            let mut tables = row.cells.iter().flat_map(|cell| &cell.nested_tables);
+            tables.any(Self::has_deleted_rows)
+        };
+        self.rows.iter().any(|row| row.deleted || nested(row))
+    }
+}
+
+/// Whether a table of `blocks`, or one nested in it, has a row with a pending tracked deletion.
+pub fn has_deleted_table_rows(blocks: &[CanvasBlock]) -> bool {
+    let deleted =
+        |block: &CanvasBlock| matches!(block, CanvasBlock::Table(t) if t.has_deleted_rows());
+    blocks.iter().any(deleted)
+}
+
+/// Takes the table rows with a pending tracked deletion out of `blocks`, for an export that
+/// shows no markup: it prints as if the deletion was accepted. A table that loses every row
+/// stays a block, so each block keeps its index in the document.
+pub fn strip_deleted_table_rows(blocks: &mut [CanvasBlock]) {
+    for block in blocks {
+        if let CanvasBlock::Table(t) = block {
+            t.strip_deleted_rows();
+        }
     }
 }
 
