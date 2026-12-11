@@ -202,6 +202,45 @@ fn pdf_pages(pdf: &Path) -> Option<Vec<String>> {
     Some(text.split('\x0C').map(str::to_string).collect())
 }
 
+/// The first page of `pdf` rasterized at 96 DPI by `pdftoppm`; `None` where it is not installed.
+fn pdf_first_page_rgba(pdf: &Path, prefix: &Path) -> Option<image::RgbaImage> {
+    let out = Command::new("pdftoppm")
+        .args(["-png", "-r", "96", "-f", "1", "-l", "1", "-singlefile"])
+        .arg(pdf)
+        .arg(prefix)
+        .output()
+        .ok()?;
+    assert!(out.status.success(), "pdftoppm failed on {}", pdf.display());
+    let png = prefix.with_extension("png");
+    Some(image::open(png).unwrap().to_rgba8())
+}
+
+fn count_rgb_near(
+    img: &image::RgbaImage,
+    rect: (i32, i32, i32, i32),
+    target: [u8; 3],
+    tol: u8,
+) -> usize {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let x0 = rect.0.clamp(0, w);
+    let y0 = rect.1.clamp(0, h);
+    let x1 = (rect.0 + rect.2).clamp(0, w);
+    let y1 = (rect.1 + rect.3).clamp(0, h);
+    let mut count = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let [r, g, b, _] = img.get_pixel(x as u32, y as u32).0;
+            if r.abs_diff(target[0]) <= tol
+                && g.abs_diff(target[1]) <= tol
+                && b.abs_diff(target[2]) <= tol
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 #[test]
 fn the_letterhead_table_of_fixture_02_holds_its_logo_and_prints_its_text() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -223,15 +262,74 @@ fn the_letterhead_table_of_fixture_02_holds_its_logo_and_prints_its_text() {
     assert!(header.rect_px.3 >= shaped.total_h_px);
     assert!(layout.pages[0].content_rect_px.1 >= header.rect_px.1 + header.rect_px.3);
 
+    const LOGO_BLUE: [u8; 3] = [36, 88, 112];
+    const MARK_ORANGE: [u8; 3] = [184, 74, 36];
+
     let dir = tempfile::tempdir().unwrap();
-    let rendered = ops::render_pages(&path, &dir.path().join("pages"), None, MarkupView::NoMarkup);
+    let pages_dir = dir.path().join("pages");
+    let rendered = ops::render_pages(&path, &pages_dir, None, MarkupView::NoMarkup);
     assert_eq!(rendered.unwrap().pages.len(), layout.pages.len());
+
+    // Native PNG: header left cell paints blue logo (no orange); body paints orange mark.
+    let png = image::open(pages_dir.join("page-001.png"))
+        .unwrap()
+        .to_rgba8();
+    let header_left_cell = (
+        header.rect_px.0,
+        header.rect_px.1 + top,
+        shaped.edge(1),
+        shaped.total_h_px,
+    );
+    let body_top = layout.pages[0].content_rect_px.1;
+    let body_band = (
+        0,
+        body_top,
+        png.width() as i32,
+        png.height() as i32 - body_top,
+    );
+    let png_logo_px = count_rgb_near(&png, header_left_cell, LOGO_BLUE, 16);
+    let png_header_orange_px = count_rgb_near(&png, header_left_cell, MARK_ORANGE, 16);
+    let png_body_mark_px = count_rgb_near(&png, body_band, MARK_ORANGE, 16);
+    assert!(
+        png_logo_px >= 200,
+        "expected blue header logo pixels in native PNG header cell, got {png_logo_px}"
+    );
+    assert_eq!(
+        png_header_orange_px, 0,
+        "header cell must not render body rId1 orange mark"
+    );
+    assert!(
+        png_body_mark_px >= 200,
+        "expected orange body mark pixels in native PNG body, got {png_body_mark_px}"
+    );
+
     let pdf = dir.path().join("letterhead.pdf");
     ops::export_pdf(&path, &pdf).unwrap();
     if let Some(pages) = pdf_pages(&pdf) {
         for text in ["Foundry Instruments", "NEIGHBOR_CELL_OK", "검토 완료"] {
             assert!(pages[0].contains(text), "{text:?} is not in {:?}", pages[0]);
         }
+    }
+    if let Some(pdf_png) = pdf_first_page_rgba(&pdf, &dir.path().join("pdf-page")) {
+        let (pw, ph) = (pdf_png.width() as i32, pdf_png.height() as i32);
+        let split_y = body_top * ph / layout.pages[0].height_px.max(1);
+        let pdf_header_band = (0, 0, pw, split_y);
+        let pdf_body_band = (0, split_y, pw, ph - split_y);
+        let pdf_logo_px = count_rgb_near(&pdf_png, pdf_header_band, LOGO_BLUE, 20);
+        let pdf_header_orange_px = count_rgb_near(&pdf_png, pdf_header_band, MARK_ORANGE, 20);
+        let pdf_body_mark_px = count_rgb_near(&pdf_png, pdf_body_band, MARK_ORANGE, 20);
+        assert!(
+            pdf_logo_px >= 200,
+            "expected blue header logo pixels in rasterized PDF header, got {pdf_logo_px}"
+        );
+        assert_eq!(
+            pdf_header_orange_px, 0,
+            "rasterized PDF header must not render body rId1 orange mark"
+        );
+        assert!(
+            pdf_body_mark_px >= 200,
+            "expected orange body mark pixels in rasterized PDF body, got {pdf_body_mark_px}"
+        );
     }
 }
 
