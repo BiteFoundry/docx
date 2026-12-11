@@ -1,0 +1,59 @@
+name: Fidelity baseline
+
+on:
+  pull_request:
+    paths:
+      - 'src/pdf.rs'
+      - 'src/render_png.rs'
+      - 'src/canvas/**'
+      - 'scripts/fidelity/**'
+      - 'tests/fixtures/fidelity/**'
+      - '.github/workflows/fidelity-baseline.yml'
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fidelity-pilot:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release
+      - name: Run the pilot in Ubuntu 24.04
+        run: |
+          docker run --rm -i -v "$PWD:/work" -w /work \
+            -v /etc/ssl/certs/ca-certificates.crt:/tmp/runner-ca.pem:ro \
+            -e LC_ALL=C.UTF-8 -e LANG=C.UTF-8 -e DEBIAN_FRONTEND=noninteractive \
+            ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 bash -se <<'PILOT'
+          sed -i -E 's|^URIs:.*|URIs: https://snapshot.ubuntu.com/ubuntu/20261210T000000Z/|' /etc/apt/sources.list.d/ubuntu.sources
+          apt=(-o Acquire::https::CaInfo=/tmp/runner-ca.pem -o Acquire::Check-Valid-Until=false)
+          apt-get "${apt[@]}" update
+          apt-get "${apt[@]}" install -y --no-install-recommends \
+            ca-certificates libreoffice-writer poppler-utils fontconfig fonts-liberation \
+            fonts-crosextra-carlito fonts-crosextra-caladea fonts-noto-cjk \
+            dotnet-sdk-8.0 nodejs python3-pil
+          mkdir -p target/fidelity
+          dpkg-query -W > target/fidelity/packages.tsv
+          test -z "$(fc-list :charset=e000)"
+          test -z "$(fc-list :charset=1f534)"
+          dotnet build scripts/fidelity/openxml-validator -c Release --artifacts-path target/validator
+          node scripts/fidelity/verify-fidelity.mjs --docx target/release/docx \
+            --validator-dll target/validator/bin/OpenXmlValidatorTool/release/OpenXmlValidatorTool.dll \
+            --out-dir target/fidelity
+          PILOT
+      - name: Upload fidelity measurements and pages
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fidelity-pilot
+          path: target/fidelity/
+          if-no-files-found: error
