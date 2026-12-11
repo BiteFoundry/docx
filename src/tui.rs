@@ -1,16 +1,15 @@
-//! Interactive shell: picks the WYSIWYG canvas or the text viewer and switches between them on
-//! `F6`. The text viewer has a stats bar, Outline / Comments drawer, `DocViewer`, `/` search and a
-//! one-line paragraph editor in the footer.
+//! Interactive shell: switches between the WYSIWYG canvas and the text editor on `F6`.
+//! The text editor has review drawers, a searchable `DocViewer` and one-line footer input.
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Result};
 use bitefoundry_docx::{
     tui::{DocHit, DocViewState, DocViewer},
     BodyBlock, DocEdit, DocxDocument, EditOptions, EditOutcome, OpcConfig, ParagraphData,
-    ProtectionKind, StyledRunInput,
+    ProtectionKind, RevisionKind, StyledRunInput,
 };
 use bitefoundry_media::{
     detect_graphics_caps_auto, probe_terminal_graphics_caps, ImageProtocolPreference,
@@ -57,12 +56,23 @@ const fn action(
     }
 }
 
-static ACTIONS: [ActionDescriptor<u8, ()>; 18] = [
+static ACTIONS: [ActionDescriptor<u8, ()>; 22] = [
     action(&["j k", "↑ ↓"], "Previous / next paragraph", "Navigate"),
     action(&["PgUp", "PgDn", "wheel"], "Scroll", "Navigate"),
     action(&["Home g", "End G"], "Top / bottom", "Navigate"),
     action(&["o"], "Outline drawer (press again to close)", "Drawer"),
     action(&["c"], "Comments drawer (press again to close)", "Drawer"),
+    action(&["v"], "Revisions drawer (press again to close)", "Drawer"),
+    action(
+        &["a/r/x/d"],
+        "Comment: add / reply / resolve or reopen / delete",
+        "Drawer",
+    ),
+    action(
+        &["a/x", "A/X"],
+        "Revision: accept / reject one or all",
+        "Drawer",
+    ),
     action(
         &["↑ ↓", "Enter", "click"],
         "Pick an entry and jump to it",
@@ -75,6 +85,7 @@ static ACTIONS: [ActionDescriptor<u8, ()>; 18] = [
     action(&["t"], "Track changes on / off", "Edit"),
     action(&["F2", "Shift+Space"], "Hangul input while typing", "Edit"),
     action(&["Ctrl+S"], "Save", "Edit"),
+    action(&["F10"], "Reload from disk", "Edit"),
     action(&["/"], "Search (Enter jumps, Esc clears)", "Search"),
     action(&["n", "N"], "Next / previous match", "Search"),
     action(&["F6"], "WYSIWYG canvas (pixel terminals)", "View"),
@@ -88,6 +99,8 @@ const HINTS_FULL: &[(&str, &str)] = &[
     ("i", "insert"),
     ("d", "delete"),
     ("^S", "save"),
+    ("F10", "reload"),
+    ("v", "revisions"),
     ("/", "search"),
     ("?", "help"),
     ("q", "quit"),
@@ -99,6 +112,8 @@ const HINTS_FULL_CANVAS: &[(&str, &str)] = &[
     ("i", "insert"),
     ("d", "delete"),
     ("^S", "save"),
+    ("F10", "reload"),
+    ("v", "revisions"),
     ("/", "search"),
     ("?", "help"),
     ("q", "quit"),
@@ -113,16 +128,24 @@ const DRAWER_WIDTH: u16 = 36;
 pub enum Drawer {
     Outline,
     Comments,
+    Revisions,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum PromptKind {
     Edit,
     Insert,
     SaveAs,
+    Comment,
+    Reply(String),
 }
 
-/// The one-line footer input: the text of a paragraph, or a file name.
+enum Confirm {
+    ReloadConfirm,
+    OverwriteExternal,
+}
+
+/// One-line footer input for editing and saving.
 struct Prompt {
     kind: PromptKind,
     text: Vec<char>,
@@ -204,7 +227,7 @@ pub struct App {
     doc: DocxDocument,
     pub state: DocViewState,
     pub drawer: Option<Drawer>,
-    /// Selected drawer entry (heading or comment index).
+    /// Selected heading, comment or revision.
     pub selected: usize,
     drawer_offset: usize,
     /// Query being typed after `/`; `None` when not typing.
@@ -227,6 +250,7 @@ pub struct App {
     /// The paragraph that `e`, `i` and `d` act on.
     cursor_path: Option<String>,
     prompt: Option<Prompt>,
+    confirm: Option<Confirm>,
     hangul_mode: bool,
     composer: HangulComposer,
     /// Result of the last action, shown in the footer until the next key.
@@ -252,8 +276,7 @@ fn file_name(path: &Path) -> String {
 impl App {
     pub fn open(path: &Path, styles: SemanticStyles) -> Result<Self> {
         let mut app = Self::from_doc(file_name(path), ops::open(path)?, styles, false, false);
-        app.path = Some(path.to_path_buf());
-        app.disk_stamp = canvas::disk_stamp(Some(path));
+        app.apply_view_state(Some(path.to_path_buf()), None);
         Ok(app)
     }
 
@@ -272,6 +295,7 @@ impl App {
             author: ops::default_author(),
             cursor_path,
             prompt: None,
+            confirm: None,
             hangul_mode: false,
             composer: HangulComposer::default(),
             status: None,
@@ -301,6 +325,22 @@ impl App {
 
     pub fn doc(&self) -> &DocxDocument {
         &self.doc
+    }
+
+    /// Continue with the canvas's last known file state, or measure it on first entry.
+    pub fn apply_view_state(
+        &mut self,
+        path: Option<PathBuf>,
+        view: Option<&canvas::CanvasViewState>,
+    ) {
+        self.path = path;
+        if let Some(view) = view {
+            self.track_all_changes = view.track_all_changes;
+            (self.disk_stamp, self.external_change) = (view.disk_stamp, view.external_change);
+        } else {
+            self.disk_stamp = canvas::disk_stamp(self.path.as_deref());
+            self.external_change = false;
+        }
     }
 
     pub fn cursor_path(&self) -> Option<&str> {
@@ -405,6 +445,7 @@ impl App {
                 to.push(self.doc.source_bytes().to_vec());
                 let idx = self.cursor_index().unwrap_or(0);
                 self.doc = doc;
+                self.clamp_drawer();
                 self.dirty = true;
                 if self.cursor_index().is_none() {
                     self.set_cursor(idx);
@@ -471,7 +512,21 @@ impl App {
                     self.state.reveal_selected();
                 }
             }
-            PromptKind::SaveAs if text.trim().is_empty() => {}
+            _ if text.trim().is_empty() => {}
+            PromptKind::Comment => {
+                if let Some(start_path) = self.cursor_path.clone() {
+                    self.apply(DocEdit::AddComment {
+                        start_path,
+                        start_char: None,
+                        end_path: None,
+                        end_char: None,
+                        text,
+                    });
+                }
+            }
+            PromptKind::Reply(parent_id) => {
+                self.apply(DocEdit::ReplyComment { parent_id, text });
+            }
             PromptKind::SaveAs => self.save_to(PathBuf::from(text.trim())),
         }
     }
@@ -496,6 +551,45 @@ impl App {
                 self.path = Some(path);
             }
             Err(err) => self.status = Some(format!("Save failed: {err:#}")),
+        }
+    }
+
+    /// Report the first change since the document was opened, saved or reloaded.
+    pub fn check_external_change(&mut self) -> bool {
+        if !self.external_change
+            && self.path.is_some()
+            && canvas::disk_stamp(self.path.as_deref()) != self.disk_stamp
+        {
+            self.external_change = true;
+            self.status = Some("File changed on disk — F10 reloads".into());
+            return true;
+        }
+        false
+    }
+
+    fn reload(&mut self, confirmed: bool) {
+        let Some(path) = &self.path else {
+            self.status = Some("Nothing to reload: the document has no file yet".into());
+            return;
+        };
+        if self.dirty && !confirmed {
+            self.confirm = Some(Confirm::ReloadConfirm);
+            return;
+        }
+        match ops::open(path) {
+            Ok(doc) => {
+                self.disk_stamp = canvas::disk_stamp(Some(path));
+                self.status = Some(format!("Reloaded {}", ops::shown(path)));
+                let idx = self.cursor_index().unwrap_or(0);
+                self.doc = doc;
+                self.set_cursor(self.cursor_index().unwrap_or(idx));
+                self.clamp_drawer();
+                self.undo.clear();
+                self.redo.clear();
+                self.dirty = false;
+                self.external_change = false;
+            }
+            Err(err) => self.status = Some(format!("Reload failed: {err:#}")),
         }
     }
 
@@ -565,7 +659,55 @@ impl App {
         match self.drawer {
             Some(Drawer::Outline) => self.doc.outline().headings.len(),
             Some(Drawer::Comments) => self.doc.comments().len(),
+            Some(Drawer::Revisions) => self.doc.revisions().len(),
             None => 0,
+        }
+    }
+
+    fn clamp_drawer(&mut self) {
+        self.selected = self.selected.min(self.drawer_len().saturating_sub(1));
+    }
+
+    fn drawer_action(&mut self, ch: char) {
+        let edit = match self.drawer {
+            Some(Drawer::Comments) => {
+                if ch == 'a' && self.cursor_path.is_some() {
+                    return self.open_prompt(PromptKind::Comment);
+                }
+                let Some(c) = self.doc.comments().get(self.selected) else {
+                    return;
+                };
+                let id = c.id.clone();
+                match ch {
+                    'r' => return self.open_prompt(PromptKind::Reply(id)),
+                    'x' => DocEdit::ResolveComment {
+                        id,
+                        resolved: !c.resolved,
+                    },
+                    'd' => DocEdit::DeleteComment { id },
+                    _ => return,
+                }
+            }
+            Some(Drawer::Revisions) => {
+                let Some(r) = self.doc.revisions().get(self.selected) else {
+                    return;
+                };
+                match ch {
+                    'a' => DocEdit::AcceptRevision { id: r.id.clone() },
+                    'x' => DocEdit::RejectRevision { id: r.id.clone() },
+                    'A' => DocEdit::AcceptAllRevisions,
+                    'X' => DocEdit::RejectAllRevisions,
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        let idx = self.cursor_index().unwrap_or(0);
+        if self.apply(edit).is_some() {
+            self.clamp_drawer();
+            if self.cursor_index().is_none() {
+                self.set_cursor(idx);
+            }
         }
     }
 
@@ -578,23 +720,21 @@ impl App {
     /// Selects drawer entry `idx` and scrolls the canvas to it.
     fn jump(&mut self, idx: usize) {
         self.selected = idx;
-        match self.drawer {
-            Some(Drawer::Outline) => {
-                if let Some(path) = self.doc.outline().headings.get(idx).map(|h| h.path.clone()) {
-                    self.select_at(&path);
-                    if !self.state.jump_to_path(&path) {
-                        self.state.jump_to_heading(idx);
-                    }
-                }
+        let path = match self.drawer {
+            Some(Drawer::Outline) => self.doc.outline().headings.get(idx).map(|h| h.path.clone()),
+            Some(Drawer::Comments) => self
+                .doc
+                .comments()
+                .get(idx)
+                .and_then(|c| c.anchor_path.clone()),
+            Some(Drawer::Revisions) => self.doc.revisions().get(idx).map(|r| r.path.clone()),
+            None => None,
+        };
+        if let Some(path) = path {
+            self.select_at(&path);
+            if !self.state.jump_to_path(&path) && self.drawer == Some(Drawer::Outline) {
+                self.state.jump_to_heading(idx);
             }
-            Some(Drawer::Comments) => {
-                let comment = self.doc.comments().get(idx);
-                if let Some(path) = comment.and_then(|c| c.anchor_path.clone()) {
-                    self.select_at(&path);
-                    self.state.jump_to_path(&path);
-                }
-            }
-            None => {}
         }
     }
 
@@ -629,6 +769,22 @@ impl App {
             return self.prompt_key(key);
         }
         let key = normalize_ime_key(key);
+        if let Some(confirm) = self.confirm.take() {
+            if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+                return;
+            }
+            match (confirm, key.code) {
+                (Confirm::ReloadConfirm, KeyCode::Char('y' | 'Y')) => self.reload(true),
+                (Confirm::OverwriteExternal, KeyCode::Char('o' | 'O')) => {
+                    if let Some(path) = self.path.clone() {
+                        self.save_to(path);
+                    }
+                }
+                (Confirm::OverwriteExternal, KeyCode::F(10)) => self.reload(false),
+                _ => {}
+            }
+            return;
+        }
         if self.help {
             if matches!(key.code, KeyCode::Char('?' | 'q') | KeyCode::Esc) {
                 self.help = false;
@@ -642,6 +798,7 @@ impl App {
         let edits = match key.code {
             KeyCode::Char('s' | 'z' | 'y') if ctrl => true,
             KeyCode::Char('e' | 'i' | 'd') | KeyCode::Enter => !in_drawer && !ctrl,
+            KeyCode::F(10) => true,
             KeyCode::Char('u' | 't') => !ctrl,
             _ => false,
         };
@@ -650,7 +807,14 @@ impl App {
         }
         match key.code {
             KeyCode::Char('s') if ctrl => match self.path.clone() {
-                Some(path) => self.save_to(path),
+                Some(path) => {
+                    self.check_external_change();
+                    if self.external_change {
+                        self.confirm = Some(Confirm::OverwriteExternal);
+                    } else {
+                        self.save_to(path);
+                    }
+                }
                 None => self.open_prompt(PromptKind::SaveAs),
             },
             KeyCode::Char('z') if ctrl => self.undo_redo(true),
@@ -661,9 +825,11 @@ impl App {
             KeyCode::Esc if self.dirty => {}
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::F(6) if self.can_switch_canvas => self.switch_to_canvas = true,
+            KeyCode::F(10) => self.reload(false),
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('o') => self.toggle(Drawer::Outline),
             KeyCode::Char('c') => self.toggle(Drawer::Comments),
+            KeyCode::Char('v') => self.toggle(Drawer::Revisions),
             KeyCode::Char('/') => self.search_input = Some(String::new()),
             KeyCode::Char('n') => {
                 self.state.jump_to_next_match();
@@ -676,6 +842,11 @@ impl App {
                 self.selected = (self.selected + 1).min(self.drawer_len().saturating_sub(1));
             }
             KeyCode::Enter if in_drawer => self.jump(self.selected),
+            KeyCode::Char(ch @ ('a' | 'r' | 'x' | 'd' | 'A' | 'X'))
+                if in_drawer && self.read_only.is_none() =>
+            {
+                self.drawer_action(ch)
+            }
             KeyCode::Enter | KeyCode::Char('e') if !in_drawer => self.open_prompt(PromptKind::Edit),
             KeyCode::Char('i') if !in_drawer => self.open_prompt(PromptKind::Insert),
             KeyCode::Char('d') if !in_drawer => self.delete(),
@@ -725,7 +896,11 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent) {
-        if self.help || self.search_input.is_some() || self.prompt.is_some() {
+        if self.help
+            || self.search_input.is_some()
+            || self.prompt.is_some()
+            || self.confirm.is_some()
+        {
             return;
         }
         match m.kind {
@@ -861,13 +1036,31 @@ impl App {
                 .iter()
                 .map(|c| {
                     let author = c.author.as_deref().unwrap_or("-");
-                    format!("#{} {author}: {}", c.id, c.text)
+                    let indent = if c.parent_id.is_some() { "  " } else { "" };
+                    let state = if c.resolved { "[resolved] " } else { "" };
+                    format!("{indent}{state}#{} {author}: {}", c.id, c.text)
+                })
+                .collect(),
+            Drawer::Revisions => self
+                .doc
+                .revisions()
+                .iter()
+                .map(|r| {
+                    use RevisionKind::*;
+                    let kind = match r.kind {
+                        Insert | ParagraphMarkInsert | TableRowInsert => "ins",
+                        Delete | ParagraphMarkDelete | TableRowDelete => "del",
+                        MoveFrom | MoveTo => "move",
+                        _ => "fmt",
+                    };
+                    format!("{kind} {}: {}", r.author.as_deref().unwrap_or("-"), r.text)
                 })
                 .collect(),
         };
         let title = match drawer {
             Drawer::Outline => format!("Outline {}", items.len()),
             Drawer::Comments => format!("Comments {}", items.len()),
+            Drawer::Revisions => format!("Revisions {}", items.len()),
         };
         render_section_header(buf, Rect { height: 1, ..inner }, &title, true, fs);
 
@@ -896,6 +1089,8 @@ impl App {
             PromptKind::Edit => "edit",
             PromptKind::Insert => "new paragraph",
             PromptKind::SaveAs => "save as",
+            PromptKind::Comment => "comment",
+            PromptKind::Reply(_) => "reply",
         };
         let ime = if self.hangul_mode { "한 " } else { "" };
         let label = format!(" {ime}{what}: ");
@@ -945,6 +1140,18 @@ impl App {
         if let Some(prompt) = &self.prompt {
             return Some(self.draw_prompt(prompt, buf, footer, fs));
         }
+        if let Some(confirm) = &self.confirm {
+            let text = match confirm {
+                Confirm::ReloadConfirm => {
+                    " Unsaved edits — press y to reload from disk, any other key to keep"
+                }
+                Confirm::OverwriteExternal => {
+                    " File changed on disk — o overwrite, F10 reload, Esc cancel"
+                }
+            };
+            buf.set_stringn(footer.x, footer.y, text, width, fs.accent);
+            return None;
+        }
         if self.quit_armed {
             let text = match self.read_only {
                 Some(_) => " Unsaved edits: F6 returns to canvas to save, q again discards them",
@@ -974,7 +1181,19 @@ impl App {
             footer.right(),
             footer.y,
             footer.right().saturating_sub(x + 1),
-            if self.can_switch_canvas {
+            if self.drawer == Some(Drawer::Comments) {
+                &[
+                    &[
+                        ("a", "add"),
+                        ("r", "reply"),
+                        ("x", "resolve/reopen"),
+                        ("d", "delete"),
+                    ],
+                    HINTS_SHORT,
+                ]
+            } else if self.drawer == Some(Drawer::Revisions) {
+                &[&[("a/x", "accept/reject"), ("A/X", "all")], HINTS_SHORT]
+            } else if self.can_switch_canvas {
                 &[HINTS_FULL_CANVAS, HINTS_SHORT_CANVAS]
             } else {
                 &[HINTS_FULL, HINTS_SHORT]
@@ -987,12 +1206,20 @@ impl App {
     }
 }
 
-/// Runs the text viewer until quit or `F6`.
+/// Runs the text editor until quit or `F6`.
 fn run_text(app: &mut App) -> Result<()> {
     let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
     let mut terminal = open_resilient_stdout()?;
+    let mut needs_draw = true;
     while !app.quit && !app.switch_to_canvas {
-        terminal.draw(|frame| app.draw(frame))?;
+        if needs_draw {
+            terminal.draw(|frame| app.draw(frame))?;
+        }
+        if !event::poll(Duration::from_secs(1))? {
+            needs_draw = app.check_external_change();
+            continue;
+        }
+        needs_draw = true;
         match event::read()? {
             Event::Key(key) => app.handle_key(key),
             Event::Mouse(mouse) => app.handle_mouse(mouse),
@@ -1088,12 +1315,7 @@ pub fn run_interactive(
             let mut app = App::from_doc(name, doc, styles, can_canvas, dirty);
             app.author.clone_from(&author);
             app.hangul_mode = hangul_mode;
-            app.disk_stamp = canvas::disk_stamp(path.as_deref());
-            app.path = path;
-            if let Some(vs) = &view_state {
-                app.track_all_changes = vs.track_all_changes;
-                (app.disk_stamp, app.external_change) = (vs.disk_stamp, vs.external_change);
-            }
+            app.apply_view_state(path, view_state.as_ref());
             if let Some(err) = text_refused.take() {
                 app.set_read_only(&err);
             }
@@ -1101,10 +1323,9 @@ pub fn run_interactive(
             if !app.switch_to_canvas {
                 return Ok(());
             }
-            if let Some(vs) = &mut view_state {
-                vs.track_all_changes = app.track_all_changes;
-                (vs.disk_stamp, vs.external_change) = (app.disk_stamp, app.external_change);
-            }
+            let vs = view_state.get_or_insert_with(canvas::CanvasViewState::default);
+            vs.track_all_changes = app.track_all_changes;
+            (vs.disk_stamp, vs.external_change) = (app.disk_stamp, app.external_change);
             (doc, path, dirty, hangul_mode) = (app.doc, app.path, app.dirty, app.hangul_mode);
             in_canvas = true;
         }

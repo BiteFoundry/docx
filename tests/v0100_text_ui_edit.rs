@@ -660,3 +660,218 @@ fn the_canvas_view_state_carries_track_changes_and_the_disk_stamp() {
     assert!(app.track_all_changes && app.external_change);
     assert_eq!(exit_state(app), carried);
 }
+
+#[test]
+fn comments_use_the_selected_paragraph_and_drawer_entry() {
+    let mut app = app_of(doc(""));
+    press(&mut app, 'j');
+    press(&mut app, 'c');
+    for ch in ['e', 'i', 'r', 'x', 'd'] {
+        press(&mut app, ch);
+        assert!(app.prompt_text().is_none());
+    }
+    for text in ["   ", "review"] {
+        press(&mut app, 'a');
+        app.paste(text);
+        enter(&mut app);
+        assert_eq!(app.is_dirty(), !text.trim().is_empty());
+    }
+    let root = &app.doc().comments()[0];
+    assert_eq!(root.anchor_path.as_deref(), Some("/body/p[2]"));
+    assert_eq!(root.text, "review");
+    let id = root.id.clone();
+    for text in [" ", "done"] {
+        press(&mut app, 'r');
+        app.paste(text);
+        enter(&mut app);
+    }
+    assert_eq!(app.doc().comments().len(), 2);
+    let reply = &app.doc().comments()[1];
+    assert_eq!(reply.parent_id.as_deref(), Some(id.as_str()));
+    assert_eq!(reply.text, "done");
+    let screen_text = screen(&mut app, 120, 12).0;
+    assert!(screen_text.lines().nth(3).unwrap().starts_with("   #"));
+    for resolved in [true, false] {
+        press(&mut app, 'x');
+        assert_eq!(app.doc().comments()[0].resolved, resolved);
+        assert_eq!(screen(&mut app, 120, 12).0.contains("[resolved]"), resolved);
+    }
+    app.handle_key(key(KeyCode::Down));
+    press(&mut app, 'd');
+    assert_eq!(app.doc().comments().len(), 1);
+    assert_eq!(app.selected, 0);
+    press(&mut app, 'd');
+    assert!(app.doc().comments().is_empty());
+    assert_eq!(text_at(app.doc(), "/body/p[2]"), "Second paragraph");
+    press(&mut app, 'u');
+    assert_eq!(app.doc().comments().len(), 1);
+}
+
+#[test]
+fn revisions_show_the_change_jump_and_review_one_or_all() {
+    let tracked =
+        || materialize_for_text(&doc(""), &[set_text("/body/p[2]", "XYZ")], "Sam", true).unwrap();
+    for (one, all, expected) in [('a', 'A', "XYZ"), ('x', 'X', "Second paragraph")] {
+        let mut app = app_of(tracked());
+        press(&mut app, 'ㅍ');
+        let shown = screen(&mut app, 120, 12).0;
+        assert!(
+            shown.contains("ins Sam: XYZ") && shown.contains("del Sam: Second paragraph"),
+            "{shown}"
+        );
+        app.handle_key(key(KeyCode::Down));
+        enter(&mut app);
+        assert_eq!(app.cursor_path(), Some("/body/p[2]"));
+        let id = app.doc().revisions()[1].id.clone();
+        press(&mut app, one);
+        assert!(app.is_dirty());
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.doc().revisions().len(), 1);
+        assert_ne!(app.doc().revisions()[0].id, id);
+        press(&mut app, 'u');
+        assert_eq!(app.doc().revisions().len(), 2);
+        press(&mut app, all);
+        assert!(app.doc().revisions().is_empty());
+        assert_eq!(text_at(app.doc(), "/body/p[2]"), expected);
+    }
+}
+
+fn file_app() -> (tempfile::TempDir, std::path::PathBuf, App) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.docx");
+    std::fs::write(&path, doc("").source_bytes()).unwrap();
+    let app = App::open(&path, SemanticStyles::new(editorial_dark())).unwrap();
+    (dir, path, app)
+}
+
+#[test]
+fn read_only_canvas_visit_keeps_review_items_and_dirty_edits() {
+    let (_dir, path, mut app) = file_app();
+    press(&mut app, 't');
+    press(&mut app, 'e');
+    press(&mut app, '!');
+    enter(&mut app);
+    press(&mut app, 'c');
+    press(&mut app, 'a');
+    app.paste("check");
+    enter(&mut app);
+    assert!(!app.doc().revisions().is_empty());
+    let before = app.doc().source_bytes().to_vec();
+    app.set_read_only("pending canvas edits");
+    for ch in "arxdvaxAX".chars() {
+        press(&mut app, ch);
+        assert!(app.prompt_text().is_none());
+    }
+    std::fs::write(path, DocxDocument::create_blank().unwrap().source_bytes()).unwrap();
+    app.handle_key(key(KeyCode::F(10)));
+    press(&mut app, 'y');
+    assert_eq!(app.doc().source_bytes(), before);
+    assert!(app.is_dirty());
+}
+
+#[test]
+fn disk_change_notifies_once_and_clean_reload_clamps_the_cursor() {
+    let (_dir, path, mut app) = file_app();
+    press(&mut app, 'j');
+    assert!(!app.check_external_change());
+    let external = DocxDocument::create_blank().unwrap();
+    std::fs::write(&path, external.source_bytes()).unwrap();
+    assert!(app.check_external_change());
+    assert!(screen(&mut app, 120, 8)
+        .0
+        .contains("File changed on disk — F10 reloads"));
+    assert!(!app.check_external_change());
+    app.handle_key(key(KeyCode::F(10)));
+    assert_eq!(app.doc().source_bytes(), external.source_bytes());
+    assert_eq!(
+        app.cursor_path(),
+        paras(&external).last().map(|p| p.path.as_str())
+    );
+    assert!(!app.is_dirty() && !app.check_external_change());
+    assert!(screen(&mut app, 120, 8).0.contains("Reloaded"));
+    std::fs::write(&path, b"invalid file").unwrap();
+    app.handle_key(key(KeyCode::F(10)));
+    assert_eq!(app.doc().source_bytes(), external.source_bytes());
+    assert!(screen(&mut app, 120, 8).0.contains("Reload failed"));
+}
+
+#[test]
+fn external_save_can_cancel_reload_or_overwrite() {
+    let (_dir, path, mut app) = file_app();
+    let external = DocxDocument::create_blank().unwrap();
+    press(&mut app, 'd');
+    let local = app.doc().source_bytes().to_vec();
+    std::fs::write(&path, external.source_bytes()).unwrap();
+    for cancel in [KeyCode::Esc, KeyCode::Char('q')] {
+        ctrl(&mut app, 's');
+        assert!(screen(&mut app, 120, 8)
+            .0
+            .contains("o overwrite, F10 reload, Esc cancel"));
+        app.handle_key(key(cancel));
+        assert_eq!(std::fs::read(&path).unwrap(), external.source_bytes());
+        app.handle_key(key(KeyCode::F(10)));
+        assert!(screen(&mut app, 120, 8).0.contains("press y to reload"));
+        app.handle_key(key(cancel));
+        assert_eq!(app.doc().source_bytes(), local);
+        assert!(app.is_dirty() && !app.quit);
+    }
+    ctrl(&mut app, 's');
+    press(&mut app, 'o');
+    assert_eq!(std::fs::read(&path).unwrap(), local);
+    assert!(!app.is_dirty() && !app.check_external_change());
+    press(&mut app, 'd');
+    std::fs::write(&path, external.source_bytes()).unwrap();
+    ctrl(&mut app, 's');
+    app.handle_key(key(KeyCode::F(10)));
+    assert!(screen(&mut app, 120, 8).0.contains("press y to reload"));
+    press(&mut app, 'Y');
+    assert_eq!(app.doc().source_bytes(), external.source_bytes());
+    press(&mut app, 'u');
+    assert!(!app.is_dirty() && screen(&mut app, 120, 8).0.contains("Nothing to undo"));
+}
+
+#[test]
+fn f6_preserves_a_disk_change_even_before_the_canvas_polls() {
+    for poll in [false, true] {
+        let (_dir, path, _) = file_app();
+        let mut canvas = CanvasApp::new(
+            DocxDocument::open(&path).unwrap(),
+            CanvasLaunch {
+                path: Some(path.clone()),
+                author: "Sam".into(),
+                caps: TerminalGraphicsCaps {
+                    protocol: TerminalImageProtocol::Sixel,
+                    cell_px: (10, 20),
+                    cell_px_exact: true,
+                },
+                pending_edits: vec![],
+                hangul_mode: false,
+                dirty: false,
+                view_state: None,
+            },
+            (110, 32),
+        );
+        let external = DocxDocument::create_blank().unwrap();
+        std::fs::write(&path, external.source_bytes()).unwrap();
+        if poll {
+            assert!(canvas.disk_changed());
+        }
+        canvas.handle_key(key(KeyCode::F(6)));
+        let CanvasExit::SwitchToText {
+            doc,
+            path: returned,
+            view_state,
+            ..
+        } = canvas.into_exit()
+        else {
+            panic!("F6 should switch to text")
+        };
+        let mut app = app_of(doc);
+        app.apply_view_state(returned, Some(&view_state));
+        ctrl(&mut app, 's');
+        assert!(screen(&mut app, 120, 8).0.contains("o overwrite"));
+        assert_eq!(std::fs::read(&path).unwrap(), external.source_bytes());
+        app.handle_key(key(KeyCode::F(10)));
+        assert_eq!(app.doc().source_bytes(), external.source_bytes());
+    }
+}
