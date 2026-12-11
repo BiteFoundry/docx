@@ -969,7 +969,8 @@ impl CanvasApp {
                 }
             }
         }
-        self.doc.restore(&snapshot.blocks, &self.baseline);
+        self.doc
+            .restore(&snapshot.blocks, &self.baseline, &self.docx);
         let to = self.doc.focus_of(snapshot.caret.0);
         self.place(to.unwrap_or(Focus::Paragraph(0)));
         self.clamp_focus();
@@ -3505,6 +3506,9 @@ impl CanvasApp {
                 return;
             }
             'h' | 'v' | 'm' | 'p' => return self.cell_action(key, block, row, col),
+            'd' | 'x' if self.deletes_images(key, block, row, col) => {
+                return self.delete_in_file(key, block, row, col);
+            }
             'r' | 'd' | 'c' | 'x' => self.begin_edit(false),
             _ => {
                 self.prompt = Some(Prompt::TableAction);
@@ -3525,6 +3529,49 @@ impl CanvasApp {
         }
         self.clamp_focus();
         self.after_move();
+    }
+
+    /// Whether `D` or `X` of the `Alt+T` menu at cell `(row, col)` deletes a row or a column
+    /// that shows an image, in a cell or in a table nested in one.
+    fn deletes_images(&self, key: char, block: usize, row: usize, col: usize) -> bool {
+        let Some(table) = self.doc.table(block) else {
+            return false;
+        };
+        let mut cells = table.rows.iter().enumerate().flat_map(|(r, cells)| {
+            let cells = cells.cells.iter().enumerate();
+            cells.filter(move |(c, _)| if key == 'd' { r == row } else { *c == col })
+        });
+        cells.any(|(_, cell)| cell.has_images())
+    }
+
+    /// `D` or `X` of the `Alt+T` menu on a row or a column that shows an image: deleted in the
+    /// file itself as one undo step, which keeps the file as it was and so its drawings.
+    fn delete_in_file(&mut self, key: char, block: usize, row: usize, col: usize) {
+        let Some(table) = self.doc.table(block) else {
+            return;
+        };
+        let is_table = |b: &&CanvasBlock| matches!(b, CanvasBlock::Table(_));
+        let nth = self.doc.blocks[..=block].iter().filter(is_table).count();
+        let table_path = format!("/body/tbl[{nth}]");
+        let left = if key == 'd' {
+            table.rows.len()
+        } else {
+            table.col_ids.len()
+        };
+        let edit = match (left, key) {
+            (1, _) => DocEdit::DeleteTable { path: table_path },
+            (_, 'd') => DocEdit::TableDeleteRow {
+                table_path,
+                row: row + 1,
+            },
+            _ => DocEdit::TableDeleteCol {
+                table_path,
+                col: col + 1,
+            },
+        };
+        if let Err(err) = self.apply_semantic_edit(edit) {
+            self.status = format!("Table not changed: {err}");
+        }
     }
 
     /// `H`, `V`, `M` and `P` of the `Alt+T` menu: shades, aligns, merges or splits the focused

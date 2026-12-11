@@ -55,6 +55,13 @@ impl TableCellBlock {
         stack
     }
 
+    /// Whether the cell, or a table nested in it, shows an image.
+    pub fn has_images(&self) -> bool {
+        let nested = self.nested_tables.iter().flat_map(|t| &t.rows);
+        self.paras.iter().any(|p| !p.images.is_empty())
+            || nested.flat_map(|row| &row.cells).any(Self::has_images)
+    }
+
     /// Height of the paragraphs and nested tables stacked with their gaps.
     fn content_height(&self) -> i32 {
         let gaps = CELL_PARA_GAP * ((self.paras.len() + self.nested_tables.len()) as i32 - 1);
@@ -278,6 +285,7 @@ impl TableBlock {
                 }
                 para.markup = None;
                 para.layout(fonts, x + CELL_PAD_X, 0, text_w);
+                para.layout_cell_images();
                 if markup == MarkupView::All {
                     para.project(fonts);
                 }
