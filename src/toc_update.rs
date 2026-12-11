@@ -18,6 +18,7 @@ use crate::{
     canvas::{
         layout::{CanvasDoc, MarkupView},
         paginate::{paginate, PageSliceKind},
+        table::strip_deleted_table_rows,
     },
     ops::{self, shown},
 };
@@ -74,6 +75,7 @@ fn page_labels(
     fonts: FontSystem,
 ) -> Result<(Vec<String>, FontSystem)> {
     let (mut canvas, _) = CanvasDoc::from_docx(fonts, candidate, 602.0);
+    strip_deleted_table_rows(&mut canvas.blocks);
     let layout = paginate(
         &mut canvas.fonts,
         &canvas.blocks,
@@ -98,10 +100,23 @@ fn page_labels(
         let on = |sheet: &&crate::canvas::paginate::PageSheet| {
             sheet.slices.iter().any(|slice| starts(&slice.kind))
         };
+        // A table that has lost every row to a pending deletion is on no page: a heading in it
+        // takes the page of what follows the table.
+        let index = |kind: &PageSliceKind| match kind {
+            PageSliceKind::Paragraph { block_idx, .. } | PageSliceKind::Table { block_idx, .. } => {
+                *block_idx
+            }
+        };
+        let after = |sheet: &&crate::canvas::paginate::PageSheet| {
+            let mut slices = sheet.slices.iter();
+            slices.any(|slice| Some(index(&slice.kind)) > at)
+        };
         let sheet = layout
             .pages
             .iter()
             .find(on)
+            .or_else(|| layout.pages.iter().find(after))
+            .or(layout.pages.last())
             .with_context(|| format!("heading {} is on no page", heading.path))?;
         let section = candidate.sections().get(sheet.section_index);
         labels.push(DocxDocument::format_page_number(

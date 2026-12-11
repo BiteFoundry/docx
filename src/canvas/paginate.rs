@@ -1036,6 +1036,46 @@ fn copy_table(
     }
 }
 
+/// A copy of `blocks` that the pages lay out and print without markup as they do `blocks`,
+/// for an export that changes what it prints and leaves the document as it is.
+pub fn export_copy(fonts: &mut FontSystem, blocks: &[CanvasBlock]) -> Vec<CanvasBlock> {
+    // What printing reads of a paragraph and `copy_para` leaves out.
+    fn para(p: &mut ParaBlock, src: &ParaBlock) {
+        p.orig_path.clone_from(&src.orig_path);
+        p.bookmarks.clone_from(&src.bookmarks);
+        p.inline_anchors.clone_from(&src.inline_anchors);
+        p.revision_segments.clone_from(&src.revision_segments);
+        (p.page_break_before, p.flow, p.join) = (src.page_break_before, src.flow, src.join);
+    }
+    // The same of a table and `copy_table`.
+    fn table(t: &mut TableBlock, src: &TableBlock) {
+        t.orig_path.clone_from(&src.orig_path);
+        t.borders.clone_from(&src.borders);
+        let cells = t.rows.iter_mut().flat_map(|row| &mut row.cells);
+        for (cell, src) in cells.zip(src.rows.iter().flat_map(|row| &row.cells)) {
+            cell.shading.clone_from(&src.shading);
+            cell.borders.clone_from(&src.borders);
+            let paras = cell.paras.iter_mut().zip(&src.paras);
+            paras.for_each(|(p, src)| para(p, src));
+            let nested = cell.nested_tables.iter_mut().zip(&src.nested_tables);
+            nested.for_each(|(t, src)| table(t, src));
+        }
+    }
+    let copy = |block: &CanvasBlock| match block {
+        CanvasBlock::Paragraph(src) => {
+            let mut p = copy_para(fonts, src, MarkupView::NoMarkup, false);
+            para(&mut p, src);
+            CanvasBlock::Paragraph(p)
+        }
+        CanvasBlock::Table(src) => {
+            let mut t = copy_table(fonts, src, MarkupView::NoMarkup, &[]);
+            table(&mut t, src);
+            CanvasBlock::Table(t)
+        }
+    };
+    blocks.iter().map(copy).collect()
+}
+
 fn shape_table(
     fonts: &mut FontSystem,
     t: &TableBlock,
@@ -2327,7 +2367,9 @@ impl Flow<'_> {
         };
         // `above`: the paragraphs of the chain so far, whole, with the space between them.
         let (blocks, mut kept, mut above, mut last) = (self.blocks, own, all(para), src);
-        for next in blocks.get(idx + 1..).unwrap_or(&[]) {
+        // A table with no row is not there: the chain goes on with the block below it.
+        let shown = |b: &&CanvasBlock| !matches!(b, CanvasBlock::Table(t) if t.rows.is_empty());
+        for next in blocks.get(idx + 1..).unwrap_or(&[]).iter().filter(shown) {
             let ends_section =
                 last.orig_path.is_some() && last.orig_path == self.secs[self.sec].end_para_path;
             if !(chained && last.flow.keep_next) || ends_section {
@@ -2589,6 +2631,10 @@ impl Flow<'_> {
     }
 
     fn table(&mut self, idx: usize, src: &TableBlock) {
+        // A table with no row, every one taken out by an export, takes no room.
+        if src.rows.is_empty() {
+            return;
+        }
         let (mut left, width) = self.cols[self.col];
         while let Some(below) = self.band_end(1) {
             self.y = below;

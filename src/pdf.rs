@@ -39,11 +39,11 @@ use crate::canvas::layout::{
 };
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
-    extras, paginate, shown, PageLayout, PageSheet, PageSliceKind, PaginatedTable,
+    export_copy, extras, paginate, shown, PageLayout, PageSheet, PageSliceKind, PaginatedTable,
     ResolvedStoryPara, StoryBlock, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
     FOOTNOTE_RULE_GAP_PX,
 };
-use crate::canvas::table::TableBlock;
+use crate::canvas::table::{has_deleted_table_rows, strip_deleted_table_rows, TableBlock};
 
 /// CSS pixels (96 dpi) to PDF points (72 dpi).
 pub const PX_TO_PT: f32 = 0.75;
@@ -741,6 +741,16 @@ impl Painter<'_> {
                 }
             }
         }
+        // A row with a pending tracked deletion: the bar left of it, as the canvas draws it,
+        // and with all markup a wash over it.
+        if src.rows[row].deleted && self.markup != MarkupView::NoMarkup {
+            let (r, g, b, _) = DELETED_COLOR.as_rgba_tuple();
+            let (x, w) = (left as f32 * PX_TO_PT, table_end as f32 * PX_TO_PT);
+            fill_rect_pt(surface, x - 4.5, y0, 2.25, y1 - y0, [r, g, b, 0xFF]);
+            if self.markup == MarkupView::All {
+                fill_rect_pt(surface, x, y0, w, y1 - y0, [r, g, b, 0x30]);
+            }
+        }
         Ok(())
     }
 
@@ -1081,6 +1091,13 @@ fn export_draft(
             output_path.display()
         );
     }
+    // Without markup a table row with a pending deletion is not printed.
+    let stripped = (markup == MarkupView::NoMarkup && has_deleted_table_rows(blocks)).then(|| {
+        let mut copy = export_copy(fonts, blocks);
+        strip_deleted_table_rows(&mut copy);
+        copy
+    });
+    let blocks = stripped.as_deref().unwrap_or(blocks);
     let layout = paginate(fonts, blocks, docx, markup);
     let first_endnote = docx.notes().iter().find(|n| n.kind == NoteKind::Endnote);
     let first_endnote = first_endnote.map(|n| n.id);
