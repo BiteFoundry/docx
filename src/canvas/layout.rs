@@ -18,7 +18,7 @@ use cosmic_text::{
     Weight,
 };
 
-use super::image::{ImageItem, IMAGE_GAP};
+use super::image::{CachedImagePayload, ImageItem, IMAGE_GAP};
 use super::paginate::first_text_px;
 use super::table::{CellChild, TableBlock, TableCellBlock, TableRowBlock};
 use super::undo::{UndoBlockData, UndoCell, UndoCellPara, UndoPara, UndoRow};
@@ -1242,6 +1242,25 @@ impl ParaBlock {
         }
     }
 
+    /// Places the images of a paragraph of a table cell, after [`Self::layout`]: as wide as its
+    /// text may be, and at its top when it has no text, so no empty line stands above them.
+    pub(super) fn layout_cell_images(&mut self) {
+        if self.images.is_empty() {
+            return;
+        }
+        let width = self.editor.with_buffer(|b| b.size().0).unwrap_or(0.0) as i32;
+        let mut bottom = match self.runs.is_empty() {
+            true => -IMAGE_GAP,
+            false => self.text_height(),
+        };
+        for image in &mut self.images {
+            let (w, h) = image.size_px(width);
+            image.rect = (0, bottom + IMAGE_GAP, w, h);
+            bottom += IMAGE_GAP + h;
+        }
+        self.height = bottom;
+    }
+
     pub fn caret(&self) -> usize {
         offset_of(&self.text(), self.editor.cursor())
     }
@@ -2269,6 +2288,12 @@ pub struct CanvasDoc {
     pub active: Focus,
     next_id: u64,
     saved: SavedProps,
+    /// The media parts of the images by part path, each with the `media_epoch` it was last
+    /// read at.
+    media: HashMap<String, (u64, Option<CachedImagePayload>)>,
+    /// Counts the packages the canvas has read from: a part path says which picture it holds
+    /// only within one of them.
+    media_epoch: u64,
 }
 
 impl CanvasDoc {
@@ -2285,15 +2310,18 @@ impl CanvasDoc {
             active: Focus::Paragraph(0),
             next_id: 1,
             saved: SavedProps::default(),
+            media: HashMap::new(),
+            media_epoch: 0,
         };
         let baseline = doc.load(docx, Vec::new());
         (doc, baseline)
     }
 
-    /// Replaces the blocks with the content of `docx`. Each block takes its ids, and the
-    /// pixels of its images, from the block of `old` at the same position.
+    /// Replaces the blocks with the content of `docx`. Each block takes its ids, and those of
+    /// its images, from the block of `old` at the same position.
     fn load(&mut self, docx: &DocxDocument, old: Vec<CanvasBlock>) -> SavedBaseline {
         let mut baseline = SavedBaseline::default();
+        self.media_epoch += 1;
         self.default_tab_stop_twips = docx.default_tab_stop_twips();
         self.page_text_px = first_text_px(docx);
         self.blocks.clear();
@@ -2310,38 +2338,7 @@ impl CanvasDoc {
                         Some(CanvasBlock::Paragraph(o)) => o.images.as_slice(),
                         _ => &[],
                     };
-                    for seg in &p.segments {
-                        let InlineSegment::Image {
-                            drawing_index,
-                            part_path,
-                            name,
-                            width_emu,
-                            height_emu,
-                            ..
-                        } = seg
-                        else {
-                            continue;
-                        };
-                        let image = match kept.get(block.images.len()) {
-                            Some(kept) => ImageItem {
-                                drawing_index: *drawing_index,
-                                width_emu: *width_emu,
-                                height_emu: *height_emu,
-                                ..kept.clone()
-                            },
-                            None => ImageItem::from_part(
-                                self.fresh_id(),
-                                *drawing_index,
-                                name.clone(),
-                                (*width_emu, *height_emu),
-                                part_path.as_deref(),
-                                part_path
-                                    .as_deref()
-                                    .and_then(|part| docx.read_part_bytes(part).ok()),
-                            ),
-                        };
-                        block.images.push(image);
-                    }
+                    block.images = self.load_para_images(docx, p, kept);
                     baseline.blocks.push(BaselineBlock {
                         id,
                         path: p.path.clone(),
@@ -2369,7 +2366,7 @@ impl CanvasDoc {
                         Some(CanvasBlock::Table(o)) => Some(o),
                         _ => None,
                     };
-                    let (table, saved) = self.load_table(t, id, kept);
+                    let (table, saved) = self.load_table(docx, t, id, kept);
                     baseline.blocks.push(BaselineBlock {
                         id,
                         path: t.path.clone(),
@@ -2383,6 +2380,75 @@ impl CanvasDoc {
         self.sync_saved(docx, &baseline);
         self.layout();
         baseline
+    }
+
+    /// The media part `path` of `docx`. It is read once for each package and decoded only
+    /// when its bytes are not the ones decoded before, for that path or for the image `kept`.
+    fn media(
+        &mut self,
+        docx: &DocxDocument,
+        path: &str,
+        kept: Option<&ImageItem>,
+    ) -> Option<&CachedImagePayload> {
+        let entry = self.media.entry(path.to_string()).or_insert((0, None));
+        if entry.0 != self.media_epoch {
+            let bytes = docx.read_part_bytes(path).ok();
+            if bytes.as_ref() != entry.1.as_ref().map(|p| &*p.source) {
+                entry.1 = bytes.map(|bytes| {
+                    let held = kept.and_then(|k| Some((k.source.clone()?, k.pixels.clone())));
+                    match held.filter(|((source, _), _)| **source == bytes) {
+                        Some(((source, extension), pixels)) => CachedImagePayload {
+                            source,
+                            extension,
+                            pixels,
+                        },
+                        None => CachedImagePayload::new(path, bytes),
+                    }
+                });
+            }
+            entry.0 = self.media_epoch;
+        }
+        entry.1.as_ref()
+    }
+
+    /// The inline images of file paragraph `p`, in the body or in a table cell. Each takes the
+    /// id of the image of `kept` at its place, and its pixels from the part `docx` names.
+    fn load_para_images(
+        &mut self,
+        docx: &DocxDocument,
+        p: &ParagraphData,
+        kept: &[ImageItem],
+    ) -> Vec<ImageItem> {
+        let mut images = Vec::new();
+        for seg in &p.segments {
+            let InlineSegment::Image {
+                drawing_index,
+                part_path,
+                name,
+                width_emu,
+                height_emu,
+                ..
+            } = seg
+            else {
+                continue;
+            };
+            let kept = kept.get(images.len());
+            let id = match kept {
+                Some(kept) => kept.id,
+                None => self.fresh_id(),
+            };
+            let payload = part_path.as_deref();
+            let payload = payload.and_then(|path| self.media(docx, path, kept));
+            let size = (*width_emu, *height_emu);
+            images.push(ImageItem::from_cached_payload(
+                id,
+                *drawing_index,
+                name.clone(),
+                size,
+                payload,
+            ));
+        }
+        images
     }
 
     /// The block for file paragraph `p`, with what the file holds for it beyond its runs.
@@ -2416,6 +2482,7 @@ impl CanvasDoc {
     /// Reads from `docx` what `baseline`, the ids of its blocks, has no field for. Called
     /// whenever the file the canvas compares with changes.
     pub fn sync_saved(&mut self, docx: &DocxDocument, baseline: &SavedBaseline) {
+        self.media_epoch += 1;
         let mut saved = SavedProps::default();
         let para = |saved: &mut SavedProps, id: BlockId, p: &ParagraphData| {
             let list = p.list.as_ref().map(|lm| CanvasList::from(lm).spec());
@@ -2460,11 +2527,11 @@ impl CanvasDoc {
 
     /// The blocks that draw the tables `nested` in a cell. They have no baseline: nothing in
     /// them is edited or saved.
-    fn load_nested(&mut self, nested: &[TableData]) -> Vec<TableBlock> {
+    fn load_nested(&mut self, docx: &DocxDocument, nested: &[TableData]) -> Vec<TableBlock> {
         let mut tables = Vec::with_capacity(nested.len());
         for data in nested {
             let id = self.fresh_id();
-            tables.push(self.load_table(data, id, None).0);
+            tables.push(self.load_table(docx, data, id, None).0);
         }
         tables
     }
@@ -2473,6 +2540,7 @@ impl CanvasDoc {
     /// nested in it is shown between them and stays in the file untouched.
     fn load_table(
         &mut self,
+        docx: &DocxDocument,
         data: &TableData,
         id: BlockId,
         kept: Option<&TableBlock>,
@@ -2510,11 +2578,14 @@ impl CanvasDoc {
                 };
                 let (mut paras, mut saved_paras) = (Vec::new(), Vec::new());
                 for (i, p) in cell_paragraphs(cell).enumerate() {
-                    let id = match kept_cell.and_then(|k| k.paras.get(i)) {
+                    let kept = kept_cell.and_then(|k| k.paras.get(i));
+                    let id = match kept {
                         Some(kept) => kept.id,
                         None => self.fresh_id(),
                     };
-                    let para = self.load_para(p, id, None);
+                    let mut para = self.load_para(p, id, None);
+                    let kept = kept.map_or(&[][..], |k| &k.images);
+                    para.images = self.load_para_images(docx, p, kept);
                     saved_paras.push(BaselineCellPara {
                         id,
                         path: p.path.clone(),
@@ -2560,7 +2631,7 @@ impl CanvasDoc {
                     borders: cell.borders.clone(),
                     resolved_style: cell.resolved_style.as_deref().cloned(),
                     paras,
-                    nested_tables: self.load_nested(&nested),
+                    nested_tables: self.load_nested(docx, &nested),
                     order,
                 });
             }
@@ -3107,7 +3178,8 @@ impl CanvasDoc {
     }
 
     /// Joins the cell paragraph at `at` onto the end of the one before it in the same cell and
-    /// returns the join offset. A paragraph with tracked changes stays a separate one.
+    /// returns the join offset. A paragraph with tracked changes stays a separate one, and so
+    /// does one whose images the join would drop.
     pub fn merge_cell_para(&mut self, at: Focus) -> Option<usize> {
         let Focus::Cell {
             block,
@@ -3122,6 +3194,24 @@ impl CanvasDoc {
         let paras = &mut cell_in(&mut self.blocks, at)?.paras;
         if paras.get(para)?.has_revisions || paras[prev].has_revisions {
             return None;
+        }
+        // The file keeps a drawing with its paragraph: one with images is never joined away.
+        // Below an empty paragraph it takes that one's place instead.
+        if !paras[para].images.is_empty() {
+            let empty = paras[prev].runs.is_empty() && paras[prev].images.is_empty();
+            if !empty {
+                return None;
+            }
+            paras.remove(prev);
+            let para = prev;
+            let at = Focus::Cell {
+                block,
+                row,
+                col,
+                para,
+            };
+            self.edit_para(at, |_| 0);
+            return Some(0);
         }
         let removed = paras.remove(para);
         let offset = paras[prev].text().len();
@@ -3202,6 +3292,7 @@ impl CanvasDoc {
             id: p.id,
             runs: p.runs.clone(),
             align: p.align,
+            images: p.images.clone(),
             props: p.props(),
         };
         let cell_data = |cell: &TableCellBlock| UndoCell {
@@ -3296,8 +3387,14 @@ impl CanvasDoc {
     }
 
     /// Puts the document back to `snapshot`. Paragraphs and cells that still exist are reused;
-    /// one that was removed since is rebuilt, taking its saved metadata from `baseline`.
-    pub fn restore(&mut self, snapshot: &[UndoBlockData], baseline: &SavedBaseline) {
+    /// one that was removed since is rebuilt, taking its saved metadata from `baseline` and the
+    /// images of its nested tables from `docx`, the file of that baseline.
+    pub fn restore(
+        &mut self,
+        snapshot: &[UndoBlockData],
+        baseline: &SavedBaseline,
+        docx: &DocxDocument,
+    ) {
         let mut old: HashMap<BlockId, CanvasBlock> =
             self.blocks.drain(..).map(|b| (b.id(), b)).collect();
         for data in snapshot {
@@ -3341,6 +3438,7 @@ impl CanvasDoc {
                                         (saved.has_revisions, &saved.comment_ids);
                                     self.restore_marks(&mut para, &saved.path, revised, comments);
                                 }
+                                para.images.clone_from(&p.images);
                                 cell_paras.push(para);
                             }
                             let style = self.saved.cells.get(&cell.id).cloned();
@@ -3357,7 +3455,7 @@ impl CanvasDoc {
                                 borders,
                                 resolved_style,
                                 paras: cell_paras,
-                                nested_tables: self.load_nested(&nested),
+                                nested_tables: self.load_nested(docx, &nested),
                                 order,
                             });
                         }
