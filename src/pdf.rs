@@ -40,7 +40,7 @@ use crate::canvas::layout::{
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
     extras, paginate, shown, PageLayout, PageSheet, PageSliceKind, PaginatedTable,
-    ResolvedStoryPara, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
+    ResolvedStoryPara, StoryBlock, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
     FOOTNOTE_RULE_GAP_PX,
 };
 use crate::canvas::table::TableBlock;
@@ -798,11 +798,24 @@ impl Painter<'_> {
         self.watermark(surface, sheet)?;
         self.floats(surface, sheet, true)?;
         for story in sheet.header.iter().chain(&sheet.footer) {
-            self.story(
-                surface,
-                &story.paragraphs,
-                (story.rect_px.0, story.rect_px.1),
-            )?;
+            let (x, y) = (story.rect_px.0, story.rect_px.1);
+            for block in &story.blocks {
+                match block {
+                    StoryBlock::Paragraph(para) => {
+                        self.story(surface, std::slice::from_ref(para), (x, y))?;
+                    }
+                    StoryBlock::Table {
+                        y_offset_px,
+                        shaped,
+                        source,
+                    } => {
+                        for (r, &h) in shaped.row_hs.iter().enumerate() {
+                            let at = (x, y + y_offset_px + shaped.row_ys[r]);
+                            self.table_row(surface, (shaped, source), r, (0, h), at)?;
+                        }
+                    }
+                }
+            }
         }
         for (nth, slice) in sheet.slices.iter().enumerate() {
             match &slice.kind {

@@ -8,17 +8,18 @@ use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
     BodyBlock, CellFootprint, ChartSummary, DocxDocument, FloatingAnchor, FloatingWrap,
     HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, InlineSegment, NoteKind, PageFieldKind,
-    ParagraphAlign, SectionBreakType, SectionSetup, StyledRunInput, VertAlign, WrapSide,
+    ParagraphAlign, ParagraphData, SectionBreakType, SectionSetup, StyledRunInput, TableData,
+    VertAlign, WrapSide,
 };
 use cosmic_text::{Buffer, Cursor, Edit, FontSystem};
 
 use super::image::{CachedImagePayload, ImageItem, EMU_PER_PX, IMAGE_GAP};
 use super::layout::{
     normalize_runs, runs_from_segments, twips_to_px, BlockId, BoxJoin, BoxPaint, CanvasBlock,
-    Focus, InlineAnchorKind, MarkupView, ParaBlock, ParaFlow,
+    Focus, InlineAnchorKind, MarkupView, ParaBlock, ParaFlow, StyleLook,
 };
 use super::math_layout::{layout_equation, MathBox};
-use super::table::{TableBlock, TableCellBlock, TableRowBlock};
+use super::table::{CellChild, TableBlock, TableCellBlock, TableRowBlock};
 
 /// Vertical gap between two sheets in the stacked page view.
 pub const PAGE_GAP_PX: i32 = 24;
@@ -56,7 +57,31 @@ pub struct PageHeaderFooter {
     pub slot: HeaderFooterSlot,
     /// `(x, y, w, h)` in logical 96 dpi px relative to sheet top-left.
     pub rect_px: (i32, i32, i32, i32),
-    pub paragraphs: Vec<ResolvedStoryPara>,
+    /// The paragraphs and tables of the story, top to bottom.
+    pub blocks: Vec<StoryBlock>,
+}
+
+impl PageHeaderFooter {
+    /// The paragraphs of the story outside its tables, top to bottom.
+    pub fn paragraphs(&self) -> impl Iterator<Item = &ResolvedStoryPara> {
+        self.blocks.iter().filter_map(|block| match block {
+            StoryBlock::Paragraph(para) => Some(para),
+            StoryBlock::Table { .. } => None,
+        })
+    }
+}
+
+/// One paragraph or table of a header or footer, `y_offset_px` below the top of the story.
+#[allow(clippy::large_enum_variant)] // A page has a handful of these.
+pub enum StoryBlock {
+    Paragraph(ResolvedStoryPara),
+    Table {
+        y_offset_px: i32,
+        shaped: PaginatedTable,
+        /// The cells as read from the story, page fields expanded: what the table painters
+        /// take the shading, borders and images from.
+        source: TableBlock,
+    },
 }
 
 /// Footnote slice placed at the bottom of a page, or endnote slice placed after the last body
@@ -1050,6 +1075,194 @@ fn story_para(
 /// The media parts read during one pagination, by part path; `None` for one that is missing.
 type ImageCache = HashMap<String, Option<CachedImagePayload>>;
 
+/// The runs of story paragraph `p` after `runs`, each page field as the text `field` gives
+/// it, and with `media` its inline images, read from the part of the story.
+fn story_content(
+    p: &ParagraphData,
+    mut runs: Vec<StyledRunInput>,
+    field: &dyn Fn(PageFieldKind) -> String,
+    media: &mut Option<(&DocxDocument, &mut ImageCache)>,
+) -> (Vec<StyledRunInput>, Vec<ImageItem>) {
+    let mut images = Vec::new();
+    for seg in &p.segments {
+        match (seg, &mut *media) {
+            (InlineSegment::PageField { field: kind }, _) => {
+                let style = runs.last().cloned().unwrap_or_default();
+                let text = field(*kind);
+                runs.push(StyledRunInput { text, ..style });
+            }
+            (
+                InlineSegment::Image {
+                    drawing_index,
+                    part_path,
+                    name,
+                    width_emu,
+                    height_emu,
+                    ..
+                },
+                Some((docx, cache)),
+            ) => {
+                let payload = part_path.as_deref().and_then(|path| {
+                    let read = || {
+                        let bytes = docx.read_part_bytes(path).ok()?;
+                        Some(CachedImagePayload::new(path, bytes))
+                    };
+                    cache.entry(path.to_string()).or_insert_with(read).as_ref()
+                });
+                let size = (*width_emu, *height_emu);
+                images.push(ImageItem::from_cached_payload(
+                    BlockId(0),
+                    *drawing_index,
+                    name.clone(),
+                    size,
+                    payload,
+                ));
+            }
+            (other, _) => runs.extend(runs_from_segments(std::slice::from_ref(other))),
+        }
+    }
+    normalize_runs(&mut runs);
+    (runs, images)
+}
+
+/// The block that draws table `data` of a header or footer, the tables nested in it too:
+/// what the file gives its rows and cells, with the page fields of every cell paragraph as the
+/// text `field` gives them and its inline images read from the part of the story.
+fn build_story_table(
+    fonts: &mut FontSystem,
+    docx: &DocxDocument,
+    cache: &mut ImageCache,
+    data: &TableData,
+    field: &dyn Fn(PageFieldKind) -> String,
+) -> TableBlock {
+    let mut rows = Vec::with_capacity(data.rows.len());
+    let mut cols = data.grid_cols_dxa.len();
+    for row in &data.rows {
+        let mut cells = Vec::with_capacity(row.cells.len());
+        let mut span = usize::from(row.grid_before);
+        for cell in &row.cells {
+            span += usize::from(cell.grid_span.max(1));
+            let (mut paras, mut nested_tables, mut order) = (Vec::new(), Vec::new(), Vec::new());
+            for block in &cell.blocks {
+                match block {
+                    BodyBlock::Paragraph(p) => {
+                        let mut media = Some((docx, &mut *cache));
+                        let (runs, images) = story_content(p, Vec::new(), field, &mut media);
+                        let mut para =
+                            ParaBlock::new(fonts, BlockId(0), runs, p.align, None, 100.0);
+                        para.indent.clone_from(&p.indent);
+                        para.spacing.clone_from(&p.spacing);
+                        para.tabs.clone_from(&p.tabs);
+                        para.borders.clone_from(&p.borders);
+                        para.shading.clone_from(&p.shading);
+                        para.look = StyleLook::File;
+                        para.list = p.list.as_ref().map(Into::into);
+                        para.images = images;
+                        order.push(CellChild::Para(paras.len()));
+                        paras.push(para);
+                    }
+                    BodyBlock::Table(t) => {
+                        order.push(CellChild::Table(nested_tables.len()));
+                        nested_tables.push(build_story_table(fonts, docx, cache, t, field));
+                    }
+                }
+            }
+            if paras.is_empty() {
+                let align = ParagraphAlign::Left;
+                paras.push(ParaBlock::new(
+                    fonts,
+                    BlockId(0),
+                    Vec::new(),
+                    align,
+                    None,
+                    100.0,
+                ));
+            }
+            cells.push(TableCellBlock {
+                id: BlockId(0),
+                grid_span: cell.grid_span,
+                v_merge: cell.v_merge,
+                shading: cell.shading.clone(),
+                v_align: cell.v_align,
+                borders: cell.borders.clone(),
+                resolved_style: cell.resolved_style.as_deref().cloned(),
+                paras,
+                nested_tables,
+                order,
+            });
+        }
+        cols = cols.max(span);
+        rows.push(TableRowBlock {
+            id: BlockId(0),
+            grid_before: row.grid_before,
+            tbl_header: row.tbl_header,
+            cant_split: row.cant_split,
+            cells,
+        });
+    }
+    TableBlock {
+        id: BlockId(0),
+        orig_path: None,
+        grid_cols_dxa: data.grid_cols_dxa.clone(),
+        width: data.width,
+        col_ids: vec![BlockId(0); cols],
+        rows,
+        has_merged_cells: false,
+        borders: data.borders.clone(),
+        footprints: Vec::new(),
+        y_top: 0,
+        height: 0,
+        col_xs: Vec::new(),
+        col_ws: Vec::new(),
+        row_ys: Vec::new(),
+        row_hs: Vec::new(),
+    }
+}
+
+/// The paragraphs and tables `blocks` of a header or footer in the order the file has them,
+/// shaped `width` px wide and stacked.
+fn story_blocks(
+    fonts: &mut FontSystem,
+    blocks: &[BodyBlock],
+    width: i32,
+    field: &dyn Fn(PageFieldKind) -> String,
+    (docx, cache): (&DocxDocument, &mut ImageCache),
+) -> Vec<StoryBlock> {
+    let (mut out, mut y) = (Vec::new(), 0);
+    for block in blocks {
+        match block {
+            BodyBlock::Paragraph(_) => {
+                let (one, media) = (std::slice::from_ref(block), Some((docx, &mut *cache)));
+                for mut para in story(fonts, one, width, field, None, media) {
+                    para.y_offset_px = y;
+                    y += para.height_px;
+                    out.push(StoryBlock::Paragraph(para));
+                }
+            }
+            BodyBlock::Table(data) => {
+                let source = build_story_table(fonts, docx, cache, data, field);
+                let shaped = shape_table(fonts, &source, width, MarkupView::NoMarkup);
+                let y_offset_px = y;
+                y += shaped.total_h_px;
+                out.push(StoryBlock::Table {
+                    y_offset_px,
+                    shaped,
+                    source,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn story_blocks_height(blocks: &[StoryBlock]) -> i32 {
+    let height = |block: &StoryBlock| match block {
+        StoryBlock::Paragraph(para) => para.height_px,
+        StoryBlock::Table { shaped, .. } => shaped.total_h_px,
+    };
+    blocks.iter().map(height).sum()
+}
+
 /// The paragraphs of a header, footer or note shaped `width` px wide and stacked. `field` gives
 /// the text of a page field; `mark` is the note's own mark, set small before its text. With
 /// `media` the inline images of the story are laid out below the text of their paragraphs; a
@@ -1086,45 +1299,7 @@ fn story(
                 ..StyledRunInput::default()
             });
         }
-        let mut images = Vec::new();
-        for seg in &p.segments {
-            match (seg, &mut media) {
-                (InlineSegment::PageField { field: kind }, _) => {
-                    let style = runs.last().cloned().unwrap_or_default();
-                    let text = field(*kind);
-                    runs.push(StyledRunInput { text, ..style });
-                }
-                (
-                    InlineSegment::Image {
-                        drawing_index,
-                        part_path,
-                        name,
-                        width_emu,
-                        height_emu,
-                        ..
-                    },
-                    Some((docx, cache)),
-                ) => {
-                    let payload = part_path.as_deref().and_then(|path| {
-                        let read = || {
-                            let bytes = docx.read_part_bytes(path).ok()?;
-                            Some(CachedImagePayload::new(path, bytes))
-                        };
-                        cache.entry(path.to_string()).or_insert_with(read).as_ref()
-                    });
-                    let size = (*width_emu, *height_emu);
-                    images.push(ImageItem::from_cached_payload(
-                        BlockId(0),
-                        *drawing_index,
-                        name.clone(),
-                        size,
-                        payload,
-                    ));
-                }
-                (other, _) => runs.extend(runs_from_segments(std::slice::from_ref(other))),
-            }
-        }
-        normalize_runs(&mut runs);
+        let (runs, mut images) = story_content(p, runs, field, &mut media);
         let bare = !images.is_empty() && runs.iter().all(|r| r.text.is_empty());
         let mut para = story_para(fonts, runs, p.align, width);
         let mut bottom = if bare { -IMAGE_GAP } else { para.height_px };
@@ -1298,17 +1473,24 @@ fn resolve_slot_refs(
     (slot, found(true), found(false))
 }
 
-/// `story` shows the page count of the document or of its section.
+/// `story` shows the page count of the document or of its section, in a table cell or not.
 fn uses_totals(story: &HeaderFooterRef) -> bool {
-    let total = |seg: &InlineSegment| {
-        let InlineSegment::PageField { field } = seg else {
-            return false;
+    fn shown(blocks: &[BodyBlock]) -> bool {
+        let total = |seg: &InlineSegment| {
+            let InlineSegment::PageField { field } = seg else {
+                return false;
+            };
+            *field != PageFieldKind::Page
         };
-        *field != PageFieldKind::Page
-    };
-    let shows =
-        |b: &BodyBlock| matches!(b, BodyBlock::Paragraph(p) if p.segments.iter().any(total));
-    story.blocks.iter().any(shows)
+        blocks.iter().any(|block| match block {
+            BodyBlock::Paragraph(p) => p.segments.iter().any(total),
+            BodyBlock::Table(t) => {
+                let mut cells = t.rows.iter().flat_map(|row| &row.cells);
+                cells.any(|cell| shown(&cell.blocks))
+            }
+        })
+    }
+    shown(&story.blocks)
 }
 
 /// The header and the footer of a sheet of section `at` with page number `num`, which is the
@@ -1336,13 +1518,13 @@ fn sheet_stories(
         PageFieldKind::SectionPages => totals.1.to_string(),
     };
     let mut shape = |found: Option<&HeaderFooterRef>| {
-        let media = Some((docx, &mut *images));
-        found.map(|found| story(fonts, &found.blocks, g.content_w, &field, None, media))
+        let media = (docx, &mut *images);
+        found.map(|found| story_blocks(fonts, &found.blocks, g.content_w, &field, media))
     };
     let (header, footer) = (shape(header), shape(footer));
     let (head_h, foot_h) = (
-        header.as_deref().map(stack_height),
-        footer.as_deref().map(stack_height),
+        header.as_deref().map(story_blocks_height),
+        footer.as_deref().map(story_blocks_height),
     );
     let head_y = twips_to_px(m.header_twips as i32);
     let foot_gap = twips_to_px(m.footer_twips as i32);
@@ -1354,14 +1536,14 @@ fn sheet_stories(
     if let Some(h) = foot_h.filter(|_| m.bottom_twips >= 0) {
         bottom = bottom.max(foot_gap + h);
     }
-    let placed = |kind, paragraphs: Option<Vec<ResolvedStoryPara>>, y: i32| {
-        let paragraphs = paragraphs?;
-        let h = stack_height(&paragraphs);
+    let placed = |kind, blocks: Option<Vec<StoryBlock>>, y: i32| {
+        let blocks = blocks?;
+        let h = story_blocks_height(&blocks);
         Some(PageHeaderFooter {
             kind,
             slot,
             rect_px: (g.left, y, g.content_w, h),
-            paragraphs,
+            blocks,
         })
     };
     let foot_y = g.height_px - foot_gap - foot_h.unwrap_or(0);
