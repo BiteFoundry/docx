@@ -284,7 +284,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_set_paragraph",
-                "Replace one paragraph's text with a single styled run or with runs, or without both change only its style and paragraph properties (align, spacing, indent, page_break_before, keep_next, keep_lines, widow_control, shading, borders, tabs) and list while keeping the existing runs, and save in place, or to output_path when given. style alone changes nothing but the paragraph style. A paragraph that already has tracked changes, or any paragraph when track_changes is true, records the edit as a tracked change by author. Fails without writing on a digitally signed document unless strip_signatures is true",
+                "Replace one paragraph's text with text (one styled run) or runs. Omit both to keep the existing runs when changing paragraph style, properties or list. If the paragraph already has tracked changes or track_changes is true, text insertions and deletions are recorded under author. Style, paragraph properties, lists and run formatting apply directly. Saves in place or to output_path. Fails without writing on a digitally signed document unless strip_signatures is true",
                 schema(
                     merged(json!({
                         "path": path,
@@ -313,7 +313,7 @@ impl DocxMcp {
                         "space_after_pt": { "type": "number", "minimum": 0, "maximum": 1584, "description": "Space after the paragraph in points" },
                         "line_spacing": { "type": "number", "minimum": 0.5, "maximum": 10, "description": "Line spacing as a multiple of single spacing, e.g. 1.5" },
                         "indent_left_pt": { "type": "number", "minimum": -720, "maximum": 720, "description": "Left indent in points" },
-                        "track_changes": { "type": "boolean", "default": false, "description": "Record the edit as a tracked change even when the paragraph has no tracked changes yet" },
+                        "track_changes": { "type": "boolean", "default": false, "description": "Track text insertions and deletions from text or runs. Paragraphs with existing tracked changes do this automatically. Style, paragraph properties, lists and run formatting apply directly" },
                         "author": author,
                         "strip_signatures": strip_signatures
                     }), set_look),
@@ -520,7 +520,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_comments_edit",
-                "Add a comment on a paragraph or character range, reply to a comment, resolve or reopen one, or delete one, and save in place, or to output_path when given",
+                "Add a comment on a paragraph or character range, reply to a comment, resolve or reopen one, or delete it with its replies. Saves in place or to output_path",
                 schema(
                     json!({
                         "path": path,
@@ -806,7 +806,7 @@ impl DocxMcp {
                                 "required": ["op"]
                             }
                         },
-                        "track_changes": { "type": "boolean", "default": false, "description": "Record every op as a tracked change by author; a whole table cannot be removed that way" },
+                        "track_changes": { "type": "boolean", "default": false, "description": "Track paragraph text edits and paragraph insertions and deletions by author. Style, paragraph properties, lists, run formatting and table edits apply directly. Deleting a whole table with tracking enabled fails the batch" },
                         "author": author,
                         "strip_signatures": strip_signatures,
                         "force_unprotect": force_unprotect,
