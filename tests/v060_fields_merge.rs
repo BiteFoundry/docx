@@ -914,7 +914,7 @@ fn toc_update_writes_two_digit_and_formatted_page_numbers() {
         (toc.switches.as_str(), toc.existing_entries),
         (TOC_SWITCHES, 3)
     );
-    assert_eq!(toc_pages(&wrapped).len(), 3);
+    assert_eq!(toc_pages(&wrapped), ["2", "3", "4"]);
 }
 
 #[tokio::test]
