@@ -782,6 +782,7 @@ fn copy_para(
     p.preedit = src.preedit;
     p.images.clone_from(&src.images);
     p.runs.clone_from(&src.runs);
+    p.empty_style.clone_from(&src.empty_style);
     let unedited = || src.runs == runs_from_segments(&src.revision_segments);
     if markup == MarkupView::All && src.has_revisions && unedited() {
         let shown = |seg: &InlineSegment| match seg {
@@ -1060,13 +1061,19 @@ fn story(
         let mut runs = Vec::new();
         if let Some(mark) = mark.filter(|_| out.is_empty()) {
             let spaced = p.text.starts_with(char::is_whitespace);
+            // The mark is set in the font of the text it stands before.
+            let font = runs_from_segments(&p.segments)
+                .into_iter()
+                .find_map(|r| r.font);
             runs.push(StyledRunInput {
                 text: mark.to_string(),
                 vert_align: Some(VertAlign::Superscript),
+                font: font.clone(),
                 ..StyledRunInput::default()
             });
             runs.push(StyledRunInput {
                 text: if spaced { "" } else { " " }.to_string(),
+                font,
                 ..StyledRunInput::default()
             });
         }

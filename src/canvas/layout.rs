@@ -2,6 +2,7 @@
 //! diff that turns the edited document into save operations.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
@@ -27,6 +28,67 @@ use super::undo::{UndoBlockData, UndoCell, UndoCellPara, UndoPara, UndoRow};
 pub struct BlockId(pub u64);
 
 pub const DEFAULT_FONT: &str = "Malgun Gothic";
+/// The proportional families that set text whose own font is unset or not installed, in order
+/// of preference.
+const DEFAULT_FAMILIES: [&str; 7] = [
+    DEFAULT_FONT,
+    "맑은 고딕",
+    "Carlito",
+    "Liberation Sans",
+    "Apple SD Gothic Neo",
+    "Noto Sans CJK KR",
+    "DejaVu Sans",
+];
+
+/// The font families of a host by lowercase name, each as its font file spells it: the font
+/// database and the shaper match a family name letter for letter.
+pub struct InstalledFonts(HashMap<String, String>);
+
+impl InstalledFonts {
+    /// The families of `fonts`, listed once for each number of faces a font system holds.
+    pub fn of(fonts: &FontSystem) -> &'static Self {
+        static SEEN: Mutex<Vec<(usize, &'static InstalledFonts)>> = Mutex::new(Vec::new());
+        let faces = fonts.db().len();
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&(_, known)) = seen.iter().find(|known| known.0 == faces) {
+            return known;
+        }
+        let mut names = HashMap::new();
+        for (name, _) in fonts.db().faces().flat_map(|face| &face.families) {
+            names
+                .entry(name.to_lowercase())
+                .or_insert_with(|| name.clone());
+        }
+        let known: &'static Self = Box::leak(Box::new(Self(names)));
+        seen.push((faces, known));
+        known
+    }
+
+    /// The family that draws text set in font `requested`: that font when it is installed,
+    /// however its name is capitalised, else the first installed font of its kind, else the
+    /// default family. Only what is drawn takes it; the runs keep the font as written.
+    pub fn family(&'static self, requested: Option<&str>) -> Family<'static> {
+        let installed = |name: &str| self.0.get(&name.to_lowercase()).map(String::as_str);
+        if let Some(own) = requested.and_then(installed) {
+            return Family::Name(own);
+        }
+        let kind: &[&str] = match requested.map(str::to_lowercase).as_deref() {
+            Some("calibri") => &["Carlito", "Liberation Sans", "DejaVu Sans", "Noto Sans"],
+            Some("cambria") => &["Caladea", "Liberation Serif", "DejaVu Serif"],
+            Some("arial" | "helvetica") => &["Liberation Sans", "Carlito", "DejaVu Sans"],
+            Some("times new roman" | "times") => &["Liberation Serif", "Caladea", "DejaVu Serif"],
+            Some("courier new" | "consolas") => &["Liberation Mono", "DejaVu Sans Mono"],
+            Some("malgun gothic" | "맑은 고딕") => &["Noto Sans CJK KR", "Apple SD Gothic Neo"],
+            _ => &[],
+        };
+        let first = |names: &[&str]| names.iter().find_map(|name| installed(name));
+        match first(kind) {
+            Some(name) => Family::Name(name),
+            None if kind.first() == Some(&"Liberation Mono") => Family::Monospace,
+            None => first(&DEFAULT_FAMILIES).map_or(Family::SansSerif, Family::Name),
+        }
+    }
+}
 pub const DEFAULT_HALF_PT: u16 = 22;
 /// Vertical gap between blocks in pixels.
 pub const BLOCK_GAP: i32 = 8;
@@ -128,6 +190,7 @@ struct ParaCx<'a> {
     spacing: Option<&'a ParagraphSpacing>,
     cell: CellText<'a>,
     look: StyleLook,
+    fonts: &'static InstalledFonts,
 }
 
 /// `ch` as capitals show it. A letter whose capital takes another number of bytes stays as it
@@ -521,7 +584,8 @@ fn run_px(run: &StyledRunInput, cx: ParaCx<'_>) -> f32 {
 }
 
 /// Font size and line height of `run`: super- and subscript are set smaller, and the
-/// paragraph's line spacing (a multiple of the natural height, or exact twips) sets the height.
+/// paragraph's line spacing (a multiple of the natural height, at least so many twips, or
+/// exactly so many) sets the height.
 fn run_metrics(run: &StyledRunInput, cx: ParaCx<'_>) -> Metrics {
     let px = run_px(run, cx);
     let natural = (px * 1.55).round();
@@ -532,6 +596,7 @@ fn run_metrics(run: &StyledRunInput, cx: ParaCx<'_>) -> Metrics {
         Some((line, None | Some("auto"))) => {
             (natural * (line as f32 / 240.0).clamp(0.8, 3.0)).round()
         }
+        Some((line, Some("atLeast"))) => natural.max(twips_to_px(line as i32) as f32),
         Some((line, _)) => (twips_to_px(line as i32) as f32).max(1.0),
         None => natural,
     };
@@ -582,7 +647,7 @@ fn run_attrs<'a>(run: &'a StyledRunInput, cx: ParaCx<'a>) -> Attrs<'a> {
     let color = color.and_then(parse_hex_color);
     let color = color.or(run.hyperlink.is_some().then_some(LINK_COLOR));
     let mut attrs = Attrs::new()
-        .family(Family::Name(font.unwrap_or(DEFAULT_FONT)))
+        .family(cx.fonts.family(font))
         .metrics(run_metrics(run, cx))
         .metadata(highlight << 2 | vert | shade | if bold { META_BOLD } else { 0 })
         .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
@@ -864,7 +929,7 @@ pub struct ParaBlock {
     pub cell_style: Option<TableCellResolvedStyle>,
     pub editor: Editor<'static>,
     /// Style used while the paragraph has no text.
-    empty_style: StyledRunInput,
+    pub(super) empty_style: StyledRunInput,
     /// Byte range of the Hangul syllable being composed, drawn underlined.
     pub preedit: Option<(usize, usize)>,
     /// Inline images, drawn below the text.
@@ -1089,6 +1154,7 @@ impl ParaBlock {
             spacing: self.spacing.as_ref(),
             cell: self.cell_style.as_ref(),
             look: self.look,
+            fonts: InstalledFonts::of(fonts),
         };
         let base = self.runs.first().unwrap_or(&self.empty_style);
         let (mut text, mut deleted) = (String::new(), Vec::new());
@@ -1215,6 +1281,19 @@ impl ParaBlock {
             .map_or_else(|| self.empty_style.clone(), style_of)
     }
 
+    /// The font written for the character before `offset`, else the one of the cell's table
+    /// style: what a list marker, at offset 0, or a note mark at `offset` is set in.
+    pub fn font_at(&self, offset: usize) -> Option<&str> {
+        let mut end = 0;
+        let holds = |run: &&StyledRunInput| {
+            end += run.text.len();
+            offset <= end
+        };
+        let run = self.runs.iter().find(holds).or(self.runs.last());
+        let font = run.unwrap_or(&self.empty_style).font.as_deref();
+        font.or(self.cell_style.as_ref().and_then(|c| c.font.as_deref()))
+    }
+
     /// Byte range of the run that holds the character before `offset`.
     pub fn run_span(&self, offset: usize) -> Option<(usize, usize)> {
         let mut start = 0;
@@ -1289,14 +1368,14 @@ impl ParaBlock {
                 break;
             }
             self.tab_fit = fit;
-            self.set_text();
+            self.set_text(InstalledFonts::of(fonts));
             self.editor.shape_as_needed(fonts, false);
         }
     }
 
     /// Re-lays the paragraph out from `runs`; the caller places the caret afterwards.
     pub(super) fn rebuild(&mut self, fonts: &mut FontSystem) {
-        self.set_text();
+        self.set_text(InstalledFonts::of(fonts));
         self.editor.set_selection(Selection::None);
         self.editor.set_cursor(Cursor::new(0, 0));
         self.editor.shape_as_needed(fonts, false);
@@ -1304,7 +1383,7 @@ impl ParaBlock {
 
     /// Gives the editor what is drawn for `runs`: the same bytes line for line, in capitals
     /// where a run shows capitals and with each tab as wide as `tab_fit` has it.
-    fn set_text(&mut self) {
+    fn set_text(&mut self, fonts: &'static InstalledFonts) {
         // A paragraph as loaded has the look of its style in its runs; one without runs has not.
         let look = match self.look {
             StyleLook::File if self.runs.is_empty() => StyleLook::Fresh,
@@ -1315,6 +1394,7 @@ impl ParaBlock {
             spacing: self.spacing.as_ref(),
             cell: self.cell_style.as_ref(),
             look,
+            fonts,
         };
         let base = self.runs.first().unwrap_or(&self.empty_style);
         let base_attrs = run_attrs(base, cx);
@@ -1448,7 +1528,7 @@ pub fn watermark_buffer(
     mark: &WatermarkSpec,
     (page_w, page_h): (f32, f32),
 ) -> (Buffer, f32, f32) {
-    let attrs = Attrs::new().family(Family::Name(mark.font.as_deref().unwrap_or(DEFAULT_FONT)));
+    let attrs = Attrs::new().family(InstalledFonts::of(fonts).family(mark.font.as_deref()));
     let mut shape = |size: f32| {
         let mut buffer = Buffer::new(fonts, Metrics::new(size, size * 1.2));
         buffer.set_text(mark.text.trim(), &attrs, Shaping::Advanced, None);

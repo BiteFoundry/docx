@@ -13,7 +13,7 @@ use bitefoundry_docx::{
 };
 use bitefoundry_runtime::canonicalize_existing_ancestor;
 use cosmic_text::{
-    fontdb, Attrs, Buffer, Color, Family, FontSystem, LayoutRun, Metrics, Shaping, UnderlineStyle,
+    fontdb, Attrs, Buffer, Color, FontSystem, LayoutRun, Metrics, Shaping, UnderlineStyle,
 };
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{LinkAnnotation, Target};
@@ -33,8 +33,8 @@ use serde::Serialize;
 
 use crate::canvas::layout::{
     glyph_highlight, glyph_shading, run_leaders, watermark_buffer, BoxPaint, CanvasBlock,
-    CanvasDoc, InlineAnchor, InlineAnchorKind, MarkupView, ParaBlock, DEFAULT_FONT, DELETED_COLOR,
-    INK,
+    CanvasDoc, InlineAnchor, InlineAnchorKind, InstalledFonts, MarkupView, ParaBlock,
+    DELETED_COLOR, INK,
 };
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
@@ -415,18 +415,18 @@ impl Painter<'_> {
         drawn
     }
 
-    /// Draws one line of `text` with its top at `y` px: its left end at `x`, or with `right` its
-    /// right end.
+    /// Draws one line of `text`, set in `font`, with its top at `y` px: its left end at `x`, or
+    /// with `right` its right end.
     fn label(
         &mut self,
         surface: &mut Surface<'_>,
-        text: &str,
+        (text, font): (&str, Option<&str>),
         metrics: Metrics,
         (x, y): (f32, f32),
         right: bool,
     ) -> Result<()> {
         let mut label = Buffer::new(self.fonts, metrics);
-        let attrs = Attrs::new().family(Family::Name(DEFAULT_FONT));
+        let attrs = Attrs::new().family(InstalledFonts::of(self.fonts).family(font));
         label.set_text(text, &attrs, Shaping::Advanced, None);
         label.shape_until_scroll(self.fonts, false);
         for run in label.layout_runs() {
@@ -469,11 +469,12 @@ impl Painter<'_> {
         }
         let marks = anchors.iter().filter_map(|a| match &a.kind {
             InlineAnchorKind::NoteRef { display_mark, .. } => {
-                Some((to_shaped(a.byte_offset), display_mark))
+                let font = own.and_then(|(p, _)| p.font_at(a.byte_offset));
+                Some((to_shaped(a.byte_offset), (display_mark.as_str(), font)))
             }
             _ => None,
         });
-        let marks: Vec<(usize, &String)> = marks.collect();
+        let marks: Vec<(usize, (&str, Option<&str>))> = marks.collect();
         let small = buffer.metrics().font_size * 0.65;
         for (i, run) in buffer.layout_runs().enumerate() {
             if !lines.contains(&i) {
@@ -543,7 +544,7 @@ impl Painter<'_> {
                 let end = || extent(&|_| true).map_or(0.0, |e| e.1);
                 if let Some(x) = before.or_else(|| ends_line.then(end)) {
                     let metrics = Metrics::new(small, small * 1.2);
-                    self.label(surface, mark, metrics, (ox + x, top), false)?;
+                    self.label(surface, *mark, metrics, (ox + x, top), false)?;
                 }
             }
         }
@@ -631,8 +632,9 @@ impl Painter<'_> {
                     self.revision_bar(surface, p, (edge(f.col_start) + 3, y, para.height_px));
                     let (x, y) = (x as f32, y as f32);
                     if let Some(list) = p.list.as_ref().filter(|_| first == 0) {
-                        let metrics = para.buffer.metrics();
-                        self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
+                        let (marker, metrics) =
+                            ((&*list.marker, p.font_at(0)), para.buffer.metrics());
+                        self.label(surface, marker, metrics, (x - 6.0, y), true)?;
                     }
                     let src = (&p.runs[..], &p.inline_anchors[..], Some((p, false)));
                     self.text(surface, &para.buffer, src, lines, (x, y))?;
@@ -796,8 +798,9 @@ impl Painter<'_> {
                     let bar_x = slice.x_px - para.left_indent_px - 12;
                     self.revision_bar(surface, src, (bar_x, slice.y_px, slice.h_px));
                     if let Some(list) = src.list.as_ref().filter(|_| *is_first) {
-                        let metrics = para.buffer.metrics();
-                        self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
+                        let (marker, metrics) =
+                            ((&*list.marker, src.font_at(0)), para.buffer.metrics());
+                        self.label(surface, marker, metrics, (x - 6.0, y), true)?;
                     }
                     let text = (&src.runs[..], &src.inline_anchors[..], Some((src, true)));
                     self.text(surface, &para.buffer, text, *line_start..*line_end, (x, y))?;
