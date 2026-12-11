@@ -1552,6 +1552,14 @@ fn paint_pages(
             for para in &story.paragraphs {
                 let at = (x, y + para.y_offset_px);
                 painter.text(&para.buffer, at, 0..usize::MAX, story_ink);
+                for image in &para.images {
+                    let (ix, iy, iw, ih) = image.rect;
+                    let rect = (at.0 + ix, at.1 + iy, iw, ih);
+                    match &image.pixels {
+                        Some(pixels) => blit(painter.rgba, w, h, rect, pixels),
+                        None => painter.placeholder(rect, image),
+                    }
+                }
             }
         }
         let cx = PageCx {
