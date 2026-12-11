@@ -2,8 +2,11 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
+use crate::index::{DocIndex, ScanStats};
 use bitefoundry_docx::StyleSummary;
+use bitefoundry_runtime::sanitize_terminal_inline;
 use cosmic_text::fontdb::Database;
 use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -16,8 +19,20 @@ pub struct FileEntry {
     pub snippet: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilePickerMode {
+    #[default]
+    Browse,
+    Search,
+}
+
 #[derive(Default)]
 pub struct FilePicker {
+    pub mode: FilePickerMode,
+    index: Option<DocIndex>,
+    search_entries: Vec<FileEntry>,
+    scan_rx: Option<mpsc::Receiver<Result<ScanStats, String>>>,
+    scanning: bool,
     pub dir: PathBuf,
     pub entries: Vec<FileEntry>,
     pub query: String,
@@ -27,14 +42,133 @@ pub struct FilePicker {
 
 impl FilePicker {
     pub fn for_path(current_file: Option<&Path>) -> Self {
+        Self::for_path_with_index(current_file, None)
+    }
+
+    pub fn for_path_with_index(current_file: Option<&Path>, index: Option<DocIndex>) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let dir = current_file
             .and_then(Path::parent)
             .filter(|d| !d.as_os_str().is_empty())
             .map_or_else(|| cwd.clone(), |d| cwd.join(d));
-        let mut picker = Self::default();
+        let mut picker = Self {
+            index,
+            ..Self::default()
+        };
         picker.enter_dir(dir);
+        if let Some(index) = &picker.index {
+            if index.status().is_ok_and(|s| s.doc_count > 0) {
+                picker.toggle_mode();
+            }
+            picker.trigger_index_dir();
+        }
         picker
+    }
+
+    pub fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            FilePickerMode::Search => FilePickerMode::Browse,
+            FilePickerMode::Browse if self.index.is_some() => FilePickerMode::Search,
+            FilePickerMode::Browse => {
+                self.error = Some("Local document index is unavailable".into());
+                return;
+            }
+        };
+        if self.mode == FilePickerMode::Browse {
+            self.read_dir();
+        } else {
+            self.refresh_search();
+        }
+    }
+
+    pub fn refresh_search(&mut self) {
+        if self.mode != FilePickerMode::Search {
+            return;
+        }
+        let Some(index) = &self.index else { return };
+        self.search_entries.clear();
+        self.error = match index.search(&self.query, None, 50) {
+            Ok(hits) => {
+                self.search_entries.extend(hits.into_iter().map(|hit| {
+                    FileEntry {
+                        subtitle: hit.path.parent().map(crate::ops::shown),
+                        snippet: (!hit.snippet.is_empty())
+                            .then_some(hit.snippet)
+                            .or_else(|| (!hit.title.is_empty()).then_some(hit.title)),
+                        name: hit.file_name,
+                        path: hit.path,
+                        is_dir: false,
+                    }
+                }));
+                None
+            }
+            Err(err) => Some(err.to_string()),
+        };
+        self.clamp_selected();
+    }
+
+    pub fn trigger_index_dir(&mut self) {
+        if self.scanning {
+            return;
+        }
+        let Some(index) = self.index.clone() else {
+            self.error = Some("Local document index is unavailable".into());
+            return;
+        };
+        let dir = self.dir.clone();
+        let (tx, rx) = mpsc::channel();
+        self.scan_rx = Some(rx);
+        self.scanning = true;
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                index
+                    .scan_root(&dir, Some(6))
+                    .map_err(|err| err.to_string()),
+            );
+        });
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scanning
+    }
+
+    pub fn poll_scan(&mut self) -> Option<String> {
+        let result = match self.scan_rx.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(err) => Err(err.to_string()),
+        };
+        self.scan_rx = None;
+        self.scanning = false;
+        match self.mode {
+            FilePickerMode::Browse => self.read_dir(),
+            FilePickerMode::Search => self.refresh_search(),
+        }
+        Some(match result {
+            Ok(stats) => format!(
+                "Indexed {} docs ({} unchanged)",
+                stats.indexed, stats.unchanged
+            ),
+            Err(err) => {
+                let status = format!("Index failed: {}", sanitize_terminal_inline(&err));
+                self.error = Some(status.clone());
+                status
+            }
+        })
+    }
+
+    pub fn selected_preview(&self) -> Option<String> {
+        let text = if self.mode == FilePickerMode::Browse || self.error.is_some() {
+            self.location()
+        } else {
+            let entry = self.search_entries.get(self.selected)?;
+            let parent = entry.subtitle.as_deref().unwrap_or_default();
+            entry
+                .snippet
+                .as_ref()
+                .map_or_else(|| parent.to_owned(), |s| format!("{s} · {parent}"))
+        };
+        Some(sanitize_terminal_inline(&text).into_owned())
     }
 
     pub fn read_dir(&mut self) {
@@ -78,6 +212,9 @@ impl FilePicker {
     }
 
     pub fn matches(&self) -> Vec<&FileEntry> {
+        if self.mode == FilePickerMode::Search {
+            return self.search_entries.iter().collect();
+        }
         let needle = self.query.to_lowercase();
         self.entries
             .iter()

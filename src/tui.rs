@@ -38,9 +38,10 @@ use crate::{
         self,
         hangul::HangulComposer,
         layout::runs_from_paragraph,
-        picker::{open_confirmation, FilePicker},
+        picker::{open_confirmation, FilePicker, FilePickerMode},
         CanvasExit, CanvasLaunch,
     },
+    index::DocIndex,
     ops,
 };
 
@@ -145,6 +146,7 @@ pub enum Drawer {
 
 #[derive(PartialEq, Eq)]
 enum PromptKind {
+    FileSearch,
     Edit,
     Insert,
     SaveAs,
@@ -245,6 +247,7 @@ pub struct App {
     pub state: DocViewState,
     pub drawer: Option<Drawer>,
     file_picker: Option<FilePicker>,
+    index: Option<DocIndex>,
     bar_open_hit: Option<Rect>,
     pub(crate) doc_replaced: bool,
     /// Selected heading, comment or revision.
@@ -294,6 +297,25 @@ fn file_name(path: &Path) -> String {
 }
 
 impl App {
+    pub fn set_index(&mut self, index: Option<DocIndex>) {
+        self.index = index;
+    }
+
+    pub fn file_scan_active(&self) -> bool {
+        self.file_picker
+            .as_ref()
+            .is_some_and(FilePicker::is_scanning)
+    }
+
+    pub fn poll_file_scan(&mut self) -> bool {
+        if let Some(status) = self.file_picker.as_mut().and_then(FilePicker::poll_scan) {
+            self.status = Some(status);
+            self.drawer_hits.clear();
+            return true;
+        }
+        false
+    }
+
     pub fn open(path: &Path, styles: SemanticStyles) -> Result<Self> {
         let mut app = Self::from_doc(file_name(path), ops::open(path)?, styles, false, false);
         app.apply_view_state(Some(path.to_path_buf()), None);
@@ -330,6 +352,7 @@ impl App {
             state: DocViewState::new(),
             drawer: None,
             file_picker: None,
+            index: None,
             bar_open_hit: None,
             doc_replaced: false,
             selected: 0,
@@ -490,6 +513,10 @@ impl App {
             };
             let runs = runs_from_paragraph(self.paras()[idx]);
             text = runs.iter().flat_map(|r| r.text.chars()).collect();
+        } else if kind == PromptKind::FileSearch {
+            if let Some(picker) = &self.file_picker {
+                text.extend(picker.query.chars());
+            }
         }
         self.prompt = Some(Prompt {
             kind,
@@ -501,6 +528,7 @@ impl App {
     fn commit_prompt(&mut self, prompt: Prompt) {
         let text: String = prompt.text.iter().collect();
         match prompt.kind {
+            PromptKind::FileSearch => {}
             PromptKind::Edit => {
                 let Some(idx) = self.cursor_index() else {
                     return;
@@ -594,6 +622,9 @@ impl App {
                 self.dirty = false;
                 self.external_change = false;
                 self.doc_replaced = true;
+                if let Some(index) = &self.index {
+                    let _ = index.record_open(path);
+                }
                 self.status = Some(format!(
                     "Opened {}",
                     sanitize_terminal_inline(&ops::shown(path))
@@ -614,6 +645,9 @@ impl App {
                 self.external_change = false;
                 self.name = file_name(&path);
                 self.status = Some(format!("Saved {}", ops::shown(&path)));
+                if let Some(index) = &self.index {
+                    let _ = index.upsert_file(&path);
+                }
                 self.path = Some(path);
             }
             Err(err) => self.status = Some(format!("Save failed: {err:#}")),
@@ -686,7 +720,9 @@ impl App {
             KeyCode::Delete if p.caret < p.text.len() => {
                 p.text.remove(p.caret);
             }
-            KeyCode::Tab if p.kind != PromptKind::SaveAs => insert(&mut p, '\t'),
+            KeyCode::Tab if !matches!(p.kind, PromptKind::SaveAs | PromptKind::FileSearch) => {
+                insert(&mut p, '\t')
+            }
             KeyCode::Backspace if p.caret > 0 => {
                 p.caret -= 1;
                 p.text.remove(p.caret);
@@ -719,6 +755,21 @@ impl App {
             }
         }
         self.prompt = Some(p);
+        self.update_file_query();
+    }
+
+    fn update_file_query(&mut self) {
+        if let (Some(p), Some(picker)) = (&self.prompt, &mut self.file_picker) {
+            if p.kind == PromptKind::FileSearch && !picker.query.chars().eq(p.text.iter().copied())
+            {
+                picker.query = p.text.iter().collect();
+                picker.selected = 0;
+                picker.refresh_search();
+                self.drawer_offset = 0;
+                self.drawer_hits.clear();
+                self.status = None;
+            }
+        }
     }
 
     fn drawer_len(&self) -> usize {
@@ -785,7 +836,7 @@ impl App {
         self.quit_armed = false;
         self.drawer = (self.drawer != Some(drawer)).then_some(drawer);
         self.file_picker = (self.drawer == Some(Drawer::Files))
-            .then(|| FilePicker::for_path(self.path.as_deref()));
+            .then(|| FilePicker::for_path_with_index(self.path.as_deref(), self.index.clone()));
         self.drawer_hits.clear();
         self.selected = 0;
         self.drawer_offset = 0;
@@ -877,7 +928,19 @@ impl App {
         if let Some(picker) = &mut self.file_picker {
             match key.code {
                 KeyCode::Esc => self.toggle(Drawer::Files),
-                KeyCode::Backspace => {
+                KeyCode::Tab => {
+                    picker.toggle_mode();
+                    self.drawer_offset = 0;
+                    self.drawer_hits.clear();
+                }
+                KeyCode::Char('/') => {
+                    if picker.mode == FilePickerMode::Browse {
+                        picker.toggle_mode();
+                    }
+                    self.open_prompt(PromptKind::FileSearch);
+                }
+                KeyCode::Char('r' | 'R') => picker.trigger_index_dir(),
+                KeyCode::Backspace if picker.mode == FilePickerMode::Browse => {
                     picker.up();
                     self.drawer_offset = 0;
                     self.drawer_hits.clear();
@@ -987,13 +1050,17 @@ impl App {
             self.composer.flush();
             let text = match p.kind {
                 PromptKind::SaveAs => text.lines().next().unwrap_or_default(),
+                PromptKind::FileSearch => text.split(['\r', '\n']).next().unwrap_or_default(),
                 _ => text.trim_end_matches(['\r', '\n']),
             };
-            let keep = |c: &char| matches!(c, '\t' | '\n') || !c.is_control();
+            let keep = |c: &char| {
+                !c.is_control() || (p.kind != PromptKind::FileSearch && matches!(c, '\t' | '\n'))
+            };
             let pasted: Vec<char> = text.chars().filter(keep).collect();
             p.caret += pasted.len();
             p.text
                 .splice(p.caret - pasted.len()..p.caret - pasted.len(), pasted);
+            self.update_file_query();
         }
     }
 
@@ -1177,6 +1244,14 @@ impl App {
                 .collect(),
         };
         let title = match drawer {
+            Drawer::Files
+                if self
+                    .file_picker
+                    .as_ref()
+                    .is_some_and(|p| p.mode == FilePickerMode::Search) =>
+            {
+                format!("Search {}", items.len())
+            }
             Drawer::Files => format!("Files {}", items.len()),
             Drawer::Outline => format!("Outline {}", items.len()),
             Drawer::Comments => format!("Comments {}", items.len()),
@@ -1210,6 +1285,7 @@ impl App {
     /// tab and a line break each show as one cell. Returns the caret column.
     fn draw_prompt(&self, p: &Prompt, buf: &mut Buffer, footer: Rect, fs: &FrameStyles) -> u16 {
         let what = match p.kind {
+            PromptKind::FileSearch => "file search",
             PromptKind::Edit => "edit",
             PromptKind::Insert => "new paragraph",
             PromptKind::SaveAs => "save as",
@@ -1223,7 +1299,12 @@ impl App {
         let shown = |c: char| match c {
             '\t' => '→',
             '\n' => '↵',
-            c if c.is_control() => '·',
+            c if c.is_control()
+                || (p.kind == PromptKind::FileSearch
+                    && sanitize_terminal_inline(c.encode_utf8(&mut [0; 4])).is_empty()) =>
+            {
+                '·'
+            }
             c => c,
         };
         let cells = |c: char| shown(c).width().unwrap_or(0) as u16;
@@ -1292,13 +1373,15 @@ impl App {
                 .set_stringn(footer.x, footer.y, &text, width, fs.accent)
                 .0;
         } else if let Some(picker) = &self.file_picker {
-            let location = picker.location();
+            let preview = picker
+                .selected_preview()
+                .unwrap_or_else(|| "No matching files".into());
             x = buf
                 .set_stringn(
                     footer.x,
                     footer.y,
-                    sanitize_terminal_inline(&location),
-                    width.saturating_sub(12),
+                    preview,
+                    width.saturating_sub(54).max(width / 3),
                     fs.muted,
                 )
                 .0;
@@ -1320,11 +1403,13 @@ impl App {
             if self.drawer == Some(Drawer::Files) {
                 &[
                     &[
-                        ("↑ ↓", "pick"),
+                        ("Tab", "mode"),
+                        ("/", "search"),
+                        ("r", "index"),
                         ("Enter", "open"),
-                        ("Backspace", "parent"),
                         ("Esc", "close"),
                     ],
+                    &[("/", "search"), ("Esc", "close")],
                     &[("Esc", "close")],
                 ]
             } else if self.drawer == Some(Drawer::Comments) {
@@ -1358,10 +1443,12 @@ fn run_text(app: &mut App) -> Result<()> {
     let mut terminal = open_resilient_stdout()?;
     let mut needs_draw = true;
     while !app.quit && !app.switch_to_canvas {
+        needs_draw |= app.poll_file_scan();
         if needs_draw {
             terminal.draw(|frame| app.draw(frame))?;
         }
-        if !event::poll(Duration::from_secs(1))? {
+        let timeout = Duration::from_millis(if app.file_scan_active() { 100 } else { 1000 });
+        if !event::poll(timeout)? {
             needs_draw = app.check_external_change();
             continue;
         }
@@ -1415,6 +1502,10 @@ pub fn run_interactive(
         Some(path) => ops::open(path)?,
         None => DocxDocument::create_blank()?,
     };
+    let index = DocIndex::open_default().ok();
+    if let (Some(index), Some(path)) = (&index, path) {
+        let _ = index.record_open(path);
+    }
     let mut path = path.map(Path::to_path_buf);
     let caps = if force_text_ui {
         detect_graphics_caps_auto()
@@ -1446,7 +1537,7 @@ pub fn run_interactive(
                 dirty,
                 view_state: view_state.take(),
             };
-            match canvas::run_canvas(doc, launch)? {
+            match canvas::run_canvas_with_index(doc, launch, index.clone())? {
                 CanvasExit::Quit => return Ok(()),
                 CanvasExit::SwitchToText {
                     doc: returned,
@@ -1479,6 +1570,7 @@ pub fn run_interactive(
                 .map_or_else(|| UNTITLED.to_string(), file_name);
             let styles = SemanticStyles::new(theme.clone());
             let mut app = App::from_doc(name, doc, styles, can_canvas, dirty);
+            app.set_index(index.clone());
             app.author.clone_from(&author);
             app.hangul_mode = hangul_mode;
             app.apply_view_state(path, view_state.as_ref());
