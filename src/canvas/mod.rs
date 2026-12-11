@@ -73,6 +73,12 @@ pub struct CanvasViewState {
     /// `Alt+D` and `F8`.
     pub dark_paper: bool,
     pub show_invisibles: bool,
+    /// `Alt+T` in the canvas, `t` in the text editor.
+    pub track_all_changes: bool,
+    /// The file as last read or written, and whether it changed on disk since; carried so an
+    /// `F6` round-trip does not measure the file again and lose the warning.
+    pub disk_stamp: Option<(SystemTime, u64)>,
+    pub external_change: bool,
 }
 
 impl Default for CanvasViewState {
@@ -86,6 +92,9 @@ impl Default for CanvasViewState {
             scroll_y_px: 0,
             dark_paper: false,
             show_invisibles: false,
+            track_all_changes: false,
+            disk_stamp: None,
+            external_change: false,
         }
     }
 }
@@ -547,7 +556,12 @@ impl CanvasApp {
             dragging: false,
             exit: None,
         };
+        let mut track_carried = false;
         if let Some(vs) = launch.view_state {
+            track_carried = vs.track_all_changes;
+            if vs.disk_stamp.is_some() || vs.external_change {
+                (app.disk_stamp, app.external_change) = (vs.disk_stamp, vs.external_change);
+            }
             app.view_mode = vs.view_mode;
             app.zoom_pct = vs.zoom_pct.clamp(75, 200);
             app.scroll_x_px = vs.scroll_x_px.max(0);
@@ -561,7 +575,8 @@ impl CanvasApp {
             app.clamp_scroll();
         }
         app.sync_style();
-        app.track_all_changes = matches!(app.lock(), Some((ProtectionKind::TrackedChanges, ..)));
+        app.track_all_changes =
+            matches!(app.lock(), Some((ProtectionKind::TrackedChanges, ..))) || track_carried;
         app
     }
 
@@ -631,6 +646,9 @@ impl CanvasApp {
             scroll_y_px: self.vt.scroll_y_px,
             dark_paper: self.dark_paper,
             show_invisibles: self.show_invisibles,
+            track_all_changes: self.track_all_changes,
+            disk_stamp: self.disk_stamp,
+            external_change: self.external_change,
         }
     }
 
@@ -3675,7 +3693,12 @@ impl CanvasApp {
             pending_edits: Vec::new(),
             hangul_mode: self.hangul_mode,
             dirty: false,
-            view_state: Some(self.view_state()),
+            // The file was just read again, so its stamp is measured afresh.
+            view_state: Some(CanvasViewState {
+                disk_stamp: None,
+                external_change: false,
+                ..self.view_state()
+            }),
         };
         let mut app = Self::new(docx, launch, (self.vt.term_w, self.vt.term_h));
         std::mem::swap(&mut app.clipboard, &mut self.clipboard);
@@ -4510,7 +4533,7 @@ impl CanvasApp {
 }
 
 /// Modification time and length of the file at `path`; `None` when there is none to read.
-fn disk_stamp(path: Option<&Path>) -> Option<(SystemTime, u64)> {
+pub(crate) fn disk_stamp(path: Option<&Path>) -> Option<(SystemTime, u64)> {
     let meta = std::fs::metadata(path?).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }

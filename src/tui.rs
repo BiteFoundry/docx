@@ -1,13 +1,16 @@
 //! Interactive shell: picks the WYSIWYG canvas or the text viewer and switches between them on
-//! `F6`. The text viewer has a stats bar, Outline / Comments drawer, `DocViewer` and `/` search.
+//! `F6`. The text viewer has a stats bar, Outline / Comments drawer, `DocViewer`, `/` search and a
+//! one-line paragraph editor in the footer.
 
 use std::io::{self, IsTerminal};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{bail, Result};
 use bitefoundry_docx::{
     tui::{DocHit, DocViewState, DocViewer},
-    DocxDocument,
+    BodyBlock, DocEdit, DocxDocument, EditOptions, EditOutcome, OpcConfig, ParagraphData,
+    ProtectionKind, StyledRunInput,
 };
 use bitefoundry_media::{
     detect_graphics_caps_auto, probe_terminal_graphics_caps, ImageProtocolPreference,
@@ -23,13 +26,16 @@ use bitefoundry_tui_chrome::{
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::{
     buffer::Buffer,
-    crossterm::event::{self, Event, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind},
+    crossterm::event::{
+        self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     layout::{Constraint, Layout, Rect},
     Frame,
 };
+use unicode_width::UnicodeWidthChar;
 
 use crate::{
-    canvas::{self, CanvasExit, CanvasLaunch},
+    canvas::{self, hangul::HangulComposer, layout::runs_from_paragraph, CanvasExit, CanvasLaunch},
     ops,
 };
 
@@ -51,9 +57,9 @@ const fn action(
     }
 }
 
-static ACTIONS: [ActionDescriptor<u8, ()>; 11] = [
-    action(&["j k", "↑ ↓"], "Scroll", "Navigate"),
-    action(&["PgUp", "PgDn"], "Page up / down", "Navigate"),
+static ACTIONS: [ActionDescriptor<u8, ()>; 18] = [
+    action(&["j k", "↑ ↓"], "Previous / next paragraph", "Navigate"),
+    action(&["PgUp", "PgDn", "wheel"], "Scroll", "Navigate"),
     action(&["Home g", "End G"], "Top / bottom", "Navigate"),
     action(&["o"], "Outline drawer (press again to close)", "Drawer"),
     action(&["c"], "Comments drawer (press again to close)", "Drawer"),
@@ -62,6 +68,13 @@ static ACTIONS: [ActionDescriptor<u8, ()>; 11] = [
         "Pick an entry and jump to it",
         "Drawer",
     ),
+    action(&["e", "Enter"], "Edit the paragraph (Esc cancels)", "Edit"),
+    action(&["i"], "Insert a paragraph after it", "Edit"),
+    action(&["d"], "Delete the paragraph", "Edit"),
+    action(&["u Ctrl+Z", "Ctrl+Y"], "Undo / redo", "Edit"),
+    action(&["t"], "Track changes on / off", "Edit"),
+    action(&["F2", "Shift+Space"], "Hangul input while typing", "Edit"),
+    action(&["Ctrl+S"], "Save", "Edit"),
     action(&["/"], "Search (Enter jumps, Esc clears)", "Search"),
     action(&["n", "N"], "Next / previous match", "Search"),
     action(&["F6"], "WYSIWYG canvas (pixel terminals)", "View"),
@@ -71,8 +84,10 @@ static ACTIONS: [ActionDescriptor<u8, ()>; 11] = [
 const KEYMAP: ActionRegistry<u8, ()> = ActionRegistry::new(&ACTIONS);
 
 const HINTS_FULL: &[(&str, &str)] = &[
-    ("o", "outline"),
-    ("c", "comments"),
+    ("e", "edit"),
+    ("i", "insert"),
+    ("d", "delete"),
+    ("^S", "save"),
     ("/", "search"),
     ("?", "help"),
     ("q", "quit"),
@@ -80,8 +95,10 @@ const HINTS_FULL: &[(&str, &str)] = &[
 const HINTS_SHORT: &[(&str, &str)] = &[("?", "help"), ("q", "quit")];
 const HINTS_FULL_CANVAS: &[(&str, &str)] = &[
     ("F6", "canvas"),
-    ("o", "outline"),
-    ("c", "comments"),
+    ("e", "edit"),
+    ("i", "insert"),
+    ("d", "delete"),
+    ("^S", "save"),
     ("/", "search"),
     ("?", "help"),
     ("q", "quit"),
@@ -96,6 +113,90 @@ const DRAWER_WIDTH: u16 = 36;
 pub enum Drawer {
     Outline,
     Comments,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    Edit,
+    Insert,
+    SaveAs,
+}
+
+/// The one-line footer input: the text of a paragraph, or a file name.
+struct Prompt {
+    kind: PromptKind,
+    text: Vec<char>,
+    caret: usize,
+}
+
+/// Every paragraph of `blocks` in document order, table cells and nested tables included.
+fn paragraphs<'a>(blocks: &'a [BodyBlock], out: &mut Vec<&'a ParagraphData>) {
+    for block in blocks {
+        match block {
+            BodyBlock::Paragraph(p) => out.push(p),
+            BodyBlock::Table(table) => {
+                for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                    paragraphs(&cell.blocks, out);
+                }
+            }
+        }
+    }
+}
+
+/// `runs` with their text changed to `new`: only the part between the common prefix and suffix
+/// is replaced, inside the run that ends there, so every other run keeps its text and
+/// formatting. `None` when the text is the same.
+fn splice_runs(mut runs: Vec<StyledRunInput>, new: &str) -> Option<Vec<StyledRunInput>> {
+    let old: String = runs.iter().map(|r| r.text.as_str()).collect();
+    if old == new {
+        return None;
+    }
+    fn same(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        let pairs = a.zip(b).take_while(|(x, y)| x == y);
+        pairs.map(|(x, _)| x.len_utf8()).sum()
+    }
+    let prefix = same(old.chars(), new.chars());
+    let suffix = same(old[prefix..].chars().rev(), new[prefix..].chars().rev());
+    let (cut_end, middle) = (old.len() - suffix, &new[prefix..new.len() - suffix]);
+    if runs.is_empty() {
+        runs.push(StyledRunInput::default());
+    }
+    let (mut start, mut placed) = (0, false);
+    for run in &mut runs {
+        let end = start + run.text.len();
+        let here = !placed && prefix <= end;
+        placed |= here;
+        let cut = prefix.clamp(start, end) - start..cut_end.clamp(start, end) - start;
+        run.text.replace_range(cut, if here { middle } else { "" });
+        start = end;
+    }
+    runs.retain(|r| !r.text.is_empty());
+    Some(runs)
+}
+
+fn edit_options(author: &str, track_all_changes: bool) -> EditOptions {
+    EditOptions {
+        author: author.to_string(),
+        strip_signatures: true,
+        force_unprotect: false,
+        track_all_changes,
+        ..EditOptions::default()
+    }
+}
+
+/// `doc` with the unsaved canvas edits `pending` applied, for the text editor to continue from.
+/// On `Err` nothing changed: the caller keeps `doc` and `pending` and opens the text view
+/// read-only.
+pub fn materialize_for_text(
+    doc: &DocxDocument,
+    pending: &[DocEdit],
+    author: &str,
+    track_all_changes: bool,
+) -> Result<DocxDocument, String> {
+    let (bytes, _) = doc
+        .apply_edits_bytes(pending, &edit_options(author, track_all_changes))
+        .map_err(|err| err.to_string())?;
+    DocxDocument::from_bytes(bytes, OpcConfig::default()).map_err(|err| err.to_string())
 }
 
 pub struct App {
@@ -120,6 +221,25 @@ pub struct App {
     dirty: bool,
     /// `q` was pressed once with unsaved edits; a second `q` quits.
     quit_armed: bool,
+    /// Where `Ctrl+S` writes; `None` for an untitled document.
+    path: Option<PathBuf>,
+    author: String,
+    /// The paragraph that `e`, `i` and `d` act on.
+    cursor_path: Option<String>,
+    prompt: Option<Prompt>,
+    hangul_mode: bool,
+    composer: HangulComposer,
+    /// Result of the last action, shown in the footer until the next key.
+    status: Option<String>,
+    /// Document bytes before each edit, and the ones undone.
+    undo: Vec<Vec<u8>>,
+    redo: Vec<Vec<u8>>,
+    track_all_changes: bool,
+    /// Why this visit cannot edit: the canvas edits could not be applied to the document.
+    read_only: Option<String>,
+    /// The file as last read or written, carried across `F6` with the canvas view state.
+    disk_stamp: Option<(SystemTime, u64)>,
+    external_change: bool,
 }
 
 fn file_name(path: &Path) -> String {
@@ -131,13 +251,10 @@ fn file_name(path: &Path) -> String {
 
 impl App {
     pub fn open(path: &Path, styles: SemanticStyles) -> Result<Self> {
-        Ok(Self::from_doc(
-            file_name(path),
-            ops::open(path)?,
-            styles,
-            false,
-            false,
-        ))
+        let mut app = Self::from_doc(file_name(path), ops::open(path)?, styles, false, false);
+        app.path = Some(path.to_path_buf());
+        app.disk_stamp = canvas::disk_stamp(Some(path));
+        Ok(app)
     }
 
     pub fn from_doc(
@@ -147,7 +264,23 @@ impl App {
         can_switch_canvas: bool,
         dirty: bool,
     ) -> Self {
+        let mut first = Vec::new();
+        paragraphs(doc.blocks(), &mut first);
+        let cursor_path = first.first().map(|p| p.path.clone());
         Self {
+            path: None,
+            author: ops::default_author(),
+            cursor_path,
+            prompt: None,
+            hangul_mode: false,
+            composer: HangulComposer::default(),
+            status: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            track_all_changes: false,
+            read_only: None,
+            disk_stamp: None,
+            external_change: false,
             name,
             doc,
             state: DocViewState::new(),
@@ -164,6 +297,268 @@ impl App {
             dirty,
             quit_armed: false,
         }
+    }
+
+    pub fn doc(&self) -> &DocxDocument {
+        &self.doc
+    }
+
+    pub fn cursor_path(&self) -> Option<&str> {
+        self.cursor_path.as_deref()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Text in the footer prompt while one is open.
+    pub fn prompt_text(&self) -> Option<String> {
+        self.prompt.as_ref().map(|p| p.text.iter().collect())
+    }
+
+    /// Turns editing off for this visit and keeps `reason` in the footer.
+    pub fn set_read_only(&mut self, reason: &str) {
+        self.read_only = Some(format!("Read-only, F6 returns to canvas: {reason}"));
+    }
+
+    /// Edits are recorded as tracked changes: toggled with `t`, or enforced by the document.
+    pub fn effective_track_changes(&self) -> bool {
+        self.track_all_changes || self.track_enforced()
+    }
+
+    fn track_enforced(&self) -> bool {
+        let p = self.doc.protection();
+        p.is_some_and(|p| p.enforced && p.kind == ProtectionKind::TrackedChanges)
+    }
+
+    fn paras(&self) -> Vec<&ParagraphData> {
+        let mut out = Vec::new();
+        paragraphs(self.doc.blocks(), &mut out);
+        out
+    }
+
+    fn cursor_index(&self) -> Option<usize> {
+        let cursor = self.cursor_path.as_deref()?;
+        self.paras().iter().position(|p| p.path == cursor)
+    }
+
+    /// Puts the cursor on paragraph `idx`, or the last one when there are fewer.
+    fn set_cursor(&mut self, idx: usize) {
+        let paras = self.paras();
+        let last = paras.len().saturating_sub(1);
+        self.cursor_path = paras.get(idx.min(last)).map(|p| p.path.clone());
+        self.state.reveal_selected();
+    }
+
+    /// Puts the cursor on the paragraph at `path`, or the first one inside it.
+    fn select_at(&mut self, path: &str) {
+        let inside = format!("{path}/");
+        let found = |p: &&ParagraphData| p.path == path || p.path.starts_with(&inside);
+        if let Some(idx) = self.paras().iter().position(found) {
+            self.set_cursor(idx);
+        }
+    }
+
+    /// Applies `edit` as one undo step. When the engine refuses it (a protected document, a
+    /// stale path), nothing changes and the footer says why.
+    fn apply(&mut self, edit: DocEdit) -> Option<EditOutcome> {
+        let opts = edit_options(&self.author, self.effective_track_changes());
+        let applied = self
+            .doc
+            .apply_edits_bytes(&[edit], &opts)
+            .and_then(|(bytes, outcome)| {
+                Ok((
+                    DocxDocument::from_bytes(bytes, OpcConfig::default())?,
+                    outcome,
+                ))
+            });
+        match applied {
+            Ok((doc, outcome)) => {
+                let before = std::mem::replace(&mut self.doc, doc);
+                self.undo.push(before.source_bytes().to_vec());
+                self.redo.clear();
+                self.dirty = true;
+                if outcome.signature_stripped {
+                    self.status = Some("Edited (removed digital signature)".to_string());
+                }
+                Some(outcome)
+            }
+            Err(err) => {
+                self.status = Some(err.to_string());
+                None
+            }
+        }
+    }
+
+    fn undo_redo(&mut self, undo: bool) {
+        let (from, to) = match undo {
+            true => (&mut self.undo, &mut self.redo),
+            false => (&mut self.redo, &mut self.undo),
+        };
+        let Some(bytes) = from.pop() else {
+            let what = if undo { "undo" } else { "redo" };
+            self.status = Some(format!("Nothing to {what}"));
+            return;
+        };
+        match DocxDocument::from_bytes(bytes, OpcConfig::default()) {
+            Ok(doc) => {
+                to.push(self.doc.source_bytes().to_vec());
+                let idx = self.cursor_index().unwrap_or(0);
+                self.doc = doc;
+                self.dirty = true;
+                if self.cursor_index().is_none() {
+                    self.set_cursor(idx);
+                }
+                self.state.reveal_selected();
+            }
+            Err(err) => self.status = Some(err.to_string()),
+        }
+    }
+
+    fn open_prompt(&mut self, kind: PromptKind) {
+        let mut text = Vec::new();
+        if kind == PromptKind::Edit {
+            let Some(idx) = self.cursor_index() else {
+                return;
+            };
+            let runs = runs_from_paragraph(self.paras()[idx]);
+            text = runs.iter().flat_map(|r| r.text.chars()).collect();
+        }
+        self.prompt = Some(Prompt {
+            kind,
+            caret: text.len(),
+            text,
+        });
+    }
+
+    fn commit_prompt(&mut self, prompt: Prompt) {
+        let text: String = prompt.text.iter().collect();
+        match prompt.kind {
+            PromptKind::Edit => {
+                let Some(idx) = self.cursor_index() else {
+                    return;
+                };
+                let para = self.paras()[idx];
+                let path = para.path.clone();
+                if let Some(runs) = splice_runs(runs_from_paragraph(para), &text) {
+                    self.apply(DocEdit::SetParagraph {
+                        path,
+                        edit_hyperlinks: runs.iter().any(|r| r.hyperlink.is_some()),
+                        runs,
+                        align: None,
+                        spacing: None,
+                        indent: None,
+                        page_break_before: None,
+                        preserve_base_style: true,
+                    });
+                }
+            }
+            PromptKind::Insert => {
+                let run = StyledRunInput {
+                    text,
+                    ..StyledRunInput::default()
+                };
+                let outcome = self.apply(DocEdit::InsertParagraphAfter {
+                    after_path: self.cursor_path.clone(),
+                    runs: vec![run],
+                    heading_level: None,
+                    align: None,
+                    style_id: None,
+                    list: None,
+                });
+                if let Some(path) = outcome.and_then(|o| o.created_paths.into_iter().next()) {
+                    self.cursor_path = Some(path);
+                    self.state.reveal_selected();
+                }
+            }
+            PromptKind::SaveAs if text.trim().is_empty() => {}
+            PromptKind::SaveAs => self.save_to(PathBuf::from(text.trim())),
+        }
+    }
+
+    fn delete(&mut self) {
+        let (Some(idx), Some(path)) = (self.cursor_index(), self.cursor_path.clone()) else {
+            return;
+        };
+        if self.apply(DocEdit::DeleteParagraph { path }).is_some() {
+            self.set_cursor(idx);
+        }
+    }
+
+    fn save_to(&mut self, path: PathBuf) {
+        match ops::write_replacing(&path, self.doc.source_bytes()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.disk_stamp = canvas::disk_stamp(Some(&path));
+                self.external_change = false;
+                self.name = file_name(&path);
+                self.status = Some(format!("Saved {}", ops::shown(&path)));
+                self.path = Some(path);
+            }
+            Err(err) => self.status = Some(format!("Save failed: {err:#}")),
+        }
+    }
+
+    /// One key of the footer prompt. With Hangul input on, letters compose 2-beolsik syllables
+    /// and the one being composed is the character before the caret.
+    fn prompt_key(&mut self, key: KeyEvent) {
+        let Some(mut p) = self.prompt.take() else {
+            return;
+        };
+        let shift_space = key.code == KeyCode::Char(' ') && key.modifiers == KeyModifiers::SHIFT;
+        let typed = printable_text_char(key).filter(|_| !shift_space);
+        if typed.is_none() && key.code != KeyCode::Backspace {
+            self.composer.flush();
+        }
+        let insert = |p: &mut Prompt, ch: char| {
+            p.text.insert(p.caret, ch);
+            p.caret += 1;
+        };
+        match key.code {
+            KeyCode::Enter => return self.commit_prompt(p),
+            KeyCode::Esc => return,
+            KeyCode::F(2) => self.hangul_mode = !self.hangul_mode,
+            _ if shift_space => self.hangul_mode = !self.hangul_mode,
+            KeyCode::Left => p.caret = p.caret.saturating_sub(1),
+            KeyCode::Right => p.caret = (p.caret + 1).min(p.text.len()),
+            KeyCode::Home => p.caret = 0,
+            KeyCode::End => p.caret = p.text.len(),
+            KeyCode::Delete if p.caret < p.text.len() => {
+                p.text.remove(p.caret);
+            }
+            KeyCode::Tab if p.kind != PromptKind::SaveAs => insert(&mut p, '\t'),
+            KeyCode::Backspace if p.caret > 0 => {
+                p.caret -= 1;
+                p.text.remove(p.caret);
+                if self.composer.backspace() {
+                    if let Some(ch) = self.composer.current_char() {
+                        insert(&mut p, ch);
+                    }
+                }
+            }
+            _ => {
+                if let Some(ch) = typed {
+                    let composing = self.composer.is_composing();
+                    let hangul = self.hangul_mode && ch.is_ascii_alphabetic();
+                    match hangul.then(|| self.composer.push_ascii(ch)).flatten() {
+                        Some(composed) => {
+                            if composing {
+                                p.caret -= 1;
+                                p.text.remove(p.caret);
+                            }
+                            for ch in composed.committed.chars().chain(composed.preedit) {
+                                insert(&mut p, ch);
+                            }
+                        }
+                        None => {
+                            self.composer.flush();
+                            insert(&mut p, ch);
+                        }
+                    }
+                }
+            }
+        }
+        self.prompt = Some(p);
     }
 
     fn drawer_len(&self) -> usize {
@@ -185,16 +580,18 @@ impl App {
         self.selected = idx;
         match self.drawer {
             Some(Drawer::Outline) => {
-                if let Some(heading) = self.doc.outline().headings.get(idx) {
-                    if !self.state.jump_to_path(&heading.path) {
+                if let Some(path) = self.doc.outline().headings.get(idx).map(|h| h.path.clone()) {
+                    self.select_at(&path);
+                    if !self.state.jump_to_path(&path) {
                         self.state.jump_to_heading(idx);
                     }
                 }
             }
             Some(Drawer::Comments) => {
                 let comment = self.doc.comments().get(idx);
-                if let Some(path) = comment.and_then(|c| c.anchor_path.as_deref()) {
-                    self.state.jump_to_path(path);
+                if let Some(path) = comment.and_then(|c| c.anchor_path.clone()) {
+                    self.select_at(&path);
+                    self.state.jump_to_path(&path);
                 }
             }
             None => {}
@@ -228,6 +625,9 @@ impl App {
             }
             return;
         }
+        if self.prompt.is_some() {
+            return self.prompt_key(key);
+        }
         let key = normalize_ime_key(key);
         if self.help {
             if matches!(key.code, KeyCode::Char('?' | 'q') | KeyCode::Esc) {
@@ -237,11 +637,28 @@ impl App {
         }
         let in_drawer = self.drawer.is_some();
         let quit_armed = std::mem::take(&mut self.quit_armed);
+        self.status = None;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let edits = match key.code {
+            KeyCode::Char('s' | 'z' | 'y') if ctrl => true,
+            KeyCode::Char('e' | 'i' | 'd') | KeyCode::Enter => !in_drawer && !ctrl,
+            KeyCode::Char('u' | 't') => !ctrl,
+            _ => false,
+        };
+        if edits && self.read_only.is_some() {
+            return;
+        }
         match key.code {
-            // Unsaved canvas edits are lost on quit, so the first `q` only asks.
-            KeyCode::Char('q') | KeyCode::Esc if self.dirty && !quit_armed => {
-                self.quit_armed = true;
-            }
+            KeyCode::Char('s') if ctrl => match self.path.clone() {
+                Some(path) => self.save_to(path),
+                None => self.open_prompt(PromptKind::SaveAs),
+            },
+            KeyCode::Char('z') if ctrl => self.undo_redo(true),
+            KeyCode::Char('y') if ctrl => self.undo_redo(false),
+            KeyCode::Char(_) if ctrl => {}
+            // Unsaved edits are lost on quit, so the first `q` only asks and `Esc` never quits.
+            KeyCode::Char('q') if self.dirty && !quit_armed => self.quit_armed = true,
+            KeyCode::Esc if self.dirty => {}
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::F(6) if self.can_switch_canvas => self.switch_to_canvas = true,
             KeyCode::Char('?') => self.help = true,
@@ -259,6 +676,24 @@ impl App {
                 self.selected = (self.selected + 1).min(self.drawer_len().saturating_sub(1));
             }
             KeyCode::Enter if in_drawer => self.jump(self.selected),
+            KeyCode::Enter | KeyCode::Char('e') if !in_drawer => self.open_prompt(PromptKind::Edit),
+            KeyCode::Char('i') if !in_drawer => self.open_prompt(PromptKind::Insert),
+            KeyCode::Char('d') if !in_drawer => self.delete(),
+            KeyCode::Char('u') => self.undo_redo(true),
+            KeyCode::Char('t') if self.track_enforced() => {
+                self.status = Some("Track changes: enforced by document protection".to_string());
+            }
+            KeyCode::Char('t') => {
+                self.track_all_changes = !self.track_all_changes;
+                let state = if self.track_all_changes { "ON" } else { "OFF" };
+                self.status = Some(format!("Track changes: {state}"));
+            }
+            KeyCode::Down | KeyCode::Char('j') if !in_drawer => {
+                self.set_cursor(self.cursor_index().map_or(0, |i| i + 1));
+            }
+            KeyCode::Up | KeyCode::Char('k') if !in_drawer => {
+                self.set_cursor(self.cursor_index().map_or(0, |i| i.saturating_sub(1)));
+            }
             KeyCode::Down | KeyCode::Char('j') => self.state.scroll_down(1),
             KeyCode::Up | KeyCode::Char('k') => self.state.scroll_up(1),
             KeyCode::PageDown => self.state.page_down(),
@@ -269,16 +704,28 @@ impl App {
         }
     }
 
-    /// Pasted text goes into the search query while typing one.
+    /// Pasted text goes into the search query or the footer prompt while typing one. Paragraph
+    /// text keeps its tabs and line breaks; a file name is the first line.
     pub fn paste(&mut self, text: &str) {
         if let Some(query) = &mut self.search_input {
             query.push_str(text.lines().next().unwrap_or_default());
             self.state.set_search_query(query.as_str());
+        } else if let Some(p) = &mut self.prompt {
+            self.composer.flush();
+            let text = match p.kind {
+                PromptKind::SaveAs => text.lines().next().unwrap_or_default(),
+                _ => text.trim_end_matches(['\r', '\n']),
+            };
+            let keep = |c: &char| matches!(c, '\t' | '\n') || !c.is_control();
+            let pasted: Vec<char> = text.chars().filter(keep).collect();
+            p.caret += pasted.len();
+            p.text
+                .splice(p.caret - pasted.len()..p.caret - pasted.len(), pasted);
         }
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent) {
-        if self.help || self.search_input.is_some() {
+        if self.help || self.search_input.is_some() || self.prompt.is_some() {
             return;
         }
         match m.kind {
@@ -288,12 +735,16 @@ impl App {
                 if let Some(idx) = self.drawer_hits.hit(m.column, m.row) {
                     return self.jump(idx);
                 }
-                // A comment marker on the canvas opens the Comments drawer at that comment.
-                if let Some(DocHit::Comment(id)) = self.state.hit_test(m.column, m.row) {
-                    if let Some(idx) = self.doc.comments().iter().position(|c| &c.id == id) {
-                        self.drawer = Some(Drawer::Comments);
-                        self.selected = idx;
+                match self.state.hit_test(m.column, m.row).cloned() {
+                    // A comment marker on the canvas opens the Comments drawer at that comment.
+                    Some(DocHit::Comment(id)) => {
+                        if let Some(idx) = self.doc.comments().iter().position(|c| c.id == id) {
+                            self.drawer = Some(Drawer::Comments);
+                            self.selected = idx;
+                        }
                     }
+                    Some(DocHit::BlockPath(path)) => self.select_at(&path),
+                    None => {}
                 }
             }
             _ => {}
@@ -330,6 +781,7 @@ impl App {
         };
         frame.render_stateful_widget(
             DocViewer::new(self.doc.blocks(), self.styles.tokens())
+                .selected_path(self.cursor_path.as_deref())
                 .charts(self.doc.charts())
                 .comments(self.doc.comments()),
             canvas,
@@ -348,7 +800,7 @@ impl App {
         }
     }
 
-    /// File name, `[signed]`, `[protected: ...]`, then paragraph / table / revision / comment
+    /// File name, `[modified]`, `[track]`, `[signed]`, `[protected: ...]`, then paragraph / table / revision / comment
     /// counts.
     fn draw_bar(&self, buf: &mut Buffer, bar: Rect, fs: &FrameStyles) {
         fill_surface(buf, bar, fs.bar);
@@ -359,6 +811,11 @@ impl App {
         if self.dirty {
             x = buf
                 .set_stringn(x + 1, bar.y, "[modified]", room(x + 1), fs.accent)
+                .0;
+        }
+        if self.effective_track_changes() {
+            x = buf
+                .set_stringn(x + 1, bar.y, "[track]", room(x + 1), fs.accent)
                 .0;
         }
         if o.digitally_signed {
@@ -432,8 +889,51 @@ impl App {
         }
     }
 
-    /// Search input or the active query on the left, key hints on the right. Returns the caret
-    /// column while a query is being typed.
+    /// The footer prompt: a label, then the window of the text that keeps the caret in view. A
+    /// tab and a line break each show as one cell. Returns the caret column.
+    fn draw_prompt(&self, p: &Prompt, buf: &mut Buffer, footer: Rect, fs: &FrameStyles) -> u16 {
+        let what = match p.kind {
+            PromptKind::Edit => "edit",
+            PromptKind::Insert => "new paragraph",
+            PromptKind::SaveAs => "save as",
+        };
+        let ime = if self.hangul_mode { "한 " } else { "" };
+        let label = format!(" {ime}{what}: ");
+        let width = usize::from(footer.width);
+        let (x0, _) = buf.set_stringn(footer.x, footer.y, &label, width, fs.accent);
+        let shown = |c: char| match c {
+            '\t' => '→',
+            '\n' => '↵',
+            c if c.is_control() => '·',
+            c => c,
+        };
+        let cells = |c: char| shown(c).width().unwrap_or(0) as u16;
+        // One cell stays free for the caret after the last character.
+        let room = footer.right().saturating_sub(x0 + 1);
+        let (mut start, mut used) = (p.caret, 0);
+        while start > 0 && used + cells(p.text[start - 1]) <= room {
+            start -= 1;
+            used += cells(p.text[start]);
+        }
+        let (mut x, mut caret_x) = (x0, x0);
+        for (i, &c) in p.text.iter().enumerate().skip(start) {
+            if x + cells(c) > footer.right() {
+                break;
+            }
+            if i == p.caret {
+                caret_x = x;
+            }
+            buf.set_string(x, footer.y, shown(c).to_string(), fs.body);
+            x += cells(c);
+        }
+        if p.caret == p.text.len() {
+            caret_x = x;
+        }
+        caret_x.min(footer.right().saturating_sub(1))
+    }
+
+    /// Search input, prompt, last status or the active query on the left, key hints on the
+    /// right. Returns the caret column while something is being typed.
     fn draw_footer(&self, buf: &mut Buffer, footer: Rect, fs: &FrameStyles) -> Option<u16> {
         fill_surface(buf, footer, fs.bar);
         let width = usize::from(footer.width);
@@ -442,13 +942,24 @@ impl App {
             let (x, _) = buf.set_stringn(footer.x, footer.y, &text, width, fs.body);
             return Some(x.min(footer.right().saturating_sub(1)));
         }
+        if let Some(prompt) = &self.prompt {
+            return Some(self.draw_prompt(prompt, buf, footer, fs));
+        }
         if self.quit_armed {
-            let text = " Unsaved edits: F6 returns to the canvas to save, q again discards them";
+            let text = match self.read_only {
+                Some(_) => " Unsaved edits: F6 returns to canvas to save, q again discards them",
+                None => " Unsaved edits: Ctrl+S saves, q again discards them",
+            };
             buf.set_stringn(footer.x, footer.y, text, width, fs.accent);
             return None;
         }
         let mut x = footer.x;
-        if !self.state.search_query.is_empty() {
+        if let Some(status) = self.status.as_ref().or(self.read_only.as_ref()) {
+            let text = format!(" {}", sanitize_terminal_inline(status));
+            x = buf
+                .set_stringn(footer.x, footer.y, &text, width, fs.accent)
+                .0;
+        } else if !self.state.search_query.is_empty() {
             let text = format!(
                 " /{}  matches on {} lines",
                 sanitize_terminal_inline(&self.state.search_query),
@@ -499,7 +1010,7 @@ pub fn run_interactive(
     path: Option<&Path>,
     force_text_ui: bool,
     author: String,
-    hangul_mode: bool,
+    mut hangul_mode: bool,
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(
@@ -528,7 +1039,9 @@ pub fn run_interactive(
     let mut in_canvas = can_canvas;
     let mut pending_edits = Vec::new();
     let mut dirty = false;
-    let mut view_state = None;
+    let mut view_state: Option<canvas::CanvasViewState> = None;
+    // Why the canvas edits could not be applied for the text editor, when they could not.
+    let mut text_refused = None;
     loop {
         if in_canvas {
             let launch = CanvasLaunch {
@@ -553,6 +1066,16 @@ pub fn run_interactive(
                     path = saved_path;
                     pending_edits = edits;
                     dirty = unsaved;
+                    if !pending_edits.is_empty() {
+                        let track = saved_view.track_all_changes;
+                        match materialize_for_text(&doc, &pending_edits, &author, track) {
+                            Ok(applied) => {
+                                doc = applied;
+                                pending_edits.clear();
+                            }
+                            Err(err) => text_refused = Some(err),
+                        }
+                    }
                     view_state = Some(saved_view);
                     in_canvas = false;
                 }
@@ -563,11 +1086,26 @@ pub fn run_interactive(
                 .map_or_else(|| UNTITLED.to_string(), file_name);
             let styles = SemanticStyles::new(theme.clone());
             let mut app = App::from_doc(name, doc, styles, can_canvas, dirty);
+            app.author.clone_from(&author);
+            app.hangul_mode = hangul_mode;
+            app.disk_stamp = canvas::disk_stamp(path.as_deref());
+            app.path = path;
+            if let Some(vs) = &view_state {
+                app.track_all_changes = vs.track_all_changes;
+                (app.disk_stamp, app.external_change) = (vs.disk_stamp, vs.external_change);
+            }
+            if let Some(err) = text_refused.take() {
+                app.set_read_only(&err);
+            }
             run_text(&mut app)?;
             if !app.switch_to_canvas {
                 return Ok(());
             }
-            doc = app.doc;
+            if let Some(vs) = &mut view_state {
+                vs.track_all_changes = app.track_all_changes;
+                (vs.disk_stamp, vs.external_change) = (app.disk_stamp, app.external_change);
+            }
+            (doc, path, dirty, hangul_mode) = (app.doc, app.path, app.dirty, app.hangul_mode);
             in_canvas = true;
         }
     }
