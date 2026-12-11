@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/docx-darwin-arm64",
-  "version": "0.11.2",
+  "version": "0.12.0",
   "description": "Prebuilt docx binary for macOS arm64",
   "repository": {
     "type": "git",
