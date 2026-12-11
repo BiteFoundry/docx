@@ -78,4 +78,14 @@ Both neighboring cells extracted from the letterhead PDF. The reference raster s
 
 ## First hosted Ubuntu run
 
-Pending the first GitHub Actions run. Record the run URL, source commit, artifact and per-fixture measurements here.
+- **Run:** [GitHub Actions `#48806143255`](https://github.com/BiteFoundry/docx/actions/runs/48806143255) (`2026-12-11`, `ubuntu-24.04` runner + pinned `ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`, total job wall time `5m27s`).
+- **Source commit:** `af691f398852c0262e44b4a4f0a0ecf72c0a3654` (`docx 0.10.1` binary containing `4ae5c55`).
+- **Artifact:** `fidelity-pilot` (`report.json`, `report.md`, `packages.tsv`, native & rasterized page PNGs).
+- **Schema & package gates:** `0` OpenXmlValidator 3.5.1 errors across all 3 source fixtures and all 5 independent edits; `5 / 3 / 5 / 8 / 3` untouched OPC parts verified byte-identical; all 8 LibreOffice 24.2.7.2 reopen checks passed (`794–806 ms`).
+- **Missing-glyph & font observations:** `U+E000` and `🔴` (`U+1F534`) were verified absent from `fc-list` before the run, yet `NEIGHBOR_CELL_OK` and `검토 완료` extracted cleanly from the `docx` PDF. In this pinned Linux font set, `Calibri` resolved to `Carlito` while `Malgun Gothic` (currently the CLI default font) fell back via `fontconfig` to `Liberation Mono`, producing a `5` vs `3` (`+2`) page delta on `fixture_03_flow_toc_multipage` — directly quantifying the top pre-F2 layout gap.
+
+| Fixture | Schema errors (src / edits) | LO reopen | Pages (CLI / LO / Δ) | Unmatched pages | Text Dice | Luminance SSIM by page | PDF cold / warm median, ms (CLI · LO) |
+| --- | --- | --- | --- | --- | ---: | --- | --- |
+| `fixture_01_review_comments` | `0` / `0, 0, 0` | passed | `1 / 1 / 0` | — | `0.919` | `0.307` | `7 / 7` · `793 / 763` |
+| `fixture_02_letterhead_table_cjk_emoji` | `0` / `0` | passed | `1 / 1 / 0` | — | `0.897` | `0.241` | `22 / 22` · `799 / 785` |
+| `fixture_03_flow_toc_multipage` | `0` / `0` | passed | `5 / 3 / +2` | `docx-4.png, docx-5.png` | `1.000` | `0.079, 0.066, 0.061` | `25 / 25` · `797 / 785` |
