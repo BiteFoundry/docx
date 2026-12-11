@@ -34,7 +34,13 @@ use ratatui::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
-    canvas::{self, hangul::HangulComposer, layout::runs_from_paragraph, CanvasExit, CanvasLaunch},
+    canvas::{
+        self,
+        hangul::HangulComposer,
+        layout::runs_from_paragraph,
+        picker::{open_confirmation, FilePicker},
+        CanvasExit, CanvasLaunch,
+    },
     ops,
 };
 
@@ -56,7 +62,12 @@ const fn action(
     }
 }
 
-static ACTIONS: [ActionDescriptor<u8, ()>; 22] = [
+static ACTIONS: [ActionDescriptor<u8, ()>; 23] = [
+    action(
+        &["Ctrl+O"],
+        "Open / search files (click filename or Ctrl+O)",
+        "Drawer",
+    ),
     action(&["j k", "↑ ↓"], "Previous / next paragraph", "Navigate"),
     action(&["PgUp", "PgDn", "wheel"], "Scroll", "Navigate"),
     action(&["Home g", "End G"], "Top / bottom", "Navigate"),
@@ -126,6 +137,7 @@ const DRAWER_WIDTH: u16 = 36;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drawer {
+    Files,
     Outline,
     Comments,
     Revisions,
@@ -140,7 +152,12 @@ enum PromptKind {
     Reply(String),
 }
 
+#[expect(
+    clippy::enum_variant_names,
+    reason = "OpenConfirm and ReloadConfirm mirror the Canvas prompts"
+)]
 enum Confirm {
+    OpenConfirm(PathBuf),
     ReloadConfirm,
     OverwriteExternal,
 }
@@ -227,6 +244,9 @@ pub struct App {
     doc: DocxDocument,
     pub state: DocViewState,
     pub drawer: Option<Drawer>,
+    file_picker: Option<FilePicker>,
+    bar_open_hit: Option<Rect>,
+    pub(crate) doc_replaced: bool,
     /// Selected heading, comment or revision.
     pub selected: usize,
     drawer_offset: usize,
@@ -309,6 +329,9 @@ impl App {
             doc,
             state: DocViewState::new(),
             drawer: None,
+            file_picker: None,
+            bar_open_hit: None,
+            doc_replaced: false,
             selected: 0,
             drawer_offset: 0,
             search_input: None,
@@ -335,6 +358,9 @@ impl App {
     ) {
         self.path = path;
         if let Some(view) = view {
+            if let Some(cp) = view.cursor_path.as_deref() {
+                self.select_at(cp);
+            }
             self.track_all_changes = view.track_all_changes;
             (self.disk_stamp, self.external_change) = (view.disk_stamp, view.external_change);
         } else {
@@ -540,6 +566,46 @@ impl App {
         }
     }
 
+    fn activate_file(&mut self, idx: usize) {
+        let path = self.file_picker.as_mut().and_then(|p| p.activate(idx));
+        self.drawer_hits.clear();
+        self.drawer_offset = 0;
+        if let Some(path) = path {
+            self.toggle(Drawer::Files);
+            if self.dirty {
+                self.confirm = Some(Confirm::OpenConfirm(path));
+            } else {
+                self.open_file(&path);
+            }
+        }
+    }
+
+    fn open_file(&mut self, path: &Path) {
+        match ops::open(path) {
+            Ok(doc) => {
+                self.doc = doc;
+                self.path = Some(path.to_owned());
+                self.name = file_name(path);
+                self.state = DocViewState::new();
+                self.set_cursor(0);
+                self.disk_stamp = canvas::disk_stamp(Some(path));
+                self.undo.clear();
+                self.redo.clear();
+                self.dirty = false;
+                self.external_change = false;
+                self.doc_replaced = true;
+                self.status = Some(format!(
+                    "Opened {}",
+                    sanitize_terminal_inline(&ops::shown(path))
+                ));
+            }
+            Err(err) => {
+                self.status =
+                    Some(sanitize_terminal_inline(&format!("Open failed: {err:#}")).into_owned())
+            }
+        }
+    }
+
     fn save_to(&mut self, path: PathBuf) {
         match ops::write_replacing(&path, self.doc.source_bytes()) {
             Ok(()) => {
@@ -657,6 +723,7 @@ impl App {
 
     fn drawer_len(&self) -> usize {
         match self.drawer {
+            Some(Drawer::Files) => self.file_picker.as_ref().map_or(0, |p| p.matches().len()),
             Some(Drawer::Outline) => self.doc.outline().headings.len(),
             Some(Drawer::Comments) => self.doc.comments().len(),
             Some(Drawer::Revisions) => self.doc.revisions().len(),
@@ -712,7 +779,14 @@ impl App {
     }
 
     fn toggle(&mut self, drawer: Drawer) {
+        if drawer == Drawer::Files && self.read_only.is_some() {
+            return;
+        }
+        self.quit_armed = false;
         self.drawer = (self.drawer != Some(drawer)).then_some(drawer);
+        self.file_picker = (self.drawer == Some(Drawer::Files))
+            .then(|| FilePicker::for_path(self.path.as_deref()));
+        self.drawer_hits.clear();
         self.selected = 0;
         self.drawer_offset = 0;
     }
@@ -721,6 +795,7 @@ impl App {
     fn jump(&mut self, idx: usize) {
         self.selected = idx;
         let path = match self.drawer {
+            Some(Drawer::Files) => return self.activate_file(idx),
             Some(Drawer::Outline) => self.doc.outline().headings.get(idx).map(|h| h.path.clone()),
             Some(Drawer::Comments) => self
                 .doc
@@ -774,6 +849,7 @@ impl App {
                 return;
             }
             match (confirm, key.code) {
+                (Confirm::OpenConfirm(path), KeyCode::Char('y' | 'Y')) => self.open_file(&path),
                 (Confirm::ReloadConfirm, KeyCode::Char('y' | 'Y')) => self.reload(true),
                 (Confirm::OverwriteExternal, KeyCode::Char('o' | 'O')) => {
                     if let Some(path) = self.path.clone() {
@@ -795,6 +871,32 @@ impl App {
         let quit_armed = std::mem::take(&mut self.quit_armed);
         self.status = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(key.code, KeyCode::Char('o' | 'O')) && ctrl {
+            return self.toggle(Drawer::Files);
+        }
+        if let Some(picker) = &mut self.file_picker {
+            match key.code {
+                KeyCode::Esc => self.toggle(Drawer::Files),
+                KeyCode::Backspace => {
+                    picker.up();
+                    self.drawer_offset = 0;
+                    self.drawer_hits.clear();
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    picker.selected = picker.selected.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    picker.selected += 1;
+                    picker.clamp_selected();
+                }
+                KeyCode::Enter => {
+                    let idx = picker.selected;
+                    self.activate_file(idx);
+                }
+                _ => {}
+            }
+            return;
+        }
         let edits = match key.code {
             KeyCode::Char('s' | 'z' | 'y') if ctrl => true,
             KeyCode::Char('e' | 'i' | 'd') | KeyCode::Enter => !in_drawer && !ctrl,
@@ -907,8 +1009,17 @@ impl App {
             MouseEventKind::ScrollDown => self.state.scroll_down(3),
             MouseEventKind::ScrollUp => self.state.scroll_up(3),
             MouseEventKind::Down(MouseButton::Left) => {
+                if self
+                    .bar_open_hit
+                    .is_some_and(|r| r.contains((m.column, m.row).into()))
+                {
+                    return self.toggle(Drawer::Files);
+                }
                 if let Some(idx) = self.drawer_hits.hit(m.column, m.row) {
                     return self.jump(idx);
+                }
+                if self.drawer == Some(Drawer::Files) {
+                    return;
                 }
                 match self.state.hit_test(m.column, m.row).cloned() {
                     // A comment marker on the canvas opens the Comments drawer at that comment.
@@ -928,6 +1039,8 @@ impl App {
 
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
+        self.bar_open_hit = None;
+        self.drawer_hits.clear();
         if area.height < 3 || area.width < 10 {
             return;
         }
@@ -941,7 +1054,6 @@ impl App {
         fill_surface(frame.buffer_mut(), area, self.styles.canvas_style());
         self.draw_bar(frame.buffer_mut(), bar, &fs);
 
-        self.drawer_hits.clear();
         let canvas = match self.drawer {
             Some(drawer) => {
                 let [side, canvas] = Layout::horizontal([
@@ -977,12 +1089,13 @@ impl App {
 
     /// File name, `[modified]`, `[track]`, `[signed]`, `[protected: ...]`, then paragraph / table / revision / comment
     /// counts.
-    fn draw_bar(&self, buf: &mut Buffer, bar: Rect, fs: &FrameStyles) {
+    fn draw_bar(&mut self, buf: &mut Buffer, bar: Rect, fs: &FrameStyles) {
         fill_surface(buf, bar, fs.bar);
         let o = self.doc.outline();
         let room = |x: u16| usize::from(bar.right().saturating_sub(x));
         let name = format!(" {} ", sanitize_terminal_inline(&self.name));
         let (mut x, _) = buf.set_stringn(bar.x, bar.y, &name, room(bar.x), fs.active_pill);
+        self.bar_open_hit = Some(Rect::new(bar.x, bar.y, x - bar.x, 1));
         if self.dirty {
             x = buf
                 .set_stringn(x + 1, bar.y, "[modified]", room(x + 1), fs.accent)
@@ -1020,6 +1133,12 @@ impl App {
             ..area
         };
         let items: Vec<String> = match drawer {
+            Drawer::Files => self
+                .file_picker
+                .iter()
+                .flat_map(|p| p.matches())
+                .map(|e| e.name.clone())
+                .collect(),
             Drawer::Outline => self
                 .doc
                 .outline()
@@ -1058,6 +1177,7 @@ impl App {
                 .collect(),
         };
         let title = match drawer {
+            Drawer::Files => format!("Files {}", items.len()),
             Drawer::Outline => format!("Outline {}", items.len()),
             Drawer::Comments => format!("Comments {}", items.len()),
             Drawer::Revisions => format!("Revisions {}", items.len()),
@@ -1065,12 +1185,16 @@ impl App {
         render_section_header(buf, Rect { height: 1, ..inner }, &title, true, fs);
 
         let rows = usize::from(inner.height.saturating_sub(1));
-        self.drawer_offset = selection_offset(self.selected, items.len(), rows, self.drawer_offset);
+        let selected = self
+            .file_picker
+            .as_ref()
+            .map_or(self.selected, |p| p.selected);
+        self.drawer_offset = selection_offset(selected, items.len(), rows, self.drawer_offset);
         let width = usize::from(inner.width.saturating_sub(2));
         let visible = items.iter().enumerate().skip(self.drawer_offset);
         for (y, (idx, item)) in (inner.y + 1..inner.bottom()).zip(visible) {
             let row = Rect::new(inner.x, y, inner.width, 1);
-            let style = if idx == self.selected {
+            let style = if idx == selected {
                 fill_surface(buf, row, fs.selected);
                 fs.selected
             } else {
@@ -1142,11 +1266,12 @@ impl App {
         }
         if let Some(confirm) = &self.confirm {
             let text = match confirm {
+                Confirm::OpenConfirm(path) => open_confirmation(path),
                 Confirm::ReloadConfirm => {
-                    " Unsaved edits — press y to reload from disk, any other key to keep"
+                    " Unsaved edits — press y to reload from disk, any other key to keep".into()
                 }
                 Confirm::OverwriteExternal => {
-                    " File changed on disk — o overwrite, F10 reload, Esc cancel"
+                    " File changed on disk — o overwrite, F10 reload, Esc cancel".into()
                 }
             };
             buf.set_stringn(footer.x, footer.y, text, width, fs.accent);
@@ -1166,6 +1291,17 @@ impl App {
             x = buf
                 .set_stringn(footer.x, footer.y, &text, width, fs.accent)
                 .0;
+        } else if let Some(picker) = &self.file_picker {
+            let location = picker.location();
+            x = buf
+                .set_stringn(
+                    footer.x,
+                    footer.y,
+                    sanitize_terminal_inline(&location),
+                    width.saturating_sub(12),
+                    fs.muted,
+                )
+                .0;
         } else if !self.state.search_query.is_empty() {
             let text = format!(
                 " /{}  matches on {} lines",
@@ -1181,7 +1317,17 @@ impl App {
             footer.right(),
             footer.y,
             footer.right().saturating_sub(x + 1),
-            if self.drawer == Some(Drawer::Comments) {
+            if self.drawer == Some(Drawer::Files) {
+                &[
+                    &[
+                        ("↑ ↓", "pick"),
+                        ("Enter", "open"),
+                        ("Backspace", "parent"),
+                        ("Esc", "close"),
+                    ],
+                    &[("Esc", "close")],
+                ]
+            } else if self.drawer == Some(Drawer::Comments) {
                 &[
                     &[
                         ("a", "add"),
@@ -1228,6 +1374,26 @@ fn run_text(app: &mut App) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Restore the text cursor on F6, keeping the outgoing Canvas state for a read-only visit.
+pub fn apply_text_return_to_view_state(
+    view_state: &mut Option<canvas::CanvasViewState>,
+    app: &App,
+) {
+    if app.read_only.is_some() {
+        return;
+    }
+    let vs = view_state.get_or_insert_with(canvas::CanvasViewState::default);
+    if app.doc_replaced {
+        vs.focus = canvas::Focus::Paragraph(0);
+        vs.caret = 0;
+        vs.scroll_x_px = 0;
+        vs.scroll_y_px = 0;
+    }
+    vs.track_all_changes = app.track_all_changes;
+    (vs.disk_stamp, vs.external_change) = (app.disk_stamp, app.external_change);
+    vs.cursor_path.clone_from(&app.cursor_path);
 }
 
 /// Opens `path` (or a blank untitled document) in the WYSIWYG canvas when the terminal draws
@@ -1323,9 +1489,7 @@ pub fn run_interactive(
             if !app.switch_to_canvas {
                 return Ok(());
             }
-            let vs = view_state.get_or_insert_with(canvas::CanvasViewState::default);
-            vs.track_all_changes = app.track_all_changes;
-            (vs.disk_stamp, vs.external_change) = (app.disk_stamp, app.external_change);
+            apply_text_return_to_view_state(&mut view_state, &app);
             (doc, path, dirty, hangul_mode) = (app.doc, app.path, app.dirty, app.hangul_mode);
             in_canvas = true;
         }

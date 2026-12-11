@@ -1,11 +1,143 @@
-//! Searchable pickers: the OS fonts of the canvas `FontSystem`'s own font database, the
-//! paragraph styles of the document, and the commands of the canvas.
+//! Pickers for local documents, installed fonts, paragraph styles and Canvas commands.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use bitefoundry_docx::StyleSummary;
 use cosmic_text::fontdb::Database;
 use crossterm::event::{KeyCode, KeyModifiers};
+
+#[derive(Debug)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub subtitle: Option<String>,
+    pub snippet: Option<String>,
+}
+
+#[derive(Default)]
+pub struct FilePicker {
+    pub dir: PathBuf,
+    pub entries: Vec<FileEntry>,
+    pub query: String,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl FilePicker {
+    pub fn for_path(current_file: Option<&Path>) -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let dir = current_file
+            .and_then(Path::parent)
+            .filter(|d| !d.as_os_str().is_empty())
+            .map_or_else(|| cwd.clone(), |d| cwd.join(d));
+        let mut picker = Self::default();
+        picker.enter_dir(dir);
+        picker
+    }
+
+    pub fn read_dir(&mut self) {
+        self.entries.clear();
+        self.error = None;
+        let entry = |name, path, is_dir| FileEntry {
+            name,
+            path,
+            is_dir,
+            subtitle: None,
+            snippet: None,
+        };
+        if let Some(parent) = self.dir.parent() {
+            self.entries
+                .push(entry("../".into(), parent.to_owned(), true));
+        }
+        let start = self.entries.len();
+        match std::fs::read_dir(&self.dir) {
+            Ok(contents) => {
+                for item in contents.flatten() {
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') || name.starts_with("~$") {
+                        continue;
+                    }
+                    let path = item.path();
+                    if path.is_dir() {
+                        self.entries.push(entry(format!("{name}/"), path, true));
+                    } else if path.extension().is_some_and(|e| {
+                        e.eq_ignore_ascii_case("docx") || e.eq_ignore_ascii_case("docm")
+                    }) && path.is_file()
+                    {
+                        self.entries.push(entry(name, path, false));
+                    }
+                }
+                self.entries[start..]
+                    .sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
+            }
+            Err(err) => self.error = Some(err.to_string()),
+        }
+        self.clamp_selected();
+    }
+
+    pub fn matches(&self) -> Vec<&FileEntry> {
+        let needle = self.query.to_lowercase();
+        self.entries
+            .iter()
+            .filter(|e| {
+                needle.is_empty() || (e.name != "../" && e.name.to_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    pub fn enter_dir(&mut self, dir: PathBuf) {
+        self.dir = dir;
+        self.query.clear();
+        self.selected = 0;
+        self.read_dir();
+    }
+
+    pub fn up(&mut self) {
+        if let Some(parent) = self.dir.parent() {
+            self.enter_dir(parent.to_owned());
+        } else {
+            self.selected = 0;
+        }
+    }
+
+    pub fn clamp_selected(&mut self) {
+        self.selected = self.selected.min(self.matches().len().saturating_sub(1));
+    }
+
+    pub(crate) fn location(&self) -> String {
+        let dir = crate::ops::shown(&self.dir);
+        match &self.error {
+            Some(error) => format!("{error} · {dir}"),
+            None => dir,
+        }
+    }
+
+    /// Navigate within the picker, or hand the selected file to the editor.
+    pub fn activate(&mut self, idx: usize) -> Option<PathBuf> {
+        let entries = self.matches();
+        let entry = entries.get(idx)?;
+        let path = entry.path.clone();
+        if entry.is_dir {
+            self.enter_dir(path);
+            None
+        } else {
+            Some(path)
+        }
+    }
+}
+
+pub(crate) fn open_confirmation(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    format!(
+        " Unsaved edits — press y to open {}, any other key to keep",
+        bitefoundry_runtime::sanitize_terminal_inline(&name)
+    )
+}
 
 /// Korean / English staples listed first when installed.
 pub const STAPLES: [&str; 10] = [
@@ -159,9 +291,10 @@ const CS: KeyModifiers = C.union(KeyModifiers::SHIFT);
 const AS: KeyModifiers = A.union(KeyModifiers::SHIFT);
 
 #[rustfmt::skip]
-pub const COMMANDS: [PaletteEntry; 53] = [
+pub const COMMANDS: [PaletteEntry; 54] = [
     cmd("Save", "저장 write", "Ctrl+S", KeyCode::Char('s'), C),
     cmd("Save As", "다른이름으로저장 다른 이름 copy", "Ctrl+Shift+S", KeyCode::Char('s'), CS),
+    cmd("Open File", "열기 파일 검색 open browse search", "Ctrl+O", KeyCode::Char('o'), C),
     cmd("Export PDF", "내보내기 인쇄 print", "Ctrl+P", KeyCode::Char('p'), C),
     cmd("Reload from disk", "다시불러오기 새로고침 revert refresh", "F10", KeyCode::F(10), N),
     cmd("Find", "찾기 검색 search", "Ctrl+F", KeyCode::Char('f'), C),

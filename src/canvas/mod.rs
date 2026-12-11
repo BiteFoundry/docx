@@ -29,6 +29,7 @@ use bitefoundry_media::{
     flush_kitty_cleanup_if_used, kitty_cleanup_sequence, ActivePixelGraphic, PixelLayerTracker,
     TerminalGraphicsCaps, TerminalImageProtocol,
 };
+use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_tui_chrome::{
     is_actionable_key, printable_text_char, SyncGuard, TerminalGuard, TerminalOptions,
 };
@@ -47,7 +48,8 @@ use layout::{
 pub use layout::{Focus, MarkupView};
 use paginate::PageLayout;
 use picker::{
-    filter_commands, filter_families, font_families, FontPicker, PalettePicker, StylePicker,
+    filter_commands, filter_families, font_families, FilePicker, FontPicker, PalettePicker,
+    StylePicker,
 };
 use render::{CanvasLook, PageMarks, PageView, PaperPalette, ViewportTransform};
 use undo::{UndoSnapshot, UndoStack};
@@ -65,6 +67,7 @@ pub enum ViewMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanvasViewState {
     pub focus: Focus,
+    pub cursor_path: Option<String>,
     pub caret: usize,
     pub view_mode: ViewMode,
     pub zoom_pct: u16,
@@ -85,6 +88,7 @@ impl Default for CanvasViewState {
     fn default() -> Self {
         Self {
             focus: Focus::Paragraph(0),
+            cursor_path: None,
             caret: 0,
             view_mode: ViewMode::Continuous,
             zoom_pct: 100,
@@ -166,7 +170,8 @@ const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 /// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
 const ZOOM_STOPS: [u16; 6] = [75, 90, 100, 125, 150, 200];
 
-const KEYMAP: [&str; 62] = [
+const KEYMAP: [&str; 63] = [
+    "Ctrl+O        open / search files",
     "Ctrl+Shift+P  command palette (F9)",
     "Ctrl+S        save",
     "Ctrl+Shift+S  save as",
@@ -239,10 +244,10 @@ const REVISION_BAR: &str = "[Acc] [Rej] [All✓] [All✗]";
 const COMMENT_BAR: &str = "[+Add] [Reply] [Resolve] [Del]";
 const NOTE_BAR: &str = "[+Fn] [+En] [Edit] [Del]";
 
-/// Docked left panel. Only the font picker, the style picker and the command palette take over
-/// the keyboard.
+/// Docked left panel. Searchable pickers take over the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Panel {
+    Files,
     Outline,
     Comments,
     Revisions,
@@ -311,6 +316,7 @@ pub enum Prompt {
     },
     /// `F10` with unsaved edits: `y` drops them and reads the file again.
     ReloadConfirm,
+    OpenConfirm(PathBuf),
     /// `Ctrl+S` after the file changed on disk: `o` overwrites it, `F10` reads it again.
     OverwriteExternal,
 }
@@ -342,7 +348,11 @@ impl Prompt {
                 ..
             } => Some(replace),
             Self::Replace { find, .. } => Some(find),
-            Self::Quit | Self::TableAction | Self::ReloadConfirm | Self::OverwriteExternal => None,
+            Self::Quit
+            | Self::TableAction
+            | Self::OpenConfirm(_)
+            | Self::ReloadConfirm
+            | Self::OverwriteExternal => None,
         }
     }
 }
@@ -455,6 +465,7 @@ pub struct CanvasApp {
     dirty_cache: Cell<Option<bool>>,
     stats_cache: Cell<Option<DocStats>>,
     pub panel: Option<Panel>,
+    file_picker: Option<FilePicker>,
     /// First row shown of a panel that has no picked row, which the wheel and `PageUp` and
     /// `PageDown` move.
     sidebar_scroll: usize,
@@ -534,6 +545,7 @@ impl CanvasApp {
             dirty_cache: Cell::new(None),
             stats_cache: Cell::new(None),
             panel: None,
+            file_picker: None,
             sidebar_scroll: 0,
             prompt: None,
             quit_after_save: false,
@@ -573,6 +585,14 @@ impl CanvasApp {
             }
             app.vt.scroll_y_px = vs.scroll_y_px.max(0);
             app.clamp_scroll();
+            if let Some(target) = vs
+                .cursor_path
+                .as_deref()
+                .filter(|&path| path != app.live_path(app.focus()))
+                .and_then(|path| app.focus_of_orig_path_or_outer_cell(path))
+            {
+                app.jump_to_focus(target);
+            }
         }
         app.sync_style();
         app.track_all_changes =
@@ -639,6 +659,8 @@ impl CanvasApp {
     fn view_state(&self) -> CanvasViewState {
         CanvasViewState {
             focus: self.focus(),
+            cursor_path: (self.focus() != Focus::Paragraph(0))
+                .then(|| self.live_path(self.focus())),
             caret: self.caret(),
             view_mode: self.view_mode,
             zoom_pct: self.zoom_pct,
@@ -818,7 +840,7 @@ impl CanvasApp {
     fn picker_open(&self) -> bool {
         matches!(
             self.panel,
-            Some(Panel::Fonts(_) | Panel::Styles(_) | Panel::Palette(_))
+            Some(Panel::Files | Panel::Fonts(_) | Panel::Styles(_) | Panel::Palette(_))
         )
     }
 
@@ -1164,7 +1186,7 @@ impl CanvasApp {
         }
     }
 
-    pub fn paste(&mut self, text: &str) {
+    fn paste_document(&mut self, text: &str) {
         if self.locked(Change::Text) {
             return;
         }
@@ -1686,6 +1708,13 @@ impl CanvasApp {
     /// The paragraph, in the body or in a table cell, that is at `path` in the open file.
     fn focus_of_orig_path(&self, path: &str) -> Option<Focus> {
         self.doc.find_para(|p| p.orig_path.as_deref() == Some(path))
+    }
+
+    fn focus_of_orig_path_or_outer_cell(&self, path: &str) -> Option<Focus> {
+        self.focus_of_orig_path(path).or_else(|| {
+            let (outer, _) = path.strip_prefix("/body/")?.split_once("/tbl[")?;
+            self.focus_of_orig_path(&format!("/body/{outer}/p[1]"))
+        })
     }
 
     /// Applies a review or comment `edit` and says `done`, or why `what` failed.
@@ -2725,6 +2754,8 @@ impl CanvasApp {
     fn set_panel(&mut self, panel: Option<Panel>) {
         let was_open = self.panel.is_some();
         self.prompt_composer.flush();
+        self.file_picker =
+            (panel == Some(Panel::Files)).then(|| FilePicker::for_path(self.path.as_deref()));
         self.panel = panel;
         self.sidebar_scroll = 0;
         if was_open != self.panel.is_some() {
@@ -2763,6 +2794,24 @@ impl CanvasApp {
             })
         };
         match &self.panel {
+            Some(Panel::Files) => {
+                let Some(picker) = &self.file_picker else {
+                    return Default::default();
+                };
+                let items = picker
+                    .matches()
+                    .into_iter()
+                    .map(|entry| SidebarItem {
+                        label: sanitize_terminal_inline(&entry.name).into_owned(),
+                        target: None,
+                    })
+                    .collect();
+                (
+                    format!(" Files: {}_", sanitize_terminal_inline(&picker.query)),
+                    items,
+                    Some(picker.selected),
+                )
+            }
             Some(Panel::Outline) => {
                 // Bookmarks come after the headings; Word's own hidden ones (`_Toc..`) do not.
                 let bookmarks = self.doc.blocks.iter().enumerate().flat_map(|(idx, block)| {
@@ -2967,6 +3016,10 @@ impl CanvasApp {
                 | Panel::Styles(StylePicker { selected, .. })
                 | Panel::Palette(PalettePicker { selected, .. }),
             ) => (selected, last),
+            Some(Panel::Files) => match &mut self.file_picker {
+                Some(picker) => (&mut picker.selected, last),
+                None => return,
+            },
             Some(Panel::Revisions) => (&mut self.rev_selected, last.saturating_sub(1)),
             Some(Panel::Comments) => (&mut self.comment_selected, last.saturating_sub(1)),
             Some(Panel::Notes) => (&mut self.note_selected, last.saturating_sub(1)),
@@ -2989,6 +3042,7 @@ impl CanvasApp {
         };
         let notes = self.panel == Some(Panel::Notes);
         match &mut self.panel {
+            Some(Panel::Files) => return self.activate_file(item),
             Some(Panel::Fonts(picker)) => {
                 picker.selected = item;
                 return self.pick_font();
@@ -3021,6 +3075,46 @@ impl CanvasApp {
         }
         if let Some(target) = items[item].target {
             self.jump_to_focus(target);
+        }
+    }
+
+    fn activate_file(&mut self, idx: usize) {
+        self.prompt_composer.flush();
+        if let Some(path) = self.file_picker.as_mut().and_then(|p| p.activate(idx)) {
+            self.request_open(path);
+        }
+    }
+
+    fn request_open(&mut self, path: PathBuf) {
+        self.set_panel(None);
+        if self.dirty() {
+            self.prompt = Some(Prompt::OpenConfirm(path));
+        } else {
+            self.open_file(path);
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        match crate::ops::open(&path) {
+            Ok(docx) => {
+                let view = CanvasViewState {
+                    view_mode: self.view_mode,
+                    zoom_pct: self.zoom_pct,
+                    dark_paper: self.dark_paper,
+                    show_invisibles: self.show_invisibles,
+                    track_all_changes: self.track_all_changes,
+                    ..CanvasViewState::default()
+                };
+                let status = format!(
+                    "Opened {}",
+                    sanitize_terminal_inline(&crate::ops::shown(&path))
+                );
+                self.replace_document(docx, path, view, status);
+            }
+            Err(err) => {
+                self.status =
+                    sanitize_terminal_inline(&format!("Open failed: {err:#}")).into_owned()
+            }
         }
     }
 
@@ -3089,41 +3183,57 @@ impl CanvasApp {
         }
     }
 
-    /// Keys of the font picker, the style picker and the command palette: each filters a list
-    /// and picks a row of it.
+    /// Each picker edits a filter and highlights one of its matches.
     fn picker_key(&mut self, key: KeyEvent) {
-        let (close, matches) = match &self.panel {
-            Some(Panel::Fonts(picker)) => {
-                let matches = filter_families(&self.families, &picker.query).len();
-                (KeyCode::F(5), matches)
+        let (close, len, query, selected) = match &mut self.panel {
+            Some(Panel::Files) => {
+                let Some(p) = &mut self.file_picker else {
+                    return;
+                };
+                if key.code == KeyCode::Backspace && p.query.is_empty() {
+                    self.prompt_composer.flush();
+                    return p.up();
+                }
+                if key.code == KeyCode::Enter {
+                    let idx = p.selected;
+                    return self.activate_file(idx);
+                }
+                let close = matches!(key.code, KeyCode::Char('o' | 'O'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL);
+                (close, p.matches().len(), &mut p.query, &mut p.selected)
             }
-            Some(Panel::Styles(picker)) => (KeyCode::F(7), picker.matches().len()),
-            Some(Panel::Palette(picker)) => (KeyCode::F(9), filter_commands(&picker.query).len()),
+            Some(Panel::Fonts(p)) => (
+                key.code == KeyCode::F(5),
+                filter_families(&self.families, &p.query).len(),
+                &mut p.query,
+                &mut p.selected,
+            ),
+            Some(Panel::Styles(p)) => (
+                key.code == KeyCode::F(7),
+                p.matches().len(),
+                &mut p.query,
+                &mut p.selected,
+            ),
+            Some(Panel::Palette(p)) => (
+                key.code == KeyCode::F(9),
+                filter_commands(&p.query).len(),
+                &mut p.query,
+                &mut p.selected,
+            ),
             _ => return,
-        };
-        let Some(
-            Panel::Fonts(FontPicker { query, selected })
-            | Panel::Styles(StylePicker {
-                query, selected, ..
-            })
-            | Panel::Palette(PalettePicker { query, selected }),
-        ) = &mut self.panel
-        else {
-            return;
         };
         match key.code {
             KeyCode::Esc => self.set_panel(None),
-            code if code == close => self.set_panel(None),
+            _ if close => self.set_panel(None),
             KeyCode::Enter => match self.panel {
                 Some(Panel::Styles(_)) => self.pick_style(),
                 Some(Panel::Palette(_)) => self.pick_command(),
                 _ => self.pick_font(),
             },
             KeyCode::Up => *selected = selected.saturating_sub(1),
-            KeyCode::Down => *selected = (*selected + 1).min(matches.saturating_sub(1)),
+            KeyCode::Down => *selected = (*selected + 1).min(len.saturating_sub(1)),
             _ => {
-                let hangul = self.hangul_mode;
-                edit_line(query, key, &mut self.prompt_composer, hangul);
+                edit_line(query, key, &mut self.prompt_composer, self.hangul_mode);
                 *selected = 0;
             }
         }
@@ -3169,6 +3279,12 @@ impl CanvasApp {
             (Some(Prompt::Quit), KeyCode::Esc) => {}
             (Some(Prompt::Quit), _) => self.prompt = Some(Prompt::Quit),
             (Some(_), KeyCode::Esc) => self.quit_after_save = false,
+            (Some(Prompt::OpenConfirm(path)), KeyCode::Char('y' | 'Y'))
+                if (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+            {
+                self.open_file(path)
+            }
+            (Some(Prompt::OpenConfirm(_)), _) => {}
             (Some(Prompt::ReloadConfirm), KeyCode::Char('y' | 'Y')) => self.reload(),
             (Some(Prompt::OverwriteExternal), KeyCode::Char('o' | 'O')) => {
                 if let Some(path) = self.path.clone() {
@@ -3686,6 +3802,22 @@ impl CanvasApp {
                 return;
             }
         };
+        let view = CanvasViewState {
+            disk_stamp: None,
+            external_change: false,
+            cursor_path: None,
+            ..self.view_state()
+        };
+        self.replace_document(docx, path, view, "Reloaded from disk".into());
+    }
+
+    fn replace_document(
+        &mut self,
+        docx: DocxDocument,
+        path: PathBuf,
+        view: CanvasViewState,
+        status: String,
+    ) {
         let launch = CanvasLaunch {
             path: Some(path),
             author: self.author.clone(),
@@ -3693,18 +3825,13 @@ impl CanvasApp {
             pending_edits: Vec::new(),
             hangul_mode: self.hangul_mode,
             dirty: false,
-            // The file was just read again, so its stamp is measured afresh.
-            view_state: Some(CanvasViewState {
-                disk_stamp: None,
-                external_change: false,
-                ..self.view_state()
-            }),
+            view_state: Some(view),
         };
         let mut app = Self::new(docx, launch, (self.vt.term_w, self.vt.term_h));
         std::mem::swap(&mut app.clipboard, &mut self.clipboard);
         // The tracker knows which Kitty images are up; the first frame clears and resends them.
         std::mem::swap(&mut app.tracker, &mut self.tracker);
-        app.status = "Reloaded from disk".to_string();
+        app.status = status;
         *self = app;
     }
 
@@ -3731,7 +3858,7 @@ impl CanvasApp {
         match event {
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
-            Event::Paste(text) => self.paste_event(&text),
+            Event::Paste(text) => self.paste(&text),
             Event::Resize(w, h) => self.resize(w, h),
             _ => {}
         }
@@ -3740,13 +3867,17 @@ impl CanvasApp {
     /// A paste from the terminal goes where typing would: its first line into the open prompt
     /// or picker, else all of it into the text. A content control that has the keyboard takes
     /// none of it.
-    fn paste_event(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str) {
         let line = text.split(['\r', '\n']).next().unwrap_or_default();
         if let Some(prompt) = &mut self.prompt {
             self.prompt_composer.flush();
             if let Some(field) = prompt.field() {
                 field.push_str(line);
             }
+        } else if let Some(picker) = &mut self.file_picker {
+            self.prompt_composer.flush();
+            picker.query.push_str(line);
+            picker.selected = 0;
         } else if let Some(
             Panel::Fonts(FontPicker { query, selected })
             | Panel::Styles(StylePicker {
@@ -3759,13 +3890,16 @@ impl CanvasApp {
             query.push_str(line);
             *selected = 0;
         } else if self.sdt.is_none() {
-            self.paste(text);
+            self.paste_document(text);
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         if !is_actionable_key(key) {
             return;
+        }
+        if matches!(self.prompt, Some(Prompt::OpenConfirm(_))) {
+            return self.prompt_key(key);
         }
         let shift_space = key.code == KeyCode::Char(' ') && key.modifiers == KeyModifiers::SHIFT;
         if shift_space || key.code == KeyCode::F(2) {
@@ -4007,6 +4141,7 @@ impl CanvasApp {
 
     fn ctrl_key(&mut self, ch: char, shift: bool) {
         match (ch, shift) {
+            ('o', _) => self.toggle_panel(Panel::Files),
             ('q', _) => {
                 self.end_composition();
                 if self.dirty() {
@@ -4114,6 +4249,21 @@ impl CanvasApp {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if matches!(self.prompt, Some(Prompt::OpenConfirm(_))) {
+            return;
+        }
+        if mouse.row == 0
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && (self.panel == Some(Panel::Files) || !self.modal())
+            && self.prompt.is_none()
+        {
+            let column = usize::from(mouse.column);
+            if column < self.toolbar_name().width()
+                || label_span(&self.toolbar_text(), "│ Open").contains(&column)
+            {
+                return self.toggle_panel(Panel::Files);
+            }
+        }
         let wheel = 3 * self.vt.cell_h as i32;
         let in_rows = mouse.row >= 1 && mouse.row <= self.vt.canvas_rows;
         let in_sidebar = in_rows && mouse.column < self.vt.sidebar_w;
@@ -4215,22 +4365,30 @@ impl CanvasApp {
 
     // ---- frame --------------------------------------------------------------------------------
 
-    /// The toolbar up to the `BIUS` flags, which are clicked by their column.
-    fn toolbar_head(&self) -> String {
+    fn toolbar_name(&self) -> String {
         let name = self.path.as_ref().and_then(|p| p.file_name()).map_or_else(
             || "Untitled".to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
+        format!(
+            " {}{}",
+            sanitize_terminal_inline(&name),
+            if self.dirty() { "*" } else { "" }
+        )
+    }
+
+    /// The toolbar up to the `BIUS` flags, which are clicked by their column.
+    fn toolbar_head(&self) -> String {
         // The painter is on right after the name, where a narrow terminal still shows it.
         format!(
-            " {name}{} │ {}{} {}pt │ ",
-            if self.dirty() { "*" } else { "" },
+            "{} │ {}{} {}pt │ ",
+            self.toolbar_name(),
             if self.format_painter.is_some() {
                 "PAINT │ "
             } else {
                 ""
             },
-            self.style.font.as_deref().unwrap_or(layout::DEFAULT_FONT),
+            sanitize_terminal_inline(self.style.font.as_deref().unwrap_or(layout::DEFAULT_FONT)),
             f32::from(self.style.font_size_half_pt.unwrap_or(DEFAULT_HALF_PT)) / 2.0,
         )
     }
@@ -4238,7 +4396,7 @@ impl CanvasApp {
     pub fn toolbar_text(&self) -> String {
         let flag = |on: bool, ch: char| if on { ch } else { '·' };
         format!(
-            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ {}F6:Text │ F1 Help",
+            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ {}F6:Text │ Open │ F1 Help",
             self.toolbar_head(),
             flag(self.style.bold, 'B'),
             flag(self.style.italic, 'I'),
@@ -4263,7 +4421,13 @@ impl CanvasApp {
     }
 
     pub fn status_text(&self) -> String {
-        match &self.prompt {
+        if self.prompt.is_none() {
+            if let Some(picker) = &self.file_picker {
+                return sanitize_terminal_inline(&picker.location()).into_owned();
+            }
+        }
+        let line = match &self.prompt {
+            Some(Prompt::OpenConfirm(path)) => picker::open_confirmation(path),
             Some(Prompt::SaveAs(name)) => format!(" Save as: {name}_   (Enter save · Esc cancel)"),
             Some(Prompt::Find(query)) => {
                 format!(" Find: {query}_   (Enter next · Shift+Enter previous · Esc close)")
@@ -4373,6 +4537,10 @@ impl CanvasApp {
                     self.vt.canvas_rows,
                 )
             }
+        };
+        match sanitize_terminal_inline(&line) {
+            std::borrow::Cow::Borrowed(_) => line,
+            std::borrow::Cow::Owned(clean) => clean,
         }
     }
 
