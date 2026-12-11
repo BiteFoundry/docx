@@ -1142,6 +1142,31 @@ pub enum ImageAction {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Index documents below a directory, or inspect or clear the local index
+    Index {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        depth: Option<usize>,
+        #[arg(long, conflicts_with = "clear")]
+        status: bool,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long, requires = "clear")]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search indexed files by name, directory or document text
+    Search {
+        query: String,
+        #[arg(long)]
+        dir: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Open a document in the editor (WYSIWYG canvas on pixel terminals, text viewer otherwise)
     Open {
         file: PathBuf,
@@ -1377,7 +1402,9 @@ impl Cli {
     pub fn wants_json(&self) -> bool {
         match &self.command {
             Some(
-                Command::Outline { json: true, .. }
+                Command::Index { json: true, .. }
+                | Command::Search { json: true, .. }
+                | Command::Outline { json: true, .. }
                 | Command::Stats { json: true, .. }
                 | Command::Get { json: true, .. }
                 | Command::Diff(DiffArgs { json: true, .. })
@@ -1441,6 +1468,62 @@ pub async fn run(cli: Cli) -> Result<()> {
         return tui::run_interactive(cli.file.as_deref(), cli.text_ui, author(cli.author), cli.ko);
     };
     match command {
+        Command::Index {
+            dir,
+            depth,
+            status,
+            clear,
+            all,
+            json,
+        } => {
+            let index = crate::index::DocIndex::open_default()?;
+            if status {
+                let stats = index.status()?;
+                if json {
+                    return print_json(&stats);
+                }
+                println!(
+                    "{} documents, {} indexed directories",
+                    stats.doc_count, stats.root_count
+                );
+            } else if clear {
+                let removed = index.clear((!all).then_some(dir.as_path()))?;
+                if json {
+                    return print_json(&serde_json::json!({"removed":removed}));
+                }
+                println!("Removed {removed} documents");
+            } else {
+                let stats = index.scan_root(&dir, depth)?;
+                if json {
+                    return print_json(&stats);
+                }
+                println!(
+                    "{} indexed, {} unchanged, {} removed",
+                    stats.indexed, stats.unchanged, stats.removed
+                );
+            }
+            Ok(())
+        }
+        Command::Search {
+            query,
+            dir,
+            limit,
+            json,
+        } => {
+            let hits = crate::index::search_default(
+                &query,
+                &ops::PathScope::default(),
+                dir.as_deref(),
+                limit,
+            )?;
+            if json {
+                return print_json(&hits);
+            }
+            for hit in hits {
+                println!("{}\t{}", clean(&ops::shown(&hit.path)), clean(&hit.snippet));
+            }
+            Ok(())
+        }
         Command::Open {
             file,
             text_ui,

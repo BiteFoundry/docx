@@ -243,6 +243,15 @@ impl DocxMcp {
                 "Charts of the body and its tables, from the data each chart caches: target path, para_path of the paragraph that holds it, chart_type (column, bar, line, pie, ...; several kinds joined with +), title, width_emu and height_emu, categories, and series with name and values",
                 path_only(),
             ),
+            McpToolDef::read_only(
+                "docx_search",
+                "Search the existing local document index. An empty query lists recent files.",
+                schema(json!({
+                    "query": { "type": "string" },
+                    "dir": { "type": "string", "description": "Restrict to this directory and its descendants" },
+                    "limit": { "type": "integer", "minimum": 0, "default": 20 }
+                }), &["query"]),
+            ),
             McpToolDef::write(
                 "docx_fill",
                 "Replace {{key}} placeholders (including ones split across runs) and save to output_path, which must differ from path. Fails without writing if a placeholder crosses a tracked change, field, hyperlink or similar boundary. Returns each replacement's path and keys with no placeholder",
@@ -902,6 +911,20 @@ impl McpHandler for DocxMcp {
         Box::pin(async move {
             let args = Args::new(&raw)?;
             match name {
+                "docx_search" => {
+                    args.reject_unknown(&["query", "dir", "limit"])?;
+                    let query = raw["query"]
+                        .as_str()
+                        .ok_or_else(|| McpError::invalid_params("query must be a string"))?;
+                    let hits = crate::index::search_default(
+                        query,
+                        &self.scope,
+                        args.optional_str("dir")?.as_deref(),
+                        args.optional_usize("limit")?.unwrap_or(20),
+                    )
+                    .map_err(op_error)?;
+                    ToolCallOutput::json_structured(&json!({"hits":hits}))
+                }
                 "docx_outline"
                 | "docx_stats"
                 | "docx_revisions_list"
