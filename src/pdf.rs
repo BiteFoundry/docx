@@ -215,15 +215,17 @@ fn draw_run(
         };
         let mut krilla_glyphs = Vec::with_capacity(end - i);
         for g in &glyphs[i..end] {
-            if g.glyph_id == 0 {
-                let ch = run.text.get(g.start..g.end).unwrap_or("");
-                if !ch.trim().is_empty() {
-                    bail!("missing PDF glyph for text {ch:?}");
-                }
-            }
+            // `krilla` slices `run.text[text_range]` when emitting `.notdef` / `/ActualText`;
+            // keep valid UTF-8 ranges so unmapped symbols (e.g. emojis on headless Linux) render
+            // `.notdef` cleanly instead of aborting the whole PDF export.
+            let text_range = if run.text.get(g.start..g.end).is_some() {
+                g.start..g.end
+            } else {
+                0..0
+            };
             krilla_glyphs.push(KrillaGlyph {
                 glyph_id: GlyphId::new(u32::from(g.glyph_id)),
-                text_range: g.start..g.end,
+                text_range,
                 x_advance: if size_px > 0.0 { g.w / size_px } else { 0.0 },
                 x_offset: g.x_offset,
                 y_offset: g.y_offset,
@@ -307,6 +309,20 @@ pub fn add_internal_link(page: &mut Page<'_>, rect_pt: Rect, target_page: usize,
     page.add_annotation(
         LinkAnnotation::new(rect_pt, Target::Destination(Destination::Xyz(dest))).into(),
     );
+}
+
+/// Runs `draw` clipped to `path`, always popping the clip path even if `draw` returns `Err`.
+/// `krilla::Surface::drop` panics with `assertion failed: self.push_instructions.is_empty()` if
+/// an error unwinds past an unpopped push.
+pub fn with_clip(
+    surface: &mut Surface<'_>,
+    path: &krilla::geom::Path,
+    draw: impl FnOnce(&mut Surface<'_>) -> Result<()>,
+) -> Result<()> {
+    surface.push_clip_path(path, &FillRule::default());
+    let res = draw(surface);
+    surface.pop();
+    res
 }
 
 /// Starts a `krilla` PDF page of size `w_pt` x `h_pt`.
@@ -588,53 +604,54 @@ impl Painter<'_> {
                 pb.push_rect(rect);
             }
             let Some(path) = pb.finish() else { continue };
-            surface.push_clip_path(&path, &FillRule::default());
-            let shading = cell.shading.as_deref();
-            let shading = shading.or_else(|| styled.and_then(|s| s.shading.as_deref()));
-            if let Some([r, g, b]) = shading.and_then(hex_rgb) {
-                fill_rect_pt(surface, x0, y0, x1 - x0, y1 - y0, [r, g, b, 0xFF]);
-            }
             let first_link = self.links.len();
-            let paras = t.cells[f.physical_row][f.physical_col].iter();
-            for (para, p) in paras.zip(&cell.paras) {
-                // Only the lines on this part of the row: a clip hides glyphs but leaves their
-                // text in the page.
-                let boxes = || para.lines(t.row_ys[row]);
-                let first = boxes().take_while(|line| line.1 <= clip.0).count();
-                let lines = first..boxes().take_while(|line| line.0 < clip.1).count();
-                if lines.is_empty() {
-                    continue;
+            with_clip(surface, &path, |surface| {
+                let shading = cell.shading.as_deref();
+                let shading = shading.or_else(|| styled.and_then(|s| s.shading.as_deref()));
+                if let Some([r, g, b]) = shading.and_then(hex_rgb) {
+                    fill_rect_pt(surface, x0, y0, x1 - x0, y1 - y0, [r, g, b, 0xFF]);
                 }
-                let (x, y) = (
-                    edge(f.col_start) + CELL_PAD_X_PX + para.left_indent_px,
-                    table_top + para.y_offset_px,
-                );
-                let width = edge(right) - CELL_PAD_X_PX - x;
-                let rect = (x, y, width, para.height_px);
-                draw_box(surface, &p.box_paint(rect, (true, true), p.join));
-                self.revision_bar(surface, p, (edge(f.col_start) + 3, y, para.height_px));
-                let (x, y) = (x as f32, y as f32);
-                if let Some(list) = p.list.as_ref().filter(|_| first == 0) {
-                    let metrics = para.buffer.metrics();
-                    self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
+                let paras = t.cells[f.physical_row][f.physical_col].iter();
+                for (para, p) in paras.zip(&cell.paras) {
+                    // Only the lines on this part of the row: a clip hides glyphs but leaves their
+                    // text in the page.
+                    let boxes = || para.lines(t.row_ys[row]);
+                    let first = boxes().take_while(|line| line.1 <= clip.0).count();
+                    let lines = first..boxes().take_while(|line| line.0 < clip.1).count();
+                    if lines.is_empty() {
+                        continue;
+                    }
+                    let (x, y) = (
+                        edge(f.col_start) + CELL_PAD_X_PX + para.left_indent_px,
+                        table_top + para.y_offset_px,
+                    );
+                    let width = edge(right) - CELL_PAD_X_PX - x;
+                    let rect = (x, y, width, para.height_px);
+                    draw_box(surface, &p.box_paint(rect, (true, true), p.join));
+                    self.revision_bar(surface, p, (edge(f.col_start) + 3, y, para.height_px));
+                    let (x, y) = (x as f32, y as f32);
+                    if let Some(list) = p.list.as_ref().filter(|_| first == 0) {
+                        let metrics = para.buffer.metrics();
+                        self.label(surface, &list.marker, metrics, (x - 6.0, y), true)?;
+                    }
+                    let src = (&p.runs[..], &p.inline_anchors[..], Some((p, false)));
+                    self.text(surface, &para.buffer, src, lines, (x, y))?;
                 }
-                let src = (&p.runs[..], &p.inline_anchors[..], Some((p, false)));
-                self.text(surface, &para.buffer, src, lines, (x, y))?;
-            }
-            // Of each row of a nested table, the part on this part of the row that holds it.
-            let band = (t.row_ys[row] + clip.0, t.row_ys[row] + clip.1);
-            let nested = t.nested_tables[f.physical_row][f.physical_col].iter();
-            for ((y, shaped), nested) in nested.zip(&cell.nested_tables) {
-                for (r, (ry, rh)) in shaped.row_ys.iter().zip(&shaped.row_hs).enumerate() {
-                    let (from, to) = ((y + ry).max(band.0), (y + ry + rh).min(band.1));
-                    if from < to {
-                        let part = (from - y - ry, to - y - ry);
-                        let at = (edge(f.col_start) + CELL_PAD_X_PX, table_top + from);
-                        self.table_row(surface, (shaped, nested), r, part, at)?;
+                // Of each row of a nested table, the part on this part of the row that holds it.
+                let band = (t.row_ys[row] + clip.0, t.row_ys[row] + clip.1);
+                let nested = t.nested_tables[f.physical_row][f.physical_col].iter();
+                for ((y, shaped), nested) in nested.zip(&cell.nested_tables) {
+                    for (r, (ry, rh)) in shaped.row_ys.iter().zip(&shaped.row_hs).enumerate() {
+                        let (from, to) = ((y + ry).max(band.0), (y + ry + rh).min(band.1));
+                        if from < to {
+                            let part = (from - y - ry, to - y - ry);
+                            let at = (edge(f.col_start) + CELL_PAD_X_PX, table_top + from);
+                            self.table_row(surface, (shaped, nested), r, part, at)?;
+                        }
                     }
                 }
-            }
-            surface.pop();
+                Ok(())
+            })?;
             // A link outside this part of the row belongs to another part.
             let mut at = 0;
             self.links.retain(|(rect, _)| {
