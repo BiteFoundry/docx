@@ -251,14 +251,60 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          publish_one() {
+            local dir="$1"
+            local name ver out
+            name=$(node -p "require('./${dir}/package.json').name")
+            ver=$(node -p "require('./${dir}/package.json').version")
+            if npm view "${name}@${ver}" version >/dev/null 2>&1; then
+              echo "already published: ${name}@${ver}, skipping"
+              return 0
+            fi
+            for attempt in 1 2 3 4; do
+              if out=$(npm publish "./${dir}" --provenance --access public 2>&1); then
+                printf '%s\n' "${out}"
+                return 0
+              fi
+              printf '%s\n' "${out}" >&2
+              if printf '%s\n' "${out}" | grep -q "You cannot publish over the previously published versions"; then
+                echo "already published: ${name}@${ver}, skipping"
+                return 0
+              fi
+              echo "attempt ${attempt} failed for ${name}@${ver}; retrying in $((attempt * 10))s..." >&2
+              sleep $((attempt * 10))
+            done
+            return 1
+          }
           for dir in dist/docx-*; do
             echo "publishing $(basename "${dir}")"
             chmod +x "${dir}"/bin/*
-            npm publish "./${dir}" --provenance --access public
+            publish_one "${dir}"
           done
 
       - name: Publish root package
-        run: npm publish --provenance --access public
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=$(node -p "require('./package.json').name")
+          ver=$(node -p "require('./package.json').version")
+          if npm view "${name}@${ver}" version >/dev/null 2>&1; then
+            echo "already published: ${name}@${ver}, skipping"
+            exit 0
+          fi
+          for attempt in 1 2 3 4; do
+            if out=$(npm publish --provenance --access public 2>&1); then
+              printf '%s\n' "${out}"
+              exit 0
+            fi
+            printf '%s\n' "${out}" >&2
+            if printf '%s\n' "${out}" | grep -q "You cannot publish over the previously published versions"; then
+              echo "already published: ${name}@${ver}, skipping"
+              exit 0
+            fi
+            echo "attempt ${attempt} failed for ${name}@${ver}; retrying in $((attempt * 10))s..." >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
 
   release:
     name: create GitHub release
