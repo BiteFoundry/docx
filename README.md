@@ -25,7 +25,8 @@ $ docx watermark contract.docx set "CONFIDENTIAL"
 $ docx export contract.docx -o contract.pdf
 
 # 2. Review a contract and produce a clean external copy
-$ docx comments contract.docx add /body/p[2] --text "Confirm payment deadline"
+$ docx comments contract.docx add /body/p[2] --start-char 0 --end-char 7 --text "Confirm payment deadline"
+$ docx comments contract.docx list
 $ docx sanitize contract.docx -o contract_clean.docx
 
 # 3. Mail-merge a template ({{key}} placeholders and Word MERGEFIELD fields) from CSV or JSON
@@ -79,16 +80,16 @@ directory in the background on opening. Refresh it with `Ctrl+R` in Canvas or `r
 | `Alt+4`, `Space` / `Enter`, `Tab` | Focus & edit content controls (works under `forms` protection) |
 | `Ctrl+C` `Ctrl+X` `Ctrl+V`, `Ctrl+A` | Copy, cut, paste, select all |
 | `Ctrl+F` / `Ctrl+H` | Find / find and replace |
-| `Ctrl+Shift+E` | Track Changes for every edit, on / off |
+| `Ctrl+Shift+E` | Toggle tracking of paragraph text insertions and deletions |
 | `Alt+R` / `Alt+Shift+A` `R` `Y` `X`, `Alt+M` | Revisions panel, accept/reject one or all, markup view |
 | `Alt+O` / `Alt+C` / `Alt+Shift+C` / `Alt+W` | Outline, Comments, add comment, document stats |
 | `F2` / `Shift+Space` | Korean 2-beolsik Hangul input (`--ko` starts with it on) |
 | `F6` / `F1` / `Ctrl+Q` | Switch to text editor / Help (`PgUp`/`PgDn` or wheel scrolls) / Quit |
 
-Track Changes is automatic and per paragraph: editing a paragraph that already carries tracked
-changes records your edit as a tracked insertion and deletion under your name (`--author`, default:
-OS user name). Other paragraphs are edited directly unless `Ctrl+Shift+E` turns Track Changes on
-for every edit.
+A paragraph with existing tracked changes automatically records text insertions and deletions
+under your name (`--author` defaults to the OS user name). Use `Ctrl+Shift+E` in Canvas or `t`
+in the text editor to track text changes in other paragraphs and record paragraph insertions
+and deletions. Style, paragraph properties, run formatting and table structure change directly.
 
 ### Text editor
 
@@ -130,6 +131,11 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 
 ### Create, edit & style
 
+`--track-changes` records text insertions and deletions from `set --text` or `set --runs`,
+and paragraph insertions and deletions from `insert` and `delete`. The same rules apply in
+`batch`. Style, paragraph properties, lists, run formatting and table edits apply directly.
+With tracking enabled, deleting a whole table is refused.
+
 | Command | What it does |
 | :--- | :--- |
 | `docx new [file] [--from <template.dotx\|.dotm>] [--no-open] [--json]` | Create a blank A4 document or instantiate a template (`.docm` keeps macros) |
@@ -152,9 +158,20 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 | Command | What it does |
 | :--- | :--- |
 | `docx compare <old> <new> -o <redline.docx> [--author <name>]` | Save `<new>` with its differences from `<old>` as tracked changes |
-| `docx revisions <file> list\|accept\|reject\|accept-all\|reject-all` | List, accept or reject tracked changes |
-| `docx comments <file> list\|add\|reply\|resolve\|delete` | List, add, reply to, resolve or delete comments |
+| `docx revisions <file> list\|accept <id>\|reject <id>\|accept-all\|reject-all` | List body revisions and accept or reject them by ID or all at once |
+| `docx comments <file> list\|add\|reply\|resolve\|delete` | List comments, anchor a comment to a paragraph or character range, reply, resolve or reopen a comment, or delete it with its replies |
 | `docx sanitize <file> -o <clean.docx> [--keep-properties] [--remove-thumbnail] [--keep-rsids] [--keep-hidden] [--remove-web-hidden] [--keep-comments] [--keep-revisions]` | Write a clean copy without document properties, comments, hidden text and `rsid`s, with tracked changes accepted |
+
+`comments add` anchors the whole target paragraph by default. To select text within or across
+runs, use zero-based character offsets with an inclusive `--start-char` and exclusive `--end-char`.
+Use `--end-target <paragraph>` to end in another paragraph. `commentsExtended.xml` stores reply
+links and resolution state. Use the IDs from `list` with `reply <id> --text "..."`,
+`resolve <id>` (`--reopen` to reopen), or `delete <id>`.
+
+Body review covers insertions (`w:ins`), deletions (`w:del`), named move pairs (`w:moveFrom`
+and `w:moveTo`, reviewed together), run, paragraph, table and section formatting (`*PrChange`),
+and row insertions or deletions (`w:ins` or `w:del` inside `w:trPr`). By default, `sanitize`
+accepts supported revisions across the body, headers, footers, footnotes and endnotes.
 
 ### Page layout, notes & rich content
 
@@ -187,7 +204,9 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 The page view of the editor, `docx render` and `docx export` draw a table nested in a table cell
 in its place between the cell's paragraphs, and each chart of a body paragraph as a summary card
 below it: `Chart (column): Quarterly Sales`, its categories, and its first 6 series with their
-first 8 values each. The chart is not plotted.
+first 8 values each. The chart is not plotted. PDF and PNG export use installed system fonts
+with runtime fallback. If no font covers a character, export continues with the missing glyph
+(`.notdef`). Both formats omit tables and images in headers and footers, and images in table cells.
 
 ### Servers
 

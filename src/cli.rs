@@ -994,7 +994,8 @@ pub struct SetArgs {
     /// Left indent in points
     #[arg(long, allow_hyphen_values = true)]
     pub indent_left_pt: Option<f32>,
-    /// Record the edit as a tracked change even when the paragraph has none yet
+    /// Track text insertions and deletions from --text or --runs even in an unrevised paragraph.
+    /// Style, paragraph properties, lists and run formatting are applied directly
     #[arg(long)]
     pub track_changes: bool,
     /// Author name recorded on tracked changes (default: OS user name)
@@ -1079,7 +1080,8 @@ pub struct BatchArgs {
     /// HTTP; a path is that of the document as the edits before it left it
     #[arg(long, value_name = "JSON|-|@FILE")]
     pub ops: String,
-    /// Record every edit as a tracked change
+    /// Track paragraph text edits and paragraph insertions and deletions. Style, formatting,
+    /// paragraph properties and table edits apply directly. Deleting a whole table is refused
     #[arg(long)]
     pub track_changes: bool,
     #[command(flatten)]
