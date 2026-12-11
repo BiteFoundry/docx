@@ -797,8 +797,8 @@ struct SavedProps {
     /// The tables nested in each cell that has any, and where they are among its paragraphs.
     /// A cell rebuilt by an undo step draws them again from here.
     nested: HashMap<BlockId, (Vec<TableData>, Vec<CellChild>)>,
-    /// `gridBefore`, `tblHeader` and `cantSplit` of each row.
-    rows: HashMap<BlockId, (u16, bool, bool)>,
+    /// `gridBefore`, `tblHeader`, `cantSplit` and `deleted` of each row.
+    rows: HashMap<BlockId, (u16, bool, bool, bool)>,
     /// Borders and width of each table.
     tables: HashMap<BlockId, (Option<CellBorders>, Option<TableWidth>)>,
 }
@@ -2503,7 +2503,8 @@ impl CanvasDoc {
                 (BodyBlock::Table(t), Some(ids)) => {
                     saved.tables.insert(block.id, (t.borders.clone(), t.width));
                     for (row_ids, row) in ids.rows.iter().zip(&t.rows) {
-                        let row_props = (row.grid_before, row.tbl_header, row.cant_split);
+                        let row_props =
+                            (row.grid_before, row.tbl_header, row.cant_split, row.deleted);
                         saved.rows.insert(row_ids.id, row_props);
                         for (cell_ids, cell) in row_ids.cells.iter().zip(&row.cells) {
                             let resolved = cell.resolved_style.as_deref().cloned();
@@ -2644,6 +2645,7 @@ impl CanvasDoc {
                 grid_before: row.grid_before,
                 tbl_header: row.tbl_header,
                 cant_split: row.cant_split,
+                deleted: row.deleted,
                 cells,
             });
         }
@@ -3460,12 +3462,14 @@ impl CanvasDoc {
                             });
                         }
                         let row_props = self.saved.rows.get(&row.id).copied();
-                        let (grid_before, tbl_header, cant_split) = row_props.unwrap_or_default();
+                        let (grid_before, tbl_header, cant_split, deleted) =
+                            row_props.unwrap_or_default();
                         restored.push(TableRowBlock {
                             id: row.id,
                             grid_before,
                             tbl_header,
                             cant_split,
+                            deleted,
                             cells: row_cells,
                         });
                     }

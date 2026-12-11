@@ -1013,6 +1013,7 @@ fn copy_table(
             grid_before: row.grid_before,
             tbl_header: row.tbl_header,
             cant_split: row.cant_split,
+            deleted: row.deleted,
             cells,
         });
     }
@@ -1263,6 +1264,7 @@ fn build_story_table(
             grid_before: row.grid_before,
             tbl_header: row.tbl_header,
             cant_split: row.cant_split,
+            deleted: row.deleted,
             cells,
         });
     }

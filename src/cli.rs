@@ -2589,6 +2589,8 @@ fn print_revisions(file: &Path, json: bool) -> Result<()> {
             RevisionKind::TableRowInsert => ("tr+", clean(&r.text)),
             RevisionKind::TableRowDelete => ("tr-", clean(&r.text)),
             RevisionKind::TablePropsChange => ("tbl~", clean(&r.text)),
+            RevisionKind::TableGridChange => ("grid~", clean(&r.text)),
+            RevisionKind::TablePropsExChange => ("row-tbl~", clean(&r.text)),
             RevisionKind::TableRowPropsChange => ("tr~", clean(&r.text)),
             RevisionKind::TableCellPropsChange => ("tc~", clean(&r.text)),
             RevisionKind::SectionPropsChange => ("sect~", clean(&r.text)),

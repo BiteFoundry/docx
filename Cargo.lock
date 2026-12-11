@@ -189,8 +189,8 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bitefoundry-docx"
-version = "0.8.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.8.5#07896c6c17e647823632a06fa71d22d3a0b78b8e"
+version = "0.9.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.9.0#800ae2aa65f2f107b2ad0cbcbb137ac2bc86e9e6"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -225,8 +225,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.8.5"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.8.5#07896c6c17e647823632a06fa71d22d3a0b78b8e"
+version = "0.9.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.9.0#800ae2aa65f2f107b2ad0cbcbb137ac2bc86e9e6"
 dependencies = [
  "quick-xml",
  "zip",

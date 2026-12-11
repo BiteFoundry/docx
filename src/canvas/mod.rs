@@ -2916,6 +2916,8 @@ impl CanvasApp {
                         RevisionKind::TableRowInsert => "⊞+",
                         RevisionKind::TableRowDelete => "⊞-",
                         RevisionKind::TablePropsChange
+                        | RevisionKind::TableGridChange
+                        | RevisionKind::TablePropsExChange
                         | RevisionKind::TableRowPropsChange
                         | RevisionKind::TableCellPropsChange => "⊞~",
                         RevisionKind::SectionPropsChange => "§~",
