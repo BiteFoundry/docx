@@ -994,8 +994,8 @@ pub struct SetArgs {
     /// Left indent in points
     #[arg(long, allow_hyphen_values = true)]
     pub indent_left_pt: Option<f32>,
-    /// Track text insertions and deletions from --text or --runs even in an unrevised paragraph.
-    /// Style, paragraph properties, lists and run formatting are applied directly
+    /// Record the edit as tracked changes: text insertions and deletions from --text or --runs,
+    /// paragraph style, properties and list (pPrChange) and run formatting (rPrChange)
     #[arg(long)]
     pub track_changes: bool,
     /// Author name recorded on tracked changes (default: OS user name)
@@ -1061,7 +1061,8 @@ pub struct DeleteArgs {
     /// Paragraph or whole table to remove: "/body/p[2]", "/body/tbl[1]/tr[1]/tc[2]/p[1]",
     /// "/body/tbl[1]"
     pub target: String,
-    /// Record the removal of a paragraph as a tracked change; a table cannot be removed that way
+    /// Record the removal as a tracked change: a paragraph's text is marked deleted, and every
+    /// row of a table is marked deleted (trPr/del) until the change is accepted
     #[arg(long)]
     pub track_changes: bool,
     #[command(flatten)]
@@ -1080,8 +1081,11 @@ pub struct BatchArgs {
     /// HTTP; a path is that of the document as the edits before it left it
     #[arg(long, value_name = "JSON|-|@FILE")]
     pub ops: String,
-    /// Track paragraph text edits and paragraph insertions and deletions. Style, formatting,
-    /// paragraph properties and table edits apply directly. Deleting a whole table is refused
+    /// Track paragraph text and formatting (pPrChange / rPrChange), paragraph insertions and
+    /// deletions, table delete_row and whole-table deletion (trPr/del). Other table actions
+    /// (delete_col, add_row, merge, style_cell, ...) apply directly. Deleted paragraphs, rows
+    /// and tables stay in the XML until accepted, so later ops address them at the same paths:
+    /// two "delete_row" ops with "at": 2 mark row 2 once
     #[arg(long)]
     pub track_changes: bool,
     #[command(flatten)]
@@ -1097,6 +1101,10 @@ pub struct TableArgs {
     pub table_path: Option<String>,
     #[command(subcommand)]
     pub action: TableAction,
+    /// del-row: mark the row deleted as a tracked change (trPr/del) instead of removing it. No
+    /// other table action is tracked; they are refused with this flag
+    #[arg(long, global = true)]
+    pub track_changes: bool,
     /// Author name recorded on tracked changes (default: OS user name)
     #[arg(long, global = true)]
     pub author: Option<String>,
@@ -1709,6 +1717,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 file,
                 table_path,
                 action,
+                track_changes,
                 author,
                 strip_signatures,
                 force_unprotect,
@@ -1718,6 +1727,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             use ops::TableEditAction as A;
             let base = ops::TableEditParams {
                 target: table_path,
+                track_changes,
                 author,
                 strip_signatures,
                 force_unprotect,
@@ -2612,13 +2622,28 @@ fn print_comments(file: &Path, json: bool) -> Result<()> {
         return print_json(&comments);
     }
     for c in &comments {
-        println!(
+        let mut line = format!(
             "#{}\t{}\t{}\t{}",
             clean(&c.id),
             opt(&c.author),
             c.anchor_path.as_deref().unwrap_or("-"),
             clean(&c.text)
         );
+        if c.resolved {
+            line.push_str("\tresolved");
+        }
+        if let Some(parent) = &c.parent_id {
+            line.push_str(&format!("\treply-to:#{}", clean(parent)));
+        }
+        if let Some(quoted) = &c.quoted_text {
+            let flat = quoted.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut snippet: String = flat.chars().take(40).collect();
+            if flat.chars().count() > 40 {
+                snippet = flat.chars().take(39).chain(['…']).collect();
+            }
+            line.push_str(&format!("\tquote:\"{snippet}\""));
+        }
+        println!("{line}");
     }
     Ok(())
 }

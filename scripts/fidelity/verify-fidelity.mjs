@@ -76,8 +76,14 @@ function rawDiff(before, after, allowed) {
 }
 const matrix = [
   [['set', ['set', '@', '/body/p[1]', '--text', 'Updated review record']],
-   ['comment', ['comments', '@', 'add', '/body/p[1]', '--text', 'Check the record.', '--author', 'Pilot'], 'word/comments.xml', 'word/commentsExtended.xml'],
-   ['accept', ['revisions', '@', 'accept', '4']]],
+   ['comment', ['comments', '@', 'add', '/body/p[1]', '--text', 'Check the record.', '--author', 'Pilot'], 'word/comments.xml', 'word/commentsExtended.xml',
+    'word/commentsIds.xml', 'word/commentsExtensible.xml', 'word/_rels/document.xml.rels', '[Content_Types].xml'],
+   ['accept', ['revisions', '@', 'accept', '4']],
+   ['set-ppr-tracked', ['set', '@', '/body/p[1]', '--align', 'right', '--track-changes']],
+   ['set-rpr-tracked', ['set', '@', '/body/p[1]', '--text', 'Review record', '--bold', '--track-changes']],
+   // Row 1: row 2 of the fixture is already a tracked deletion.
+   ['del-row-tracked', ['table', '@', '/body/tbl[1]', 'del-row', '1', '--track-changes']],
+   ['del-tbl-tracked', ['delete', '@', '/body/tbl[1]', '--track-changes']]],
   [['row', ['table', '@', '/body/tbl[1]', 'add-row', '--cells', '["Gauge","Verified"]']]],
   [['toc', ['toc', 'update', '@'], 'word/styles.xml']],
 ];

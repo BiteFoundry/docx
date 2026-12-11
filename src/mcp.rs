@@ -284,7 +284,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_set_paragraph",
-                "Replace one paragraph's text with text (one styled run) or runs. Omit both to keep the existing runs when changing paragraph style, properties or list. If the paragraph already has tracked changes or track_changes is true, text insertions and deletions are recorded under author. Style, paragraph properties, lists and run formatting apply directly. Saves in place or to output_path. Fails without writing on a digitally signed document unless strip_signatures is true",
+                "Replace one paragraph's text with text (one styled run) or runs. Omit both to keep the existing runs when changing paragraph style, properties or list. If the paragraph already has tracked changes or track_changes is true, text insertions and deletions are recorded under author. With track_changes, paragraph style, properties and list (pPrChange) and run formatting (rPrChange) are recorded too; without it they apply directly. Saves in place or to output_path. Fails without writing on a digitally signed document unless strip_signatures is true",
                 schema(
                     merged(json!({
                         "path": path,
@@ -313,7 +313,7 @@ impl DocxMcp {
                         "space_after_pt": { "type": "number", "minimum": 0, "maximum": 1584, "description": "Space after the paragraph in points" },
                         "line_spacing": { "type": "number", "minimum": 0.5, "maximum": 10, "description": "Line spacing as a multiple of single spacing, e.g. 1.5" },
                         "indent_left_pt": { "type": "number", "minimum": -720, "maximum": 720, "description": "Left indent in points" },
-                        "track_changes": { "type": "boolean", "default": false, "description": "Track text insertions and deletions from text or runs. Paragraphs with existing tracked changes do this automatically. Style, paragraph properties, lists and run formatting apply directly" },
+                        "track_changes": { "type": "boolean", "default": false, "description": "Track text insertions and deletions from text or runs, paragraph style, properties and list (pPrChange) and run formatting (rPrChange). Paragraphs with existing tracked changes track text automatically" },
                         "author": author,
                         "strip_signatures": strip_signatures
                     }), set_look),
@@ -322,7 +322,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_table_edit",
-                "Insert a table, add / delete one row or column, style one cell, merge / split cells, set the width of an existing table and its columns, or set whether a row stays on one page or repeats as a header, and save in place, or to output_path when given. Row and column numbers are 1-based. Returns the paths it created. Adding or deleting rows and columns fails without writing on a table with merged cells; every action fails on a digitally signed document unless strip_signatures is true",
+                "Insert a table, add / delete one row or column, style one cell, merge / split cells, set the width of an existing table and its columns, or set whether a row stays on one page or repeats as a header, and save in place, or to output_path when given. Row and column numbers are 1-based. Returns the paths it created. delete_row with track_changes marks the row deleted as a tracked change instead of removing it; no other action is tracked. Adding or deleting rows and columns fails without writing on a table with merged cells; every action fails on a digitally signed document unless strip_signatures is true",
                 schema(
                     json!({
                         "path": path,
@@ -372,6 +372,7 @@ impl DocxMcp {
                         },
                         "cant_split": { "type": "boolean", "description": "row_props: the row never splits between pages" },
                         "repeat_header": { "type": "boolean", "description": "row_props: the row repeats as a header on every page" },
+                        "track_changes": { "type": "boolean", "default": false, "description": "delete_row: mark the row deleted as a tracked change (trPr/del) by author instead of removing it. Any other action fails with it" },
                         "author": author,
                         "strip_signatures": strip_signatures,
                         "force_unprotect": force_unprotect,
@@ -775,7 +776,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_delete_block",
-                "Remove one paragraph or one whole table and save in place, or to output_path when given. With track_changes a paragraph's removal is recorded as a tracked change by author; a table cannot be removed as a tracked change. Rows and columns go with docx_table_edit",
+                "Remove one paragraph or one whole table and save in place, or to output_path when given. With track_changes the removal is recorded as a tracked change by author: a paragraph's text is marked deleted, and every row of a table is marked deleted (trPr/del) until the change is accepted. Rows and columns go with docx_table_edit",
                 schema(
                     json!({
                         "path": path,
@@ -791,7 +792,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_batch",
-                "Apply several edits in order and save once, in place or to output_path when given: all of them, or none when one fails (the error names it as ops[i]). Each item of ops is {\"op\": ...} plus that edit's own arguments: set_paragraph takes those of docx_set_paragraph, insert_paragraph those of docx_insert_paragraph, delete_block target, table those of docx_table_edit. path, output_path, track_changes, author, strip_signatures and force_unprotect go here once, not inside an op. An op's paths are those of the document as the ops before it left it; created_paths lists the new blocks in order",
+                "Apply several edits in order and save once, in place or to output_path when given: all of them, or none when one fails (the error names it as ops[i]). Each item of ops is {\"op\": ...} plus that edit's own arguments: set_paragraph takes those of docx_set_paragraph, insert_paragraph those of docx_insert_paragraph, delete_block target, table those of docx_table_edit. path, output_path, track_changes, author, strip_signatures and force_unprotect go here once, not inside an op. An op's paths are those of the document as the ops before it left it; created_paths lists the new blocks in order. With track_changes, deleted paragraphs, rows and tables stay in the XML until accepted, so later ops address them at the same paths: two delete_row ops with at 2 mark row 2 once",
                 schema(
                     json!({
                         "path": path,
@@ -806,7 +807,7 @@ impl DocxMcp {
                                 "required": ["op"]
                             }
                         },
-                        "track_changes": { "type": "boolean", "default": false, "description": "Track paragraph text edits and paragraph insertions and deletions by author. Style, paragraph properties, lists, run formatting and table edits apply directly. Deleting a whole table with tracking enabled fails the batch" },
+                        "track_changes": { "type": "boolean", "default": false, "description": "Track paragraph text and formatting (pPrChange / rPrChange), paragraph insertions and deletions, table delete_row and whole-table deletion (trPr/del) by author. Other table actions (delete_col, add_row, merge, style_cell, ...) apply directly" },
                         "author": author,
                         "strip_signatures": strip_signatures,
                         "force_unprotect": force_unprotect,
@@ -1280,6 +1281,7 @@ impl McpHandler for DocxMcp {
                         "col_widths_mm",
                         "cant_split",
                         "repeat_header",
+                        "track_changes",
                         "author",
                         "strip_signatures",
                         "force_unprotect",

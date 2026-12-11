@@ -943,7 +943,8 @@ pub fn insert_paragraph(
 pub struct DeleteBlockParams {
     /// `/body/p[N]`, `/body/tbl[T]/tr[R]/tc[C]/p[P]` or `/body/tbl[T]`
     pub target: String,
-    /// Record a paragraph's removal as a tracked change; a table cannot be removed that way.
+    /// Record the removal as a tracked change: a paragraph's text is marked deleted, and every
+    /// row of a table is marked deleted (`w:trPr/w:del`) until the change is accepted.
     #[serde(default)]
     pub track_changes: bool,
     #[serde(default)]
@@ -955,15 +956,12 @@ pub struct DeleteBlockParams {
 }
 
 /// The edit that removes the paragraph or table at `target`.
-pub(crate) fn delete_edit(target: &str, track_changes: bool) -> Result<DocEdit> {
+pub(crate) fn delete_edit(target: &str) -> Result<DocEdit> {
     let parsed = DocTarget::parse(target)?;
     let path = parsed.to_path_string();
     Ok(match parsed {
         DocTarget::Paragraph(_) | DocTarget::CellParagraph { .. } => {
             DocEdit::DeleteParagraph { path }
-        }
-        DocTarget::Table { .. } if track_changes => {
-            bail!("tracked changes are not supported when deleting a whole table")
         }
         DocTarget::Table { .. } => DocEdit::DeleteTable { path },
         _ => bail!(
@@ -981,7 +979,7 @@ pub fn delete_block(
     save_edit(
         path,
         output,
-        vec![delete_edit(&params.target, params.track_changes)?],
+        vec![delete_edit(&params.target)?],
         params.author,
         params.strip_signatures,
         params.force_unprotect,
@@ -1072,6 +1070,10 @@ pub struct TableEditParams {
     pub cant_split: Option<bool>,
     #[serde(default)]
     pub repeat_header: Option<bool>,
+    /// `delete_row`: mark the row deleted (`w:trPr/w:del`) as a tracked change instead of
+    /// removing it. No other action is tracked.
+    #[serde(default)]
+    pub track_changes: bool,
     /// Author recorded on tracked changes; defaults to [`default_author`].
     #[serde(default)]
     pub author: Option<String>,
@@ -1145,9 +1147,16 @@ pub fn table_edit(
     mut params: TableEditParams,
 ) -> Result<EditResult> {
     let author = params.author.take();
-    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let (strip, force, track) = (
+        params.strip_signatures,
+        params.force_unprotect,
+        params.track_changes,
+    );
+    if track && !matches!(params.action, TableEditAction::DeleteRow) {
+        bail!("tracked changes on table edits currently support delete_row only");
+    }
     let edits = table_edit_edits(params)?;
-    save_edit(path, output, edits, author, strip, force, false)
+    save_edit(path, output, edits, author, strip, force, track)
 }
 
 /// The one edit of a `table` action; the save options of `params` are not used.
@@ -1277,7 +1286,9 @@ pub struct BatchParams {
     /// The steps in order, each `{"op": "set_paragraph" | "insert_paragraph" | "delete_block" |
     /// "table", ...}`; a step's paths are those of the document as the steps before it left it.
     pub ops: Vec<Value>,
-    /// Record every step as a tracked change.
+    /// Track paragraph text and formatting, paragraph insertion and deletion, `delete_row` and
+    /// whole-table deletion; other table actions apply directly. Deleted paragraphs, rows and
+    /// tables stay in the XML until accepted, so later steps address them at the same paths.
     #[serde(default)]
     pub track_changes: bool,
     #[serde(default)]
@@ -1288,11 +1299,11 @@ pub struct BatchParams {
     pub force_unprotect: bool,
 }
 
-fn batch_op_edits(op: BatchOp, track_changes: bool) -> Result<Vec<DocEdit>> {
+fn batch_op_edits(op: BatchOp) -> Result<Vec<DocEdit>> {
     match op {
         BatchOp::SetParagraph(params) => set_paragraph_edits(*params),
         BatchOp::InsertParagraph(params) => insert_paragraph_edits(*params),
-        BatchOp::DeleteBlock { target } => Ok(vec![delete_edit(&target, track_changes)?]),
+        BatchOp::DeleteBlock { target } => Ok(vec![delete_edit(&target)?]),
         BatchOp::Table(params) => table_edit_edits(*params),
     }
 }
@@ -1314,8 +1325,7 @@ pub fn batch(path: &Path, output: Option<&Path>, params: BatchParams) -> Result<
             bail!("ops[{i}]: {key} is set once for the whole batch, beside ops");
         }
         let op: BatchOp = serde_json::from_value(raw).with_context(|| format!("ops[{i}]"))?;
-        edits
-            .extend(batch_op_edits(op, params.track_changes).with_context(|| format!("ops[{i}]"))?);
+        edits.extend(batch_op_edits(op).with_context(|| format!("ops[{i}]"))?);
     }
     save_edit(
         path,
@@ -2385,7 +2395,7 @@ fn push_blocks(blocks: &[BodyBlock], lines: &mut Vec<String>) {
 }
 
 fn push_table(table: &TableData, lines: &mut Vec<String>) {
-    for row in &table.rows {
+    for row in table.rows.iter().filter(|row| !row.deleted) {
         let cells: Vec<String> = row
             .cells
             .iter()
