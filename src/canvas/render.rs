@@ -17,7 +17,7 @@ use cosmic_text::{
 use image::{codecs::png::PngEncoder, imageops, ExtendedColorType, ImageEncoder, RgbaImage};
 use unicode_width::UnicodeWidthChar;
 
-use super::image::{blit, ImageItem};
+use super::image::{blit, blit_clipped, ImageItem};
 use super::layout::{
     glyph_highlight, glyph_shading, leader_spans, parse_hex_color, run_leaders, watermark_buffer,
     BoxPaint, CanvasBlock, CanvasDoc, Focus, InlineAnchorKind, InstalledFonts, LeaderSpan,
@@ -25,9 +25,9 @@ use super::layout::{
 };
 use super::math_layout::paint_math_box_rgba;
 use super::paginate::{
-    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, PaginatedTable,
-    ResolvedStoryPara, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
-    FOOTNOTE_RULE_GAP_PX,
+    PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, PaginatedCellPara,
+    PaginatedTable, ResolvedStoryPara, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX,
+    FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
 };
 use super::table::{TableBlock, TableCellBlock};
 
@@ -671,7 +671,7 @@ impl Painter<'_> {
             let (ix, iy, iw, ih) = image.rect;
             let rect = (ox + ix, oy + iy, iw, ih);
             match &image.pixels {
-                Some(pixels) => blit(self.rgba, w, h, rect, pixels),
+                Some(pixels) => blit_clipped(self.rgba, w, h, rect, self.clip, pixels),
                 None => self.placeholder(rect, image),
             }
             if selected == Some(idx) {
@@ -725,24 +725,48 @@ impl Painter<'_> {
         );
     }
 
-    /// A labelled box in place of an image that cannot be shown.
+    /// The images of cell paragraph `p`, whose text starts at canvas `(x, y)`: of each the part
+    /// in the clip band.
+    fn cell_images(&mut self, p: &ParaBlock, shaped: &PaginatedCellPara, (x, y): (i32, i32)) {
+        for (image, &(ix, iy, iw, ih)) in p.images.iter().zip(&shaped.image_rects) {
+            let rect = (x + ix, y + iy, iw, ih);
+            if iw == 0 || rect.1 >= self.clip.1 || rect.1 + ih <= self.clip.0 {
+                continue;
+            }
+            let (w, h) = self.size;
+            match &image.pixels {
+                Some(pixels) => blit_clipped(self.rgba, w, h, rect, self.clip, pixels),
+                None => self.placeholder(rect, image),
+            }
+        }
+    }
+
+    /// A labelled box in place of an image that cannot be shown: of it the part in the clip band.
     fn placeholder(&mut self, rect: (i32, i32, i32, i32), image: &ImageItem) {
         let (w, h) = self.size;
-        fill_rect(self.rgba, w, h, rect, self.pal.placeholder);
-        stroke_rect(self.rgba, self.size, rect, 1, self.pal.border);
+        let (x, y, rw, rh) = rect;
+        self.fill(rect, self.pal.placeholder);
+        for side in [
+            (x, y, rw, 1),
+            (x, y + rh - 1, rw, 1),
+            (x, y, 1, rh),
+            (x + rw - 1, y, 1, rh),
+        ] {
+            self.fill(side, self.pal.border);
+        }
         let mut label = Buffer::new(self.fonts, Metrics::new(13.0, 18.0));
         label.set_size(Some((rect.2 - 12).max(24) as f32), Some(rect.3 as f32));
         let attrs = Attrs::new().family(self.family(None));
         label.set_text(&image.label(), &attrs, Shaping::Advanced, None);
         label.shape_until_scroll(self.fonts, false);
-        let rgba = &mut *self.rgba;
+        let (rgba, clip) = (&mut *self.rgba, self.clip);
         label.draw(
             self.fonts,
             self.swash,
             self.pal.ink,
             |rx, ry, rw, rh, color| {
                 let at = (rect.0 + 6 + rx, rect.1 + 4 + ry, rw as i32, rh as i32);
-                blend_rect(rgba, w, h, at, color);
+                blend_rect(rgba, w, h, clip_rect(at, clip), color);
             },
         );
     }
@@ -1204,6 +1228,7 @@ impl Painter<'_> {
                     self.label(marker, shaped.buffer.metrics(), (px - 6, py), 1.0);
                 }
                 self.text(&shaped.buffer, (px, py), 0..usize::MAX, None);
+                self.cell_images(p, shaped, (px, py));
             }
             let nested = t.nested_tables[at.0][at.1].iter().zip(&cell.nested_tables);
             for ((top, shaped), nested) in nested {
@@ -1317,6 +1342,7 @@ impl Painter<'_> {
                         self.fill((rect.0 + rect.2 - 7, py + 4, 4, 8), COMMENT_MARK);
                     }
                     self.text(&shaped.buffer, (px, py), 0..usize::MAX, None);
+                    self.cell_images(p, shaped, (px, py));
                     self.ink = cell_ink;
                     if self.show_invisibles {
                         self.invisibles(&shaped.buffer, (px, py), 0..usize::MAX);

@@ -649,25 +649,31 @@ impl Painter<'_> {
                     let boxes = || para.lines(t.row_ys[row]);
                     let first = boxes().take_while(|line| line.1 <= clip.0).count();
                     let lines = first..boxes().take_while(|line| line.0 < clip.1).count();
-                    if lines.is_empty() {
-                        continue;
-                    }
                     let (x, y) = (
                         edge(f.col_start) + CELL_PAD_X_PX + para.left_indent_px,
                         table_top + para.y_offset_px,
                     );
-                    let width = edge(right) - CELL_PAD_X_PX - x;
-                    let rect = (x, y, width, para.height_px);
-                    draw_box(surface, &p.box_paint(rect, (true, true), p.join));
-                    self.revision_bar(surface, p, (edge(f.col_start) + 3, y, para.height_px));
-                    let (x, y) = (x as f32, y as f32);
-                    if let Some(list) = p.list.as_ref().filter(|_| first == 0) {
-                        let (marker, metrics) =
-                            ((&*list.marker, p.font_at(0)), para.buffer.metrics());
-                        self.label(surface, marker, metrics, (x - 6.0, y), true)?;
+                    if !lines.is_empty() {
+                        let width = edge(right) - CELL_PAD_X_PX - x;
+                        let rect = (x, y, width, para.height_px);
+                        draw_box(surface, &p.box_paint(rect, (true, true), p.join));
+                        self.revision_bar(surface, p, (edge(f.col_start) + 3, y, para.height_px));
+                        let (x, y) = (x as f32, y as f32);
+                        if let Some(list) = p.list.as_ref().filter(|_| first == 0) {
+                            let (marker, metrics) =
+                                ((&*list.marker, p.font_at(0)), para.buffer.metrics());
+                            self.label(surface, marker, metrics, (x - 6.0, y), true)?;
+                        }
+                        let src = (&p.runs[..], &p.inline_anchors[..], Some((p, false)));
+                        self.text(surface, &para.buffer, src, lines, (x, y))?;
                     }
-                    let src = (&p.runs[..], &p.inline_anchors[..], Some((p, false)));
-                    self.text(surface, &para.buffer, src, lines, (x, y))?;
+                    // The images on this part of the row, each drawn whole: the clip crops it.
+                    for (image, &(ix, iy, iw, ih)) in p.images.iter().zip(&para.image_rects) {
+                        let top = para.y_offset_px + iy - t.row_ys[row];
+                        if iw > 0 && ih > 0 && top < clip.1 && top + ih > clip.0 {
+                            draw_image_item(surface, image, (ix, iy, iw, ih), (x as f32, y as f32));
+                        }
+                    }
                 }
                 // Of each row of a nested table, the part on this part of the row that holds it.
                 let band = (t.row_ys[row] + clip.0, t.row_ys[row] + clip.1);
