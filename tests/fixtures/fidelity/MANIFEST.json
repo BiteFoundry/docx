@@ -1,0 +1,66 @@
+[
+  {
+    "id": "fixture_01_review_comments",
+    "filename": "fixture_01_review_comments.docx",
+    "origin": "self-authored in BiteFoundry/docx",
+    "authoring_tool": "scripts/fidelity/build-fixtures.mjs",
+    "sha256": "6e6185659930e8177b4b1158a565f5e7a005d5666930d2b070684b4246575ba7",
+    "license": "MIT — contributor-owned",
+    "embedded_assets": [],
+    "expected_anchors": {
+      "paragraphs": [
+        "Clause B",
+        "Record owner"
+      ],
+      "bookmarks": [
+        "bm_intro",
+        "bm_clause"
+      ]
+    }
+  },
+  {
+    "id": "fixture_02_letterhead_table_cjk_emoji",
+    "filename": "fixture_02_letterhead_table_cjk_emoji.docx",
+    "origin": "self-authored in BiteFoundry/docx",
+    "authoring_tool": "scripts/fidelity/build-fixtures.mjs",
+    "sha256": "a024a844a5806590fd363b2e6de2931ab6a58c17d4bac6c796fe78e2a43f890f",
+    "license": "MIT — contributor-owned",
+    "embedded_assets": [
+      {
+        "part": "word/media/mark.png",
+        "sha256": "ecae524349c607900e4231c367a1573fd41185f3113ee0a5beb12fc4bde55bd0",
+        "license": "MIT — programmatically generated"
+      },
+      {
+        "part": "word/media/logo.png",
+        "sha256": "d2108c61804350eee4f4b2deb09ebe1baaa93bb748557ba00e4abad19633009f",
+        "license": "MIT — programmatically generated"
+      }
+    ],
+    "expected_anchors": {
+      "paragraphs": [
+        "Specification release"
+      ],
+      "neighboring_table_text": [
+        "NEIGHBOR_CELL_OK",
+        "검토 완료"
+      ]
+    }
+  },
+  {
+    "id": "fixture_03_flow_toc_multipage",
+    "filename": "fixture_03_flow_toc_multipage.docx",
+    "origin": "self-authored in BiteFoundry/docx",
+    "authoring_tool": "scripts/fidelity/build-fixtures.mjs",
+    "sha256": "159b37ecd43a993fe291e347e8963e74d749545f6582e70be63ebe93047f6b8b",
+    "license": "MIT — contributor-owned",
+    "embedded_assets": [],
+    "expected_anchors": {
+      "paragraphs": [
+        "Preparation",
+        "Inspection log",
+        "Station 64. Measure the guide spacing and record the result before releasing the batch."
+      ]
+    }
+  }
+]
