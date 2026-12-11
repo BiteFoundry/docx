@@ -381,19 +381,31 @@ fn insert_refuses_bad_input_without_writing() {
 // ------------------------------------------------------------------ delete
 
 #[test]
-fn delete_removes_a_paragraph_or_a_whole_table_and_tracks_only_paragraphs() {
+fn delete_removes_a_paragraph_or_a_whole_table_and_tracks_either() {
     let dir = tempfile::tempdir().unwrap();
     let doc = sample(dir.path(), "a.docx");
 
     ok(&["delete", s(&doc), "/body/p[2]"]);
     assert_eq!(blocks(&doc), ["p:one", "p:three", "tbl"]);
 
+    // a tracked table removal keeps the table until it is accepted, and reject restores it
     let before = fs::read(&doc).unwrap();
-    let tracked_table = err(&["delete", s(&doc), "/body/tbl[1]", "--track-changes"]);
-    assert!(
-        tracked_table.contains("tracked changes are not supported when deleting a whole table"),
-        "{tracked_table}"
-    );
+    let gone = dir.path().join("table.docx");
+    ok(&[
+        "delete",
+        s(&doc),
+        "/body/tbl[1]",
+        "--track-changes",
+        "-o",
+        s(&gone),
+    ]);
+    assert_eq!(blocks(&gone), ["p:one", "p:three", "tbl"]);
+    assert_eq!(ops::revisions(&gone).unwrap().len(), 2);
+    let kept = dir.path().join("kept.docx");
+    ok(&["revisions", s(&gone), "reject-all", "-o", s(&kept)]);
+    assert_eq!(body(&kept), body(&doc));
+    ok(&["revisions", s(&gone), "accept-all"]);
+    assert_eq!(blocks(&gone), ["p:one", "p:three"]);
     for target in ["/body/tbl[1]/tr[1]/tc[1]", "/body"] {
         let not_a_block = err(&["delete", s(&doc), target]);
         assert!(
@@ -614,17 +626,18 @@ async fn set_runs_insert_and_delete_are_the_same_on_cli_mcp_and_http() {
     }
     assert_eq!(fs::read(&by_mcp).unwrap(), before);
 
-    // the direct call refuses a tracked table removal like the CLI does
+    // the direct call tracks a table removal like the CLI does
     let tracked = DeleteBlockParams {
         target: "/body/tbl[1]".to_string(),
         track_changes: true,
         ..DeleteBlockParams::default()
     };
-    let refused = ops::delete_block(&sample(dir.path(), "t.docx"), None, tracked).unwrap_err();
-    assert_eq!(
-        refused.to_string(),
-        "tracked changes are not supported when deleting a whole table"
-    );
+    let direct = sample(dir.path(), "t.docx");
+    let result = ops::delete_block(&direct, None, tracked).unwrap();
+    assert_eq!(result.outcome.tracked_revisions_added, 2);
+    assert_eq!(blocks(&direct), ["p:one", "p:two", "p:three", "tbl"]);
+    ok(&["revisions", s(&direct), "accept-all"]);
+    assert_eq!(blocks(&direct), ["p:one", "p:two", "p:three"]);
 }
 
 #[tokio::test]
@@ -772,10 +785,6 @@ async fn batch_applies_every_op_in_one_save_the_same_on_cli_mcp_and_http() {
             "ops[0]: track_changes is set once for the whole batch, beside ops",
         ),
         (
-            json!({ "track_changes": true, "ops": [{ "op": "delete_block", "target": "/body/tbl[1]" }] }),
-            "ops[0]: tracked changes are not supported when deleting a whole table",
-        ),
-        (
             json!({ "ops": [{ "op": "insert_image", "image_path": "a.png" }] }),
             "ops[0]: unknown variant `insert_image`",
         ),
@@ -794,6 +803,22 @@ async fn batch_applies_every_op_in_one_save_the_same_on_cli_mcp_and_http() {
         &mcp_call(&handler, false, "docx_batch", unknown).await
     ));
     assert_eq!(fs::read(&by_mcp).unwrap(), before);
+
+    // a tracked batch marks the whole table deleted, the same on both, and reject restores it
+    let args = json!({ "path": "mcp.docx", "track_changes": true, "ops": [{ "op": "delete_block", "target": "/body/tbl[1]" }] });
+    let result = mcp_ok(&handler, "docx_batch", args.clone()).await;
+    assert_eq!(result["tracked_revisions_added"], 2);
+    let mut args = args;
+    args["path"] = json!("http.docx");
+    let (status, made) = post(&app, &token, "/api/batch", args).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["tracked_revisions_added"], 2);
+    assert_eq!(body(&by_mcp), body(&by_http));
+    assert_eq!(blocks(&by_mcp).len(), 5);
+    ok(&["revisions", s(&by_mcp), "reject-all"]);
+    assert_eq!(body(&by_mcp), body(&inline));
+    ok(&["revisions", s(&by_http), "accept-all"]);
+    assert_eq!(blocks(&by_http), ["p:one", "p:item", "p:Total: 42", "tbl"]);
 }
 
 #[test]
@@ -832,16 +857,26 @@ fn batch_writes_nothing_when_one_op_fails_and_names_that_op() {
     let missing = json!([insert, { "op": "delete_block", "target": "/body/p[9]" }]).to_string();
     assert!(err(&["batch", s(&doc), "--ops", &missing]).contains("/body/p[9]"));
 
-    // tracked changes are asked for once for the batch, and then a table cannot be removed
-    let tracked_table = batch(
+    // a tracked batch that removes the table still writes nothing when a later op fails
+    let delete = |target: &str| json!({ "op": "delete_block", "target": target });
+    let failing = batch(
         &doc,
-        json!({ "track_changes": true, "ops": [insert, { "op": "delete_block", "target": "/body/tbl[1]" }] }),
+        json!({ "track_changes": true, "ops": [delete("/body/tbl[1]"), delete("/body/p[999]")] }),
     )
     .unwrap_err();
-    assert_eq!(
-        format!("{tracked_table:#}"),
-        "ops[1]: tracked changes are not supported when deleting a whole table"
+    assert!(
+        format!("{failing:#}").contains("/body/p[999]"),
+        "{failing:#}"
     );
+    assert_eq!(fs::read(&doc).unwrap(), before);
+    // without the failing op the same batch tracks the table's removal
+    let out = dir.path().join("tracked.docx");
+    let tracked = json!({ "track_changes": true, "ops": [insert, delete("/body/tbl[1]")] });
+    let result = ops::batch(&doc, Some(&out), serde_json::from_value(tracked).unwrap()).unwrap();
+    // the insertion and the table's two rows
+    assert!(result.outcome.tracked_revisions_added >= 3);
+    ok(&["revisions", s(&out), "accept-all"]);
+    assert_eq!(blocks(&out), ["p:new", "p:one", "p:two", "p:three"]);
 
     // what is set once for the batch is refused inside an op
     for (key, value) in [

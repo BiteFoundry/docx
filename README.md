@@ -131,10 +131,22 @@ All paths are 1-based: `/body`, `/body/p[2]`, `/body/tbl[1]`, `/body/tbl[1]/tr[1
 
 ### Create, edit & style
 
-`--track-changes` records text insertions and deletions from `set --text` or `set --runs`,
-and paragraph insertions and deletions from `insert` and `delete`. The same rules apply in
-`batch`. Style, paragraph properties, lists, run formatting and table edits apply directly.
-With tracking enabled, deleting a whole table is refused.
+`--track-changes` records, as revisions you can accept or reject:
+
+- `set`: text insertions and deletions from `--text` or `--runs`, paragraph style, properties
+  and list (`w:pPrChange`) and run formatting (`w:rPrChange`). Setting a value the paragraph
+  already has records nothing, and a second tracked edit joins the pending `w:pPrChange`.
+- `insert` and `delete`: paragraph insertions and deletions. `delete <tbl_path>` marks every
+  row of the table deleted (`w:trPr/w:del`).
+- `table <tbl_path> del-row <R>`: marks the row deleted (`w:trPr/w:del`). The other table
+  actions (`del-col`, `add-row`, `add-col`, `merge`, `split`, `style-cell`, `set-widths`,
+  `row-props`) are not tracked: `docx table` refuses them with `--track-changes`, and in a
+  tracked `batch` they apply directly.
+
+A deleted paragraph, row or table stays in the XML until the revision is accepted, so it keeps
+its path: `get --json` still lists the row with `"deleted": true`, while `get --text` and the
+Markdown exports leave it out. A tracked `batch` therefore addresses the document physically:
+two `delete_row` ops with `"at": 2` mark row 2 once.
 
 | Command | What it does |
 | :--- | :--- |
@@ -142,12 +154,12 @@ With tracking enabled, deleting a whole table is refused.
 | `docx set <file> <path> [--text <text>] [--style <id\|name>] [--shading RRGGBB\|clear] [--border-box STYLE[:SZ[:RGB]]\|clear] [--tab POS_MM:ALIGN[:LEADER]] [--clear-tabs] [--font ...] [--size ...] [--color ...] [--bold\|--italic\|--underline\|--strike] [--highlight ...] [--run-shading RRGGBB] [--caps\|--small-caps] [--align ...] [--list ...] [--track-changes]` | Replace a paragraph's text and formatting, or omit `--text` to change only paragraph style, borders, shading, tabs, spacing, indent or list while preserving existing runs |
 | `docx set <file> <path> --runs <JSON\|-\|@file>` | Replace a paragraph's text with several runs, each with its own formatting: `[{"text":"Total: "},{"text":"42","bold":true,"color":"C00000"}]` (instead of `--text` and the single-run flags) |
 | `docx insert <file> [--after <path>] [--text <text>\|--runs <JSON>] [--heading <N>] [--style <id\|name>] [--align ...] [--list bullet\|decimal\|ganada] [--track-changes]` | Insert one paragraph after a block (default: start of the body) and print its path; spacing, borders and tabs go on with `docx set` |
-| `docx delete <file> <path> [--track-changes]` | Remove one paragraph or one whole table (a table cannot be removed as a tracked change) |
+| `docx delete <file> <path> [--track-changes]` | Remove one paragraph or one whole table |
 | `docx batch <file> --ops <JSON\|-\|@file> [--track-changes]` | Apply several edits in order and save once, all or none: each op is `{"op": "set_paragraph"\|"insert_paragraph"\|"delete_block"\|"table", ...}` with that command's arguments; a failing op is named as `ops[i]` |
 | `docx table <file> insert [--after <path>] --rows <R> --cols <C>` | Insert an empty table |
 | `docx table <file> style-cell <cell_path> [--shading RRGGBB\|--clear-shading] [--v-align top\|center\|bottom] [--border-style <ST_Border>] [--border-color RRGGBB\|auto]` | Style one table cell |
 | `docx set <file> <path> [--keep-next [BOOL]] [--keep-lines [BOOL]] [--widow-control [BOOL]]` | Keep a paragraph on the page of the next one, keep its lines on one page, or switch widow/orphan control (a bare flag means `true`); pages break accordingly |
-| `docx table <file> <tbl_path> add-row\|del-row\|add-col\|del-col\|merge\|split` | Modify table structure or merge/split cell regions |
+| `docx table <file> <tbl_path> add-row\|del-row\|add-col\|del-col\|merge\|split` | Modify table structure or merge/split cell regions (`del-row <R> --track-changes` records the deletion as a revision) |
 | `docx table <file> <tbl_path> set-widths [--width-mm <N>\|--width-pct <N>] [--col-widths-mm W1,W2,...]` | Set the width of a table and of its columns |
 | `docx table <file> <tbl_path> row-props --row <R> [--cant-split [BOOL]] [--repeat-header [BOOL]]` | Keep a row on one page, or repeat it as a header row on each page |
 | `docx image <file> insert <image> [--after <path>] [--width-mm <N>] [--alt <name>]` | Insert an inline image |
@@ -165,12 +177,21 @@ With tracking enabled, deleting a whole table is refused.
 `comments add` anchors the whole target paragraph by default. To select text within or across
 runs, use zero-based character offsets with an inclusive `--start-char` and exclusive `--end-char`.
 Use `--end-target <paragraph>` to end in another paragraph. `commentsExtended.xml` stores reply
-links and resolution state. Use the IDs from `list` with `reply <id> --text "..."`,
-`resolve <id>` (`--reopen` to reopen), or `delete <id>`.
+links and resolution state, and a new comment also gets the `commentsIds.xml` and
+`commentsExtensible.xml` entries current Word 365 writes. Use the IDs from `list` with
+`reply <id> --text "..."`, `resolve <id>` (`--reopen` to reopen), or `delete <id>`.
+
+`comments list --json` gives the range back as `anchor_path` and `start_char` for the start,
+`end_path` (what `--end-target` wrote) and `end_char` for the end, the commented text as
+`quoted_text`, and the Word 365 identifiers `para_id` and `durable_id`. Without `--json` each
+line is `#id`, author, anchor path and text separated by tabs, followed when they apply by
+`resolved`, `reply-to:#<id>` and `quote:"..."` (the commented text on one line, cut to 40 characters).
 
 Body review covers insertions (`w:ins`), deletions (`w:del`), named move pairs (`w:moveFrom`
 and `w:moveTo`, reviewed together), run, paragraph, table and section formatting (`*PrChange`),
-and row insertions or deletions (`w:ins` or `w:del` inside `w:trPr`). By default, `sanitize`
+and row insertions or deletions (`w:ins` or `w:del` inside `w:trPr`). `revisions list` marks
+table grid changes (`w:tblGridChange`) as `grid~` and row-level table property exceptions
+(`w:tblPrExChange`) as `row-tbl~`. By default, `sanitize`
 accepts supported revisions across the body, headers, footers, footnotes and endnotes.
 
 ### Page layout, notes & rich content
