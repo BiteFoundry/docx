@@ -78,6 +78,8 @@ pub struct TableRowBlock {
     pub tbl_header: bool,
     /// The row never splits between pages.
     pub cant_split: bool,
+    /// The row carries a pending tracked deletion (`<w:trPr><w:del/>`).
+    pub deleted: bool,
     pub cells: Vec<TableCellBlock>,
 }
 
@@ -258,6 +260,7 @@ impl TableBlock {
             grid_before: r.grid_before,
             tbl_header: r.tbl_header,
             cant_split: false,
+            deleted: r.deleted,
         };
         self.footprints = resolve_table_footprints(&TableData {
             path: String::new(),
@@ -404,6 +407,7 @@ impl CanvasDoc {
                     grid_before: 0,
                     tbl_header: false,
                     cant_split: false,
+                    deleted: false,
                     cells: (0..cols).map(|_| self.empty_cell(1)).collect(),
                 })
                 .collect(),
@@ -437,6 +441,7 @@ impl CanvasDoc {
             grid_before: 0,
             tbl_header: false,
             cant_split: false,
+            deleted: false,
             cells: spans.into_iter().map(|s| self.empty_cell(s)).collect(),
         };
         if let Some(table) = self.table_mut(block) {
