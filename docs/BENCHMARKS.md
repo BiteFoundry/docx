@@ -89,3 +89,19 @@ Both neighboring cells extracted from the letterhead PDF. The reference raster s
 | `fixture_01_review_comments` | `0` / `0, 0, 0` | passed | `1 / 1 / 0` | — | `0.919` | `0.307` | `7 / 7` · `793 / 763` |
 | `fixture_02_letterhead_table_cjk_emoji` | `0` / `0` | passed | `1 / 1 / 0` | — | `0.897` | `0.241` | `22 / 22` · `799 / 785` |
 | `fixture_03_flow_toc_multipage` | `0` / `0` | passed | `5 / 3 / +2` | `docx-4.png, docx-5.png` | `1.000` | `0.079, 0.066, 0.061` | `25 / 25` · `797 / 785` |
+
+## Post-F2 hosted Ubuntu run (`v0.11.2`)
+
+- **Wave 1 intermediate run (F2.1 typography/print-mode + F2.2 per-page header/footer clearance & story images):** [GitHub Actions `#48829417521`](https://github.com/BiteFoundry/docx/actions/runs/48829417521) (`a932fe10a824a99cf0c02aaa43d4391aa483a33e`, wall time `22m19s`) — closed the `fixture_03` page delta from `+2` (`5 / 3`) to `0` (`3 / 3`) and lifted `fixture_03` luminance SSIM from `0.079, 0.066, 0.061` to `0.158, 0.166, 0.233`.
+- **Full Wave F2 run (F2.1 + F2.2 + F2.3a cell inline images + F2.3b ordered header/footer tables):** [GitHub Actions `#48834377792`](https://github.com/BiteFoundry/docx/actions/runs/48834377792) (`2026-12-11`, `7feac638b95334416ed3c9bf83b089fb58def35e`, `ubuntu-24.04` runner + pinned `ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`, wall time `23m44s`).
+- **Schema & package gates:** `0` OpenXmlValidator 3.5.1 errors across all 3 source fixtures and all 5 independent edits; `5 / 3 / 5 / 8 / 3` untouched OPC parts verified byte-identical; all 8 LibreOffice 24.2.7.2 reopen checks passed (`909–1,021 ms`).
+- **Visual & layout improvements vs pre-F2 (`#48806143255`):**
+  - `fixture_01_review_comments`: page parity maintained (`1 / 1 / 0`), luminance SSIM `0.307` → `0.330` (`+0.023`).
+  - `fixture_02_letterhead_table_cjk_emoji`: header letterhead table (`word/header1.xml`) now renders both the part-local blue `rId1` logo (`word/media/logo.png`) and `"Foundry Instruments"` above the body while keeping the body's orange `rId1` mark (`word/media/mark.png`) distinct; Text Dice `0.897` → `0.968` (`+0.071`), luminance SSIM `0.241` → `0.284` (`+0.043`); neighboring cells `NEIGHBOR_CELL_OK` and `검토 완료` continue to extract cleanly despite absent `U+E000` / `🔴` glyphs.
+  - `fixture_03_flow_toc_multipage`: proportional font resolution (`Carlito` / `Liberation Sans` instead of `Liberation Mono`) and `atLeast` line-height flooring eliminated the `+2` page overflow (`5 / 3` → `3 / 3 / 0`, `0` unmatched pages), increased luminance SSIM 2.0×–3.8× (`0.079, 0.066, 0.061` → `0.158, 0.166, 0.233`), and reduced warm PDF median from `25 ms` to `19 ms`.
+
+| Fixture | Schema errors (src / edits) | LO reopen | Pages (CLI / LO / Δ) | Unmatched pages | Text Dice (pre → post) | Luminance SSIM by page (pre → post) | PDF cold / warm median, ms (CLI · LO) |
+| --- | --- | --- | --- | --- | ---: | --- | --- |
+| `fixture_01_review_comments` | `0` / `0, 0, 0` | passed | `1 / 1 / 0` | — | `0.919` → `0.919` | `0.307` → `0.330` | `9 / 9` · `920 / 1266` |
+| `fixture_02_letterhead_table_cjk_emoji` | `0` / `0` | passed | `1 / 1 / 0` | — | `0.897` → `0.968` | `0.241` → `0.284` | `26 / 27` · `1014 / 938` |
+| `fixture_03_flow_toc_multipage` | `0` / `0` | passed | `3 / 3 / 0` | — | `1.000` → `1.000` | `0.079, 0.066, 0.061` → `0.158, 0.166, 0.233` | `19 / 19` · `933 / 940` |
