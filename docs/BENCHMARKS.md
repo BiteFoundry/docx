@@ -105,3 +105,18 @@ Both neighboring cells extracted from the letterhead PDF. The reference raster s
 | `fixture_01_review_comments` | `0` / `0, 0, 0` | passed | `1 / 1 / 0` | — | `0.919` → `0.919` | `0.307` → `0.330` | `9 / 9` · `920 / 1266` |
 | `fixture_02_letterhead_table_cjk_emoji` | `0` / `0` | passed | `1 / 1 / 0` | — | `0.897` → `0.968` | `0.241` → `0.284` | `26 / 27` · `1014 / 938` |
 | `fixture_03_flow_toc_multipage` | `0` / `0` | passed | `3 / 3 / 0` | — | `1.000` → `1.000` | `0.079, 0.066, 0.061` → `0.158, 0.166, 0.233` | `19 / 19` · `933 / 940` |
+
+## Post-Phase-4 hosted Ubuntu run (`v0.12.0`)
+
+- **Run:** [GitHub Actions `#48866808115`](https://github.com/BiteFoundry/docx/actions/runs/48866808115) (`2026-12-11`, `4f04f7e52a5fb70d1d0e5dee0f061054949fbca7`, `bitefoundry-docx v0.9.0`, `ubuntu-24.04` runner + pinned `ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`, wall time `6m33s`).
+- **Expanded Phase 4 edit matrix (9 independent edits across 3 fixtures):**
+  - `fixture_01_review_comments` (7 edits): `set` (`5/0`), `comment` creating `word/commentsIds.xml` + `word/commentsExtensible.xml` + rels/overrides (`1/0`), `accept` (`5/0`), `set-ppr-tracked` (`w:pPrChange`, `5/0`), `set-rpr-tracked` (`w:rPrChange`, `5/0`), `del-row-tracked` (`<w:trPr><w:del/>`, `5/0`), `del-tbl-tracked` (whole-table `<w:trPr><w:del/>`, `5/0`).
+  - `fixture_02_letterhead_table_cjk_emoji` (`row`, `8/0`) and `fixture_03_flow_toc_multipage` (`toc`, `3/0`).
+- **Schema & package gates:** `0` OpenXmlValidator 3.5.1 (`Microsoft365`) errors across all 3 source fixtures and all 9 edits (including new `w16cid`, `w16cex`, `pPrChange`, `rPrChange`, and `trPr/del` outputs); every untouched OPC part verified byte-identical; all 12 LibreOffice 24.2.7.2 reopen checks passed (`1,069–1,118 ms`).
+- **Accepted-view (`NoMarkup`) observation on `fixture_01_review_comments`:** `docx export` now omits pending-deleted table rows (`Old rate`, `Retired`) in default `NoMarkup` mode, increasing luminance SSIM (`0.330` → `0.345`) while Text Dice against LibreOffice's default All-Markup PDF shifts from `0.919` to `0.824` (expected because LibreOffice prints unaccepted redlines including `Draft`, `Dispatch`, `Old rate`, and `Retired` by default).
+
+| Fixture | Schema errors (src / edits) | LO reopen | Pages (CLI / LO / Δ) | Unmatched pages | Text Dice | Luminance SSIM by page | PDF cold / warm median, ms (CLI · LO) |
+| --- | --- | --- | --- | --- | ---: | --- | --- |
+| `fixture_01_review_comments` | `0` / `0×7` | passed (8/8) | `1 / 1 / 0` | — | `0.824` | `0.345` | `10 / 10` · `1089 / 1083` |
+| `fixture_02_letterhead_table_cjk_emoji` | `0` / `0` | passed (2/2) | `1 / 1 / 0` | — | `0.968` | `0.284` | `28 / 28` · `1074 / 1101` |
+| `fixture_03_flow_toc_multipage` | `0` / `0` | passed (2/2) | `3 / 3 / 0` | — | `1.000` | `0.158, 0.166, 0.233` | `23 / 22` · `1100 / 1102` |
