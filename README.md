@@ -42,8 +42,8 @@ $ docx toc insert report.docx --after /body/p[1]
 `docx` opens a blank untitled document and `docx <file>` opens an existing one (requires an
 interactive terminal; use subcommands or `docx new <file> --no-open` in scripts). On terminals that
 draw pixels (Sixel, Kitty or iTerm2 graphics) the document appears as a WYSIWYG A4 page set in real
-fonts; elsewhere, or with `--text-ui`, it opens in the text viewer. `F6` switches between the two
-while the document is open.
+fonts. Other terminals use the text editor, which you can also select with `--text-ui`.
+When the canvas is available, `F6` switches editors and carries your edits across.
 
 | Key | Action |
 | :--- | :--- |
@@ -76,21 +76,28 @@ while the document is open.
 | `Alt+R` / `Alt+Shift+A` `R` `Y` `X`, `Alt+M` | Revisions panel, accept/reject one or all, markup view |
 | `Alt+O` / `Alt+C` / `Alt+Shift+C` / `Alt+W` | Outline, Comments, add comment, document stats |
 | `F2` / `Shift+Space` | Korean 2-beolsik Hangul input (`--ko` starts with it on) |
-| `F6` / `F1` / `Ctrl+Q` | Switch to text viewer / Help (`PgUp`/`PgDn` or wheel scrolls) / Quit |
+| `F6` / `F1` / `Ctrl+Q` | Switch to text editor / Help (`PgUp`/`PgDn` or wheel scrolls) / Quit |
 
 Track Changes is automatic and per paragraph: editing a paragraph that already carries tracked
 changes records your edit as a tracked insertion and deletion under your name (`--author`, default:
 OS user name). Other paragraphs are edited directly unless `Ctrl+Shift+E` turns Track Changes on
 for every edit.
 
-### Text viewer
+### Text editor
 
 | Key | Action |
 | :--- | :--- |
-| `j k` / `↑ ↓`, `PgUp` `PgDn`, `Home g` / `End G` | Scroll |
-| `o` / `c` | Toggle Outline / Comments drawer (`↑ ↓` + `Enter` jumps) |
-| `/` | Search (`Enter` jumps, `Esc` clears); `n` / `N` next / previous |
-| `F6` / `?` / `q` (`Esc`) | WYSIWYG canvas / Help / Quit |
+| `j k` / `↑ ↓` | Select a paragraph |
+| `PgUp` / `PgDn`, `Home g` / `End G` | Scroll by page or jump to top / bottom |
+| `e` or `Enter`, `i`, `d` | Edit, insert after, or delete the selected paragraph |
+| `u` or `Ctrl+Z`, `Ctrl+Y` | Undo / redo |
+| `t` | Toggle Track Changes |
+| `o` / `c` / `v` | Toggle Outline / Comments / Revisions. Pick an entry with `↑ ↓` and press `Enter` to jump to it |
+| `a` / `r` / `x` / `d` in Comments | Add at the current paragraph, reply, resolve or reopen, or delete |
+| `a` / `x`, `A` / `X` in Revisions | Accept / reject the selected revision, or accept / reject all |
+| `Ctrl+S` / `F10` | Save / reload. If the file changed on disk, saving asks whether to overwrite or reload |
+| `/`, `n` / `N` | Search (`Enter` jumps, `Esc` clears), next / previous match |
+| `F6` / `?` / `q` | WYSIWYG canvas / Help / Quit (press `q` twice to discard edits) |
 
 ## Commands
 
