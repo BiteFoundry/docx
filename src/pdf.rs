@@ -31,6 +31,7 @@ use krilla::text::{Font as KrillaFont, GlyphId, KrillaGlyph, Tag};
 use krilla::{Data, Document};
 use serde::Serialize;
 
+use crate::canvas::image::ImageItem;
 use crate::canvas::layout::{
     glyph_highlight, glyph_shading, run_leaders, watermark_buffer, BoxPaint, CanvasBlock,
     CanvasDoc, InlineAnchor, InlineAnchorKind, InstalledFonts, MarkupView, ParaBlock,
@@ -279,6 +280,32 @@ pub fn krilla_image(
         return Ok(KrillaImage::from_rgba8(pixels.to_vec(), w, h));
     }
     bail!("unsupported or missing image data for PDF export")
+}
+
+/// Draws `image` in `rect` px, which is relative to `origin` px. An image whose bytes the
+/// document does not hold prints nothing.
+fn draw_image_item(
+    surface: &mut Surface<'_>,
+    image: &ImageItem,
+    rect: (i32, i32, i32, i32),
+    origin: (f32, f32),
+) {
+    let raw = image.source.as_ref();
+    let raw = raw.map(|(bytes, ext)| (bytes.as_slice(), ext.as_str()));
+    let pixels = image.pixels.as_ref();
+    let pixels = pixels.map(|p| (p.rgba.as_slice(), p.width, p.height));
+    if let Ok(image) = krilla_image(raw, pixels) {
+        let at = |v: i32, origin: f32| (origin + v as f32) * PX_TO_PT;
+        let (w, h) = (rect.2 as f32 * PX_TO_PT, rect.3 as f32 * PX_TO_PT);
+        draw_image_pt(
+            surface,
+            image,
+            at(rect.0, origin.0),
+            at(rect.1, origin.1),
+            w,
+            h,
+        );
+    }
 }
 
 /// Draws `image` into the destination rectangle `(x_pt, y_pt, w_pt, h_pt)` on `surface`.
@@ -562,6 +589,9 @@ impl Painter<'_> {
             let at = (x as f32, (y + para.y_offset_px) as f32);
             let src = (&para.runs[..], &[][..], None);
             self.text(surface, &para.buffer, src, 0..usize::MAX, at)?;
+            for image in &para.images {
+                draw_image_item(surface, image, image.rect, at);
+            }
         }
         Ok(())
     }
@@ -808,16 +838,7 @@ impl Painter<'_> {
                     // A floating drawing is drawn with the floats of its page.
                     let images = images.take(*image_end).skip(*image_start);
                     for (image, rect) in images.filter(|(_, rect)| rect.2 > 0) {
-                        let raw = image.source.as_ref();
-                        let raw = raw.map(|(bytes, ext)| (bytes.as_slice(), ext.as_str()));
-                        let pixels = image.pixels.as_ref();
-                        let pixels = pixels.map(|p| (p.rgba.as_slice(), p.width, p.height));
-                        // An image whose bytes the document does not hold prints nothing.
-                        if let Ok(image) = krilla_image(raw, pixels) {
-                            let at = |v: i32, origin: f32| (origin + v as f32) * PX_TO_PT;
-                            let (w, h) = (rect.2 as f32 * PX_TO_PT, rect.3 as f32 * PX_TO_PT);
-                            draw_image_pt(surface, image, at(rect.0, x), at(rect.1, y), w, h);
-                        }
+                        draw_image_item(surface, image, *rect, (x, y));
                     }
                 }
                 PageSliceKind::Table {

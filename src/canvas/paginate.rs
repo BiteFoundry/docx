@@ -7,12 +7,12 @@ use std::collections::HashMap;
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
     BodyBlock, CellFootprint, ChartSummary, DocxDocument, FloatingAnchor, FloatingWrap,
-    HeaderFooterKind, HeaderFooterSlot, InlineSegment, NoteKind, PageFieldKind, ParagraphAlign,
-    SectionBreakType, SectionSetup, StyledRunInput, VertAlign, WrapSide,
+    HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, InlineSegment, NoteKind, PageFieldKind,
+    ParagraphAlign, SectionBreakType, SectionSetup, StyledRunInput, VertAlign, WrapSide,
 };
 use cosmic_text::{Buffer, Cursor, Edit, FontSystem};
 
-use super::image::{ImageItem, EMU_PER_PX, IMAGE_GAP};
+use super::image::{CachedImagePayload, ImageItem, EMU_PER_PX, IMAGE_GAP};
 use super::layout::{
     normalize_runs, runs_from_segments, twips_to_px, BlockId, BoxJoin, BoxPaint, CanvasBlock,
     Focus, InlineAnchorKind, MarkupView, ParaBlock, ParaFlow,
@@ -46,6 +46,8 @@ pub struct ResolvedStoryPara {
     pub buffer: Buffer,
     pub y_offset_px: i32,
     pub height_px: i32,
+    /// The inline images of a header or footer paragraph, each `rect` inside the paragraph.
+    pub images: Vec<ImageItem>,
 }
 
 /// Resolved header or footer story positioned inside a physical page sheet.
@@ -1041,17 +1043,24 @@ fn story_para(
         buffer: take_buffer(&mut p),
         y_offset_px: 0,
         height_px: p.height,
+        images: Vec::new(),
     }
 }
 
+/// The media parts read during one pagination, by part path; `None` for one that is missing.
+type ImageCache = HashMap<String, Option<CachedImagePayload>>;
+
 /// The paragraphs of a header, footer or note shaped `width` px wide and stacked. `field` gives
-/// the text of a page field; `mark` is the note's own mark, set small before its text.
+/// the text of a page field; `mark` is the note's own mark, set small before its text. With
+/// `media` the inline images of the story are laid out below the text of their paragraphs; a
+/// paragraph of images alone is as tall as its images.
 fn story(
     fonts: &mut FontSystem,
     blocks: &[BodyBlock],
     width: i32,
     field: &dyn Fn(PageFieldKind) -> String,
     mark: Option<&str>,
+    mut media: Option<(&DocxDocument, &mut ImageCache)>,
 ) -> Vec<ResolvedStoryPara> {
     let (mut out, mut y) = (Vec::new(), 0);
     for block in blocks {
@@ -1077,18 +1086,55 @@ fn story(
                 ..StyledRunInput::default()
             });
         }
+        let mut images = Vec::new();
         for seg in &p.segments {
-            match seg {
-                InlineSegment::PageField { field: kind } => {
+            match (seg, &mut media) {
+                (InlineSegment::PageField { field: kind }, _) => {
                     let style = runs.last().cloned().unwrap_or_default();
                     let text = field(*kind);
                     runs.push(StyledRunInput { text, ..style });
                 }
-                other => runs.extend(runs_from_segments(std::slice::from_ref(other))),
+                (
+                    InlineSegment::Image {
+                        drawing_index,
+                        part_path,
+                        name,
+                        width_emu,
+                        height_emu,
+                        ..
+                    },
+                    Some((docx, cache)),
+                ) => {
+                    let payload = part_path.as_deref().and_then(|path| {
+                        let read = || {
+                            let bytes = docx.read_part_bytes(path).ok()?;
+                            Some(CachedImagePayload::new(path, bytes))
+                        };
+                        cache.entry(path.to_string()).or_insert_with(read).as_ref()
+                    });
+                    let size = (*width_emu, *height_emu);
+                    images.push(ImageItem::from_cached_payload(
+                        BlockId(0),
+                        *drawing_index,
+                        name.clone(),
+                        size,
+                        payload,
+                    ));
+                }
+                (other, _) => runs.extend(runs_from_segments(std::slice::from_ref(other))),
             }
         }
         normalize_runs(&mut runs);
+        let bare = !images.is_empty() && runs.iter().all(|r| r.text.is_empty());
         let mut para = story_para(fonts, runs, p.align, width);
+        let mut bottom = if bare { -IMAGE_GAP } else { para.height_px };
+        for image in &mut images {
+            let (w, h) = image.size_px(width);
+            image.rect = (0, bottom + IMAGE_GAP, w, h);
+            bottom += IMAGE_GAP + h;
+            para.height_px = bottom;
+        }
+        para.images = images;
         para.y_offset_px = y;
         y += para.height_px;
         out.push(para);
@@ -1212,6 +1258,123 @@ impl Geom {
             content_h: (height_px - top - bottom).max(60),
         }
     }
+}
+
+/// Page count of the document, and of each of its sections.
+type Totals = (usize, Vec<u32>);
+
+/// The header and the footer that a sheet of section `at` shows, with their slot: that of the
+/// first sheet of a section with a different first page, else of an even page number in a
+/// document with even and odd headers, else the default one. `num` is the page number of the
+/// sheet. A section without the slot shows that of the nearest section before it.
+fn resolve_slot_refs(
+    secs: &[SectionSetup],
+    at: usize,
+    first: bool,
+    num: u32,
+    even_odd: bool,
+) -> (
+    HeaderFooterSlot,
+    Option<&HeaderFooterRef>,
+    Option<&HeaderFooterRef>,
+) {
+    let slot = if secs[at].different_first_page && first {
+        HeaderFooterSlot::First
+    } else if even_odd && num.is_multiple_of(2) {
+        HeaderFooterSlot::Even
+    } else {
+        HeaderFooterSlot::Default
+    };
+    let found = |header: bool| {
+        secs[..=at].iter().rev().find_map(|s| {
+            let refs = if header {
+                &s.header_refs
+            } else {
+                &s.footer_refs
+            };
+            refs.iter().find(|r| r.slot == slot)
+        })
+    };
+    (slot, found(true), found(false))
+}
+
+/// `story` shows the page count of the document or of its section.
+fn uses_totals(story: &HeaderFooterRef) -> bool {
+    let total = |seg: &InlineSegment| {
+        let InlineSegment::PageField { field } = seg else {
+            return false;
+        };
+        *field != PageFieldKind::Page
+    };
+    let shows =
+        |b: &BodyBlock| matches!(b, BodyBlock::Paragraph(p) if p.segments.iter().any(total));
+    story.blocks.iter().any(shows)
+}
+
+/// The header and the footer of a sheet of section `at` with page number `num`, which is the
+/// `first` of its section or not, and the content box they leave the body. A top or bottom
+/// margin of zero or more grows to clear its story; one written below zero stays as written.
+/// `totals` are the page counts of the document and of the section.
+fn sheet_stories(
+    fonts: &mut FontSystem,
+    (docx, secs): (&DocxDocument, &[SectionSetup]),
+    images: &mut ImageCache,
+    (at, first, num): (usize, bool, u32),
+    totals: (usize, u32),
+) -> (
+    Option<PageHeaderFooter>,
+    Option<PageHeaderFooter>,
+    (i32, i32, i32, i32),
+) {
+    let (sec, g) = (&secs[at], Geom::of(&secs[at]));
+    let m = &sec.margins;
+    let (slot, header, footer) =
+        resolve_slot_refs(secs, at, first, num, docx.even_and_odd_headers());
+    let field = |kind| match kind {
+        PageFieldKind::Page => format_page_number(num, sec.page_num_fmt.as_deref()),
+        PageFieldKind::NumPages => totals.0.to_string(),
+        PageFieldKind::SectionPages => totals.1.to_string(),
+    };
+    let mut shape = |found: Option<&HeaderFooterRef>| {
+        let media = Some((docx, &mut *images));
+        found.map(|found| story(fonts, &found.blocks, g.content_w, &field, None, media))
+    };
+    let (header, footer) = (shape(header), shape(footer));
+    let (head_h, foot_h) = (
+        header.as_deref().map(stack_height),
+        footer.as_deref().map(stack_height),
+    );
+    let head_y = twips_to_px(m.header_twips as i32);
+    let foot_gap = twips_to_px(m.footer_twips as i32);
+    let mut top = twips_to_px(m.top_twips.abs());
+    let mut bottom = twips_to_px(m.bottom_twips.abs());
+    if let Some(h) = head_h.filter(|_| m.top_twips >= 0) {
+        top = top.max(head_y + h);
+    }
+    if let Some(h) = foot_h.filter(|_| m.bottom_twips >= 0) {
+        bottom = bottom.max(foot_gap + h);
+    }
+    let placed = |kind, paragraphs: Option<Vec<ResolvedStoryPara>>, y: i32| {
+        let paragraphs = paragraphs?;
+        let h = stack_height(&paragraphs);
+        Some(PageHeaderFooter {
+            kind,
+            slot,
+            rect_px: (g.left, y, g.content_w, h),
+            paragraphs,
+        })
+    };
+    let foot_y = g.height_px - foot_gap - foot_h.unwrap_or(0);
+    (
+        placed(HeaderFooterKind::Header, header, head_y),
+        placed(HeaderFooterKind::Footer, footer, foot_y),
+        (
+            g.left,
+            top,
+            g.content_w,
+            (g.height_px - top - bottom).max(60),
+        ),
+    )
 }
 
 /// The box, with the distance it keeps, of a floating drawing that text does not run over.
@@ -1396,6 +1559,10 @@ struct Flow<'a> {
     excl: Vec<Excl>,
     /// Targets of the floating drawings that are on a page.
     placed: Vec<String>,
+    images: &'a mut ImageCache,
+    /// The page counts an earlier run of the flow ended with; without them a header or footer
+    /// is measured with the pages there are so far.
+    totals: Option<Totals>,
 }
 
 impl Flow<'_> {
@@ -1408,6 +1575,16 @@ impl Flow<'_> {
         let notes = self.out.pages.last().map_or(&[][..], |p| &p.footnotes);
         let notes = notes.iter().filter(|n| n.kind == NoteKind::Footnote);
         notes.map(|n| n.rect_px.3).sum()
+    }
+
+    /// The geometry of the section, with the top and the height that the header and footer of
+    /// the page being filled leave its body.
+    fn sheet_geom(&self) -> Geom {
+        self.out.pages.last().map_or(self.geom, |p| Geom {
+            top: p.content_rect_px.1,
+            content_h: p.content_rect_px.3,
+            ..self.geom
+        })
     }
 
     /// Height the body can still take on the page, above its footnotes.
@@ -1727,7 +1904,8 @@ impl Flow<'_> {
         let (sec, g) = (&self.secs[self.sec], self.geom);
         let prev = self.out.pages.last();
         let mut num = prev.map_or(1, |p| p.display_page_num + 1);
-        if prev.is_none_or(|p| p.section_index != self.sec) {
+        let first = prev.is_none_or(|p| p.section_index != self.sec);
+        if first {
             num = sec.page_num_start.unwrap_or(num);
             // An odd or even section break skips a number, as the blank page it stands for.
             match sec.break_type {
@@ -1737,6 +1915,21 @@ impl Flow<'_> {
             }
         }
         let sheet_y_px = prev.map_or(0, |p| p.sheet_y_px + p.height_px + PAGE_GAP_PX);
+        let in_sec = |p: &&PageSheet| p.section_index == self.sec;
+        let totals = match &self.totals {
+            Some((total, counts)) => (*total, counts[self.sec]),
+            None => (
+                self.out.pages.len() + 1,
+                self.out.pages.iter().filter(in_sec).count() as u32 + 1,
+            ),
+        };
+        let (header, footer, content_rect_px) = sheet_stories(
+            self.fonts,
+            (self.docx, self.secs),
+            self.images,
+            (self.sec, first, num),
+            totals,
+        );
         self.out.pages.push(PageSheet {
             page_index: self.out.pages.len(),
             section_index: self.sec,
@@ -1746,10 +1939,10 @@ impl Flow<'_> {
             height_pt: g.height_pt,
             width_px: g.width_px,
             height_px: g.height_px,
-            content_rect_px: (g.left, g.top, g.content_w, g.content_h),
+            content_rect_px,
             sheet_y_px,
-            header: None,
-            footer: None,
+            header,
+            footer,
             slices: Vec::new(),
             footnotes: Vec::new(),
             footnote_rule_y_px: None,
@@ -1759,7 +1952,7 @@ impl Flow<'_> {
             equations: Vec::new(),
             charts: Vec::new(),
         });
-        self.y = g.top;
+        self.y = content_rect_px.1;
         self.begin_columns();
         self.sec_from = 0;
         self.excl.clear();
@@ -1791,7 +1984,14 @@ impl Flow<'_> {
                 id: *id,
                 mark: display_mark.clone(),
                 continued: false,
-                paras: story(self.fonts, &note.blocks, width, &field, Some(display_mark)),
+                paras: story(
+                    self.fonts,
+                    &note.blocks,
+                    width,
+                    &field,
+                    Some(display_mark),
+                    None,
+                ),
             });
         }
         out
@@ -1899,7 +2099,7 @@ impl Flow<'_> {
                 }
             }
         }
-        let page = self.geom.content_h;
+        let page = self.sheet_geom().content_h;
         [kept, own, head_need(unkept, para)]
             .into_iter()
             .find(|need| *need <= page)
@@ -1958,8 +2158,8 @@ impl Flow<'_> {
         }
         for a in &anchors {
             let at = ((left, width), self.y);
-            let (float, excl) =
-                page_float(self.fonts, docx, a, &src.images, &self.geom, at.0, at.1);
+            let g = self.sheet_geom();
+            let (float, excl) = page_float(self.fonts, docx, a, &src.images, &g, at.0, at.1);
             self.excl.extend(excl);
             self.placed.push(a.target.clone());
             self.page().floats.push(float);
@@ -2138,7 +2338,6 @@ impl Flow<'_> {
     }
 
     fn table(&mut self, idx: usize, src: &TableBlock) {
-        let g = self.geom;
         let (mut left, width) = self.cols[self.col];
         while let Some(below) = self.band_end(1) {
             self.y = below;
@@ -2147,7 +2346,8 @@ impl Flow<'_> {
         let heads = src.rows.iter().take_while(|r| r.tbl_header).count();
         let head_h: i32 = t.row_hs[..heads].iter().sum();
         // The header rows repeat while they leave half the page to the rows below them.
-        let repeat = heads < src.rows.len() && head_h * 2 <= g.content_h;
+        let repeats =
+            |flow: &Self| heads < src.rows.len() && head_h * 2 <= flow.sheet_geom().content_h;
         type Rows = Vec<TableRowSlice>;
         let close = |flow: &mut Self, (left, top): (i32, i32), head: &[usize], rows: Rows| {
             if rows.is_empty() {
@@ -2188,7 +2388,8 @@ impl Flow<'_> {
             loop {
                 let (rest, avail) = (h - clip, self.avail());
                 let fresh = self.fresh() && rows.is_empty();
-                let page_h = g.content_h - if repeat && r >= heads { head_h } else { 0 };
+                let repeat = repeats(self) && r >= heads;
+                let page_h = self.sheet_geom().content_h - if repeat { head_h } else { 0 };
                 // The row's footnotes go on the page of its first part, with all of them.
                 let room = avail - self.notes_need(&notes);
                 let part = if rest <= room || (fresh && rest <= avail) {
@@ -2228,7 +2429,7 @@ impl Flow<'_> {
                 close(self, (left, top), &head, std::mem::take(&mut rows));
                 self.advance();
                 (left, top) = (self.cols[self.col].0, self.y);
-                head = if repeat && r >= heads {
+                head = if repeats(self) && r >= heads {
                     (0..heads).collect()
                 } else {
                     Vec::new()
@@ -2261,7 +2462,14 @@ impl Flow<'_> {
             let g = self.geom;
             let mark = note.display_mark.as_str();
             let field = |_| String::new();
-            let mut paras = story(self.fonts, &note.blocks, g.content_w, &field, Some(mark));
+            let mut paras = story(
+                self.fonts,
+                &note.blocks,
+                g.content_w,
+                &field,
+                Some(mark),
+                None,
+            );
             let mut continued = false;
             loop {
                 let avail = self.avail();
@@ -2292,8 +2500,10 @@ impl Flow<'_> {
         }
     }
 
-    /// Flushes the notes, then gives each page its section page count, header and footer.
-    fn finish(mut self) -> PageLayout {
+    /// Flushes the notes, then gives each page its section page count, and the page counts that
+    /// its header and footer show. Returns those counts when they changed the room that a header
+    /// or footer takes on its page.
+    fn finish(mut self) -> (PageLayout, Option<Totals>) {
         let left = |carry: &[Pending]| carry.iter().map(|n| stack_height(&n.paras)).sum::<i32>();
         while !self.carry.is_empty() {
             let before = left(&self.carry);
@@ -2316,6 +2526,7 @@ impl Flow<'_> {
             fonts,
             docx,
             secs,
+            images,
             mut out,
             ..
         } = self;
@@ -2324,62 +2535,26 @@ impl Flow<'_> {
         for page in &out.pages {
             counts[page.section_index] += 1;
         }
-        let mut prev_sec = None;
+        let (mut prev_sec, mut stale) = (None, false);
         for page in &mut out.pages {
             let (at, num) = (page.section_index, page.display_page_num);
-            let (sec, g) = (&secs[at], Geom::of(&secs[at]));
             page.section_page_count = counts[at];
             let first = prev_sec.replace(at) != Some(at);
-            let slot = if sec.different_first_page && first {
-                HeaderFooterSlot::First
-            } else if docx.even_and_odd_headers() && num.is_multiple_of(2) {
-                HeaderFooterSlot::Even
-            } else {
-                HeaderFooterSlot::Default
-            };
-            let field = |kind| match kind {
-                PageFieldKind::Page => format_page_number(num, sec.page_num_fmt.as_deref()),
-                PageFieldKind::NumPages => total.to_string(),
-                PageFieldKind::SectionPages => counts[at].to_string(),
-            };
-            for kind in [HeaderFooterKind::Header, HeaderFooterKind::Footer] {
-                let header = kind == HeaderFooterKind::Header;
-                // A section without the slot shows that of the nearest section before it.
-                let found = secs[..=at].iter().rev().find_map(|s| {
-                    let refs = if header {
-                        &s.header_refs
-                    } else {
-                        &s.footer_refs
-                    };
-                    refs.iter().find(|r| r.slot == slot)
-                });
-                let Some(found) = found else {
-                    continue;
-                };
-                let paragraphs = story(fonts, &found.blocks, g.content_w, &field, None);
-                let h = stack_height(&paragraphs);
-                let y = if header {
-                    twips_to_px(sec.margins.header_twips as i32)
-                } else {
-                    g.height_px - twips_to_px(sec.margins.footer_twips as i32) - h
-                };
-                let story = Some(PageHeaderFooter {
-                    kind,
-                    slot,
-                    rect_px: (g.left, y, g.content_w, h),
-                    paragraphs,
-                });
-                if header {
-                    page.header = story;
-                } else {
-                    page.footer = story;
-                }
+            let even_odd = docx.even_and_odd_headers();
+            let (_, header, footer) = resolve_slot_refs(secs, at, first, num, even_odd);
+            if !header.into_iter().chain(footer).any(uses_totals) {
+                continue;
             }
+            let sheet = (at, first, num);
+            let (header, footer, rect) =
+                sheet_stories(fonts, (docx, secs), images, sheet, (total, counts[at]));
+            stale |= rect != page.content_rect_px;
+            (page.header, page.footer) = (header, footer);
         }
         let last = out.pages.last();
         out.total_height_px = last.map_or(0, |p| p.sheet_y_px + p.height_px);
         out.max_page_w_px = out.pages.iter().map(|p| p.width_px).max().unwrap_or(0);
-        out
+        (out, stale.then_some((total, counts)))
     }
 }
 
@@ -2392,6 +2567,25 @@ pub fn paginate(
     docx: &DocxDocument,
     markup: MarkupView,
 ) -> PageLayout {
+    let mut images = HashMap::new();
+    let (out, stale) = flow_pages(fonts, blocks, docx, markup, &mut images, None);
+    // A header or footer that shows a page count takes another height with the final counts:
+    // the pages are laid out once more with the room it then takes.
+    match stale {
+        Some(totals) => flow_pages(fonts, blocks, docx, markup, &mut images, Some(totals)).0,
+        None => out,
+    }
+}
+
+/// One run of the flow for [`paginate`]; see [`Flow::finish`] for what it returns.
+fn flow_pages(
+    fonts: &mut FontSystem,
+    blocks: &[CanvasBlock],
+    docx: &DocxDocument,
+    markup: MarkupView,
+    images: &mut ImageCache,
+    totals: Option<Totals>,
+) -> (PageLayout, Option<Totals>) {
     let fallback = [SectionSetup::default()];
     let secs = match docx.sections() {
         [] => &fallback[..],
@@ -2423,6 +2617,8 @@ pub fn paginate(
         sec_from: 0,
         excl: Vec::new(),
         placed: Vec::new(),
+        images,
+        totals,
     };
     flow.new_page();
     for (idx, block) in blocks.iter().enumerate() {

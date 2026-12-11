@@ -68,7 +68,48 @@ impl fmt::Debug for ImageItem {
     }
 }
 
+/// The media part of an image, read and decoded once and shared by every place it is shown.
+pub struct CachedImagePayload {
+    pub source: Arc<Vec<u8>>,
+    pub extension: String,
+    /// `None` when the bytes are not a supported image.
+    pub pixels: Option<Arc<DecodedImage>>,
+}
+
+impl CachedImagePayload {
+    /// The media part `part_path` holding `bytes`.
+    pub fn new(part_path: &str, bytes: Vec<u8>) -> Self {
+        let extension = part_path.rsplit_once('.');
+        Self {
+            extension: extension.map_or_else(String::new, |(_, ext)| ext.to_ascii_lowercase()),
+            pixels: decode(&bytes).ok().map(|d| d.0),
+            source: Arc::new(bytes),
+        }
+    }
+}
+
 impl ImageItem {
+    /// One place an image of the document is shown, with its own size there; `payload` is its
+    /// media part when it could be read.
+    pub fn from_cached_payload(
+        id: BlockId,
+        drawing_index: usize,
+        name: Option<String>,
+        size_emu: (u64, u64),
+        payload: Option<&CachedImagePayload>,
+    ) -> Self {
+        Self {
+            id,
+            drawing_index,
+            name,
+            width_emu: size_emu.0,
+            height_emu: size_emu.1,
+            source: payload.map(|p| (p.source.clone(), p.extension.clone())),
+            pixels: payload.and_then(|p| p.pixels.clone()),
+            rect: (0, 0, 0, 0),
+        }
+    }
+
     /// An image the document already contains; `bytes` is its media part when it could be read.
     pub fn from_part(
         id: BlockId,
