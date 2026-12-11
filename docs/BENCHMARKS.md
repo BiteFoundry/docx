@@ -39,7 +39,7 @@ The local smoke report labels unavailable comparisons `skipped`. Poppler, manife
 
 ## CI environment
 
-The workflow builds the locked release binary on `ubuntu-latest` and executes the harness in `ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`. Its APT source is the signed Ubuntu archive snapshot at `20261210T000000Z`. It uses `C.UTF-8`, Liberation, Carlito, Caladea and Noto CJK. It omits Noto Color Emoji to exercise missing-glyph handling. Both neighboring cells must remain extractable when a symbol has no mapped glyph. [Fidelity workflow](../.github/workflows/fidelity-baseline.yml)
+The workflow builds the locked release binary on `ubuntu-24.04` and executes the harness in `ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`. Its APT source is the signed Ubuntu archive snapshot at `20261210T000000Z`. It uses `C.UTF-8`, Liberation, Carlito, Caladea and Noto CJK. It omits Noto Color Emoji to exercise missing-glyph handling. Both neighboring cells must remain extractable when a symbol has no mapped glyph. [Fidelity workflow](../.github/workflows/fidelity-baseline.yml)
 
 In the pinned font set, OpenSymbol covers U+E123. The workflow checks that no installed face covers U+E000 or U+1F534 before starting the harness. The workflow file includes the full Docker invocation and package installation command.
 
