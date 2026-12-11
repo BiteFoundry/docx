@@ -177,14 +177,14 @@ fn paged(package: &[u8]) -> PageLayout {
 }
 
 fn story_text(story: &PageHeaderFooter) -> String {
-    let texts = story.paragraphs.iter().map(|p| runs_text(&p.runs));
+    let texts = story.paragraphs().map(|p| runs_text(&p.runs));
     texts.collect::<Vec<String>>().join("|")
 }
 
 /// Sheet rect of each image of `story`.
 fn story_images(story: &PageHeaderFooter) -> Vec<(i32, i32, i32, i32)> {
     let (x, y) = (story.rect_px.0, story.rect_px.1);
-    let paras = story.paragraphs.iter();
+    let paras = story.paragraphs();
     paras
         .flat_map(|p| {
             let at = move |r: (i32, i32, i32, i32)| (x + r.0, y + p.y_offset_px + r.1, r.2, r.3);
@@ -247,8 +247,8 @@ fn story_logos_are_laid_out_from_their_own_part_and_share_one_decoded_picture() 
     assert_eq!(body_span(page).0, 131);
 
     let pixels = |page: &PageSheet| {
-        let paras = &page.header.as_ref().unwrap().paragraphs;
-        let images = paras.iter().flat_map(|p| &p.images);
+        let paras = page.header.as_ref().unwrap().paragraphs();
+        let images = paras.flat_map(|p| &p.images);
         images
             .map(|i| i.pixels.clone().unwrap())
             .collect::<Vec<_>>()
@@ -261,7 +261,7 @@ fn story_logos_are_laid_out_from_their_own_part_and_share_one_decoded_picture() 
         .iter()
         .chain(&second)
         .all(|p| Arc::ptr_eq(p, &first[0])));
-    let footer = &footer.paragraphs[0].images[0];
+    let footer = &footer.paragraphs().next().unwrap().images[0];
     assert_eq!(footer.pixels.as_ref().unwrap().rgba[..4], GREEN);
 }
 
@@ -400,7 +400,7 @@ fn a_tall_first_page_header_takes_room_on_its_own_page_alone() {
     // The first page: the body starts where the letterhead ends, and ends at the bottom margin.
     let page = &layout.pages[0];
     let header = page.header.as_ref().unwrap();
-    let para = &header.paragraphs[0];
+    let para = header.paragraphs().next().unwrap();
     // The picture stands below the text of its paragraph.
     let picture = para.images[0].rect;
     assert!(picture.1 > IMAGE_GAP, "{picture:?}");

@@ -151,11 +151,7 @@ fn paged(docx: &DocxDocument, text_w: f32) -> (CanvasDoc, PageLayout) {
 
 fn story_text(story: Option<&PageHeaderFooter>) -> Option<(HeaderFooterSlot, String)> {
     let story = story?;
-    let texts: Vec<String> = story
-        .paragraphs
-        .iter()
-        .map(|p| runs_text(&p.runs))
-        .collect();
+    let texts: Vec<String> = story.paragraphs().map(|p| runs_text(&p.runs)).collect();
     Some((story.slot, texts.join("|")))
 }
 

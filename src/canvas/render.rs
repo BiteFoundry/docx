@@ -26,7 +26,7 @@ use super::layout::{
 use super::math_layout::paint_math_box_rgba;
 use super::paginate::{
     PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCaret, PaginatedTable,
-    ResolvedStoryPara, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
+    ResolvedStoryPara, StoryBlock, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
     FOOTNOTE_RULE_GAP_PX,
 };
 use super::table::{TableBlock, TableCellBlock};
@@ -1549,7 +1549,18 @@ fn paint_pages(
         painter.floats(page, (left, top), true);
         for story in page.header.iter().chain(&page.footer) {
             let (x, y) = (left + story.rect_px.0, top + story.rect_px.1);
-            for para in &story.paragraphs {
+            for block in &story.blocks {
+                let para = match block {
+                    StoryBlock::Paragraph(para) => para,
+                    StoryBlock::Table {
+                        y_offset_px,
+                        shaped,
+                        source,
+                    } => {
+                        painter.page_nested((shaped, source), (x, y + y_offset_px));
+                        continue;
+                    }
+                };
                 let at = (x, y + para.y_offset_px);
                 painter.text(&para.buffer, at, 0..usize::MAX, story_ink);
                 for image in &para.images {
