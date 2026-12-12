@@ -445,6 +445,11 @@ fn same_style(a: &StyledRunInput, b: &StyledRunInput) -> bool {
         && a.italic == b.italic
         && a.underline == b.underline
         && a.strike == b.strike
+        && a.double_strike == b.double_strike
+        && a.underline_style == b.underline_style
+        && a.letter_spacing_twips == b.letter_spacing_twips
+        && a.east_asia_font == b.east_asia_font
+        && a.char_style == b.char_style
         && a.font == b.font
         && a.font_size_half_pt == b.font_size_half_pt
         && a.color == b.color
@@ -519,6 +524,11 @@ pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
                 italic,
                 underline,
                 strike,
+                double_strike,
+                underline_style,
+                letter_spacing_twips,
+                east_asia_font,
+                char_style,
                 font,
                 font_size_half_pt,
                 color,
@@ -534,6 +544,11 @@ pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
                 italic: *italic,
                 underline: *underline,
                 strike: *strike,
+                double_strike: *double_strike,
+                underline_style: underline_style.clone(),
+                letter_spacing_twips: *letter_spacing_twips,
+                east_asia_font: east_asia_font.clone(),
+                char_style: char_style.clone(),
                 font: font.clone(),
                 font_size_half_pt: *font_size_half_pt,
                 color: color.clone(),
@@ -722,15 +737,22 @@ pub struct CanvasList {
     pub kind: ListKind,
     pub level: u8,
     pub num_id: Option<i32>,
+    pub start_override: Option<i32>,
     pub marker: String,
 }
 
 impl CanvasList {
+    // A positive num_id references the existing definition irrespective of ListSpec.kind.
+    fn unchanged(&self, lm: &ListMarker) -> bool {
+        self.num_id == Some(lm.num_id) && self.level == lm.ilvl && self.start_override.is_none()
+    }
+
     pub fn spec(&self) -> ListSpec {
         ListSpec {
             kind: self.kind,
             level: self.level,
             num_id: self.num_id,
+            start_override: self.start_override,
         }
     }
 }
@@ -741,6 +763,7 @@ impl From<&ListSpec> for CanvasList {
             kind: spec.kind,
             level: spec.level,
             num_id: spec.num_id,
+            start_override: spec.start_override,
             marker: String::new(),
         }
     }
@@ -748,17 +771,17 @@ impl From<&ListSpec> for CanvasList {
 
 impl From<&ListMarker> for CanvasList {
     fn from(lm: &ListMarker) -> Self {
-        let kind = if !lm.ordered {
-            ListKind::Bullet
-        } else if lm.marker.chars().any(|ch| ('가'..='하').contains(&ch)) {
-            ListKind::Ganada
-        } else {
-            ListKind::Decimal
-        };
+        // The engine exposes membership and the displayed marker, not the template.
+        // The ordered/bullet distinction is for the toolbar and new items only.
         Self {
-            kind,
+            kind: if lm.ordered {
+                ListKind::Decimal
+            } else {
+                ListKind::Bullet
+            },
             level: lm.ilvl,
             num_id: Some(lm.num_id),
+            start_override: None,
             marker: lm.marker.clone(),
         }
     }
@@ -766,15 +789,27 @@ impl From<&ListMarker> for CanvasList {
 
 /// Marker of a list item at level `at`, given the item counts of its list up to that level. It
 /// is the marker the saved list gets: `1.1.` below `1.`, and `1)` below `가.`.
-fn list_marker(kind: ListKind, at: usize, counts: &[i32; 9]) -> String {
-    match kind {
-        ListKind::Bullet => ["•", "◦", "▪"][at % 3].to_string(),
-        ListKind::Decimal => (0..=at).map(|k| format!("{}.", counts[k].max(1))).collect(),
-        ListKind::Ganada if at.is_multiple_of(2) => {
-            format!("{}.", format_counter("ganada", counts[at]))
+fn list_marker(kind: ListKind, at: usize, counts: &[Option<i32>; 9]) -> String {
+    let n = counts[at].unwrap_or(1);
+    let fmt = match kind {
+        ListKind::Bullet => return ["•", "◦", "▪"][at % 3].to_string(),
+        ListKind::Decimal => {
+            return counts[..=at]
+                .iter()
+                .map(|n| format!("{}.", n.unwrap_or(1)))
+                .collect()
         }
-        ListKind::Ganada => format!("{})", counts[at]),
-    }
+        ListKind::Ganada if at.is_multiple_of(2) => "ganada",
+        ListKind::Ganada => return format!("{n})"),
+        ListKind::LowerLetter => "lowerLetter",
+        ListKind::UpperLetter => "upperLetter",
+        ListKind::LowerRoman => "lowerRoman",
+        ListKind::UpperRoman => "upperRoman",
+        ListKind::Chosung => "chosung",
+        ListKind::KoreanCounting => "koreanCounting",
+        ListKind::DecimalEnclosedCircle => return format_counter("decimalEnclosedCircle", n),
+    };
+    format!("{}.", format_counter(fmt, n))
 }
 
 /// Shading, vertical alignment and borders of a cell, and what its table style resolves to.
@@ -790,7 +825,7 @@ type CellStyle = (
 #[derive(Default)]
 struct SavedProps {
     /// List, page break and bookmark names of each paragraph, in the body or in a cell.
-    paras: HashMap<BlockId, (Option<ListSpec>, bool, Vec<String>, ParaFlow)>,
+    paras: HashMap<BlockId, (Option<ListMarker>, bool, Vec<String>, ParaFlow)>,
     /// Segments of each paragraph that has tracked changes.
     revisions: HashMap<BlockId, Vec<InlineSegment>>,
     cells: HashMap<BlockId, CellStyle>,
@@ -2041,7 +2076,6 @@ pub fn diff_blocks_with(
                     spacing,
                     indent,
                     images,
-                    list,
                     page_break_before,
                     props,
                     ..
@@ -2098,12 +2132,6 @@ pub fn diff_blocks_with(
                     });
                 }
                 prop_edits(&mut edits, &path, &old.props, props);
-                if let Some(list) = list {
-                    edits.push(DocEdit::SetParagraphList {
-                        path,
-                        list: list.clone(),
-                    });
-                }
             }
             (BlockView::Table { cols, rows, .. }, _, Some(old)) => {
                 diff_table(&mut edits, &path, old, cols, rows, track_changes);
@@ -2117,6 +2145,17 @@ pub fn diff_blocks_with(
     for block in current {
         if let Some(old) = saved.get(&block.id()) {
             let mut at = live.iter().position(|b| b.0 == block.id()).unwrap_or(0);
+            // Emit list changes in document order alongside inserts. A new paragraph
+            // may start a group that these existing paragraphs must continue.
+            if let BlockView::Paragraph {
+                list: Some(list), ..
+            } = block
+            {
+                edits.push(DocEdit::SetParagraphList {
+                    path: live_path(&live, at),
+                    list: list.clone(),
+                });
+            }
             // An image a saved paragraph did not have (its deletion was saved, then undone)
             // goes into a paragraph of its own right after it.
             if let (BlockView::Paragraph { images, .. }, Some(old)) = (block, &old.para) {
@@ -2233,10 +2272,13 @@ pub fn diff_to_edits_with(
         .iter()
         .map(|block| match block {
             CanvasBlock::Paragraph(p) => {
-                let list = p.list.as_ref().map(CanvasList::spec);
-                let (old_list, old_break) = match doc.saved.paras.get(&p.id) {
-                    Some((list, page_break, ..)) => (list.clone(), *page_break),
-                    None => (None, false),
+                let saved = doc.saved.paras.get(&p.id);
+                let old_list = saved.and_then(|s| s.0.as_ref());
+                let old_break = saved.is_some_and(|s| s.1);
+                let list = match (&p.list, old_list) {
+                    (Some(list), Some(lm)) if list.unchanged(lm) => None,
+                    (Some(list), _) => Some(Some(list.spec())),
+                    (None, _) => old_list.map(|_| None),
                 };
                 BlockView::Paragraph {
                     id: p.id,
@@ -2246,7 +2288,7 @@ pub fn diff_to_edits_with(
                     indent: &p.indent,
                     heading_level: p.heading_level,
                     images: &p.images,
-                    list: (list != old_list).then_some(list),
+                    list,
                     page_break_before: (p.page_break_before != old_break)
                         .then_some(p.page_break_before),
                     props: Box::new(p.props()),
@@ -2402,7 +2444,13 @@ impl CanvasDoc {
                     let mut block = self.load_para(p, id, p.heading_level);
                     block.page_break_before = p.page_break_before;
                     let kept = match old.get(i) {
-                        Some(CanvasBlock::Paragraph(o)) => o.images.as_slice(),
+                        Some(CanvasBlock::Paragraph(o)) => {
+                            // Keep the template chosen here for Enter after saving.
+                            if let (Some(before), Some(after)) = (&o.list, &mut block.list) {
+                                after.kind = before.kind;
+                            }
+                            o.images.as_slice()
+                        }
                         _ => &[],
                     };
                     block.images = self.load_para_images(docx, p, kept);
@@ -2552,9 +2600,8 @@ impl CanvasDoc {
         self.media_epoch += 1;
         let mut saved = SavedProps::default();
         let para = |saved: &mut SavedProps, id: BlockId, p: &ParagraphData| {
-            let list = p.list.as_ref().map(|lm| CanvasList::from(lm).spec());
             let props = (
-                list,
+                p.list.clone(),
                 p.page_break_before,
                 p.bookmark_names.clone(),
                 flow_of(p),
@@ -2771,7 +2818,7 @@ impl CanvasDoc {
     /// Numbers the list items and assigns each block its vertical position.
     pub fn layout(&mut self) {
         // Item counts per level of each list; a deeper level starts again under a new parent.
-        let mut counts: HashMap<(Option<i32>, ListKind), [i32; 9]> = HashMap::new();
+        let mut counts: HashMap<(Option<i32>, ListKind), [Option<i32>; 9]> = HashMap::new();
         let tab_px = self.default_tab_stop_twips as f32 / 15.0;
         for block in &mut self.blocks {
             match block {
@@ -2784,14 +2831,32 @@ impl CanvasDoc {
                 }
             }
             if let CanvasBlock::Paragraph(ParaBlock {
-                list: Some(list), ..
+                id,
+                list: Some(list),
+                ..
             }) = block
             {
                 let at = usize::from(list.level.min(8));
                 let counts = counts.entry((list.num_id, list.kind)).or_default();
-                counts[at] += 1;
-                counts[at + 1..].fill(0);
-                list.marker = list_marker(list.kind, at, counts);
+                for parent in &mut counts[..at] {
+                    parent.get_or_insert(1);
+                }
+                counts[at] = Some(
+                    list.start_override
+                        .unwrap_or_else(|| counts[at].map_or(1, |n| n.saturating_add(1))),
+                );
+                counts[at + 1..].fill(None);
+                if let Some(lm) = self
+                    .saved
+                    .paras
+                    .get(id)
+                    .and_then(|s| s.0.as_ref())
+                    .filter(|lm| list.unchanged(lm))
+                {
+                    list.marker.clone_from(&lm.marker);
+                } else {
+                    list.marker = list_marker(list.kind, at, counts);
+                }
             }
         }
         let (mut y, text_w) = (0, self.text_w);
@@ -2987,13 +3052,17 @@ impl CanvasDoc {
             let list = self.para(idx?)?.list.as_ref()?;
             list.num_id.filter(|_| list.kind == kind)
         };
+        near(first.checked_sub(1))
+            .or_else(|| near(Some(last + 1)))
+            .unwrap_or_else(|| self.fresh_list_group())
+    }
+
+    pub(super) fn fresh_list_group(&self) -> i32 {
         let ids = self.blocks.iter().filter_map(|b| match b {
             CanvasBlock::Paragraph(p) => p.list.as_ref()?.num_id,
             CanvasBlock::Table(_) => None,
         });
-        near(first.checked_sub(1))
-            .or_else(|| near(Some(last + 1)))
-            .unwrap_or_else(|| ids.fold(0, i32::min) - 1)
+        ids.fold(0, i32::min) - 1
     }
 
     pub fn index_of(&self, id: BlockId) -> Option<usize> {
@@ -3229,6 +3298,9 @@ impl CanvasDoc {
         let mut new = ParaBlock::new(&mut self.fonts, id, tail, p.align, heading, text_w);
         // Enter in a list item starts the next item.
         new.list.clone_from(&p.list);
+        if let Some(list) = &mut new.list {
+            list.start_override = None;
+        }
         // The new paragraph is of the same style and box, but body text after a heading.
         if heading.is_some() || p.heading_level.is_none() {
             new.set_props(&p.props());
@@ -3449,7 +3521,8 @@ impl CanvasDoc {
         block.comment_ids = comments.to_vec();
         let segments = self.saved.revisions.get(&block.id).cloned();
         block.revision_segments = segments.unwrap_or_default();
-        if let Some((_, _, bookmarks, flow)) = self.saved.paras.get(&block.id) {
+        if let Some((list, _, bookmarks, flow)) = self.saved.paras.get(&block.id) {
+            block.list = list.as_ref().map(CanvasList::from);
             block.bookmarks.clone_from(bookmarks);
             block.flow = *flow;
         }

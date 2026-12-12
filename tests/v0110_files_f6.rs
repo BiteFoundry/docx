@@ -480,7 +480,13 @@ fn opening_b_or_b_then_a_invalidates_canvas_position_and_carries_the_open_file_s
         );
         assert_eq!(vs.cursor_path.as_deref(), Some("/body/p[2]"));
         let md = fs::metadata(selected).unwrap();
-        assert_eq!(vs.disk_stamp, Some((md.modified().unwrap(), md.len())));
+        assert_eq!(
+            vs.disk_stamp,
+            Some(bitefoundry_runtime::watch::FileStamp {
+                modified: Some(md.modified().unwrap()),
+                len: md.len()
+            })
+        );
         assert!(
             !vs.external_change
                 && vs.dark_paper

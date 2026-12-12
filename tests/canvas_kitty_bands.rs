@@ -1,9 +1,10 @@
 //! Kitty graphics: the canvas goes out as 4-row image bands and only the changed ones are sent.
 
 use bitefoundry_docx::DocxDocument;
+use bitefoundry_media::{emit_kitty_dirty_bands, KITTY_BAND_ROWS};
 use bitefoundry_media::{kitty_cleanup_sequence, TerminalGraphicsCaps, TerminalImageProtocol};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use docx_cli::canvas::render::{emit_kitty_bands, ViewportTransform, KITTY_BAND_ROWS};
+use docx_cli::canvas::render::ViewportTransform;
 use docx_cli::canvas::{CanvasApp, CanvasLaunch};
 
 /// 41 canvas rows: ten bands of four and a last one of a single row.
@@ -22,7 +23,7 @@ fn vt() -> ViewportTransform {
 fn shown(vt: &ViewportTransform) -> (Vec<u8>, Vec<u8>, String) {
     let cur = vec![0xFF; (vt.px_w * vt.px_h * 4) as usize];
     let (mut prev, mut out) = (Vec::new(), Vec::new());
-    let sent = emit_kitty_bands(&mut out, &cur, &mut prev, vt).unwrap();
+    let sent = emit_kitty_dirty_bands(&mut out, &cur, &mut prev, vt.band_geom()).unwrap();
     assert_eq!(sent, (41, out.len()));
     (cur, prev, String::from_utf8(out).unwrap())
 }
@@ -32,7 +33,7 @@ fn touch(row: usize, vt: &ViewportTransform) -> (u16, String) {
     let (mut cur, mut prev, _) = shown(vt);
     cur[row * (vt.px_w * vt.cell_h * 4) as usize + 8] = 0;
     let mut out = Vec::new();
-    let (rows, bytes) = emit_kitty_bands(&mut out, &cur, &mut prev, vt).unwrap();
+    let (rows, bytes) = emit_kitty_dirty_bands(&mut out, &cur, &mut prev, vt.band_geom()).unwrap();
     assert_eq!((bytes, &prev), (out.len(), &cur));
     (rows, String::from_utf8(out).unwrap())
 }
@@ -70,7 +71,7 @@ fn first_frame_sends_every_band_and_the_last_one_has_the_rows_left() {
     assert!(out.contains(&format!("\x1b[42;1H{HEAD}i=4310,c=110,r=1,C=1,m=")));
     // The same frame again sends nothing.
     let mut idle = Vec::new();
-    let sent = emit_kitty_bands(&mut idle, &cur, &mut prev, &vt).unwrap();
+    let sent = emit_kitty_dirty_bands(&mut idle, &cur, &mut prev, vt.band_geom()).unwrap();
     assert_eq!((sent, idle.len()), ((0, 0), 0));
 }
 
@@ -98,7 +99,7 @@ fn a_band_is_a_png_of_its_rows_in_chunks_of_4096() {
         *byte = (seed >> 24) as u8;
     }
     let mut out = Vec::new();
-    emit_kitty_bands(&mut out, &cur, &mut prev, &vt).unwrap();
+    emit_kitty_dirty_bands(&mut out, &cur, &mut prev, vt.band_geom()).unwrap();
     let out = String::from_utf8(out).unwrap();
     let chunks: Vec<(&str, &str)> = out
         .split("\x1b_G")

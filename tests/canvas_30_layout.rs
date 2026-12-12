@@ -405,6 +405,9 @@ fn rich_table() -> DocxDocument {
         edit_hyperlinks: false,
     };
     let style = |row: usize, col: usize, fill: &str, v_align: CellVAlign| DocEdit::TableStyleCell {
+        margins: None,
+        text_direction: None,
+        no_wrap: None,
         cell_path: cell_path(row, col),
         shading: PropChange::Set(fill.to_string()),
         v_align: PropChange::Set(v_align),
@@ -897,4 +900,96 @@ fn alt_p_and_ctrl_enter_toggle_a_page_break_that_is_painted_and_saved() {
     assert!(app.dirty());
     app.save(path.clone());
     assert!(!document_xml(&path).contains("<w:pageBreakBefore"));
+}
+
+#[test]
+fn restart_at_zero_is_emitted_once_and_continues_through_enter_and_f6() {
+    let mut app = blank();
+    type_str(&mut app, "one");
+    enter(&mut app);
+    type_str(&mut app, "two");
+    ctrl(&mut app, 'a');
+    app.set_list(Some(ListKind::Decimal), Some(0));
+    assert_eq!(markers(&app), ["0.", "1."]);
+    ctrl(&mut app, 'z');
+    assert_eq!(markers(&app), ["", ""]);
+    ctrl(&mut app, 'y');
+    assert_eq!(markers(&app), ["0.", "1."]);
+    press(&mut app, KeyCode::Home, CTRL);
+    press(&mut app, KeyCode::End, NONE);
+    enter(&mut app);
+    type_str(&mut app, "middle");
+    let app = through_text_viewer(app);
+    assert_eq!(markers(&app), ["0.", "1.", "2."]);
+    let edits = diff_to_edits(&app.baseline, &app.doc);
+    let lists: Vec<_> = edits
+        .iter()
+        .filter_map(|e| match e {
+            DocEdit::SetParagraphList {
+                list: Some(spec), ..
+            } => Some(spec),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lists.len(), 3);
+    assert!(lists[0].num_id.is_some_and(|n| n < 0));
+    assert_eq!(lists[0].start_override, Some(0));
+    assert!(lists[1..]
+        .iter()
+        .all(|l| l.num_id == lists[0].num_id && l.start_override.is_none()));
+    let saved = docx_cli::tui::materialize_for_text(app.docx(), &edits, "Sam", false).unwrap();
+    let items = body_paragraphs(&saved)
+        .into_iter()
+        .map(|p| p.list.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        items.iter().map(|l| l.marker.as_str()).collect::<Vec<_>>(),
+        ["0.", "1.", "2."]
+    );
+    assert!(items.iter().all(|l| l.num_id == items[0].num_id));
+}
+
+#[test]
+fn authored_list_templates_follow_the_engine_counter_formats() {
+    let mut app = blank();
+    type_str(&mut app, "item");
+    for (kind, expected) in [
+        (ListKind::UpperRoman, "IV."),
+        (ListKind::LowerRoman, "iv."),
+        (ListKind::LowerLetter, "d."),
+        (ListKind::UpperLetter, "D."),
+        (ListKind::Chosung, "ㄹ."),
+        (ListKind::KoreanCounting, "사."),
+        (ListKind::DecimalEnclosedCircle, "④"),
+    ] {
+        app.set_list(Some(kind), Some(4));
+        assert_eq!(markers(&app), [expected]);
+    }
+}
+
+#[test]
+fn restart_in_a_new_paragraph_precedes_existing_members_of_the_selection() {
+    let mut app = blank();
+    type_str(&mut app, "intro");
+    enter(&mut app);
+    type_str(&mut app, "last");
+    let dir = tempfile::tempdir().unwrap();
+    app.save(dir.path().join("list.docx"));
+    press(&mut app, KeyCode::Home, CTRL);
+    press(&mut app, KeyCode::End, NONE);
+    enter(&mut app);
+    type_str(&mut app, "first");
+    press(&mut app, KeyCode::Home, NONE);
+    press(&mut app, KeyCode::End, CTRL | SHIFT);
+    app.set_list(Some(ListKind::UpperRoman), Some(4));
+    assert_eq!(markers(&app), ["", "IV.", "V."]);
+    let edits = diff_to_edits(&app.baseline, &app.doc);
+    let saved = docx_cli::tui::materialize_for_text(app.docx(), &edits, "Sam", false).unwrap();
+    let items = body_paragraphs(&saved)
+        .into_iter()
+        .filter_map(|p| p.list.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(items[0].marker, "IV.");
+    assert_eq!(items[1].marker, "V.");
+    assert_eq!(items[0].num_id, items[1].num_id);
 }

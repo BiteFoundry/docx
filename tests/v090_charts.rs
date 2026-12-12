@@ -484,6 +484,7 @@ async fn charts_are_listed_the_same_over_cli_mcp_and_http() {
     let expected = json!({ "charts": [{
         "target": "/body/p[2]/chart[1]",
         "para_path": "/body/p[2]",
+        "part_path": "word/charts/chart1.xml",
         "chart_type": "column",
         "title": "Quarterly Sales",
         "width_emu": 3_657_600,

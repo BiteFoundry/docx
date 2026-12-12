@@ -4,7 +4,8 @@
 use std::time::SystemTime;
 
 use bitefoundry_docx::{
-    BodyBlock, DocEdit, DocxDocument, OpcConfig, ParagraphData, StyledRunInput,
+    tui::{DocHit, RevisionViewMode},
+    BodyBlock, DocEdit, DocxDocument, NoteKind, OpcConfig, ParagraphData, StyledRunInput,
 };
 use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol};
 use bitefoundry_theme::{editorial_dark, SemanticStyles};
@@ -13,7 +14,7 @@ use docx_cli::{
         layout::runs_from_paragraph, CanvasApp, CanvasExit, CanvasLaunch, CanvasViewState,
         ExitRequest,
     },
-    tui::{materialize_for_text, App},
+    tui::{apply_text_return_to_view_state, materialize_for_text, App, Drawer},
 };
 use ratatui::{
     backend::TestBackend,
@@ -103,11 +104,23 @@ fn doc(protection: &str) -> DocxDocument {
         p("Second paragraph"),
         p("the end")
     );
-    let parts = [
+    package(&body, protection, &[], "")
+}
+
+fn package(body: &str, protection: &str, extras: &[(&str, String)], links: &str) -> DocxDocument {
+    let mut overrides = String::new();
+    let mut rels = String::new();
+    for (path, _) in extras {
+        let name = path.strip_prefix("word/").unwrap();
+        let kind = name.strip_suffix(".xml").unwrap();
+        overrides += &format!(r#"<Override PartName="/{path}" ContentType="{WML}.{kind}+xml"/>"#);
+        rels += &format!(r#"<Relationship Id="{kind}" Type="{REL}/{kind}" Target="{name}"/>"#);
+    }
+    let mut parts = vec![
         (
             "[Content_Types].xml",
             format!(
-                r#"{HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{WML}.document.main+xml"/><Override PartName="/word/settings.xml" ContentType="{WML}.settings+xml"/></Types>"#
+                r#"{HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{WML}.document.main+xml"/><Override PartName="/word/settings.xml" ContentType="{WML}.settings+xml"/>{overrides}</Types>"#
             ),
         ),
         (
@@ -119,18 +132,19 @@ fn doc(protection: &str) -> DocxDocument {
         (
             "word/_rels/document.xml.rels",
             format!(
-                r#"{HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="{REL}/settings" Target="settings.xml"/></Relationships>"#
+                r#"{HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="{REL}/settings" Target="settings.xml"/>{rels}{links}</Relationships>"#
             ),
         ),
         (
             "word/document.xml",
-            format!("{HEAD}<w:document {W}><w:body>{body}</w:body></w:document>"),
+            format!("{HEAD}<w:document {W} xmlns:r=\"{REL}\"><w:body>{body}</w:body></w:document>"),
         ),
         (
             "word/settings.xml",
             format!(r#"{HEAD}<w:settings {W}><w:zoom w:percent="100"/>{protection}</w:settings>"#),
         ),
     ];
+    parts.extend_from_slice(extras);
     DocxDocument::from_bytes(zip(&parts), OpcConfig::default()).unwrap()
 }
 
@@ -649,7 +663,10 @@ fn the_canvas_view_state_carries_track_changes_and_the_disk_stamp() {
     assert_eq!(exit_state(fresh), CanvasViewState::default());
     assert!(!launch(Some(CanvasViewState::default())).track_all_changes);
 
-    let stamp = Some((SystemTime::UNIX_EPOCH, 7));
+    let stamp = Some(bitefoundry_runtime::watch::FileStamp {
+        modified: Some(SystemTime::UNIX_EPOCH),
+        len: 7,
+    });
     let carried = CanvasViewState {
         track_all_changes: true,
         disk_stamp: stamp,
@@ -874,4 +891,314 @@ fn f6_preserves_a_disk_change_even_before_the_canvas_polls() {
         app.handle_key(key(KeyCode::F(10)));
         assert_eq!(app.doc().source_bytes(), external.source_bytes());
     }
+}
+
+#[test]
+fn missing_file_during_replacement_keeps_the_f6_stamp_without_an_alert() {
+    let (_dir, path, mut app) = file_app();
+    let old = bitefoundry_runtime::watch::FileStamp::capture(&path).unwrap();
+    let tmp = path.with_extension("tmp");
+    std::fs::rename(&path, &tmp).unwrap();
+    assert!(!app.check_external_change());
+    let mut view = None;
+    apply_text_return_to_view_state(&mut view, &app);
+    assert_eq!(view.as_ref().unwrap().disk_stamp, Some(old));
+    assert!(!view.as_ref().unwrap().external_change);
+    std::fs::rename(tmp, &path).unwrap();
+    assert!(!app.check_external_change());
+    std::fs::write(&path, DocxDocument::create_blank().unwrap().source_bytes()).unwrap();
+    assert!(app.check_external_change());
+    assert!(!app.check_external_change());
+    apply_text_return_to_view_state(&mut view, &app);
+    let view = view.unwrap();
+    assert!(view.external_change);
+    assert_eq!(
+        view.disk_stamp,
+        bitefoundry_runtime::watch::FileStamp::capture(&path)
+    );
+}
+
+#[test]
+fn search_counts_occurrences_through_wrap_resize_and_revision_modes() {
+    let mut app = app_of(package(
+        "<w:p><w:r><w:t>needle_needle_1234567890123456789needle</w:t></w:r></w:p>",
+        "",
+        &[],
+        "",
+    ));
+    type_str(&mut app, "/needle");
+    screen(&mut app, 90, 10);
+    assert_eq!(app.state.search_match_lines.len(), 1);
+    enter(&mut app);
+    assert!(screen(&mut app, 90, 10).0.contains("1/3 matches"));
+    press(&mut app, 'n');
+    assert!(screen(&mut app, 90, 10).0.contains("2/3 matches"));
+    press(&mut app, 'n');
+    let (wrapped, _) = screen(&mut app, 36, 10);
+    assert!(wrapped.contains("3/3 matches"), "{wrapped}");
+    assert!(wrapped.contains("nee\ndle"), "{wrapped}");
+    assert_eq!(app.state.search_match_lines.len(), 2);
+    assert!(screen(&mut app, 110, 10).0.contains("3/3 matches"));
+    press(&mut app, 'm');
+    assert!(screen(&mut app, 90, 10).0.contains("[final]"));
+    press(&mut app, 'N');
+    assert!(screen(&mut app, 90, 10).0.contains("2/3 matches"));
+    app.state.set_search_query("901");
+    assert!(screen(&mut app, 90, 10).0.contains(" /901  1 matches"));
+    app.state.set_search_query("missing");
+    assert!(screen(&mut app, 90, 10).0.contains("0 matches"));
+}
+
+fn click_hit(app: &mut App, target: DocHit) {
+    let (text, _) = screen(app, 120, 26);
+    let (column, row) = (1..25)
+        .flat_map(|y| (0..120).map(move |x| (x, y)))
+        .find(|&(x, y)| app.state.hit_test(x, y) == Some(&target))
+        .unwrap_or_else(|| panic!("missing {target:?} in {text}"));
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+#[test]
+fn revision_modes_and_clicks_review_the_real_span_and_deleted_row_ids() {
+    let mut app = app_of(package(
+        r#"<w:p><w:del w:id="41" w:author="Sam"><w:r><w:delText>before</w:delText></w:r></w:del><w:ins w:id="42" w:author="Sam"><w:r><w:t>after</w:t></w:r></w:ins></w:p>
+    <w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:trPr><w:del w:id="59" w:author="Sam"/></w:trPr><w:tc><w:p><w:r><w:t>remove</w:t></w:r></w:p></w:tc></w:tr>
+    <w:tr><w:tc><w:p><w:r><w:t>keep</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        "",
+        &[],
+        "",
+    ));
+    assert_eq!(app.revision_mode, RevisionViewMode::AllMarkup);
+    press(&mut app, 'm');
+    let text = screen(&mut app, 110, 12).0;
+    assert!(
+        text.contains("[final]") && text.contains("after") && !text.contains("before"),
+        "{text}"
+    );
+    press(&mut app, 'm');
+    let text = screen(&mut app, 110, 12).0;
+    assert!(
+        text.contains("[original]") && text.contains("before") && !text.contains("after"),
+        "{text}"
+    );
+    press(&mut app, 'm');
+    assert_eq!(app.revision_mode, RevisionViewMode::AllMarkup);
+    assert!(screen(&mut app, 110, 12)
+        .0
+        .contains("Revisions: all markup"));
+    for (target, id) in [("42", "42"), ("/body/tbl[1]/tr[1]", "59")] {
+        click_hit(&mut app, DocHit::Revision(target.into()));
+        assert_eq!(app.drawer, Some(Drawer::Revisions));
+        assert_eq!(app.doc().revisions()[app.selected].id, id);
+        press(&mut app, 'a');
+        assert!(!app.doc().revisions().iter().any(|r| r.id == id));
+    }
+    assert_eq!(app.doc().revisions()[0].id, "41");
+}
+
+#[test]
+fn notes_and_hyperlinks_jump_or_show_their_targets() {
+    let body = r#"<w:p><w:bookmarkStart w:id="3" w:name="Top"/><w:r><w:t>home</w:t></w:r><w:bookmarkEnd w:id="3"/></w:p>
+        <w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>
+        <w:p><w:hyperlink w:anchor="Top"><w:r><w:t>go</w:t></w:r></w:hyperlink>
+        <w:hyperlink w:anchor="Missing"><w:r><w:t>missing</w:t></w:r></w:hyperlink>
+        <w:hyperlink r:id="url"><w:r><w:t>site</w:t></w:r></w:hyperlink></w:p>"#;
+    let notes = format!(
+        r#"<w:footnotes {W}><w:footnote w:id="1"><w:p><w:r><w:t>attached</w:t></w:r></w:p></w:footnote><w:footnote w:id="2"><w:p><w:r><w:t>detached</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+    );
+    let url = "https://example.org/";
+    let link = format!(
+        r#"<Relationship Id="url" Type="{REL}/hyperlink" TargetMode="External" Target="{url}"/>"#
+    );
+    let mut app = app_of(package(body, "", &[("word/footnotes.xml", notes)], &link));
+    let note = |id| DocHit::Note {
+        kind: NoteKind::Footnote,
+        id,
+    };
+    click_hit(&mut app, note(1));
+    assert_eq!(app.cursor_path(), Some("/body/p[2]"));
+    click_hit(&mut app, note(2));
+    assert!(screen(&mut app, 100, 12)
+        .0
+        .lines()
+        .last()
+        .unwrap()
+        .contains("detached"));
+    click_hit(&mut app, DocHit::Hyperlink("#Top".into()));
+    assert_eq!(app.cursor_path(), Some("/body/p[1]"));
+    for (target, status) in [("#Missing", "Bookmark not found: #Missing"), (url, url)] {
+        click_hit(&mut app, DocHit::Hyperlink(target.into()));
+        assert!(screen(&mut app, 100, 12)
+            .0
+            .lines()
+            .last()
+            .unwrap()
+            .contains(status));
+        assert_eq!(app.cursor_path(), Some("/body/p[1]"));
+    }
+}
+
+fn canvas_of(doc: DocxDocument, view_state: Option<CanvasViewState>) -> CanvasApp {
+    CanvasApp::new(
+        doc,
+        CanvasLaunch {
+            path: None,
+            author: "Sam".into(),
+            caps: TerminalGraphicsCaps {
+                protocol: TerminalImageProtocol::Kitty,
+                cell_px: (10, 20),
+                cell_px_exact: true,
+            },
+            pending_edits: vec![],
+            hangul_mode: false,
+            dirty: false,
+            view_state,
+        },
+        (110, 32),
+    )
+}
+
+#[test]
+fn loaded_list_markers_survive_layout_history_and_f6_without_list_edits() {
+    use docx_cli::canvas::layout::diff_to_edits;
+    let mut body = String::from("<w:p><w:r><w:t>intro</w:t></w:r></w:p>");
+    let mut defs = String::new();
+    let mut nums = String::new();
+    for (id, fmt, start, label) in [
+        (1, "upperRoman", 1, "%1."),
+        (2, "upperLetter", 9, "%1."),
+        (3, "chosung", 2, "%1."),
+        (4, "koreanCounting", 4, "%1."),
+        (5, "decimalEnclosedCircle", 8, "%1"),
+        (6, "decimal", 37, "Section %1:"),
+    ] {
+        defs += &format!(
+            r#"<w:abstractNum w:abstractNumId="{id}"><w:lvl w:ilvl="0"><w:start w:val="{start}"/><w:numFmt w:val="{fmt}"/><w:lvlText w:val="{label}"/></w:lvl></w:abstractNum>"#
+        );
+        nums += &format!(r#"<w:num w:numId="{id}"><w:abstractNumId w:val="{id}"/></w:num>"#);
+        body += &format!(
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{id}"/></w:numPr></w:pPr><w:r><w:t>item</w:t></w:r></w:p>"#
+        );
+    }
+    let numbering = format!("<w:numbering {W}>{defs}{nums}</w:numbering>");
+    let doc = package(&body, "", &[("word/numbering.xml", numbering)], "");
+    let mut app = canvas_of(doc, None);
+    let check = |app: &CanvasApp| {
+        for (i, expected) in ["I.", "I.", "ㄴ.", "사.", "⑧", "Section 37:"]
+            .into_iter()
+            .enumerate()
+        {
+            let list = app.doc.para(i + 1).unwrap().list.as_ref().unwrap();
+            assert_eq!(list.marker, expected);
+            assert_eq!(list.num_id, Some((i + 1) as i32));
+        }
+        assert!(!diff_to_edits(&app.baseline, &app.doc)
+            .iter()
+            .any(|e| matches!(e, DocEdit::SetParagraphList { .. })));
+    };
+    check(&app);
+    app.handle_key(key(KeyCode::Char('x')));
+    app.resize(73, 25);
+    check(&app);
+    for ch in ['z', 'y'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
+        check(&app);
+    }
+    app.handle_key(key(KeyCode::F(6)));
+    let CanvasExit::SwitchToText {
+        doc,
+        pending_edits,
+        view_state,
+        ..
+    } = app.into_exit()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        pending_edits.as_slice(),
+        [DocEdit::SetParagraph { .. }]
+    ));
+    let mut text = app_of(materialize_for_text(&doc, &pending_edits, "Sam", false).unwrap());
+    text.apply_view_state(None, Some(&view_state));
+    text.handle_key(key(KeyCode::F(6)));
+    let mut view = Some(view_state);
+    apply_text_return_to_view_state(&mut view, &text);
+    let back =
+        DocxDocument::from_bytes(text.doc().source_bytes().to_vec(), OpcConfig::default()).unwrap();
+    check(&canvas_of(back, view));
+}
+
+#[test]
+fn canvas_edit_and_f6_keep_runs_differing_only_in_one_new_property() {
+    let styles = format!(
+        r#"<w:styles {W}><w:style w:type="character" w:styleId="A"><w:name w:val="A"/></w:style><w:style w:type="character" w:styleId="B"><w:name w:val="B"/></w:style></w:styles>"#
+    );
+    let mut body = String::from("<w:p>");
+    for prop in [
+        r#"<w:dstrike/>"#,
+        r#"<w:dstrike w:val="0"/>"#,
+        r#"<w:u w:val="wave"/>"#,
+        r#"<w:u w:val="double"/>"#,
+        r#"<w:spacing w:val="-5"/>"#,
+        r#"<w:spacing w:val="20"/>"#,
+        r#"<w:rFonts w:ascii="Serif" w:eastAsia="Batang"/>"#,
+        r#"<w:rFonts w:ascii="Serif" w:eastAsia="Gulim"/>"#,
+        r#"<w:rStyle w:val="A"/>"#,
+        r#"<w:rStyle w:val="B"/>"#,
+    ] {
+        body += &format!("<w:r><w:rPr>{prop}</w:rPr><w:t>x</w:t></w:r>");
+    }
+    body += "</w:p>";
+    let mut app = canvas_of(package(&body, "", &[("word/styles.xml", styles)], ""), None);
+    let check = |runs: &[StyledRunInput]| {
+        assert_eq!(runs.len(), 10, "{runs:?}");
+        assert_eq!(
+            (runs[0].double_strike, runs[1].double_strike),
+            (Some(true), None)
+        );
+        assert_eq!(
+            (
+                runs[2].underline_style.as_deref(),
+                runs[3].underline_style.as_deref()
+            ),
+            (Some("wave"), Some("double"))
+        );
+        assert_eq!(
+            (runs[4].letter_spacing_twips, runs[5].letter_spacing_twips),
+            (Some(-5), Some(20))
+        );
+        assert_eq!(
+            (
+                runs[6].east_asia_font.as_deref(),
+                runs[7].east_asia_font.as_deref()
+            ),
+            (Some("Batang"), Some("Gulim"))
+        );
+        assert_eq!(
+            (runs[8].char_style.as_deref(), runs[9].char_style.as_deref()),
+            (Some("A"), Some("B"))
+        );
+    };
+    check(&app.doc.para(0).unwrap().runs);
+    app.handle_key(key(KeyCode::Char('Z')));
+    app.doc.layout();
+    check(&app.doc.para(0).unwrap().runs);
+    app.handle_key(key(KeyCode::F(6)));
+    let CanvasExit::SwitchToText {
+        doc, pending_edits, ..
+    } = app.into_exit()
+    else {
+        panic!()
+    };
+    let [DocEdit::SetParagraph { runs, .. }] = pending_edits.as_slice() else {
+        panic!()
+    };
+    check(runs);
+    let saved = materialize_for_text(&doc, &pending_edits, "Sam", false).unwrap();
+    check(&runs_at(&saved, "/body/p[1]"));
 }

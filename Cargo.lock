@@ -189,8 +189,8 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bitefoundry-docx"
-version = "0.9.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.9.0#800ae2aa65f2f107b2ad0cbcbb137ac2bc86e9e6"
+version = "0.11.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.11.0#c438fff4ca919ef1a423f5c9485a837ea5285417"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -202,8 +202,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-mcp"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.12.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.0#8dd0b52dd25ee1be00d0309f2c68596450708475"
 dependencies = [
  "serde",
  "serde_json",
@@ -213,8 +213,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-media"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.12.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.0#8dd0b52dd25ee1be00d0309f2c68596450708475"
 dependencies = [
  "anyhow",
  "base64",
@@ -225,8 +225,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.9.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.9.0#800ae2aa65f2f107b2ad0cbcbb137ac2bc86e9e6"
+version = "0.11.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.11.0#c438fff4ca919ef1a423f5c9485a837ea5285417"
 dependencies = [
  "quick-xml",
  "zip",
@@ -234,10 +234,11 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-runtime"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.12.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.0#8dd0b52dd25ee1be00d0309f2c68596450708475"
 dependencies = [
  "anyhow",
+ "open",
  "serde",
  "serde_json",
  "tempfile",
@@ -247,8 +248,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-serve"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.12.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.0#8dd0b52dd25ee1be00d0309f2c68596450708475"
 dependencies = [
  "axum",
  "bitefoundry-mcp",
@@ -263,8 +264,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-sqlite"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.12.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.0#8dd0b52dd25ee1be00d0309f2c68596450708475"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -272,8 +273,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-theme"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.12.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.0#8dd0b52dd25ee1be00d0309f2c68596450708475"
 dependencies = [
  "crossterm",
  "dirs",
@@ -287,8 +288,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.12.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.0#8dd0b52dd25ee1be00d0309f2c68596450708475"
 dependencies = [
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
@@ -302,8 +303,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-mouse"
-version = "0.11.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.11.1#658e7ae9cc9300c0aeb041f86ada943e2f01684a"
+version = "0.12.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.0#8dd0b52dd25ee1be00d0309f2c68596450708475"
 dependencies = [
  "ratatui-core",
  "unicode-width",
@@ -1324,6 +1325,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "is-docker"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "928bae27f42bc99b60d9ac7334e3a21d10ad8f1835a4e12ec3ec0464765ed1b3"
+dependencies = [
+ "once_cell",
+]
+
+[[package]]
+name = "is-wsl"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173609498df190136aa7dea1a91db051746d339e18476eed5ca40521f02d7aa5"
+dependencies = [
+ "is-docker",
+ "once_cell",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1682,6 +1702,16 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "open"
+version = "5.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d8c8b8e725ad26404d6896eb2f064294a0a7b4f1d9120210d85544684c4ca95"
+dependencies = [
+ "is-wsl",
+ "libc",
+]
 
 [[package]]
 name = "option-ext"
@@ -2156,9 +2186,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2166,18 +2196,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",

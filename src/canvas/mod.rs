@@ -1,7 +1,6 @@
 //! WYSIWYG Sixel / Kitty / iTerm2 pixel canvas document editor (Milestone 2A + 2B).
 
 pub mod clipboard;
-pub mod hangul;
 pub mod image;
 pub mod layout;
 pub mod math_layout;
@@ -15,7 +14,7 @@ use std::cell::Cell;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bitefoundry_docx::{
@@ -26,12 +25,14 @@ use bitefoundry_docx::{
     WatermarkSpec,
 };
 use bitefoundry_media::{
+    compute_dirty_sixel_strip, emit_kitty_dirty_bands, emit_sixel_strip, encode_iterm2_rgba,
     flush_kitty_cleanup_if_used, kitty_cleanup_sequence, ActivePixelGraphic, PixelLayerTracker,
     TerminalGraphicsCaps, TerminalImageProtocol,
 };
-use bitefoundry_runtime::sanitize_terminal_inline;
+use bitefoundry_runtime::{sanitize_terminal_inline, watch::FileStamp};
 use bitefoundry_tui_chrome::{
-    is_actionable_key, printable_text_char, SyncGuard, TerminalGuard, TerminalOptions,
+    edit_line, is_actionable_key, printable_text_char, HangulComposer, SyncGuard, TerminalGuard,
+    TerminalOptions,
 };
 use cosmic_text::{Action, Edit, FontSystem, Motion, Selection, SwashCache};
 use crossterm::event::{
@@ -42,7 +43,6 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::index::DocIndex;
 use clipboard::{RichClip, RichClipboard};
-use hangul::HangulComposer;
 use layout::{
     diff_to_edits, diff_to_edits_with, CanvasBlock, CanvasDoc, CanvasList, ParaBlock,
     SavedBaseline, DEFAULT_HALF_PT,
@@ -82,7 +82,7 @@ pub struct CanvasViewState {
     pub track_all_changes: bool,
     /// The file as last read or written, and whether it changed on disk since; carried so an
     /// `F6` round-trip does not measure the file again and lose the warning.
-    pub disk_stamp: Option<(SystemTime, u64)>,
+    pub disk_stamp: Option<FileStamp>,
     pub external_change: bool,
 }
 
@@ -417,7 +417,7 @@ pub struct CanvasApp {
     originally_signed: bool,
     pub path: Option<PathBuf>,
     /// Modification time and length of the file at `path` when it was last read or saved.
-    disk_stamp: Option<(SystemTime, u64)>,
+    disk_stamp: Option<FileStamp>,
     /// The file changed on disk since then; the status bar says so until a reload or a save.
     pub external_change: bool,
     author: String,
@@ -509,6 +509,12 @@ impl CanvasApp {
             .find(|&i| doc.para(i).is_some())
             .unwrap_or(0);
         let originally_signed = docx.outline().digitally_signed;
+        let (disk_stamp, external_change) = match &launch.view_state {
+            Some(vs) if vs.disk_stamp.is_some() || vs.external_change => {
+                (vs.disk_stamp, vs.external_change)
+            }
+            _ => (launch.path.as_deref().and_then(FileStamp::capture), false),
+        };
         let mut app = Self {
             docx,
             working_doc_bytes: None,
@@ -516,8 +522,8 @@ impl CanvasApp {
             working_epoch: u64::from(launch.dirty),
             saved_epoch: 0,
             originally_signed,
-            disk_stamp: disk_stamp(launch.path.as_deref()),
-            external_change: false,
+            disk_stamp,
+            external_change,
             path: launch.path,
             author: launch.author,
             caps: launch.caps,
@@ -575,9 +581,6 @@ impl CanvasApp {
         let mut track_carried = false;
         if let Some(vs) = launch.view_state {
             track_carried = vs.track_all_changes;
-            if vs.disk_stamp.is_some() || vs.external_change {
-                (app.disk_stamp, app.external_change) = (vs.disk_stamp, vs.external_change);
-            }
             app.view_mode = vs.view_mode;
             app.zoom_pct = vs.zoom_pct.clamp(75, 200);
             app.scroll_x_px = vs.scroll_x_px.max(0);
@@ -1516,7 +1519,8 @@ impl CanvasApp {
 
     /// Puts every body paragraph the selection touches, or else the active one, in a `kind`
     /// list; `None` takes them out of their list.
-    fn set_list(&mut self, kind: Option<ListKind>) {
+    /// A restart allocates one new group for the whole selection.
+    pub fn set_list(&mut self, kind: Option<ListKind>, start_override: Option<i32>) {
         if self.locked(Change::Style) {
             return;
         }
@@ -1531,7 +1535,13 @@ impl CanvasApp {
         self.end_composition();
         let (caret, selection) = (self.caret(), self.para().and_then(ParaBlock::selection));
         self.begin_edit(false);
-        let num_id = kind.map(|kind| self.doc.list_group(first, last, kind));
+        let num_id = kind.map(|kind| {
+            if start_override.is_some() {
+                self.doc.fresh_list_group()
+            } else {
+                self.doc.list_group(first, last, kind)
+            }
+        });
         for idx in targets {
             self.doc.format_para(idx, |p| {
                 let level = p.list.as_ref().map_or(0, |l| l.level);
@@ -1539,6 +1549,7 @@ impl CanvasApp {
                     kind,
                     level,
                     num_id,
+                    start_override: if idx == first { start_override } else { None },
                     marker: String::new(),
                 });
             });
@@ -1550,16 +1561,19 @@ impl CanvasApp {
     /// `Alt+U` or the toolbar bullet: a bullet list, or no list when it is one already.
     fn toggle_bullets(&mut self) {
         let on = self.list_kind() != Some(ListKind::Bullet);
-        self.set_list(on.then_some(ListKind::Bullet));
+        self.set_list(on.then_some(ListKind::Bullet), None);
     }
 
     /// `Alt+1` or the toolbar number: `1.`, then `가.`, then no list.
     fn cycle_numbering(&mut self) {
-        self.set_list(match self.list_kind() {
-            Some(ListKind::Decimal) => Some(ListKind::Ganada),
-            Some(ListKind::Ganada) => None,
-            _ => Some(ListKind::Decimal),
-        });
+        self.set_list(
+            match self.list_kind() {
+                Some(ListKind::Decimal) => Some(ListKind::Ganada),
+                Some(ListKind::Ganada) => None,
+                _ => Some(ListKind::Decimal),
+            },
+            None,
+        );
     }
 
     /// `Tab` / `Shift+Tab` in a list item: one level deeper or back; back from the first level
@@ -3290,7 +3304,13 @@ impl CanvasApp {
             KeyCode::Up => *selected = selected.saturating_sub(1),
             KeyCode::Down => *selected = (*selected + 1).min(len.saturating_sub(1)),
             _ => {
-                edit_line(query, key, &mut self.prompt_composer, self.hangul_mode);
+                if !edit_line(
+                    query,
+                    key,
+                    self.hangul_mode.then_some(&mut self.prompt_composer),
+                ) {
+                    return;
+                }
                 *selected = 0;
                 if let Some(picker) = &mut self.file_picker {
                     picker.refresh_search();
@@ -3453,7 +3473,7 @@ impl CanvasApp {
                 );
                 let hangul = self.hangul_mode && !latin;
                 if let Some(text) = prompt.field() {
-                    edit_line(text, key, &mut self.prompt_composer, hangul);
+                    edit_line(text, key, hangul.then_some(&mut self.prompt_composer));
                 }
                 self.prompt = Some(prompt);
             }
@@ -3598,6 +3618,9 @@ impl CanvasApp {
                 });
                 let next = SHADINGS.get(at.map_or(0, |i| i + 1));
                 let edit = DocEdit::TableStyleCell {
+                    margins: None,
+                    text_direction: None,
+                    no_wrap: None,
                     cell_path,
                     shading: next.map_or(PropChange::Clear, |s| PropChange::Set((*s).to_string())),
                     v_align: PropChange::Keep,
@@ -3612,6 +3635,9 @@ impl CanvasApp {
                     _ => (CellVAlign::Center, "center"),
                 };
                 let edit = DocEdit::TableStyleCell {
+                    margins: None,
+                    text_direction: None,
+                    no_wrap: None,
                     cell_path,
                     shading: PropChange::Keep,
                     v_align: PropChange::Set(next),
@@ -3837,7 +3863,7 @@ impl CanvasApp {
                     let _ = index.upsert_file(&dst);
                 }
                 self.path = Some(dst);
-                self.disk_stamp = disk_stamp(self.path.as_deref());
+                self.disk_stamp = self.path.as_deref().and_then(FileStamp::capture);
                 self.external_change = false;
                 self.clamp_focus();
                 if let Some(p) = self.para_mut() {
@@ -3858,7 +3884,7 @@ impl CanvasApp {
     /// once for each change, which also raises [`Self::external_change`]. A file that cannot be
     /// read right now, as in the middle of another program's save, counts as unchanged.
     pub fn disk_changed(&mut self) -> bool {
-        let now = disk_stamp(self.path.as_deref());
+        let now = self.path.as_deref().and_then(FileStamp::capture);
         if now.is_none() || now == self.disk_stamp {
             return false;
         }
@@ -4751,21 +4777,16 @@ impl CanvasApp {
         }
 
         let started = Instant::now();
+        let geom = vt.band_geom();
         if self.caps.protocol == TerminalImageProtocol::Sixel {
-            let strip = render::dirty_strip(
-                &self.cur_rgba,
-                &self.prev_rgba,
-                vt.px_w,
-                vt.cell_h,
-                vt.canvas_rows,
-            );
+            let strip = compute_dirty_sixel_strip(&self.cur_rgba, &self.prev_rgba, geom)?;
             self.stats.dirty_rows = strip.map_or(0, |s| s.rows);
             if let Some(strip) = strip {
-                render::emit_sixel_strip(out, &self.cur_rgba, &mut self.prev_rgba, &vt, strip)?;
+                emit_sixel_strip(out, &self.cur_rgba, &mut self.prev_rgba, geom, strip)?;
             }
         } else if self.caps.protocol == TerminalImageProtocol::Kitty {
             let (rows, bytes) =
-                render::emit_kitty_bands(out, &self.cur_rgba, &mut self.prev_rgba, &vt)?;
+                emit_kitty_dirty_bands(out, &self.cur_rgba, &mut self.prev_rgba, geom)?;
             self.stats.dirty_rows = rows;
             if rows > 0 {
                 // The tracker remembers that Kitty images are up, so they are deleted on a
@@ -4779,8 +4800,13 @@ impl CanvasApp {
                 self.tracker.commit(vec![placed], (vt.term_w, vt.term_h));
             }
         } else if self.cur_rgba != self.prev_rgba {
-            let payload =
-                render::pixel_frame_payload_on(&self.cur_rgba, &vt, self.caps, palette.desk)?;
+            let payload = encode_iterm2_rgba(
+                &self.cur_rgba,
+                vt.px_w,
+                vt.px_h,
+                vt.canvas_cols,
+                vt.canvas_rows,
+            )?;
             write!(out, "\x1b[2;{}H{payload}", vt.canvas_col0 + 1)?;
             self.prev_rgba.clone_from(&self.cur_rgba);
             self.stats.dirty_rows = vt.canvas_rows;
@@ -4801,7 +4827,7 @@ impl CanvasApp {
             None => out.write_all(b"\x1b[?25l")?,
         }
         if let Some(text) = self.osc52.take() {
-            write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+            out.write_all(bitefoundry_tui_mouse::encode_osc52(&text).as_bytes())?;
         }
         Ok(())
     }
@@ -4810,40 +4836,6 @@ impl CanvasApp {
     pub fn leave<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
         flush_kitty_cleanup_if_used(out, self.tracker.was_kitty_used())?;
         out.flush()
-    }
-}
-
-/// Modification time and length of the file at `path`; `None` when there is none to read.
-pub(crate) fn disk_stamp(path: Option<&Path>) -> Option<(SystemTime, u64)> {
-    let meta = std::fs::metadata(path?).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
-}
-
-/// Applies one key to a single-line prompt input. With `hangul` set, letters compose 2-beolsik
-/// syllables; the one being composed is the last character of `text`, and Backspace takes one
-/// jamo off it.
-fn edit_line(text: &mut String, key: KeyEvent, composer: &mut HangulComposer, hangul: bool) {
-    let composing = composer.is_composing();
-    if key.code == KeyCode::Backspace {
-        text.pop();
-        if composer.backspace() {
-            text.extend(composer.current_char());
-        }
-    } else if let Some(ch) = printable_text_char(key) {
-        let composed = (hangul && ch.is_ascii_alphabetic()).then(|| composer.push_ascii(ch));
-        match composed.flatten() {
-            Some(composed) => {
-                if composing {
-                    text.pop();
-                }
-                text.push_str(&composed.committed);
-                text.extend(composed.preedit);
-            }
-            None => {
-                composer.flush();
-                text.push(ch);
-            }
-        }
     }
 }
 
@@ -4996,22 +4988,6 @@ fn button_at(bar: &str, column: usize) -> Option<&str> {
         start = span.end + 1;
         span.contains(&column)
     })
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        let sextet = |shift: u32| TABLE[((n >> shift) & 63) as usize] as char;
-        out.push(sextet(18));
-        out.push(sextet(12));
-        out.push(if chunk.len() > 1 { sextet(6) } else { '=' });
-        out.push(if chunk.len() > 2 { sextet(0) } else { '=' });
-    }
-    out
 }
 
 /// Runs the interactive WYSIWYG pixel canvas editor until quit or `F6` mode switch.

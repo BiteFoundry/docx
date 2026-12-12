@@ -10,14 +10,15 @@ use bitefoundry_docx::{
     DocEdit, DocxDocument, EditOptions, HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot,
     ListKind, ListSpec, OpcConfig, PageNumberStyle, StyledRunInput, WatermarkAction, WatermarkSpec,
 };
-use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol};
+use bitefoundry_media::{
+    compute_dirty_sixel_strip, emit_kitty_dirty_bands, emit_sixel_strip, encode_kitty_band_rgba,
+    TerminalGraphicsCaps, TerminalImageProtocol, KITTY_BAND_ID_BASE,
+};
 use cosmic_text::FontSystem;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use docx_cli::canvas::layout::{CanvasDoc, MarkupView};
 use docx_cli::canvas::paginate::paginate;
-use docx_cli::canvas::render::{
-    dirty_strip, emit_kitty_bands, emit_sixel_strip, pixel_frame_payload, ViewportTransform,
-};
+use docx_cli::canvas::render::ViewportTransform;
 use docx_cli::canvas::{CanvasApp, CanvasLaunch, ViewMode};
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
@@ -196,6 +197,7 @@ fn build_korean_corporate_doc(target_pages: usize) -> DocxDocument {
             edits.push(DocEdit::SetParagraphList {
                 path: format!("/body/p[{at}]"),
                 list: Some(ListSpec {
+                    start_override: None,
                     kind: ListKind::Decimal,
                     level: 0,
                     // One list an article: its numbers start again at 1.
@@ -378,12 +380,12 @@ fn run_actions(app: &mut CanvasApp, frames: usize, stages: bool) -> Vec<ActionRu
             run.stages[0].push(ms(started));
             let (cur, vt) = (frame.to_vec(), app.vt);
             let started = Instant::now();
-            let strip = dirty_strip(&cur, &shown, vt.px_w, vt.cell_h, vt.canvas_rows);
+            let strip = compute_dirty_sixel_strip(&cur, &shown, vt.band_geom()).unwrap();
             run.stages[1].push(ms(started));
             sink.clear();
             let started = Instant::now();
             if let Some(strip) = strip {
-                emit_sixel_strip(&mut sink, &cur, &mut shown, &vt, strip).unwrap();
+                emit_sixel_strip(&mut sink, &cur, &mut shown, vt.band_geom(), strip).unwrap();
             }
             run.stages[2].push(ms(started));
         }
@@ -396,18 +398,13 @@ fn run_actions(app: &mut CanvasApp, frames: usize, stages: bool) -> Vec<ActionRu
 }
 
 /// One frame of [`kitty_bands`]: the canvas rows sent, the bytes written and the milliseconds of
-/// `emit_kitty_bands` (PNG, base64 and the write), then the bytes and milliseconds of the same
+/// `emit_kitty_dirty_bands` (PNG, base64 and the write), then the bytes and milliseconds of the same
 /// frame as the single whole-canvas image that was sent before there were bands.
 type BandFrame = (u16, usize, f64, usize, f64);
 
 /// Does `action` `frames` times and sends each frame as Kitty bands, the cold frame first.
 fn kitty_bands(app: &mut CanvasApp, action: &str, frames: usize) -> Vec<BandFrame> {
     let (mut out, vt) = (Vec::new(), app.vt);
-    let caps = TerminalGraphicsCaps {
-        protocol: TerminalImageProtocol::Kitty,
-        cell_px: CELL_PX,
-        cell_px_exact: true,
-    };
     let mut shown = app.paint().to_vec();
     let frames = (0..frames).map(|nth| {
         match action {
@@ -417,10 +414,20 @@ fn kitty_bands(app: &mut CanvasApp, action: &str, frames: usize) -> Vec<BandFram
         let cur = app.paint().to_vec();
         out.clear();
         let started = Instant::now();
-        let (rows, bytes) = emit_kitty_bands(&mut out, &cur, &mut shown, &vt).unwrap();
+        let (rows, bytes) =
+            emit_kitty_dirty_bands(&mut out, &cur, &mut shown, vt.band_geom()).unwrap();
         let bands_ms = ms(started);
         let started = Instant::now();
-        let whole = pixel_frame_payload(&cur, &vt, caps).unwrap().len();
+        let whole = encode_kitty_band_rgba(
+            &cur,
+            vt.px_w,
+            vt.px_h,
+            vt.canvas_cols,
+            vt.canvas_rows,
+            KITTY_BAND_ID_BASE,
+        )
+        .unwrap()
+        .len();
         (rows, bytes, bands_ms, whole, ms(started))
     });
     frames.collect()

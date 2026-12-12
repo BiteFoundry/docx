@@ -2,19 +2,14 @@
 
 use std::io::{self, Write};
 use std::ops::Range;
-use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
 use bitefoundry_docx::{BorderSpec, CellBorders, CellFootprint, WatermarkSpec};
-use bitefoundry_media::{
-    compute_sixel_safe_pixel_height, decode_and_render_for_protocol, encode_sixel_rgba, FitBox,
-    TerminalGraphicsCaps,
-};
+use bitefoundry_media::CanvasBandGeom;
 use cosmic_text::{
     render_decoration, Attrs, Buffer, Color, Edit, Family, FontSystem, LegacyRenderer, Metrics,
     Shaping, SwashCache,
 };
-use image::{codecs::png::PngEncoder, imageops, ExtendedColorType, ImageEncoder, RgbaImage};
+use image::{imageops, RgbaImage};
 use unicode_width::UnicodeWidthChar;
 
 use super::image::{blit, blit_clipped, ImageItem};
@@ -192,6 +187,17 @@ pub struct ViewportTransform {
 }
 
 impl ViewportTransform {
+    pub fn band_geom(&self) -> CanvasBandGeom {
+        CanvasBandGeom {
+            origin_col: self.canvas_col0,
+            origin_row: 1,
+            cols: self.canvas_cols,
+            rows: self.canvas_rows,
+            px_w: self.px_w,
+            cell_h: self.cell_h as u16,
+        }
+    }
+
     pub fn new(
         term: (u16, u16),
         cell_px: (u16, u16),
@@ -1719,172 +1725,6 @@ pub fn paint_page_rgba(
         &mut rgba,
     );
     (w, h, rgba)
-}
-
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
-}
-
-/// Number of terminal rows after which a 6-pixel Sixel band ends exactly on a row boundary.
-pub fn band_rows(cell_h: u32) -> u16 {
-    (6 / gcd(cell_h, 6)) as u16
-}
-
-/// A run of canvas rows to repaint with one Sixel image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SixelStrip {
-    /// First canvas row (`0` is the terminal row under the toolbar).
-    pub row0: u16,
-    pub rows: u16,
-    /// Pixel height actually encoded; a multiple of 6 so no band spills into the status bar.
-    pub px_h: u32,
-}
-
-/// Rows that differ between `cur` and `prev`, widened to whole Sixel bands. A `prev` of another
-/// size (first frame, resize) makes every row dirty.
-pub fn dirty_strip(
-    cur: &[u8],
-    prev: &[u8],
-    px_w: u32,
-    cell_h: u32,
-    canvas_rows: u16,
-) -> Option<SixelStrip> {
-    let row_bytes = (px_w as usize) * (cell_h as usize) * 4;
-    if row_bytes == 0 || canvas_rows == 0 {
-        return None;
-    }
-    let dirty = |r: &u16| {
-        let s = usize::from(*r) * row_bytes;
-        prev.len() != cur.len() || cur[s..s + row_bytes] != prev[s..s + row_bytes]
-    };
-    let first = (0..canvas_rows).find(dirty)?;
-    let last = (0..canvas_rows).rev().find(dirty)?;
-    let band = band_rows(cell_h);
-    let row0 = (first / band) * band;
-    let end = ((last + 1).div_ceil(band) * band).min(canvas_rows);
-    let rows = end - row0;
-    let mut px_h = u32::from(rows) * cell_h;
-    if end == canvas_rows {
-        px_h = px_h.min(compute_sixel_safe_pixel_height(rows, cell_h as u16));
-    }
-    (px_h >= 6).then_some(SixelStrip { row0, rows, px_h })
-}
-
-/// Writes `strip` of `cur` as Sixel at its terminal position and records exactly those rows in
-/// `prev`. Returns the number of bytes written.
-pub fn emit_sixel_strip<W: Write>(
-    out: &mut W,
-    cur: &[u8],
-    prev: &mut Vec<u8>,
-    vt: &ViewportTransform,
-    strip: SixelStrip,
-) -> io::Result<usize> {
-    let row_bytes = (vt.px_w as usize) * (vt.cell_h as usize) * 4;
-    let start = usize::from(strip.row0) * row_bytes;
-    let encoded_end = start + (strip.px_h as usize) * (vt.px_w as usize) * 4;
-    let sixel = encode_sixel_rgba(&cur[start..encoded_end], vt.px_w, strip.px_h);
-    write!(
-        out,
-        "\x1b[{};{}H{}",
-        strip.row0 + 2,
-        vt.canvas_col0 + 1,
-        sixel
-    )?;
-    // A `prev` of another size only happens with a strip that spans the whole canvas.
-    prev.resize(cur.len(), 0);
-    let end = start + usize::from(strip.rows) * row_bytes;
-    prev[start..end].copy_from_slice(&cur[start..end]);
-    Ok(sixel.len())
-}
-
-pub fn encode_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
-    let mut png = Vec::new();
-    PngEncoder::new(&mut png).write_image(rgba, w, h, ExtendedColorType::Rgba8)?;
-    Ok(png)
-}
-
-/// Terminal rows of one Kitty image band; the last band of a canvas holds the rows left over.
-pub const KITTY_BAND_ROWS: u16 = 4;
-/// Kitty image id of band `0`. The media crate numbers its own images from 4242.
-pub const KITTY_BAND_ID0: u32 = 4300;
-
-/// Writes the bands of `cur` that differ from `prev` as Kitty images, each at its terminal
-/// position under an id of its own, so that sending a band again replaces it. A `prev` of
-/// another size (first frame, resize) sends every band. Records `cur` in `prev` and returns the
-/// canvas rows sent and the bytes written.
-pub fn emit_kitty_bands<W: Write>(
-    out: &mut W,
-    cur: &[u8],
-    prev: &mut Vec<u8>,
-    vt: &ViewportTransform,
-) -> Result<(u16, usize)> {
-    let row_bytes = (vt.px_w as usize) * (vt.cell_h as usize) * 4;
-    let all = prev.len() != cur.len();
-    let (mut sent_rows, mut written) = (0, 0);
-    let starts = (0..vt.canvas_rows).step_by(usize::from(KITTY_BAND_ROWS));
-    for (band, row0) in starts.enumerate() {
-        let rows = KITTY_BAND_ROWS.min(vt.canvas_rows - row0);
-        let span = usize::from(row0) * row_bytes..usize::from(row0 + rows) * row_bytes;
-        if !all && cur[span.clone()] == prev[span.clone()] {
-            continue;
-        }
-        let png = encode_png(&cur[span], vt.px_w, u32::from(rows) * vt.cell_h)?;
-        let data = super::base64(&png);
-        let mut seq = format!("\x1b[{};{}H", row0 + 2, vt.canvas_col0 + 1).into_bytes();
-        let mut chunks = data.as_bytes().chunks(4096).peekable();
-        let mut keys = format!(
-            "f=100,a=T,q=2,i={},c={},r={rows},C=1,",
-            KITTY_BAND_ID0 + band as u32,
-            vt.canvas_cols
-        );
-        while let Some(chunk) = chunks.next() {
-            let more = u8::from(chunks.peek().is_some());
-            write!(seq, "\x1b_G{keys}m={more};")?;
-            seq.extend_from_slice(chunk);
-            seq.extend_from_slice(b"\x1b\\");
-            keys = "q=2,".to_string();
-        }
-        out.write_all(&seq)?;
-        sent_rows += rows;
-        written += seq.len();
-    }
-    if sent_rows > 0 {
-        prev.clear();
-        prev.extend_from_slice(cur);
-    }
-    Ok((sent_rows, written))
-}
-
-/// Whole canvas frame as a Kitty or iTerm2 escape payload (per `caps.protocol`).
-pub fn pixel_frame_payload(
-    rgba: &[u8],
-    vt: &ViewportTransform,
-    caps: TerminalGraphicsCaps,
-) -> Result<Arc<str>> {
-    pixel_frame_payload_on(rgba, vt, caps, PaperPalette::LIGHT.desk)
-}
-
-/// [`pixel_frame_payload`] of a frame painted on a desk of the colour `desk`.
-pub fn pixel_frame_payload_on(
-    rgba: &[u8],
-    vt: &ViewportTransform,
-    caps: TerminalGraphicsCaps,
-    desk: [u8; 4],
-) -> Result<Arc<str>> {
-    let png = encode_png(rgba, vt.px_w, vt.px_h)?;
-    let fit = FitBox {
-        view_cols: vt.canvas_cols,
-        view_rows: vt.canvas_rows,
-        zoom_pct: 100,
-        scrollable: false,
-    };
-    let bg = (desk[0], desk[1], desk[2]);
-    decode_and_render_for_protocol(&png, fit, bg, caps)?
-        .pixel_payload
-        .ok_or_else(|| anyhow!("{} produced no pixel payload", caps.protocol.as_str()))
 }
 
 /// `text` cut or padded with spaces to exactly `cols` terminal columns.

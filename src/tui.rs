@@ -3,24 +3,24 @@
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use bitefoundry_docx::{
-    tui::{DocHit, DocViewState, DocViewer},
+    tui::{DocHit, DocViewState, DocViewer, RevisionViewMode},
     BodyBlock, DocEdit, DocxDocument, EditOptions, EditOutcome, OpcConfig, ParagraphData,
     ProtectionKind, RevisionKind, StyledRunInput,
 };
 use bitefoundry_media::{
     detect_graphics_caps_auto, probe_terminal_graphics_caps, ImageProtocolPreference,
 };
-use bitefoundry_runtime::sanitize_terminal_inline;
+use bitefoundry_runtime::{sanitize_terminal_inline, watch::FileStamp};
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
 use bitefoundry_tui_chrome::{
     fill_surface, is_actionable_key, normalize_ime_key, open_resilient_stdout,
     paint_vertical_divider, printable_text_char, render_help_modal, render_responsive_keycap_hints,
     render_section_header, selection_offset, truncate_width, ActionDescriptor, ActionRegistry,
-    FrameStyles, HelpModalConfig, TerminalGuard, TerminalOptions,
+    FrameStyles, HangulComposer, HelpModalConfig, TerminalGuard, TerminalOptions,
 };
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::{
@@ -36,7 +36,6 @@ use unicode_width::UnicodeWidthChar;
 use crate::{
     canvas::{
         self,
-        hangul::HangulComposer,
         layout::runs_from_paragraph,
         picker::{open_confirmation, FilePicker, FilePickerMode},
         CanvasExit, CanvasLaunch,
@@ -63,7 +62,7 @@ const fn action(
     }
 }
 
-static ACTIONS: [ActionDescriptor<u8, ()>; 23] = [
+static ACTIONS: [ActionDescriptor<u8, ()>; 24] = [
     action(
         &["Ctrl+O"],
         "Open / search files (click filename or Ctrl+O)",
@@ -100,6 +99,11 @@ static ACTIONS: [ActionDescriptor<u8, ()>; 23] = [
     action(&["F10"], "Reload from disk", "Edit"),
     action(&["/"], "Search (Enter jumps, Esc clears)", "Search"),
     action(&["n", "N"], "Next / previous match", "Search"),
+    action(
+        &["m"],
+        "Cycle revisions: all markup / final / original",
+        "View",
+    ),
     action(&["F6"], "WYSIWYG canvas (pixel terminals)", "View"),
     action(&["?"], "Toggle this help", "View"),
     action(&["q", "Esc"], "Quit", "View"),
@@ -245,6 +249,7 @@ pub struct App {
     name: String,
     doc: DocxDocument,
     pub state: DocViewState,
+    pub revision_mode: RevisionViewMode,
     pub drawer: Option<Drawer>,
     file_picker: Option<FilePicker>,
     index: Option<DocIndex>,
@@ -285,7 +290,7 @@ pub struct App {
     /// Why this visit cannot edit: the canvas edits could not be applied to the document.
     read_only: Option<String>,
     /// The file as last read or written, carried across `F6` with the canvas view state.
-    disk_stamp: Option<(SystemTime, u64)>,
+    disk_stamp: Option<FileStamp>,
     external_change: bool,
 }
 
@@ -350,6 +355,7 @@ impl App {
             name,
             doc,
             state: DocViewState::new(),
+            revision_mode: RevisionViewMode::AllMarkup,
             drawer: None,
             file_picker: None,
             index: None,
@@ -387,7 +393,7 @@ impl App {
             self.track_all_changes = view.track_all_changes;
             (self.disk_stamp, self.external_change) = (view.disk_stamp, view.external_change);
         } else {
-            self.disk_stamp = canvas::disk_stamp(self.path.as_deref());
+            self.disk_stamp = self.path.as_deref().and_then(FileStamp::capture);
             self.external_change = false;
         }
     }
@@ -616,7 +622,7 @@ impl App {
                 self.name = file_name(path);
                 self.state = DocViewState::new();
                 self.set_cursor(0);
-                self.disk_stamp = canvas::disk_stamp(Some(path));
+                self.disk_stamp = FileStamp::capture(path);
                 self.undo.clear();
                 self.redo.clear();
                 self.dirty = false;
@@ -641,7 +647,7 @@ impl App {
         match ops::write_replacing(&path, self.doc.source_bytes()) {
             Ok(()) => {
                 self.dirty = false;
-                self.disk_stamp = canvas::disk_stamp(Some(&path));
+                self.disk_stamp = FileStamp::capture(&path);
                 self.external_change = false;
                 self.name = file_name(&path);
                 self.status = Some(format!("Saved {}", ops::shown(&path)));
@@ -656,10 +662,14 @@ impl App {
 
     /// Report the first change since the document was opened, saved or reloaded.
     pub fn check_external_change(&mut self) -> bool {
-        if !self.external_change
-            && self.path.is_some()
-            && canvas::disk_stamp(self.path.as_deref()) != self.disk_stamp
-        {
+        if self.external_change {
+            return false;
+        }
+        let Some(now) = self.path.as_deref().and_then(FileStamp::capture) else {
+            return false;
+        };
+        if Some(now) != self.disk_stamp {
+            self.disk_stamp = Some(now);
             self.external_change = true;
             self.status = Some("File changed on disk — F10 reloads".into());
             return true;
@@ -678,7 +688,7 @@ impl App {
         }
         match ops::open(path) {
             Ok(doc) => {
-                self.disk_stamp = canvas::disk_stamp(Some(path));
+                self.disk_stamp = FileStamp::capture(path);
                 self.status = Some(format!("Reloaded {}", ops::shown(path)));
                 let idx = self.cursor_index().unwrap_or(0);
                 self.doc = doc;
@@ -995,6 +1005,14 @@ impl App {
             KeyCode::Char('o') => self.toggle(Drawer::Outline),
             KeyCode::Char('c') => self.toggle(Drawer::Comments),
             KeyCode::Char('v') => self.toggle(Drawer::Revisions),
+            KeyCode::Char('m') => {
+                self.revision_mode = match self.revision_mode {
+                    RevisionViewMode::AllMarkup => RevisionViewMode::Final,
+                    RevisionViewMode::Final => RevisionViewMode::Original,
+                    RevisionViewMode::Original => RevisionViewMode::AllMarkup,
+                };
+                self.status = Some(format!("Revisions: {}", self.revision_label()));
+            }
             KeyCode::Char('/') => self.search_input = Some(String::new()),
             KeyCode::Char('n') => {
                 self.state.jump_to_next_match();
@@ -1096,6 +1114,47 @@ impl App {
                             self.selected = idx;
                         }
                     }
+                    Some(DocHit::Revision(target)) => {
+                        if let Some(idx) = self
+                            .doc
+                            .revisions()
+                            .iter()
+                            .position(|r| r.id == target || r.path == target)
+                        {
+                            self.drawer = Some(Drawer::Revisions);
+                            self.jump(idx);
+                        }
+                    }
+                    Some(DocHit::Note { kind, id }) => {
+                        if let Some(note) = self
+                            .doc
+                            .notes()
+                            .iter()
+                            .find(|n| n.kind == kind && n.id == id)
+                        {
+                            if let Some(path) = note.anchor_path.clone() {
+                                self.select_at(&path);
+                            } else {
+                                self.status = Some(note.text.clone());
+                            }
+                        }
+                    }
+                    Some(DocHit::Hyperlink(target)) => {
+                        if let Some(name) = target.strip_prefix('#') {
+                            if let Some(idx) = self
+                                .paras()
+                                .iter()
+                                .position(|p| p.bookmark_names.iter().any(|b| b == name))
+                            {
+                                self.set_cursor(idx);
+                                self.status = Some(format!("Jumped to {target}"));
+                            } else {
+                                self.status = Some(format!("Bookmark not found: {target}"));
+                            }
+                        } else {
+                            self.status = Some(target);
+                        }
+                    }
                     Some(DocHit::BlockPath(path)) => self.select_at(&path),
                     None => {}
                 }
@@ -1134,10 +1193,9 @@ impl App {
             None => body,
         };
         frame.render_stateful_widget(
-            DocViewer::new(self.doc.blocks(), self.styles.tokens())
+            DocViewer::from_document(&self.doc, self.styles.tokens())
                 .selected_path(self.cursor_path.as_deref())
-                .charts(self.doc.charts())
-                .comments(self.doc.comments()),
+                .revision_mode(self.revision_mode),
             canvas,
             &mut self.state,
         );
@@ -1151,6 +1209,14 @@ impl App {
                 ..HelpModalConfig::default()
             };
             render_help_modal(frame.buffer_mut(), area, &KEYMAP, &cfg, &self.styles);
+        }
+    }
+
+    fn revision_label(&self) -> &'static str {
+        match self.revision_mode {
+            RevisionViewMode::AllMarkup => "all markup",
+            RevisionViewMode::Final => "final",
+            RevisionViewMode::Original => "original",
         }
     }
 
@@ -1171,6 +1237,12 @@ impl App {
         if self.effective_track_changes() {
             x = buf
                 .set_stringn(x + 1, bar.y, "[track]", room(x + 1), fs.accent)
+                .0;
+        }
+        if self.revision_mode != RevisionViewMode::AllMarkup {
+            let badge = format!("[{}]", self.revision_label());
+            x = buf
+                .set_stringn(x + 1, bar.y, badge, room(x + 1), fs.accent)
                 .0;
         }
         if o.digitally_signed {
@@ -1386,10 +1458,14 @@ impl App {
                 )
                 .0;
         } else if !self.state.search_query.is_empty() {
+            let total = self.state.total_matches;
+            let count = match self.state.active_match {
+                Some(i) => format!("{}/{total}", i + 1),
+                None => total.to_string(),
+            };
             let text = format!(
-                " /{}  matches on {} lines",
-                sanitize_terminal_inline(&self.state.search_query),
-                self.state.search_match_lines.len()
+                " /{}  {count} matches",
+                sanitize_terminal_inline(&self.state.search_query)
             );
             x = buf
                 .set_stringn(footer.x, footer.y, &text, width, fs.muted)

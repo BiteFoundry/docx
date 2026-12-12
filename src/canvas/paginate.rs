@@ -1784,8 +1784,10 @@ fn page_float(
     let image = images.iter().find(|i| i.drawing_index == a.drawing_index);
     let side = match &a.wrap {
         FloatingWrap::TopAndBottom => Some(None),
-        FloatingWrap::Square { side } => Some(Some(*side)),
-        FloatingWrap::None | FloatingWrap::Other(_) => None,
+        FloatingWrap::Square { side }
+        | FloatingWrap::Tight { side }
+        | FloatingWrap::Through { side } => Some(Some(*side)),
+        FloatingWrap::None | FloatingWrap::BehindText | FloatingWrap::Other(_) => None,
     };
     let excl = side.map(|side| Excl {
         x0: x - px(a.dist_l_emu as i64),

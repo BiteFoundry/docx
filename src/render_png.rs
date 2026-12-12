@@ -5,12 +5,13 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::DocxDocument;
+use bitefoundry_media::encode_png_rgba_fast;
 use cosmic_text::{FontSystem, SwashCache};
 use serde::Serialize;
 
 use crate::canvas::layout::{CanvasBlock, CanvasDoc, MarkupView};
 use crate::canvas::paginate::paginate;
-use crate::canvas::render::{encode_png, paint_page_rgba};
+use crate::canvas::render::paint_page_rgba;
 use crate::canvas::table::strip_deleted_table_rows;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -91,7 +92,7 @@ pub fn render_pages(
     for page in selected {
         let (width_px, height_px, rgba) =
             paint_page_rgba(&layout, page - 1, &mut doc, &mut swash, docx.watermark());
-        let png = encode_png(&rgba, width_px, height_px)?;
+        let png = encode_png_rgba_fast(&rgba, width_px, height_px)?;
         let path = out_dir.join(format!("page-{page:03}.png"));
         fs::write(&path, &png).with_context(|| format!("cannot write {}", path.display()))?;
         written.push(RenderedPageInfo {
