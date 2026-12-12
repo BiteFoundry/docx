@@ -4,19 +4,20 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bitefoundry_docx::{BodyBlock, DocEdit, DocxDocument, ParagraphAlign, StyledRunInput};
-use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol};
+use bitefoundry_media::{
+    compute_dirty_sixel_strip, emit_sixel_strip, encode_iterm2_rgba, encode_kitty_band_rgba,
+    sixel_band_rows, TerminalGraphicsCaps, TerminalImageProtocol, KITTY_BAND_ID_BASE,
+};
+use bitefoundry_tui_chrome::HangulComposer;
 use cosmic_text::SwashCache;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use docx_cli::canvas::hangul::HangulComposer;
 use docx_cli::canvas::layout::{
     diff_blocks, diff_to_edits, BaselineBlock, BaselinePara, BlockId, BlockView, SavedBaseline,
 };
 use docx_cli::canvas::picker::{filter_families, STAPLES};
-use docx_cli::canvas::render::{
-    band_rows, dirty_strip, emit_sixel_strip, paint_canvas, pixel_frame_payload, ViewportTransform,
-};
+use docx_cli::canvas::render::{paint_canvas, ViewportTransform};
 use docx_cli::canvas::undo::{UndoBlockData, UndoSnapshot, UndoStack, UNDO_LIMIT};
-use docx_cli::canvas::{CanvasApp, CanvasExit, CanvasLaunch, ExitRequest, Panel};
+use docx_cli::canvas::{CanvasApp, CanvasExit, CanvasLaunch, ExitRequest, Panel, Prompt};
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -726,7 +727,7 @@ fn copy_cut_paste_stay_in_session_and_reach_the_terminal_clipboard() {
 #[test]
 fn sixel_dirty_strip_is_band_aligned_and_valid() {
     for cell_h in [16u16, 18, 20, 24] {
-        let band = band_rows(u32::from(cell_h));
+        let band = sixel_band_rows(cell_h);
         assert_eq!(band, [3, 1, 3, 1][usize::from((cell_h - 16) / 2).min(3)]);
         assert_eq!((u32::from(band) * u32::from(cell_h)) % 6, 0);
 
@@ -737,12 +738,14 @@ fn sixel_dirty_strip_is_band_aligned_and_valid() {
         let (mut cur, mut prev, mut out) = (Vec::new(), Vec::new(), Vec::new());
 
         paint_canvas(&mut app.doc, &mut swash, &vt, app.active, true, &mut cur);
-        let full = dirty_strip(&cur, &prev, vt.px_w, vt.cell_h, vt.canvas_rows).unwrap();
+        let full = compute_dirty_sixel_strip(&cur, &prev, vt.band_geom())
+            .unwrap()
+            .unwrap();
         assert_eq!((full.row0, full.rows), (0, vt.canvas_rows));
         assert_eq!(full.px_h % 6, 0);
-        emit_sixel_strip(&mut out, &cur, &mut prev, &vt, full).unwrap();
+        emit_sixel_strip(&mut out, &cur, &mut prev, vt.band_geom(), full).unwrap();
         assert_eq!(
-            dirty_strip(&cur, &prev, vt.px_w, vt.cell_h, vt.canvas_rows),
+            compute_dirty_sixel_strip(&cur, &prev, vt.band_geom()).unwrap(),
             None
         );
 
@@ -750,7 +753,9 @@ fn sixel_dirty_strip_is_band_aligned_and_valid() {
         let started = Instant::now();
         paint_canvas(&mut app.doc, &mut swash, &vt, app.active, true, &mut cur);
         let render_ms = started.elapsed().as_secs_f32() * 1000.0;
-        let strip = dirty_strip(&cur, &prev, vt.px_w, vt.cell_h, vt.canvas_rows).unwrap();
+        let strip = compute_dirty_sixel_strip(&cur, &prev, vt.band_geom())
+            .unwrap()
+            .unwrap();
         assert!(
             strip.rows < vt.canvas_rows,
             "one keystroke repaints a strip, not the canvas"
@@ -762,7 +767,7 @@ fn sixel_dirty_strip_is_band_aligned_and_valid() {
 
         out.clear();
         let started = Instant::now();
-        let bytes = emit_sixel_strip(&mut out, &cur, &mut prev, &vt, strip).unwrap();
+        let bytes = emit_sixel_strip(&mut out, &cur, &mut prev, vt.band_geom(), strip).unwrap();
         let sixel_ms = started.elapsed().as_secs_f32() * 1000.0;
         let text = String::from_utf8(out.clone()).unwrap();
         let at = format!("\x1b[{};{}H\x1bP", strip.row0 + 2, vt.canvas_col0 + 1);
@@ -772,7 +777,7 @@ fn sixel_dirty_strip_is_band_aligned_and_valid() {
             &text[..24]
         );
         assert_eq!(
-            dirty_strip(&cur, &prev, vt.px_w, vt.cell_h, vt.canvas_rows),
+            compute_dirty_sixel_strip(&cur, &prev, vt.band_geom()).unwrap(),
             None
         );
         eprintln!(
@@ -822,7 +827,19 @@ fn kitty_and_iterm2_emit_a_full_png_frame() {
             true,
             &mut rgba,
         );
-        let payload = pixel_frame_payload(&rgba, &vt, caps).unwrap();
+        let payload = if protocol == TerminalImageProtocol::Kitty {
+            encode_kitty_band_rgba(
+                &rgba,
+                vt.px_w,
+                vt.px_h,
+                vt.canvas_cols,
+                vt.canvas_rows,
+                KITTY_BAND_ID_BASE,
+            )
+        } else {
+            encode_iterm2_rgba(&rgba, vt.px_w, vt.px_h, vt.canvas_cols, vt.canvas_rows)
+        }
+        .unwrap();
         assert!(
             payload.len() > 1000 && payload.contains(marker),
             "{protocol:?}"
@@ -845,5 +862,55 @@ fn kitty_and_iterm2_emit_a_full_png_frame() {
         if protocol == TerminalImageProtocol::Kitty {
             assert!(!bye.is_empty());
         }
+    }
+}
+
+#[test]
+fn prompt_composition_flushes_when_switching_keyboards() {
+    let mut app = blank();
+    press(&mut app, KeyCode::Char('f'), CTRL);
+    press(&mut app, KeyCode::F(2), NONE);
+    type_str(&mut app, "gksrmf");
+    press(&mut app, KeyCode::Backspace, NONE);
+    assert_eq!(app.prompt, Some(Prompt::Find("한그".into())));
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::SHIFT);
+    type_str(&mut app, "X");
+    press(&mut app, KeyCode::F(2), NONE);
+    type_str(&mut app, "rk");
+    assert_eq!(app.prompt, Some(Prompt::Find("한그X가".into())));
+}
+
+#[test]
+fn pixel_frames_start_below_the_toolbar_and_after_the_sidebar() {
+    for (protocol, marker) in [
+        (TerminalImageProtocol::Sixel, "\x1bP"),
+        (TerminalImageProtocol::Kitty, "\x1b_Gf=100,a=T,q=2,i=4300,"),
+        (TerminalImageProtocol::ITerm2, "\x1b]1337;File="),
+    ] {
+        let mut app = launch(
+            DocxDocument::create_blank().unwrap(),
+            None,
+            caps(protocol, 20),
+        );
+        type_str(&mut app, "copy me");
+        press(&mut app, KeyCode::Char('a'), CTRL);
+        press(&mut app, KeyCode::Char('c'), CTRL);
+        press(&mut app, KeyCode::Char('o'), ALT);
+        let geom = app.vt.band_geom();
+        assert!(geom.origin_col > 0);
+        assert_eq!(geom.origin_row, 1);
+        let mut out = Vec::new();
+        app.emit_frame(&mut out).unwrap();
+        let frame = String::from_utf8_lossy(&out);
+        assert!(
+            frame.contains(&format!("\x1b[2;{}H{marker}", geom.origin_col + 1)),
+            "{protocol:?}"
+        );
+        let osc = bitefoundry_tui_mouse::encode_osc52("copy me");
+        assert_eq!(frame.matches(&osc).count(), 1);
+        out.clear();
+        app.emit_frame(&mut out).unwrap();
+        let idle = String::from_utf8_lossy(&out);
+        assert!(!idle.contains(marker) && !idle.contains(&osc));
     }
 }

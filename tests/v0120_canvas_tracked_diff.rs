@@ -335,6 +335,7 @@ fn a_tracked_save_leaves_an_untouched_list_paragraph_without_revisions() {
         align: None,
         style_id: None,
         list: Some(ListSpec {
+            start_override: None,
             kind: ListKind::Bullet,
             level: 0,
             num_id: None,

@@ -140,6 +140,7 @@ impl RunInput {
             shading: self.shading,
             caps: self.caps,
             small_caps: self.small_caps,
+            ..StyledRunInput::default()
         })
     }
 }
@@ -196,6 +197,7 @@ fn list_spec(
             kind: serde_json::from_value::<ListKind>(kind.into())
                 .context("list must be bullet, decimal, ganada or none")?,
             level: level.unwrap_or(0),
+            start_override: None,
             num_id,
         })),
         None if level.is_some() || num_id.is_some() => {
@@ -1214,6 +1216,9 @@ pub(crate) fn table_edit_edits(params: TableEditParams) -> Result<Vec<DocEdit>> 
                     }
                 });
             DocEdit::TableStyleCell {
+                margins: None,
+                text_direction: None,
+                no_wrap: None,
                 cell_path: need(after_path(cell)?, "cell_path")?,
                 shading: prop_change(params.shading, params.clear_shading),
                 v_align: prop_change(params.v_align, params.clear_v_align),
@@ -1265,6 +1270,7 @@ pub(crate) fn table_edit_edits(params: TableEditParams) -> Result<Vec<DocEdit>> 
             row: need(params.row, "row")?,
             cant_split: params.cant_split,
             tbl_header: params.repeat_header,
+            height: None,
         },
     };
     Ok(vec![edit])
