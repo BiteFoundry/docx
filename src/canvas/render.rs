@@ -187,6 +187,11 @@ pub struct ViewportTransform {
 }
 
 impl ViewportTransform {
+    pub(super) fn set_h_scrollbar(&mut self, visible: bool) {
+        self.canvas_rows = self.term_h.saturating_sub(2 + u16::from(visible));
+        self.px_h = u32::from(self.canvas_rows) * self.cell_h;
+    }
+
     pub fn band_geom(&self) -> CanvasBandGeom {
         CanvasBandGeom {
             origin_col: self.canvas_col0,
