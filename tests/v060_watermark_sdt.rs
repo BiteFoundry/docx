@@ -950,7 +950,7 @@ async fn controls_are_listed_and_set_the_same_over_cli_mcp_and_http() {
 #[test]
 fn a_form_takes_its_controls_from_the_keyboard_and_keeps_its_text_locked() {
     let mut app = open_form(FORMS);
-    assert!(app.toolbar_text().contains("LOCK:FORM"));
+    assert!(app.ribbon_snapshot().lock_badge.as_deref() == Some("LOCK:FORM"));
     let blocked = "Protected document (forms): editing blocked";
     type_str(&mut app, "x ");
     assert_eq!(app.status, blocked);
@@ -1007,7 +1007,7 @@ fn a_form_takes_its_controls_from_the_keyboard_and_keeps_its_text_locked() {
     assert!(checked(&reopened));
     let settings = String::from_utf8(part(&saved, "word/settings.xml")).unwrap();
     assert!(settings.contains(FORMS), "{settings}");
-    assert!(launch(reopened).toolbar_text().contains("LOCK:FORM"));
+    assert!(launch(reopened).ribbon_snapshot().lock_badge.as_deref() == Some("LOCK:FORM"));
 
     // Esc gives the keyboard back to the text, which is as locked as it was
     press(&mut app, KeyCode::Esc, NONE);

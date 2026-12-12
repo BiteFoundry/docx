@@ -54,12 +54,19 @@ use cosmic_text::{Action, Edit, FontSystem, Motion, Selection, SwashCache};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+use ratatui::{buffer::Buffer, layout::Rect};
 use unicode_width::UnicodeWidthStr;
 
 use crate::index::DocIndex;
+use bitefoundry_theme::{TerminalColorTier, ThemePickerOutcome, ThemePickerState};
+use bitefoundry_tui_chrome::{
+    frame, render_confirm_modal_with_layout, ConfirmModalLayout, ConfirmSpec,
+};
+use bitefoundry_tui_mouse::PaneDividerDrag;
 pub use chrome_contract::{CanvasLayoutRects, CanvasProjection, ZoomMode};
+use chrome_contract::{ChromeHit, RailItem, RibbonCommand as Cmd, RulerUnit};
 use clipboard::{RichClip, RichClipboard};
+use dialog::{DialogKind, DialogOutcome, DialogResult, FormDialog};
 use layout::{
     diff_to_edits, diff_to_edits_with, CanvasBlock, CanvasDoc, CanvasList, ParaBlock,
     SavedBaseline, DEFAULT_HALF_PT,
@@ -67,10 +74,14 @@ use layout::{
 pub use layout::{Focus, MarkupView};
 use paginate::PageLayout;
 use picker::{
-    filter_commands, filter_families, font_families, FilePicker, FilePickerMode, FontPicker,
+    filter_families, font_families, palette_matches, FilePicker, FilePickerMode, FontPicker,
     PalettePicker, StylePicker,
 };
-use render::{CanvasLook, PageMarks, PageView, PaperPalette, ViewportTransform};
+use popover::{
+    FindAction, FindBar, Popover, PopoverChoice, PopoverKind, PopoverOutcome, SelectionMiniBar,
+};
+use render::{CanvasLook, PageMarks, PageView, ViewportTransform};
+use ribbon::{FocusContext, RibbonSnapshot, RibbonState, TriState};
 use undo::{UndoSnapshot, UndoStack};
 
 /// Canvas viewing mode: scrolling continuous sheet (`Continuous`) or physical
@@ -278,12 +289,7 @@ const KEYMAP: [&str; 65] = [
 ];
 
 const TOOLBAR: ((u8, u8, u8), (u8, u8, u8)) = ((15, 23, 42), (241, 245, 249));
-const STATUS: ((u8, u8, u8), (u8, u8, u8)) = ((30, 41, 59), (203, 213, 225));
-const SIDEBAR_PICK: ((u8, u8, u8), (u8, u8, u8)) = ((29, 78, 216), (255, 255, 255));
-/// Buttons on the first row of the revisions and the comments panel.
-const REVISION_BAR: &str = "[Acc] [Rej] [All✓] [All✗]";
-const COMMENT_BAR: &str = "[+Add][Reply][Resolve][Del]";
-const NOTE_BAR: &str = "[+Fn] [+En] [Edit] [Del]";
+const KITTY_OVERLAY_ID_BASE: u32 = KITTY_BAND_ID_BASE + 10_000;
 
 /// Docked left panel. Searchable pickers take over the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +299,7 @@ pub enum Panel {
     Comments,
     Revisions,
     Notes,
+    Bookmarks,
     Fonts(FontPicker),
     Styles(StylePicker),
     Palette(PalettePicker),
@@ -305,13 +312,6 @@ pub enum Panel {
 pub enum Prompt {
     Author(Box<AuthorPrompt>),
     SaveAs(String),
-    Find(String),
-    /// Find and replace; `editing_replace` says which of the two fields the keys go to.
-    Replace {
-        find: String,
-        replace: String,
-        editing_replace: bool,
-    },
     Quit,
     /// Size of the table to insert, as `rows x cols`.
     Table(String),
@@ -374,7 +374,6 @@ impl Prompt {
         match self {
             Self::Author(prompt) => Some(&mut prompt.text),
             Self::SaveAs(text)
-            | Self::Find(text)
             | Self::Table(text)
             | Self::Image(text)
             | Self::Hyperlink(text)
@@ -391,12 +390,6 @@ impl Prompt {
             | Self::Watermark(text)
             | Self::Equation(text)
             | Self::SdtValue { value: text, .. } => Some(text),
-            Self::Replace {
-                replace,
-                editing_replace: true,
-                ..
-            } => Some(replace),
-            Self::Replace { find, .. } => Some(find),
             Self::Quit
             | Self::TableAction
             | Self::OpenConfirm(_)
@@ -561,12 +554,35 @@ pub struct CanvasApp {
     stats: FrameStats,
     clicks: ClickTracker,
     hover: HoverState,
-    targets: HitMap<Rect>,
+    pub hits: HitMap<ChromeHit>,
+    pub ribbon: RibbonState,
+    pub ruler_unit: RulerUnit,
+    pub active_tab_align: TabAlign,
+    pub ruler_hits: Option<ruler::RulerHits>,
+    divider: PaneDividerDrag,
+    bookmark_selected: usize,
+    pub theme: SemanticStyles,
+    pub theme_id: String,
+    theme_picker: Option<ThemePickerState>,
+    theme_rect: Rect,
+    pub popover: Option<Popover>,
+    pub form_dialog: Option<FormDialog>,
+    dialog_command: Cmd,
+    author_input: Option<picker::PaletteAction>,
+    mini_bar: SelectionMiniBar,
+    show_mini_bar: bool,
+    mini_rect: Rect,
+    pub find_bar: Option<FindBar>,
+    find_rect: Rect,
+    confirm_modal: Option<ConfirmModalLayout>,
+    last_overlay_rects: Vec<Rect>,
+    kitty_overlay_count: usize,
+    anchor: Rect,
     chrome_dirty: bool,
     pixel_dirty: bool,
     paint_count: u64,
     chrome: Buffer,
-    chrome_base: Buffer,
+
     dragging: bool,
     pub exit: Option<ExitRequest>,
 }
@@ -658,12 +674,35 @@ impl CanvasApp {
             stats: FrameStats::default(),
             clicks: ClickTracker::default(),
             hover: HoverState::default(),
-            targets: HitMap::default(),
+            hits: HitMap::default(),
+            ribbon: RibbonState::default(),
+            ruler_unit: chrome_contract::RulerUnit::Cm,
+            active_tab_align: TabAlign::Left,
+            ruler_hits: None,
+            divider: PaneDividerDrag::new(),
+            bookmark_selected: 0,
+            theme: SemanticStyles::new(editorial_dark()),
+            theme_id: "editorial-dark".into(),
+            theme_picker: None,
+            theme_rect: Rect::ZERO,
+            popover: None,
+            form_dialog: None,
+            dialog_command: Cmd::Properties,
+            author_input: None,
+            mini_bar: SelectionMiniBar::default(),
+            show_mini_bar: true,
+            mini_rect: Rect::ZERO,
+            find_bar: None,
+            find_rect: Rect::ZERO,
+            confirm_modal: None,
+            last_overlay_rects: vec![],
+            kitty_overlay_count: 0,
+            anchor: Rect::ZERO,
             chrome_dirty: true,
             pixel_dirty: true,
             paint_count: 0,
             chrome: Buffer::empty(Rect::ZERO),
-            chrome_base: Buffer::empty(Rect::ZERO),
+
             layout,
             dragging: false,
             exit: None,
@@ -677,6 +716,7 @@ impl CanvasApp {
             app.drawer_width = vs.drawer_width;
             app.show_ruler = vs.show_ruler;
             app.ribbon_expanded = vs.ribbon_expanded;
+            app.ribbon.set_pinned(vs.ribbon_expanded);
             app.fit_page_anchor = vs.fit_page_anchor;
             app.originally_signed |= vs.originally_signed;
             app.hangul_mode = vs.hangul_mode;
@@ -1009,7 +1049,12 @@ impl CanvasApp {
     }
 
     fn modal(&self) -> bool {
-        self.menu.is_some() || self.prompt.is_some() || self.picker_open()
+        self.menu.is_some()
+            || self.prompt.is_some()
+            || self.picker_open()
+            || self.form_dialog.is_some()
+            || self.theme_picker.is_some()
+            || self.popover.is_some()
     }
 
     fn picker_open(&self) -> bool {
@@ -1456,6 +1501,7 @@ impl CanvasApp {
         self.end_composition();
         self.begin_edit(false);
         self.doc.remove_image(block, image_idx);
+        self.place(Focus::Paragraph(block));
         self.status = "Image deleted".to_string();
         true
     }
@@ -1558,26 +1604,31 @@ impl CanvasApp {
 
     /// Turns a style flag off when all of the selected text has it and on otherwise, as Word
     /// does; without a selection it flips the typing style.
-    fn toggle_style(
-        &mut self,
-        has: impl Fn(&StyledRunInput) -> bool,
-        set: impl Fn(&mut StyledRunInput, bool),
-    ) {
+    fn selected_runs(&self) -> Vec<&StyledRunInput> {
         let mut selected = Vec::new();
         for (at, start, end) in self.selected_slices() {
             let mut from = 0;
             for run in self.doc.para_at(at).map_or(&[][..], |p| &p.runs) {
                 let to = from + run.text.len();
                 if from < end && to > start {
-                    selected.push(has(run));
+                    selected.push(run);
                 }
                 from = to;
             }
         }
+        selected
+    }
+
+    fn toggle_style(
+        &mut self,
+        has: impl Fn(&StyledRunInput) -> bool,
+        set: impl Fn(&mut StyledRunInput, bool),
+    ) {
+        let selected = self.selected_runs();
         let on = if selected.is_empty() {
             !has(&self.style)
         } else {
-            !selected.iter().all(|&has| has)
+            !selected.into_iter().all(has)
         };
         self.apply_style(|run| set(run, on));
     }
@@ -3258,6 +3309,7 @@ impl CanvasApp {
     }
 
     fn set_panel(&mut self, panel: Option<Panel>) {
+        self.mini_bar.dismiss();
         self.cancel_pan();
         let was_open = self.panel.is_some();
         self.prompt_composer.flush();
@@ -3299,19 +3351,15 @@ impl CanvasApp {
     }
 
     pub fn resize(&mut self, term_w: u16, term_h: u16) {
+        if (term_w, term_h) != (self.vt.term_w, self.vt.term_h) {
+            self.divider.cancel();
+        }
         self.relayout((term_w, term_h));
     }
 
     // ---- sidebar ------------------------------------------------------------------------------
 
     fn sidebar(&self) -> (String, Vec<SidebarItem>, Option<usize>) {
-        // The review panels start with their buttons; the picked row comes after it.
-        let bar = |buttons: &str| {
-            std::iter::once(SidebarItem {
-                label: buttons.to_string(),
-                target: None,
-            })
-        };
         match &self.panel {
             Some(Panel::Files) => {
                 let Some(picker) = &self.file_picker else {
@@ -3346,6 +3394,21 @@ impl CanvasApp {
                     FilePickerMode::Browse => format!(" Files: {query}_"),
                 };
                 (title, items, Some(picker.selected))
+            }
+            Some(Panel::Bookmarks) => {
+                let rows = self
+                    .docx
+                    .bookmarks()
+                    .iter()
+                    .map(|b| SidebarItem {
+                        label: b.name.clone(),
+                        target: b
+                            .start_path
+                            .as_deref()
+                            .and_then(|path| self.focus_of_orig_path_or_outer_cell(path)),
+                    })
+                    .collect();
+                ("Bookmarks".into(), rows, Some(self.bookmark_selected))
             }
             Some(Panel::Outline) => {
                 // Bookmarks come after the headings; Word's own hidden ones (`_Toc..`) do not.
@@ -3395,9 +3458,9 @@ impl CanvasApp {
                         .and_then(|at| self.focus_of_orig_path(at)),
                 });
                 (
-                    format!(" Comments ({}) [Edit]", self.docx.comments().len()),
-                    bar(COMMENT_BAR).chain(rows).collect(),
-                    Some(self.comment_selected + 1),
+                    format!(" Comments ({})", self.docx.comments().len()),
+                    rows.collect(),
+                    Some(self.comment_selected),
                 )
             }
             Some(Panel::Revisions) => {
@@ -3435,8 +3498,8 @@ impl CanvasApp {
                 });
                 (
                     format!(" Revisions ({})", revisions.len()),
-                    bar(REVISION_BAR).chain(rows).collect(),
-                    Some(self.rev_selected + 1),
+                    rows.collect(),
+                    Some(self.rev_selected),
                 )
             }
             Some(Panel::Notes) => {
@@ -3458,9 +3521,9 @@ impl CanvasApp {
                         .and_then(|at| self.focus_of_orig_path(at)),
                 });
                 (
-                    format!(" Notes ({}) [Rich]", notes.len()),
-                    bar(NOTE_BAR).chain(rows).collect(),
-                    Some(self.note_selected + 1),
+                    format!(" Notes ({})", notes.len()),
+                    rows.collect(),
+                    Some(self.note_selected),
                 )
             }
             Some(Panel::Fonts(picker)) => {
@@ -3493,7 +3556,7 @@ impl CanvasApp {
                 )
             }
             Some(Panel::Palette(picker)) => {
-                let items = filter_commands(&picker.query)
+                let items = palette_matches(&picker.query)
                     .into_iter()
                     .map(|entry| SidebarItem {
                         label: format!("{}  {}", entry.title, entry.shortcut),
@@ -3542,16 +3605,6 @@ impl CanvasApp {
         }
     }
 
-    /// First of the `len` sidebar items shown: so that the selected one stays visible, or as
-    /// far as a panel without one was scrolled.
-    fn sidebar_offset(&self, len: usize, selected: Option<usize>) -> usize {
-        let visible = usize::from(self.layout.drawer.height.saturating_sub(1));
-        match selected {
-            Some(s) => (s + 1).saturating_sub(visible),
-            None => self.sidebar_scroll.min(len.saturating_sub(visible)),
-        }
-    }
-
     /// The wheel over the panel, `Alt+PageUp` or `Alt+PageDown`: moves the picked row of a
     /// panel that has one by `by` rows and scrolls the rows of the others.
     fn sidebar_move(&mut self, by: isize) {
@@ -3569,9 +3622,10 @@ impl CanvasApp {
                 Some(picker) => (&mut picker.selected, last),
                 None => return,
             },
-            Some(Panel::Revisions) => (&mut self.rev_selected, last.saturating_sub(1)),
-            Some(Panel::Comments) => (&mut self.comment_selected, last.saturating_sub(1)),
-            Some(Panel::Notes) => (&mut self.note_selected, last.saturating_sub(1)),
+            Some(Panel::Revisions) => (&mut self.rev_selected, last),
+            Some(Panel::Comments) => (&mut self.comment_selected, last),
+            Some(Panel::Notes) => (&mut self.note_selected, last),
+            Some(Panel::Bookmarks) => (&mut self.bookmark_selected, last),
             _ => (
                 &mut self.sidebar_scroll,
                 items.len().saturating_sub(visible),
@@ -3580,31 +3634,11 @@ impl CanvasApp {
         *row = row.saturating_add_signed(by).min(max);
     }
 
-    fn sidebar_click(&mut self, row: u16, column: u16) {
-        let column = column - self.layout.drawer.x;
-        let row = row - self.layout.drawer.y + 1;
-        let (title, items, selected) = self.sidebar();
-        if row == 1
-            && self.panel == Some(Panel::Notes)
-            && label_span(&title, "[Rich]").contains(&usize::from(column))
-        {
-            return self.note_action("[Rich]");
-        }
-        if row == 1
-            && self.panel == Some(Panel::Comments)
-            && title.width() <= usize::from(self.vt.sidebar_w)
-            && label_span(&title, "[Edit]").contains(&usize::from(column))
-        {
-            return self.comment_action("[Edit]");
-        }
-        let Some(item) = usize::from(row)
-            .checked_sub(2)
-            .map(|i| i + self.sidebar_offset(items.len(), selected))
-            .filter(|&i| i < items.len())
-        else {
+    fn sidebar_click(&mut self, item: usize) {
+        let (_, items, _) = self.sidebar();
+        if item >= items.len() {
             return;
-        };
-        let notes = self.panel == Some(Panel::Notes);
+        }
         match &mut self.panel {
             Some(Panel::Files) => return self.activate_file(item),
             Some(Panel::Fonts(picker)) => {
@@ -3617,28 +3651,12 @@ impl CanvasApp {
             }
             Some(Panel::Palette(picker)) => {
                 picker.selected = item;
-                return self.pick_command();
+                return self.pick_command(false);
             }
-            Some(Panel::Revisions | Panel::Comments | Panel::Notes) if item == 0 => {
-                // The buttons are drawn one column in.
-                let at = usize::from(column).checked_sub(1);
-                return match at.and_then(|at| button_at(&items[0].label, at)) {
-                    Some("[Acc]") => self.review(true, false),
-                    Some("[Rej]") => self.review(false, false),
-                    Some("[All✓]") => self.review(true, true),
-                    Some("[All✗]") => self.review(false, true),
-                    Some(button @ ("[+Fn]" | "[+En]" | "[Edit]" | "[Del]")) if notes => {
-                        self.note_action(button)
-                    }
-                    Some(button @ ("[+Add]" | "[Reply]" | "[Resolve]" | "[Del]")) => {
-                        self.comment_action(button)
-                    }
-                    _ => {}
-                };
-            }
-            Some(Panel::Notes) => self.note_selected = item - 1,
-            Some(Panel::Revisions) => self.rev_selected = item - 1,
-            Some(Panel::Comments) => self.comment_selected = item - 1,
+            Some(Panel::Notes) => self.note_selected = item,
+            Some(Panel::Comments) => self.comment_selected = item,
+            Some(Panel::Revisions) => self.rev_selected = item,
+            Some(Panel::Bookmarks) => self.bookmark_selected = item,
             _ => {}
         }
         if let Some(target) = items[item].target {
@@ -3741,6 +3759,10 @@ impl CanvasApp {
         let Some(entry) = chosen else {
             return;
         };
+        self.apply_entry(entry);
+    }
+
+    fn apply_entry(&mut self, entry: picker::StyleEntry) {
         self.status = format!("Style: {}", entry.name);
         if entry.character {
             self.character_style((!entry.id.is_empty()).then_some(entry.id));
@@ -3755,19 +3777,18 @@ impl CanvasApp {
     }
 
     /// Closes the palette before dispatching, so a command may open its own prompt.
-    fn pick_command(&mut self) {
+    fn pick_command(&mut self, text_input: bool) {
         let Some(Panel::Palette(picker)) = &self.panel else {
             return;
         };
-        let chosen = filter_commands(&picker.query).get(picker.selected).copied();
+        let chosen = palette_matches(&picker.query).get(picker.selected).copied();
         self.set_panel(None);
         if let Some(entry) = chosen {
-            match entry.dispatch {
-                picker::PaletteDispatch::Key(code, modifiers) => {
-                    self.handle_key(KeyEvent::new(code, modifiers))
-                }
-                picker::PaletteDispatch::Action(action) => self.start_authoring(action),
+            // Shift+Enter keeps the existing text authoring syntax available.
+            if let (true, picker::PaletteDispatch::Action(a)) = (text_input, entry.dispatch) {
+                self.author_input = Some(a);
             }
+            self.dispatch_command(entry.ribbon_command());
         }
     }
 
@@ -3816,7 +3837,7 @@ impl CanvasApp {
             ),
             Some(Panel::Palette(p)) => (
                 key.code == KeyCode::F(9),
-                filter_commands(&p.query).len(),
+                palette_matches(&p.query).len(),
                 &mut p.query,
                 &mut p.selected,
             ),
@@ -3827,7 +3848,9 @@ impl CanvasApp {
             _ if close => self.set_panel(None),
             KeyCode::Enter => match self.panel {
                 Some(Panel::Styles(_)) => self.pick_style(),
-                Some(Panel::Palette(_)) => self.pick_command(),
+                Some(Panel::Palette(_)) => {
+                    self.pick_command(key.modifiers.contains(KeyModifiers::SHIFT))
+                }
                 _ => self.pick_font(),
             },
             KeyCode::Up => *selected = selected.saturating_sub(1),
@@ -3867,8 +3890,6 @@ impl CanvasApp {
     // ---- prompts, find, save ------------------------------------------------------------------
 
     fn prompt_key(&mut self, key: KeyEvent) {
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         // Only typing and Backspace carry on with the syllable being composed.
         if !matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
             self.prompt_composer.flush();
@@ -3917,10 +3938,6 @@ impl CanvasApp {
                 if std::mem::take(&mut self.quit_after_save) && !self.dirty() {
                     self.exit = Some(ExitRequest::Quit);
                 }
-            }
-            (Some(Prompt::Find(query)), KeyCode::Enter) => {
-                self.find(&query, !shift);
-                self.prompt = Some(Prompt::Find(query));
             }
             (Some(Prompt::Table(size)), KeyCode::Enter) => self.insert_table(&size),
             (Some(Prompt::Image(path)), KeyCode::Enter) => self.insert_image(&path),
@@ -3979,27 +3996,6 @@ impl CanvasApp {
             }
             (Some(Prompt::TableAction), KeyCode::Char(ch)) => {
                 self.table_action(ch.to_ascii_lowercase());
-            }
-            (
-                Some(Prompt::Replace {
-                    find,
-                    replace,
-                    editing_replace,
-                }),
-                code,
-            ) if matches!(code, KeyCode::Enter | KeyCode::Tab)
-                || (alt && matches!(code, KeyCode::Char('a' | 'A'))) =>
-            {
-                match code {
-                    KeyCode::Enter => self.replace_next(&find, &replace),
-                    KeyCode::Tab => {}
-                    _ => self.replace_all(&find, &replace),
-                }
-                self.prompt = Some(Prompt::Replace {
-                    find,
-                    replace,
-                    editing_replace: editing_replace != (code == KeyCode::Tab),
-                });
             }
             (Some(mut prompt), _) => {
                 // A table size is digits and an `x`, a link is a URL, a page setup is paper
@@ -4261,43 +4257,97 @@ impl CanvasApp {
                 return;
             }
         };
+        self.status = match self.add_picture(bytes, name, None) {
+            Ok(()) => format!("Inserted image {}", path.display()),
+            Err(err) => format!("Image not inserted: {err}"),
+        };
+    }
+
+    fn add_picture(
+        &mut self,
+        bytes: Vec<u8>,
+        name: Option<String>,
+        size: Option<(u64, u64)>,
+    ) -> Result<(), String> {
         let before = self.snapshot();
         let at = (self.active + 1).min(self.doc.blocks.len());
-        let inserted = self.doc.insert_image(at, bytes, name, None);
-        match inserted {
-            Ok(()) => {
-                self.undo.record(before);
-                self.touch();
-                self.typing = false;
-                self.place(Focus::Image {
-                    block: at,
-                    image_idx: 0,
-                });
-                self.status = format!("Inserted image {}", path.display());
-                self.after_move();
-            }
-            Err(err) => self.status = format!("Image not inserted: {err}"),
-        }
+        self.doc.insert_image(at, bytes, name, size)?;
+        self.undo.record(before);
+        self.touch();
+        self.typing = false;
+        self.place(Focus::Image {
+            block: at,
+            image_idx: 0,
+        });
+        self.after_move();
+        Ok(())
     }
 
     /// Selects the next (or previous) occurrence of `query` in the body paragraphs and table
     /// cells, ignoring ASCII case, wrapping round.
-    fn find(&mut self, query: &str, forward: bool) {
-        if query.is_empty() {
+    fn matches_in(&self, text: &str) -> Vec<usize> {
+        let Some(bar) = &self.find_bar else {
+            return vec![];
+        };
+        if bar.query.is_empty() {
+            return vec![];
+        }
+        let (mut text, mut query) = (text.to_owned(), bar.query.clone());
+        if !bar.case_sensitive {
+            text.make_ascii_lowercase();
+            query.make_ascii_lowercase();
+        }
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        text.match_indices(&query)
+            .filter_map(|(i, _)| {
+                (!bar.whole_word
+                    || !(text[..i].chars().next_back().is_some_and(word)
+                        || text[i + query.len()..].chars().next().is_some_and(word)))
+                .then_some(i)
+            })
+            .collect()
+    }
+
+    fn find_action(&mut self, action: FindAction) {
+        use FindAction::*;
+        match action {
+            Close => {
+                self.find_bar = None;
+                return;
+            }
+            Pending => return,
+            Replace | ReplaceAll if self.locked(Change::Text) => return,
+            _ => {}
+        }
+        let bar = self.find_bar.as_ref().unwrap();
+        let (query, replacement) = (bar.query.clone(), bar.replacement.clone());
+        if action == ReplaceAll {
+            self.replace_all(&query, &replacement);
+        }
+        if action == Replace
+            && self.para().is_some_and(|p| {
+                p.selection().is_some_and(|(a, b)| {
+                    b - a == query.len() && self.matches_in(&p.text()).contains(&a)
+                })
+            })
+        {
+            self.begin_edit(false);
+            self.insert(&replacement);
+        }
+        let places = self.doc.para_focuses();
+        let mut hits = vec![];
+        for (i, &at) in places.iter().enumerate() {
+            if let Some(p) = self.doc.para_at(at) {
+                hits.extend(self.matches_in(&p.text()).into_iter().map(|j| (i, j)));
+            }
+        }
+        let bar = self.find_bar.as_mut().unwrap();
+        bar.total = hits.len();
+        bar.current = 0;
+        if matches!(action, Changed | ReplaceAll) || query.is_empty() {
             return;
         }
-        let needle = query.to_ascii_lowercase();
-        let places = self.doc.para_focuses();
-        let hits: Vec<(usize, usize)> = places
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &at)| Some((i, self.doc.para_at(at)?.text().to_ascii_lowercase())))
-            .flat_map(|(i, text)| {
-                text.match_indices(&needle)
-                    .map(|(at, _)| (i, at))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let forward = action != Previous;
         let focus = match self.focus() {
             Focus::Image { block, .. } => Focus::Paragraph(block),
             at => at,
@@ -4316,9 +4366,10 @@ impl CanvasApp {
         };
         match hit.copied() {
             Some((i, at)) => {
+                self.find_bar.as_mut().unwrap().current = hits.binary_search(&(i, at)).unwrap() + 1;
                 self.set_focus(places[i]);
                 if let Some(p) = self.para_mut() {
-                    p.select(at, at + needle.len());
+                    p.select(at, at + query.len());
                 }
                 self.after_move();
                 self.status = format!("{} matches", hits.len());
@@ -4327,25 +4378,12 @@ impl CanvasApp {
         }
     }
 
-    /// Replaces the selection when it is a match of `find`, then selects the next match.
-    fn replace_next(&mut self, find: &str, replace: &str) {
-        let selected = self.para().and_then(|p| {
-            let (start, end) = p.selection()?;
-            Some(p.text()[start..end].eq_ignore_ascii_case(find))
-        });
-        if selected == Some(true) {
-            self.begin_edit(false);
-            self.insert(replace);
-        }
-        self.find(find, true);
-    }
-
     /// Replaces every match of `find` in the body paragraphs and table cells as one undo step.
     fn replace_all(&mut self, find: &str, replace: &str) {
         if find.is_empty() {
             return;
         }
-        let needle = find.to_ascii_lowercase();
+
         let mut count = 0;
         for at in self.doc.para_focuses() {
             let text = self
@@ -4353,8 +4391,7 @@ impl CanvasApp {
                 .para_at(at)
                 .map(ParaBlock::text)
                 .unwrap_or_default();
-            let text = text.to_ascii_lowercase();
-            let hits: Vec<usize> = text.match_indices(&needle).map(|(i, _)| i).collect();
+            let hits = self.matches_in(&text);
             // Back to front, so the offsets still to come stay valid.
             for &start in hits.iter().rev() {
                 if count == 0 {
@@ -4363,7 +4400,7 @@ impl CanvasApp {
                 }
                 count += 1;
                 let style = self.doc.para_at(at).map(|p| p.style_at(start + 1));
-                self.doc.delete(at, start, start + needle.len());
+                self.doc.delete(at, start, start + find.len());
                 self.doc
                     .insert(at, start, replace, &style.unwrap_or_default());
             }
@@ -4510,6 +4547,10 @@ impl CanvasApp {
         };
         let mut app = Self::new(docx, launch, (self.vt.term_w, self.vt.term_h));
         app.desktop_enabled = self.desktop_enabled;
+        app.theme.clone_from(&self.theme);
+        app.theme_id.clone_from(&self.theme_id);
+        app.show_mini_bar = self.show_mini_bar;
+        app.ruler_unit = self.ruler_unit;
         app.index = self.index.take();
         std::mem::swap(&mut app.clipboard, &mut self.clipboard);
         // The tracker knows which Kitty images are up; the first frame clears and resends them.
@@ -4544,6 +4585,7 @@ impl CanvasApp {
             Event::FocusLost => {
                 self.cancel_pan();
                 self.hover.clear();
+                self.divider.cancel();
             }
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
@@ -4558,6 +4600,26 @@ impl CanvasApp {
     /// none of it.
     pub fn paste(&mut self, text: &str) {
         self.pixel_dirty = true;
+        if self.confirm_spec().is_some() {
+            return;
+        }
+        if let Some(d) = &mut self.form_dialog {
+            return d.handle_paste(text);
+        }
+        if let Some(t) = &mut self.theme_picker {
+            let out = t.handle_paste(text);
+            return self.theme_result(out);
+        }
+        if let Some(pop) = &mut self.popover {
+            return pop.handle_paste(text);
+        }
+        if self.menu.is_none() && self.prompt.is_none() {
+            if let Some(bar) = &mut self.find_bar {
+                let action = bar.handle_paste(text);
+                return self.find_action(action);
+            }
+        }
+        self.mini_bar.dismiss();
         if self.menu.is_some() {
             return;
         }
@@ -4591,6 +4653,19 @@ impl CanvasApp {
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.dispatch_key(key);
         self.ensure_paginated();
+        if key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(
+                key.code,
+                KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+            )
+        {
+            self.show_selection();
+        }
     }
 
     fn dispatch_key(&mut self, key: KeyEvent) {
@@ -4599,16 +4674,72 @@ impl CanvasApp {
         if key.code == KeyCode::Esc {
             self.dragging = false;
             self.scroll_drag.cancel();
+            self.divider.cancel();
+        }
+        if !is_actionable_key(key) {
+            return;
+        }
+        if let Some(spec) = self.confirm_spec() {
+            let code = match spec.handle_key(key) {
+                bitefoundry_tui_chrome::ConfirmOutcome::Confirmed => self.confirm_key(),
+                bitefoundry_tui_chrome::ConfirmOutcome::Cancelled => KeyCode::Esc,
+                _ => return self.prompt_key(key),
+            };
+            return self.prompt_key(KeyEvent::from(code));
+        }
+        if let Some(d) = &mut self.form_dialog {
+            let out = d.handle_key(key);
+            return self.dialog_result(out);
+        }
+        if let Some(t) = &mut self.theme_picker {
+            let out = t.handle_key(key);
+            return self.theme_result(out);
+        }
+        if let Some(pop) = &mut self.popover {
+            let out = pop.handle_key(key);
+            return self.popover_result(out);
         }
         if let Some(menu) = &mut self.menu {
             let outcome = menu.state.handle_key(key);
             return self.menu_result(outcome);
         }
-        if !is_actionable_key(key) {
-            return;
-        }
-        if matches!(self.prompt, Some(Prompt::OpenConfirm(_))) {
-            return self.prompt_key(key);
+        if self.prompt.is_none() {
+            if self.find_bar.is_some() && key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('f' | 'F') => return self.dispatch_command(Cmd::Find),
+                    KeyCode::Char('h' | 'H') => return self.dispatch_command(Cmd::Replace),
+                    _ => {}
+                }
+            }
+            if let Some(bar) = &mut self.find_bar {
+                let action = bar.handle_key(key);
+                self.hangul_mode = bar.editor.hangul;
+                return self.find_action(action);
+            }
+            if self.ribbon.keytips.is_some() || key.code == KeyCode::F(12) {
+                use ribbon::KeyTipOutcome::*;
+                let outcome = self.ribbon.handle_keytip(key, &self.ribbon_snapshot());
+                return match outcome {
+                    Execute(cmd) => self.dispatch_command(cmd),
+                    OpenFileMenu => self.dispatch_command(Cmd::FileMenu),
+                    OpenOverflow => self.dispatch_command(Cmd::Overflow),
+                    _ => self.sync_ribbon(),
+                };
+            }
+            if self.panel == Some(Panel::Bookmarks) {
+                match key.code {
+                    KeyCode::Enter => return self.dispatch_command(Cmd::GoToBookmark),
+                    KeyCode::Up | KeyCode::Down => {
+                        return self.sidebar_move(if key.code == KeyCode::Up { -1 } else { 1 })
+                    }
+                    _ => {}
+                }
+            }
+            self.mini_bar.handle_key(key);
+            if key.code == KeyCode::Esc && self.ribbon.transient_open {
+                self.ribbon.close_transient();
+                return self.sync_ribbon();
+            }
         }
         let shift_space = key.code == KeyCode::Char(' ') && key.modifiers == KeyModifiers::SHIFT;
         if shift_space || key.code == KeyCode::F(2) {
@@ -4743,7 +4874,7 @@ impl CanvasApp {
             KeyCode::F(4) => self.resize_font(2),
             KeyCode::F(5) => self.toggle_fonts(),
             KeyCode::F(7) => self.toggle_styles(),
-            KeyCode::F(9) => self.toggle_palette(),
+            KeyCode::F(9) => self.dispatch_command(Cmd::CommandPalette),
             KeyCode::F(10) => self.reload_from_disk(),
             KeyCode::F(6) => {
                 self.cancel_pan();
@@ -4872,23 +5003,10 @@ impl CanvasApp {
                 self.prompt = Some(Prompt::SaveAs(name.unwrap_or_default()));
             }
             ('f', true) => self.toggle_fonts(),
-            ('f', false) => {
-                self.end_composition();
-                self.prompt = Some(Prompt::Find(String::new()));
-            }
-            ('h', _) => {
-                if self.locked(Change::Text) {
-                    return;
-                }
-                self.end_composition();
-                self.prompt = Some(Prompt::Replace {
-                    find: String::new(),
-                    replace: String::new(),
-                    editing_replace: false,
-                });
-            }
+            ('f', false) => self.dispatch_command(Cmd::Find),
+            ('h', _) => self.dispatch_command(Cmd::Replace),
             ('g', true) => self.toggle_panel(Panel::Stats),
-            ('p', true) => self.toggle_palette(),
+            ('p', true) => self.dispatch_command(Cmd::CommandPalette),
             ('p', false) => {
                 self.end_composition();
                 let pdf = self.path.as_ref().map(|p| p.with_extension("pdf"));
@@ -4966,6 +5084,7 @@ impl CanvasApp {
                         }
                     }
                 }
+                self.show_selection();
             }
             ('z', false) => self.undo(),
             ('y', _) | ('z', true) => self.redo(),
@@ -5014,20 +5133,14 @@ impl CanvasApp {
         })
     }
 
-    fn sidebar_target(&self, row: u16) -> Option<CanvasTarget> {
-        let (_, items, selected) = self.sidebar();
-        let index = usize::from(row.checked_sub(self.layout.drawer.y + 1)?)
-            + self.sidebar_offset(items.len(), selected);
+    fn sidebar_target(&self, index: usize) -> Option<CanvasTarget> {
+        let (_, items, _) = self.sidebar();
         let item = items.get(index)?;
         if let Some(picker) = &self.file_picker {
             let entries = picker.matches();
             let entry = entries.get(index)?;
             return Some(CanvasTarget::File(entry.path.clone(), entry.is_dir));
         }
-        let index = match self.panel {
-            Some(Panel::Comments | Panel::Notes | Panel::Revisions) => index.checked_sub(1)?,
-            _ => index,
-        };
         Some(CanvasTarget::Sidebar {
             index,
             jump: item.target,
@@ -5036,7 +5149,10 @@ impl CanvasApp {
 
     fn context_menu(&mut self, mouse: MouseEvent, sidebar: bool) {
         let target = if sidebar {
-            self.sidebar_target(mouse.row)
+            match self.hits.hit_ref(mouse.column, mouse.row) {
+                Some(ChromeHit::DrawerItem(i)) => self.sidebar_target(*i),
+                _ => None,
+            }
         } else {
             self.canvas_target(mouse)
         };
@@ -5120,7 +5236,7 @@ impl CanvasApp {
         }
         let action = item.label.as_str();
         match action {
-            PRINT => return self.print(),
+            PRINT => return self.dispatch_command(Cmd::Print),
             OPEN_APP => {
                 if let Some(status) = menu.open(
                     self.desktop_enabled,
@@ -5160,7 +5276,7 @@ impl CanvasApp {
                     }
                     Some(Panel::Palette(p)) => {
                         p.selected = index;
-                        return self.pick_command();
+                        return self.pick_command(false);
                     }
                     _ => {}
                 }
@@ -5170,14 +5286,14 @@ impl CanvasApp {
                             self.jump_to_focus(to);
                         }
                     }
-                    "Reply" => self.comment_action("[Reply]"),
-                    "Edit comment" => self.comment_action("[Edit]"),
-                    "Resolve / reopen" => self.comment_action("[Resolve]"),
-                    "Delete comment" => self.comment_action("[Del]"),
-                    "Edit note" => self.note_action("[Edit]"),
-                    "Delete note" => self.note_action("[Del]"),
-                    "Accept" => self.review(true, false),
-                    "Reject" => self.review(false, false),
+                    "Reply" => self.dispatch_command(Cmd::ReplyComment),
+                    "Edit comment" => self.dispatch_command(Cmd::EditComment),
+                    "Resolve / reopen" => self.dispatch_command(Cmd::ResolveComment),
+                    "Delete comment" => self.dispatch_command(Cmd::DeleteComment),
+                    "Edit note" => self.dispatch_command(Cmd::EditNote),
+                    "Delete note" => self.dispatch_command(Cmd::DeleteNote),
+                    "Accept" => self.dispatch_command(Cmd::Accept),
+                    "Reject" => self.dispatch_command(Cmd::Reject),
                     _ => {}
                 };
             }
@@ -5194,39 +5310,1536 @@ impl CanvasApp {
         }
         self.sdt = None;
         match action {
-            "Copy" => self.copy(),
-            "Cut" => self.ctrl_key('x', false),
-            "Paste" => self.ctrl_key('v', false),
-            "Select all" => self.ctrl_key('a', false),
-            "Add comment" => self.begin_comment(),
+            "Copy" => self.dispatch_command(Cmd::Copy),
+            "Cut" => self.dispatch_command(Cmd::Cut),
+            "Paste" => self.dispatch_command(Cmd::Paste),
+            "Select all" => self.dispatch_command(Cmd::SelectAll),
+            "Add comment" => self.dispatch_command(Cmd::AddComment),
             "Table actions" => {
                 self.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT))
             }
             "Enlarge" => self.resize_selected_image(1.1),
             "Shrink" => self.resize_selected_image(1.0 / 1.1),
-            "Delete image" => self.delete_forward(),
+            "Delete image" => self.dispatch_command(Cmd::DeleteImage),
             _ => {}
         }
     }
 
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        let pos = (mouse.column, mouse.row).into();
-        if mouse.kind == MouseEventKind::Moved {
-            self.chrome_dirty |= self
-                .hover
-                .set_pos_changed_target(Some((mouse.column, mouse.row)), &self.targets);
+    fn drawer_action(&mut self, label: &str) {
+        use Cmd::*;
+        let cmd = match (&self.panel, label) {
+            (Some(Panel::Bookmarks), "+Add") => AddBookmark,
+            (Some(Panel::Bookmarks), "Del") => DeleteBookmark,
+            (_, "Jump") => GoToBookmark,
+            (Some(Panel::Notes), "Edit") => EditNote,
+            (Some(Panel::Notes), "Del") => DeleteNote,
+            (_, "Rich") => return self.note_action("[Rich]"),
+            (_, "+Fn") => Footnote,
+            (_, "+En") => Endnote,
+            (_, "Acc") => Accept,
+            (_, "Rej") => Reject,
+            (_, "All✓") => AcceptAll,
+            (_, "All✗") => RejectAll,
+            (_, "+Add") => AddComment,
+            (_, "Reply") => ReplyComment,
+            (_, "Resolve") => ResolveComment,
+            (_, "Edit") => EditComment,
+            (_, "Del") => DeleteComment,
+            _ => return,
+        };
+        self.dispatch_command(cmd);
+    }
+
+    fn open_pop(&mut self, kind: PopoverKind) {
+        let mut pop = Popover::new(self.anchor, kind);
+        pop.editor.hangul = self.hangul_mode;
+        self.popover = Some(pop);
+    }
+
+    pub fn dispatch_command(&mut self, cmd: Cmd) {
+        use dialog::DialogKind as D;
+        use picker::PaletteAction as A;
+        use popover::{ColorTarget, FontTarget, PopoverKind as P, QuickMenu as Q};
+        use Cmd::*;
+        self.pixel_dirty = true;
+        self.end_composition();
+        if let Some(action) = self.author_input.take() {
+            return self.start_authoring(action);
+        }
+        let snap = self.ribbon_snapshot();
+        if let Some(reason) = snap.disabled_reason(cmd) {
+            if !(matches!(cmd, DrawerClose | DrawerWidth) && self.panel.is_some()) {
+                self.status = reason.into();
+                return;
+            }
+        }
+        let menu = |title: &str, entries| P::Menu {
+            title: title.into(),
+            entries,
+            selected: 0,
+            scroll: 0,
+        };
+        self.dialog_command = cmd;
+        match cmd {
+            FileMenu => self.open_pop(menu("File", ribbon::file_menu_entries(&snap))),
+            Title => self.open_pop(menu("Document", ribbon::title_menu_entries(&snap))),
+            Overflow => self.open_pop(menu("More", self.ribbon.overflow.clone())),
+            SelectTab(tab) => self.ribbon.select_tab(tab),
+            CollapseToggle => self.ribbon.set_pinned(false),
+            PinToggle => self.ribbon.set_pinned(!self.ribbon.pinned),
+            KeyTips => {
+                self.ribbon
+                    .handle_keytip(KeyEvent::from(KeyCode::F(12)), &snap);
+            }
+            CommandPalette => self.toggle_palette(),
+            OpenFile | Files => self.toggle_panel(Panel::Files),
+            BrowseFiles | RecentFiles | SearchFiles | ParentFolder => {
+                self.set_panel(Some(Panel::Files));
+                if let Some(p) = &mut self.file_picker {
+                    if cmd == ParentFolder {
+                        p.up();
+                    }
+                    if cmd == SearchFiles && p.mode != FilePickerMode::Search {
+                        p.toggle_mode();
+                    }
+                }
+            }
+            CopyPath => {
+                if let Some(path) = &self.path {
+                    self.osc52 = self
+                        .clipboard
+                        .copy(RichClip::from_plain(&path.display().to_string()));
+                }
+            }
+            NewDocument if !self.dirty() => match DocxDocument::create_blank() {
+                Ok(doc) => {
+                    self.replace_document(
+                        doc,
+                        PathBuf::new(),
+                        CanvasViewState::default(),
+                        "New document".into(),
+                    );
+                    self.path = None;
+                }
+                Err(e) => self.status = e.to_string(),
+            },
+            NewDocument => {
+                self.status = "Save the current draft before starting a new document".into()
+            }
+            Save => self.ctrl_key('s', false),
+            // Copy/export of live draft bytes needs the next ops integration.
+            SaveAs | SaveCopy => self.ctrl_key('s', true),
+            ExportMarkdown | ExportRtf | Merge | Sanitize | Fill => {
+                self.status = format!(
+                    "{} is unavailable in this editor",
+                    ribbon::command_meta(cmd, false).label
+                );
+            }
+            Quit | Close => self.ctrl_key('q', false),
+            ExportPdf => self.ctrl_key('p', false),
+            Reload => self.reload_from_disk(),
+            Print => self.print(),
+            TextViewer => self.dispatch_key(KeyEvent::from(KeyCode::F(6))),
+            Help => self.toggle_panel(Panel::Help),
+            Undo => self.undo(),
+            Redo => self.redo(),
+            Paste => self.paste_clipboard(false),
+            PasteText | PasteMatchDestination => self.paste_clipboard(true),
+            Cut => self.ctrl_key('x', false),
+            Copy => self.copy(),
+            SelectAll => self.ctrl_key('a', false),
+            FormatPainter => self.toggle_format_painter(),
+            FontPicker | EastAsianFont => self.open_pop(P::Font {
+                query: String::new(),
+                target: if cmd == FontPicker {
+                    FontTarget::Latin
+                } else {
+                    FontTarget::EastAsia
+                },
+                recent: vec![],
+                installed: self.families.clone(),
+                current: if cmd == FontPicker {
+                    self.style.font.clone()
+                } else {
+                    self.style.east_asia_font.clone()
+                },
+                selected: 0,
+                scroll: 0,
+            }),
+            FontSize => self.open_pop(P::FontSize {
+                current_half_pt: Some(snap.font_size_half_pt),
+                custom: String::new(),
+                selected: 0,
+            }),
+            GrowFont => self.resize_font(2),
+            ShrinkFont => self.resize_font(-2),
+            Bold => self.ctrl_key('b', false),
+            Italic => self.ctrl_key('i', false),
+            Underline => self.ctrl_key('u', false),
+            Strikethrough => self.ctrl_key('x', true),
+            DoubleStrike => self.start_authoring(A::DoubleStrike),
+            Subscript => self.toggle_vert_align(VertAlign::Subscript),
+            Superscript => self.toggle_vert_align(VertAlign::Superscript),
+            UnderlineStyle => self.open_pop(P::UnderlineStyle {
+                current: snap.underline_style,
+                selected: 0,
+            }),
+            TextColor | TextShading | PageColor => self.open_pop(P::ColorSwatch {
+                target: match cmd {
+                    PageColor => ColorTarget::PageBg,
+                    TextShading => ColorTarget::Shading,
+                    _ => ColorTarget::Text,
+                },
+                current_hex: snap.text_color,
+                recent: vec![],
+                custom_hex: String::new(),
+                selected: 0,
+            }),
+            Highlight => self.open_pop(P::HighlightSwatch {
+                current: snap.highlight,
+                selected: 0,
+            }),
+            ClearHighlight => self.start_authoring(A::ClearHighlight),
+            AllCaps => self.toggle_style(|r| r.caps, |r, on| r.caps = on),
+            SmallCaps => self.toggle_style(|r| r.small_caps, |r, on| r.small_caps = on),
+            ClearFormatting => self.ctrl_key(' ', false),
+            AlignLeft => self.set_align(ParagraphAlign::Left),
+            AlignCenter => self.set_align(ParagraphAlign::Center),
+            AlignRight => self.set_align(ParagraphAlign::Right),
+            Justify => self.set_align(ParagraphAlign::Justify),
+            Bullets => self.toggle_bullets(),
+            Numbering => self.cycle_numbering(),
+            ListPicker => self.open_pop(P::ListGallery {
+                current: self.list_kind(),
+                selected: 0,
+            }),
+            ListLevel => self.list_level(true),
+            ContinueList => self.set_list(self.list_kind(), None),
+            Indent => self.indent_by(360),
+            Outdent => self.indent_by(-360),
+            LineSpacing | ParagraphSpacing => self.open_pop(Q::LineSpacing.menu()),
+            ParagraphBox | ParagraphBorders | ParagraphShading | Tabs => {
+                if !self.locked(Change::Style) {
+                    self.prompt = Some(Prompt::ParagraphBox(String::new()));
+                }
+            }
+            StylePicker => {
+                if !self.locked(Change::Style) {
+                    let picker = picker::StylePicker::new(
+                        self.docx.styles(),
+                        self.docx.char_styles(),
+                        self.para().and_then(|p| p.style_id.as_deref()),
+                    );
+                    self.open_pop(P::Styles {
+                        tab: popover::StyleGalleryTab::Paragraph,
+                        query: String::new(),
+                        entries: picker.entries,
+                        selected: picker.selected,
+                        scroll: 0,
+                    });
+                }
+            }
+            Find | Replace => {
+                if cmd == Replace && self.locked(Change::Text) {
+                    return;
+                }
+                let bar = self.find_bar.get_or_insert_default();
+                bar.editor.hangul = self.hangul_mode;
+                bar.editor.flush();
+                bar.editor.caret = bar.query.len();
+                bar.show_replace = cmd == Replace;
+                bar.in_replace = false;
+                self.mini_bar.dismiss();
+            }
+            PageBreak => self.toggle_page_break(),
+            InsertTable => self.open_pop(P::table()),
+            RemoveLink => self.set_hyperlink(""),
+            RefreshFields | UpdateToc => self.start_authoring(A::Refresh),
+            InsertToc => {
+                if self.locked(Change::Structure) {
+                    return;
+                }
+                self.review_edit(
+                    DocEdit::InsertToc {
+                        after_path: Some(self.live_path(self.focus())),
+                        min_level: 1,
+                        max_level: 3,
+                        use_hyperlinks: true,
+                    },
+                    "Contents inserted".into(),
+                    "Contents",
+                );
+            }
+            HeaderFooter | Header | Footer => self.open_pop(Q::HeaderFooterSlot.menu()),
+            PageNumber => self.open_pop(Q::PageNumber.menu()),
+            Notes => self.toggle_panel(Panel::Notes),
+            EditNote => self.note_action("[Edit]"),
+            DeleteNote => self.note_action("[Del]"),
+            SetSdtValue | NextControl => self.next_sdt(1),
+            Margins => self.open_pop(Q::Margins.menu()),
+            PaperSize => self.open_pop(Q::Paper.menu()),
+            Orientation => self.open_pop(Q::Orientation.menu()),
+            Columns => self.open_pop(Q::Columns.menu()),
+            InsertSection => self.open_pop(Q::Breaks.menu()),
+            DeleteSection => self.start_authoring(A::DeleteSection),
+            Comments => self.toggle_panel(Panel::Comments),
+            ReplyComment => self.comment_action("[Reply]"),
+            EditComment => self.comment_action("[Edit]"),
+            ResolveComment | ReopenComment => self.comment_action("[Resolve]"),
+            DeleteComment => self.comment_action("[Del]"),
+            NextComment | PreviousComment | PreviousRevision | NextRevision => {
+                let comment = matches!(cmd, NextComment | PreviousComment);
+                self.set_panel(Some(if comment {
+                    Panel::Comments
+                } else {
+                    Panel::Revisions
+                }));
+                self.sidebar_move(if matches!(cmd, NextComment | NextRevision) {
+                    1
+                } else {
+                    -1
+                });
+                self.sidebar_click(if comment {
+                    self.comment_selected
+                } else {
+                    self.rev_selected
+                });
+            }
+            TrackChanges => self.toggle_track_changes(),
+            TrackFile => self.start_authoring(A::TrackFile),
+            Revisions => self.toggle_panel(Panel::Revisions),
+            Accept | AcceptNext | AcceptAll | Reject | RejectNext | RejectAll => self.review(
+                matches!(cmd, Accept | AcceptNext | AcceptAll),
+                matches!(cmd, AcceptAll | RejectAll),
+            ),
+            MarkupMenu => self.open_pop(P::MarkupMenu {
+                current: self.doc.markup,
+                selected: 0,
+            }),
+            SimpleMarkup | AllMarkup | NoMarkup | OriginalMarkup => self.set_markup(match cmd {
+                SimpleMarkup => MarkupView::Simple,
+                AllMarkup => MarkupView::All,
+                NoMarkup => MarkupView::NoMarkup,
+                _ => MarkupView::Original,
+            }),
+            Stats | Inspect => self.toggle_panel(Panel::Stats),
+            Protection => self.open_pop(Q::Protection.menu()),
+            ToggleView => self.toggle_view(),
+            ViewPaginated | ViewContinuous | PrintPreview => {
+                if snap.paginated == (cmd == ViewContinuous) {
+                    self.toggle_view();
+                }
+            }
+            NextPage => self.page(1),
+            PreviousPage => self.page(-1),
+            HangulToggle => self.toggle_hangul(),
+            ZoomIn => self.zoom(1),
+            ZoomOut => self.zoom(-1),
+            ZoomReset => self.set_zoom(100),
+            ZoomMenu => self.open_pop(P::ZoomMenu {
+                mode: self.zoom_mode,
+                current_pct: self.zoom_pct(),
+                custom: String::new(),
+                selected: 0,
+            }),
+            FitWidth => self.set_zoom_mode(ZoomMode::FitWidth),
+            FitPage => self.set_zoom_mode(ZoomMode::FitPage),
+            RepeatFit => self.set_zoom_mode(self.zoom_mode),
+            RulerUnit => {
+                self.ruler_unit = if self.ruler_unit == chrome_contract::RulerUnit::Cm {
+                    chrome_contract::RulerUnit::Inch
+                } else {
+                    chrome_contract::RulerUnit::Cm
+                }
+            }
+            ShowRuler => {
+                self.show_ruler = !self.show_ruler;
+                self.resize(self.vt.term_w, self.vt.term_h);
+            }
+            MiniBar => {
+                self.show_mini_bar = !self.show_mini_bar;
+                self.show_selection();
+            }
+            ShowInvisibles => self.dispatch_key(KeyEvent::from(KeyCode::F(8))),
+            DarkPaper => self.dispatch_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT)),
+            Theme => {
+                self.theme_picker = Some(ThemePickerState::new(
+                    bitefoundry_theme::ThemeCatalog {
+                        entries: bitefoundry_theme::builtin_entries(),
+                    },
+                    &self.theme_id,
+                ))
+            }
+            Outline => self.toggle_panel(Panel::Outline),
+            Bookmarks => self.toggle_panel(Panel::Bookmarks),
+            GoToBookmark => {
+                if self.panel == Some(Panel::Bookmarks) {
+                    self.sidebar_click(self.bookmark_selected);
+                } else {
+                    self.set_panel(Some(Panel::Bookmarks));
+                }
+            }
+            DeleteBookmark if self.panel == Some(Panel::Bookmarks) => {
+                if self.locked(Change::Structure) {
+                    return;
+                }
+                if let Some(b) = self.docx.bookmarks().get(self.bookmark_selected) {
+                    self.review_edit(
+                        DocEdit::DeleteBookmark {
+                            name: b.name.clone(),
+                        },
+                        "Bookmark deleted".into(),
+                        "Bookmark",
+                    );
+                    self.bookmark_selected = self
+                        .bookmark_selected
+                        .min(self.docx.bookmarks().len().saturating_sub(1));
+                }
+            }
+            DeleteBookmark => self.start_authoring(A::DeleteBookmark),
+            DrawerWidth => {
+                self.drawer_width = Some(rail::default_drawer_width(self.vt.term_w));
+                self.resize(self.vt.term_w, self.vt.term_h);
+            }
+            DrawerClose => self.set_panel(None),
+            ScrollHome => {
+                self.scroll_x_px = 0;
+                self.vt.scroll_y_px = 0;
+                self.clamp_scroll();
+            }
+            RowBelow | DeleteRow | ColumnRight | DeleteColumn | MergeCells | SplitCells
+            | CellAlign | CellFill => {
+                if !self.locked(Change::Structure) {
+                    self.table_action(match cmd {
+                        RowBelow => 'r',
+                        DeleteRow => 'd',
+                        ColumnRight => 'c',
+                        DeleteColumn => 'x',
+                        MergeCells => 'm',
+                        SplitCells => 'p',
+                        CellAlign => 'v',
+                        _ => 'h',
+                    });
+                }
+            }
+            RowAbove | ColumnLeft if snap.in_table && !self.locked(Change::Structure) => {
+                self.begin_edit(false);
+                if cmd == RowAbove {
+                    self.doc.table_add_row(self.active, self.cell.0);
+                } else {
+                    self.doc.table_add_col(self.active, self.cell.1);
+                }
+                self.after_move();
+            }
+            DeleteImage => {
+                if !self.locked(Change::Structure) {
+                    self.delete_selected_image();
+                }
+            }
+            ReplaceImage => self.start_authoring(A::ReplaceImage),
+            DeleteEquation => self.start_authoring(A::DeleteEquation),
+            DeleteTextbox => self.start_authoring(A::DeleteTextbox),
+            DeleteChart => self.start_authoring(A::DeleteChart),
+            EditTextbox => self.start_authoring(A::EditTextbox),
+            _ => {
+                let kind = match cmd {
+                    Properties => D::DocumentProperties,
+                    Unprotect | RestrictEditing => D::Protection,
+                    Preferences => D::Preferences,
+                    LetterSpacing => D::LetterSpacing,
+                    RestartList => D::RestartList,
+                    NewStyle | UpsertStyle => D::StyleEditor,
+                    Defaults => D::DocDefaults,
+                    PageJump | GoTo | PageList => D::GoTo,
+                    InsertImage | InlineImage => D::InsertImage,
+                    ImageSize => D::ResizeImage,
+                    InsertTextbox => D::Textbox,
+                    InsertChart | UpdateChart | ChartTitle | ChartSource => D::ChartData,
+                    InsertEquation | EditEquation => D::Equation,
+                    Hyperlink => D::Hyperlink,
+                    AddBookmark => D::Bookmark,
+                    InsertField | DateTime | CrossReference => D::InsertField,
+                    Footnote | Endnote => D::Note,
+                    InsertSdt => D::ContentControl,
+                    AddComment => D::Comment,
+                    PageSetup | PageDecorations | LineNumbers | VerticalAlign | PageBorders
+                    | PageNumberFormat => D::PageSetup,
+                    Watermark => D::Watermark,
+                    TableProperties | ColumnWidth => D::TableProps,
+                    RowHeight | RepeatHeader | AllowRowSplit => D::RowProps,
+                    CellMargins | CellNoWrap | CellDirection | CellBorders => D::CellProps,
+                    _ => {
+                        self.status = format!(
+                            "{} is unavailable in this editor",
+                            ribbon::command_meta(cmd, false).label
+                        );
+                        return;
+                    }
+                };
+                self.open_dialog(kind);
+            }
+        }
+        if !matches!(cmd, SelectTab(_) | PinToggle | CollapseToggle | KeyTips) {
+            self.ribbon.close_transient();
+        }
+        self.sync_ribbon();
+        self.ensure_paginated();
+    }
+
+    fn set_markup(&mut self, view: MarkupView) {
+        self.doc.set_markup(view);
+        self.paginated = None;
+        self.scroll_to_caret();
+    }
+
+    fn popover_result(&mut self, out: PopoverOutcome) {
+        use popover::{ColorTarget, FontTarget, Ink};
+        use PopoverChoice::*;
+        if out == PopoverOutcome::Pending {
             return;
         }
-        self.pixel_dirty = true;
-        if !matches!(
-            mouse.kind,
-            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
-        ) || !self.layout.doc.contains(pos)
+        self.popover = None;
+        let PopoverOutcome::Selected(choice) = out else {
+            return;
+        };
+        if matches!(
+            choice,
+            Margins(_)
+                | Paper(_)
+                | Landscape(_)
+                | Columns(_)
+                | Section(_)
+                | PageNumber(_)
+                | Slot(_)
+        ) && self.locked(Change::Structure)
         {
-            self.clicks.reset();
+            return;
+        }
+        match choice {
+            Command(cmd) => self.dispatch_command(cmd),
+            Font { target, family } => self.apply_style(|r| {
+                if target != FontTarget::EastAsia {
+                    r.font.clone_from(&family);
+                }
+                if target != FontTarget::Latin {
+                    r.east_asia_font.clone_from(&family);
+                }
+            }),
+            FontSize(v) => self.apply_style(|r| r.font_size_half_pt = Some(v)),
+            Style(entry) => self.apply_entry(entry),
+            EditStyle(entry) => {
+                self.open_dialog(DialogKind::StyleEditor);
+                if let Some(d) = &mut self.form_dialog {
+                    d.preset("ID", &entry.id);
+                    d.preset("Name", &entry.name);
+                    select_field(d, "Kind", entry.character as usize);
+                }
+            }
+            Color(target, ink) => {
+                let hex = match ink {
+                    Ink::Rgb(s) => Some(s),
+                    _ => None,
+                };
+                match target {
+                    ColorTarget::Text => self.apply_style(|r| r.color.clone_from(&hex)),
+                    ColorTarget::Shading => self.apply_style(|r| r.shading.clone_from(&hex)),
+                    ColorTarget::PageBg | ColorTarget::Border => {
+                        if self.locked(Change::Structure) {
+                            return;
+                        }
+                        let edit = DocEdit::SetPageDecorations {
+                            section_index: None,
+                            page_borders: PropChange::Keep,
+                            page_background: hex.map_or(PropChange::Clear, PropChange::Set),
+                            vertical_align: PropChange::Keep,
+                            line_numbering: PropChange::Keep,
+                        };
+                        self.review_edit(edit, "Page color updated".into(), "Page color");
+                    }
+                }
+            }
+            Highlight(v) => self.apply_style(|r| r.highlight = Some(v.clone())),
+            Underline(v) => self.apply_style(|r| {
+                r.underline = v != "none";
+                r.underline_style = Some(v.clone());
+            }),
+            List(kind) => self.set_list(kind, None),
+            InsertTable { rows, cols } => {
+                if !self.locked(Change::Structure) {
+                    self.insert_table(&format!("{rows}x{cols}"));
+                }
+            }
+            Zoom(mode) => self.set_zoom_mode(mode),
+            Markup(view) => self.set_markup(view),
+            Margins(_) | Paper(_) | Landscape(_) | Columns(_) => {
+                let now = self.docx.page_setup();
+                let landscape = if let Landscape(l) = choice {
+                    l
+                } else {
+                    now.landscape
+                };
+                let (w, h) = if let Paper(p) = choice {
+                    let (w, h) = p.mm();
+                    (twips(w), twips(h))
+                } else {
+                    (
+                        now.width_twips.min(now.height_twips),
+                        now.width_twips.max(now.height_twips),
+                    )
+                };
+                let (w, h) = if landscape { (h, w) } else { (w, h) };
+                let [top, right, bottom, left] = if let Margins(m) = choice {
+                    m.map(|v| Some(twips(v)))
+                } else {
+                    [None; 4]
+                };
+                let edit = if let Columns(num) = choice {
+                    DocEdit::SetSectionColumns {
+                        section_index: None,
+                        columns: bitefoundry_docx::SectionColumns {
+                            num,
+                            equal_width: true,
+                            cols: vec![],
+                            ..now.columns.clone()
+                        },
+                    }
+                } else {
+                    DocEdit::SetPageSetup {
+                        section_index: None,
+                        width_twips: Some(w),
+                        height_twips: Some(h),
+                        landscape: Some(landscape),
+                        margin_top_twips: top.map(|v| v as i32),
+                        margin_right_twips: right,
+                        margin_bottom_twips: bottom.map(|v| v as i32),
+                        margin_left_twips: left,
+                        margin_header_twips: None,
+                        margin_footer_twips: None,
+                        margin_gutter_twips: None,
+                        different_first_page: None,
+                        page_num_start: PropChange::Keep,
+                        page_num_fmt: PropChange::Keep,
+                    }
+                };
+                self.review_edit(edit, "Page setup updated".into(), "Page setup");
+            }
+            Section(break_type) => {
+                self.review_edit(
+                    DocEdit::InsertSectionBreak {
+                        after_path: self.live_path(self.focus()),
+                        break_type,
+                    },
+                    "Break inserted".into(),
+                    "Section",
+                );
+            }
+            LineSpacing(line) => {
+                if !self.locked(Change::Format) {
+                    self.format_active(|p| {
+                        let s = p.spacing.get_or_insert_default();
+                        s.line = Some(line);
+                        s.line_rule = Some("auto".into());
+                    });
+                }
+            }
+            PageNumber(style) => self.set_header_footer(if style == PageNumberStyle::PageOfTotal {
+                "footer page-of-total"
+            } else {
+                "footer page"
+            }),
+            Slot(slot) => self.begin_story(
+                self.docx.sections().len().saturating_sub(1),
+                if self.dialog_command == Cmd::Footer {
+                    HeaderFooterKind::Footer
+                } else {
+                    HeaderFooterKind::Header
+                },
+                slot,
+            ),
+            Protection(kind) => {
+                self.open_dialog(DialogKind::Protection);
+                if let Some(d) = &mut self.form_dialog {
+                    select_field(
+                        d,
+                        "Restriction",
+                        match kind {
+                            Some(ProtectionKind::ReadOnly) => 0,
+                            Some(ProtectionKind::Comments) => 1,
+                            Some(ProtectionKind::TrackedChanges) => 2,
+                            Some(ProtectionKind::Forms) => 3,
+                            _ => 4,
+                        },
+                    );
+                }
+            }
+            Tab(align) => self.active_tab_align = align,
+        }
+    }
+
+    fn open_dialog(&mut self, kind: DialogKind) {
+        use DialogKind::*;
+        let change = match kind {
+            GoTo | Preferences | Protection | SignedSave => None,
+            Comment => Some(Change::Comment),
+            StyleEditor | DocDefaults => Some(Change::Style),
+            LetterSpacing | Hyperlink => Some(Change::Format),
+            _ => Some(Change::Structure),
+        };
+        if change.is_some_and(|c| self.locked(c)) {
+            return;
+        }
+        let mut d = FormDialog::new(kind);
+        let cmd = self.dialog_command;
+        let path = self.live_path(self.focus());
+        match kind {
+            DocumentProperties => d = FormDialog::properties(&self.docx.core_properties()),
+            Protection if cmd == Cmd::Unprotect => select_field(&mut d, "Restriction", 4),
+            Preferences => {
+                d.preset("Theme ID", &self.theme_id);
+                select_field(
+                    &mut d,
+                    "Ruler",
+                    (self.ruler_unit == RulerUnit::Inch) as usize,
+                );
+                for (name, value) in [
+                    ("Dark paper", self.dark_paper),
+                    ("Show mini-bar", self.show_mini_bar),
+                    ("Ctrl+= for subscript", self.legacy_ctrl_equals_subscript),
+                ] {
+                    d.field_mut(name).kind = dialog::FieldKind::Checkbox(value);
+                }
+            }
+            Watermark => {
+                if let Some(mark) = self.docx.watermark() {
+                    d.preset("Text", &mark.text);
+                    d.preset("Font", mark.font.as_deref().unwrap_or_default());
+                    d.preset("Color", mark.color.as_deref().unwrap_or_default());
+                    d.field_mut("Diagonal").kind = dialog::FieldKind::Checkbox(mark.diagonal);
+                    d.field_mut("Semitransparent").kind =
+                        dialog::FieldKind::Checkbox(mark.semitransparent);
+                }
+            }
+            PageSetup => {
+                let now = self.docx.page_setup();
+                let m = &now.margins;
+                d.preset("Section", &self.docx.sections().len().max(1).to_string());
+                for (label, v) in [
+                    ("Top", m.top_twips.max(0) as u32),
+                    ("Right", m.right_twips),
+                    ("Bottom", m.bottom_twips.max(0) as u32),
+                    ("Left", m.left_twips),
+                    ("Header", m.header_twips),
+                    ("Footer", m.footer_twips),
+                    ("Gutter", m.gutter_twips),
+                    ("Gap", now.columns.space_twips),
+                ] {
+                    d.preset(label, &format!("{:.2}", v as f64 * 25.4 / 1440.));
+                }
+                d.preset("Columns", &now.columns.num.max(1).to_string());
+                let paper = dialog::Paper::ALL
+                    .iter()
+                    .position(|p| {
+                        twips(p.mm().0).abs_diff(now.width_twips.min(now.height_twips)) <= 1
+                            && twips(p.mm().1).abs_diff(now.width_twips.max(now.height_twips)) <= 1
+                    })
+                    .unwrap_or_default();
+                select_field(&mut d, "Paper", paper);
+                select_field(&mut d, "Orientation", now.landscape as usize);
+                select_field(
+                    &mut d,
+                    "Vertical alignment",
+                    now.vertical_align
+                        .unwrap_or(bitefoundry_docx::PageVerticalAlign::Top)
+                        as usize,
+                );
+                for (label, b) in [
+                    ("Column separator", now.columns.sep),
+                    ("Line numbers", now.line_numbering.is_some()),
+                    ("Different first page", now.different_first_page),
+                ] {
+                    d.field_mut(label).kind = dialog::FieldKind::Checkbox(b);
+                }
+            }
+            ChartData => {
+                if let Some(chart) = self.docx.charts().iter().find(|c| c.para_path == path) {
+                    d = FormDialog::chart(chart);
+                } else {
+                    self.status = "Select a paragraph containing a chart to edit its data".into();
+                    return;
+                }
+            }
+            Equation if cmd == Cmd::EditEquation => {
+                if let Some(e) = self.docx.equations().iter().find(|e| e.para_path == path) {
+                    d.preset("LaTeX", &e.latex);
+                }
+            }
+            ResizeImage => {
+                if let Some(img) = self
+                    .doc
+                    .para(self.active)
+                    .and_then(|p| p.images.get(self.image?))
+                {
+                    d.preset("Width", &format!("{:.2}", img.width_emu as f64 / 36000.));
+                    d.preset("Height", &format!("{:.2}", img.height_emu as f64 / 36000.));
+                    d.preset("Alt text", img.name.as_deref().unwrap_or_default());
+                }
+            }
+            Comment => {
+                if self.locked(Change::Comment) {
+                    return;
+                }
+                d.preset("Author", &self.author);
+            }
+            Note => select_field(&mut d, "Kind", (cmd == Cmd::Endnote) as usize),
+            Hyperlink => {
+                if let Some(target) = &self.style.hyperlink {
+                    d.preset("Target", target);
+                }
+            }
+            InsertField | GoTo => {
+                d.bookmarks(
+                    self.docx
+                        .bookmarks()
+                        .iter()
+                        .map(|b| b.name.clone())
+                        .collect(),
+                );
+                if cmd == Cmd::CrossReference {
+                    select_field(&mut d, "Field", 1);
+                }
+            }
+            _ => {}
+        }
+        d.editor.hangul = self.hangul_mode;
+        self.form_dialog = Some(d);
+    }
+
+    fn dialog_result(&mut self, out: DialogOutcome) {
+        match out {
+            DialogOutcome::Pending => return,
+            DialogOutcome::Cancelled => {}
+            DialogOutcome::Submitted(result) => {
+                if let Err(e) = self.apply_form(*result) {
+                    self.status = e.clone();
+                    if let Some(d) = self.form_dialog.as_mut() {
+                        d.set_error(d.fields[d.focus].label, e);
+                    }
+                    return;
+                }
+            }
+        }
+        self.form_dialog = None;
+    }
+
+    fn apply_form(&mut self, result: DialogResult) -> Result<(), String> {
+        use bitefoundry_docx::{
+            DocumentProtection, LineNumbering, PageBorders, ParagraphSpacing, RowHeight,
+            SectionColumns, StyleParaProps, TableWidth,
+        };
+        use DialogResult::*;
+        use PropChange::{Clear, Keep, Set};
+        let mut opts = self.edit_options();
+        let focus = self.focus();
+        let path = self.live_path(focus);
+        let at_char = Some(self.at_char(focus, self.caret()));
+        let table = || {
+            path.split_once("/tr[")
+                .map(|(p, _)| p.to_string())
+                .ok_or("Select a table cell")
+        };
+        let emu = |mm: f64| (mm * 36000.).round() as u64;
+        let spacing = |line: Option<u32>| {
+            line.map(|line| ParagraphSpacing {
+                line: Some(line),
+                line_rule: Some("auto".into()),
+                ..Default::default()
+            })
+        };
+        let edit = match result {
+            Properties(changes) => {
+                let mut p = self.docx.core_properties();
+                for (key, change) in changes {
+                    let field = match key {
+                        "title" => &mut p.title,
+                        "creator" => &mut p.creator,
+                        "subject" => &mut p.subject,
+                        "keywords" => &mut p.keywords,
+                        "description" => &mut p.description,
+                        "last_modified_by" => &mut p.last_modified_by,
+                        "category" => &mut p.category,
+                        "content_status" => &mut p.content_status,
+                        "created" => &mut p.created,
+                        "modified" => &mut p.modified,
+                        "revision" => &mut p.revision,
+                        _ => continue,
+                    };
+                    match change {
+                        Keep => {}
+                        Set(v) => *field = Some(v),
+                        Clear => *field = None,
+                    }
+                }
+                DocEdit::SetCoreProperties(p)
+            }
+            Protection {
+                kind,
+                force_unprotect,
+            } => {
+                if self.docx.protection().is_some() && !force_unprotect {
+                    return Err("Confirm replacement of existing protection".into());
+                }
+                opts.force_unprotect = force_unprotect;
+                DocEdit::SetDocumentProtection {
+                    protection: kind.map(|kind| DocumentProtection {
+                        kind,
+                        enforced: true,
+                        formatting: false,
+                    }),
+                }
+            }
+            SignedSave(_) => return Err("Choose Save As to save a copy".into()),
+            PageSetup {
+                scope_all,
+                section_index,
+                paper,
+                landscape,
+                margins_mm,
+                gutter_mm,
+                hdr_mm,
+                ftr_mm,
+                columns,
+                gap_mm,
+                col_sep,
+                v_align,
+                line_numbers,
+                borders,
+                page_bg,
+                different_first,
+            } => {
+                let (w, h) = paper.mm();
+                let (w, h) = if landscape { (h, w) } else { (w, h) };
+                let [top, right, bottom, left] = margins_mm.map(twips);
+                let sections = if scope_all {
+                    0..self.docx.sections().len().max(1)
+                } else {
+                    section_index..section_index + 1
+                };
+                for i in sections {
+                    let section_index = Some(i);
+                    self.apply_semantic_edit(DocEdit::SetPageSetup {
+                        section_index,
+                        width_twips: Some(twips(w)),
+                        height_twips: Some(twips(h)),
+                        landscape: Some(landscape),
+                        margin_top_twips: Some(top as i32),
+                        margin_right_twips: Some(right),
+                        margin_bottom_twips: Some(bottom as i32),
+                        margin_left_twips: Some(left),
+                        margin_header_twips: Some(twips(hdr_mm)),
+                        margin_footer_twips: Some(twips(ftr_mm)),
+                        margin_gutter_twips: Some(twips(gutter_mm)),
+                        different_first_page: Some(different_first),
+                        page_num_start: Keep,
+                        page_num_fmt: Keep,
+                    })?;
+                    self.apply_semantic_edit(DocEdit::SetSectionColumns {
+                        section_index,
+                        columns: SectionColumns {
+                            num: columns,
+                            equal_width: true,
+                            space_twips: twips(gap_mm),
+                            sep: col_sep,
+                            cols: vec![],
+                        },
+                    })?;
+                    let page_borders = map_change(borders.clone(), |color| {
+                        let side = Some(border(color));
+                        PageBorders {
+                            top: side.clone(),
+                            right: side.clone(),
+                            bottom: side.clone(),
+                            left: side,
+                            ..Default::default()
+                        }
+                    });
+                    self.apply_semantic_edit(DocEdit::SetPageDecorations {
+                        section_index,
+                        page_borders,
+                        page_background: page_bg.clone(),
+                        vertical_align: Set(v_align),
+                        line_numbering: if line_numbers {
+                            Set(LineNumbering {
+                                count_by: Some(1),
+                                ..Default::default()
+                            })
+                        } else {
+                            Clear
+                        },
+                    })?;
+                }
+                self.status = "Page setup updated".into();
+                return Ok(());
+            }
+            TableProps {
+                align,
+                indent_mm,
+                width_mm,
+                fixed,
+                borders,
+                shading,
+                margins_mm,
+            } => {
+                let table_path = table()?;
+                if !width_mm.is_keep() {
+                    self.apply_semantic_edit(DocEdit::SetTableLayout {
+                        table_path: table_path.clone(),
+                        width: match width_mm {
+                            Set(mm) => Some(TableWidth::Dxa(twips(mm))),
+                            _ => None,
+                        },
+                        col_widths_dxa: None,
+                    })?;
+                }
+                DocEdit::SetTableProps {
+                    table_path,
+                    tbl_style: None,
+                    tbl_look: None,
+                    borders: Some(map_change(borders, cell_borders)),
+                    shading: Some(shading),
+                    align: Some(align),
+                    indent_dxa: Some(map_change(indent_mm, |v| (v * 1440. / 25.4).round() as i32)),
+                    cell_margins: cell_margins(margins_mm),
+                    layout_fixed: fixed,
+                }
+            }
+            RowProps {
+                height_mm,
+                rule,
+                repeat,
+                allow_split,
+            } => DocEdit::SetTableRowProps {
+                table_path: table()?,
+                row: self.cell.0 + 1,
+                height: Some(map_change(height_mm, |v| RowHeight {
+                    val_twips: twips(v),
+                    rule,
+                })),
+                cant_split: allow_split.map(|b| !b),
+                tbl_header: repeat,
+            },
+            CellProps {
+                margins_mm,
+                v_align,
+                direction,
+                no_wrap,
+                shading,
+                borders,
+            } => DocEdit::TableStyleCell {
+                cell_path: path
+                    .rsplit_once("/p[")
+                    .ok_or("Select a cell")?
+                    .0
+                    .to_string(),
+                shading,
+                v_align,
+                borders: match borders {
+                    Keep => None,
+                    Clear => Some(Default::default()),
+                    Set(v) => Some(cell_borders(v)),
+                },
+                margins: cell_margins(margins_mm),
+                text_direction: Some(direction),
+                no_wrap,
+            },
+            Watermark {
+                section_index,
+                text,
+                font,
+                color,
+                diagonal,
+                semitransparent,
+                clear,
+            } => DocEdit::SetWatermark {
+                section_index,
+                action: if clear {
+                    WatermarkAction::Clear
+                } else {
+                    WatermarkAction::Set(WatermarkSpec {
+                        text,
+                        font,
+                        color,
+                        diagonal,
+                        semitransparent,
+                    })
+                },
+            },
+            UpsertStyle {
+                style_id,
+                name,
+                is_character,
+                based_on,
+                next,
+                is_default,
+                quick_format,
+                bold,
+                italic,
+                underline,
+                settings: v,
+            } => DocEdit::UpsertStyle {
+                style_id,
+                name,
+                is_character,
+                based_on,
+                next,
+                is_default,
+                quick_format,
+                para_props: (!is_character).then(|| {
+                    Box::new(StyleParaProps {
+                        align: v.align,
+                        spacing: spacing(v.line),
+                        ..Default::default()
+                    })
+                }),
+                run_props: Some(Box::new(StyledRunInput {
+                    bold: bold.unwrap_or(false),
+                    italic: italic.unwrap_or(false),
+                    underline: underline.unwrap_or(false),
+                    font: v.font,
+                    east_asia_font: v.east_asia_font,
+                    font_size_half_pt: v.font_size_half_pt,
+                    color: v.color,
+                    ..Default::default()
+                })),
+            },
+            SetDocDefaults(v) => DocEdit::SetDocDefaults {
+                font: v.font,
+                east_asia_font: v.east_asia_font,
+                font_size_half_pt: v.font_size_half_pt,
+                color: v.color,
+                align: v.align,
+                spacing: spacing(v.line),
+            },
+            ChartData {
+                title,
+                categories,
+                series,
+                workbook,
+                replace_workbook,
+            } => {
+                let chart = self
+                    .docx
+                    .charts()
+                    .iter()
+                    .find(|c| c.para_path == path)
+                    .ok_or("Select a chart")?;
+                let bytes = if replace_workbook {
+                    Some(
+                        std::fs::read(
+                            crate::ops::PathScope::default()
+                                .resolve(&workbook.ok_or("Choose a workbook")?)
+                                .map_err(|e| e.to_string())?,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                DocEdit::UpdateChart {
+                    target: chart.target.clone(),
+                    title: Some(title),
+                    categories: Some(categories),
+                    series: Some(series),
+                    embedded_xlsx_bytes: bytes,
+                }
+            }
+            Equation { latex, display } if self.dialog_command == Cmd::InsertEquation => {
+                DocEdit::InsertEquation {
+                    path,
+                    latex,
+                    display,
+                }
+            }
+            Equation { latex, .. } => DocEdit::SetEquation {
+                target: self
+                    .docx
+                    .equations()
+                    .iter()
+                    .find(|e| e.para_path == path)
+                    .ok_or("Select an equation")?
+                    .target
+                    .clone(),
+                latex,
+            },
+            Hyperlink {
+                display,
+                target,
+                remove,
+            } => {
+                if self.locked(Change::Text) {
+                    return Err(self.status.clone());
+                }
+                if !display.is_empty() && !remove {
+                    self.begin_edit(false);
+                    let old = self.style.hyperlink.replace(target);
+                    self.insert(&display);
+                    self.style.hyperlink = old;
+                } else {
+                    self.set_hyperlink(if remove { "" } else { &target });
+                }
+                return Ok(());
+            }
+            Bookmark(name) => {
+                let slices = self.selected_slices();
+                let (start_path, start_char, end_path, end_char) =
+                    match (slices.first(), slices.last()) {
+                        (Some(&(a, start, _)), Some(&(b, _, end))) => (
+                            self.live_path(a),
+                            Some(self.at_char(a, start)),
+                            (a != b).then(|| self.live_path(b)),
+                            Some(self.at_char(b, end)),
+                        ),
+                        _ => (path, at_char, None, at_char),
+                    };
+                DocEdit::AddBookmark {
+                    name,
+                    start_path,
+                    start_char,
+                    end_path,
+                    end_char,
+                }
+            }
+            InsertField {
+                instruction,
+                cached,
+            } => DocEdit::InsertField {
+                path,
+                at_char,
+                instruction,
+                cached_result: (!cached.is_empty()).then_some(cached),
+            },
+            Textbox {
+                text,
+                wrap,
+                width_mm,
+                height_mm,
+            } => DocEdit::InsertTextbox {
+                path,
+                paragraphs: text.lines().map(String::from).collect(),
+                width_emu: emu(width_mm),
+                height_emu: emu(height_mm),
+                x_emu: 0,
+                y_emu: 0,
+                wrap,
+                fill_color: None,
+                border_color: None,
+            },
+            InsertImage {
+                path: file,
+                alt,
+                width_mm,
+                height_mm,
+                lock_aspect,
+            } => {
+                let (_, image_bytes, name) = Self::read_image(&file).map_err(|e| e.to_string())?;
+                let (img, ext) = image::decode(&image_bytes)?;
+                let height = if lock_aspect {
+                    width_mm * img.height as f64 / img.width as f64
+                } else {
+                    height_mm
+                };
+                let alt_name = if alt.is_empty() { name } else { Some(alt) };
+                if self.dialog_command == Cmd::InsertImage {
+                    return self.add_picture(
+                        image_bytes,
+                        alt_name,
+                        Some((emu(width_mm), emu(height))),
+                    );
+                }
+                DocEdit::InsertInlineImage {
+                    path,
+                    at_char,
+                    image_bytes,
+                    extension: ext.into(),
+                    width_emu: Some(emu(width_mm)),
+                    height_emu: Some(emu(height)),
+                    alt_name,
+                }
+            }
+            ResizeImage {
+                width_mm,
+                height_mm,
+                lock_aspect,
+                ..
+            } => {
+                let Focus::Image { block, image_idx } = focus else {
+                    return Err("Select a picture".into());
+                };
+                let img = self
+                    .doc
+                    .para(block)
+                    .and_then(|p| p.images.get(image_idx))
+                    .ok_or("Select a picture")?;
+                let height = if lock_aspect {
+                    width_mm * img.height_emu as f64 / img.width_emu as f64
+                } else {
+                    height_mm
+                };
+                DocEdit::ResizeImage {
+                    path,
+                    drawing_index: self.live_drawing(block, image_idx),
+                    width_emu: emu(width_mm),
+                    height_emu: emu(height),
+                }
+            }
+            Comment { author, text } => {
+                self.begin_comment();
+                self.prompt = None;
+                opts.author = author;
+                let (start_path, start_char, end_path, end_char) = self.comment_anchor.clone();
+                DocEdit::AddComment {
+                    start_path,
+                    start_char,
+                    end_path,
+                    end_char,
+                    text,
+                }
+            }
+            Note { kind, text, .. } => DocEdit::AddNote {
+                kind,
+                path,
+                at_char,
+                text,
+            },
+            InsertSdt {
+                kind,
+                alias,
+                tag,
+                placeholder,
+                lock,
+                value,
+            } => DocEdit::InsertSdt {
+                after_path: None,
+                in_paragraph: Some(path),
+                at_char,
+                kind,
+                alias,
+                tag,
+                placeholder,
+                lock,
+                value,
+            },
+            RestartList { start } => {
+                self.set_list(self.list_kind(), Some(start));
+                return Ok(());
+            }
+            LetterSpacing(v) => {
+                self.apply_style(|r| match v {
+                    Set(n) => r.letter_spacing_twips = Some(n),
+                    Clear => r.letter_spacing_twips = None,
+                    Keep => {}
+                });
+                return Ok(());
+            }
+            GoTo(dialog::Destination::Bookmark(name)) => {
+                let b = self
+                    .docx
+                    .bookmarks()
+                    .iter()
+                    .find(|b| b.name == name)
+                    .and_then(|b| b.start_path.as_deref())
+                    .and_then(|p| self.focus_of_orig_path_or_outer_cell(p))
+                    .ok_or("Bookmark not found")?;
+                self.jump_to_focus(b);
+                return Ok(());
+            }
+            GoTo(dest) => {
+                if self.view_mode != ViewMode::Paginated {
+                    self.toggle_view();
+                }
+                self.ensure_paginated();
+                let layout = self.paginated.as_ref().ok_or("No pages")?;
+                let page = match dest {
+                    dialog::Destination::Page(n) => layout.pages.get(n.saturating_sub(1)),
+                    dialog::Destination::Section(n) => {
+                        layout.pages.iter().find(|p| p.section_index == n)
+                    }
+                    _ => None,
+                }
+                .ok_or("Destination not found")?;
+                self.fit_page_anchor = page.page_index;
+                self.vt.scroll_y_px = (f64::from(page.sheet_y_px) * self.projection().scale) as i32;
+                self.clamp_scroll();
+                return Ok(());
+            }
+            Preferences {
+                theme_id,
+                dark_paper,
+                ruler_unit,
+                show_mini_bar,
+                legacy_ctrl_equals_subscript,
+            } => {
+                let tokens =
+                    bitefoundry_theme::builtin_theme(&theme_id).ok_or("Unknown theme ID")?;
+                self.theme = SemanticStyles::new(tokens);
+                self.theme_id = theme_id;
+                self.dark_paper = dark_paper;
+                self.ruler_unit = ruler_unit;
+                self.show_mini_bar = show_mini_bar;
+                self.legacy_ctrl_equals_subscript = legacy_ctrl_equals_subscript;
+                self.resize(self.vt.term_w, self.vt.term_h);
+                return Ok(());
+            }
+        };
+        self.apply_with_options(edit, opts)?;
+        self.status = match self.dialog_command {
+            Cmd::Footnote => "Footnote added",
+            Cmd::Endnote => "Endnote added",
+            Cmd::AddComment => "Comment added",
+            _ => "Applied",
+        }
+        .into();
+        Ok(())
+    }
+
+    fn confirm_key(&self) -> KeyCode {
+        KeyCode::Char(if matches!(self.prompt, Some(Prompt::OverwriteExternal)) {
+            'o'
+        } else {
+            'y'
+        })
+    }
+
+    fn show_selection(&mut self) {
+        if self.show_mini_bar && self.has_selection() && !self.modal() && self.find_bar.is_none() {
+            if let Some((x, y)) = self.caret_cell() {
+                self.mini_bar.show(Rect::new(x, y, 1, 1));
+            }
+        } else {
+            self.mini_bar.dismiss();
+        }
+    }
+
+    fn sync_ribbon(&mut self) {
+        if self.ribbon_expanded != self.ribbon.expanded {
+            self.ribbon_expanded = self.ribbon.expanded;
+            self.resize(self.vt.term_w, self.vt.term_h);
+        }
+    }
+
+    fn theme_result(&mut self, out: ThemePickerOutcome) {
+        use ThemePickerOutcome::*;
+        let id = match out {
+            Confirmed(id) => {
+                self.theme_picker = Option::None;
+                id
+            }
+            Cancelled { revert_to } => {
+                self.theme_picker = Option::None;
+                revert_to
+            }
+            PreviewChanged(id) => id,
+            _ => return,
+        };
+        if let Some(tokens) = bitefoundry_theme::builtin_theme(&id) {
+            self.theme = SemanticStyles::new(tokens);
+            self.theme_id = id;
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        use MouseButton::{Left, Right};
+        use MouseEventKind::*;
+        let pos = (mouse.column, mouse.row).into();
+        if mouse.kind == Moved {
+            if self
+                .hover
+                .set_pos_changed_target(Some((mouse.column, mouse.row)), &self.hits)
+            {
+                self.chrome_dirty = true;
+                if let Some(pop) = &mut self.popover {
+                    pop.handle_mouse(mouse);
+                }
+            }
+            return;
+        }
+        if matches!(mouse.kind, Down(_)) && (self.pixel_dirty || self.force_full) {
+            self.build_chrome();
+        }
+        self.pixel_dirty = true;
+        let hit = self.hits.hit_ref(mouse.column, mouse.row).cloned();
+        if let Some(c) = &self.confirm_modal {
+            if mouse.kind == Down(Left) {
+                if c.ok_button.contains(pos) {
+                    self.prompt_key(KeyEvent::from(self.confirm_key()));
+                } else if c.cancel_button.contains(pos) {
+                    self.prompt_key(KeyEvent::from(KeyCode::Esc));
+                }
+            }
+            return;
+        }
+        if let Some(d) = &mut self.form_dialog {
+            let out = d.handle_mouse(mouse);
+            return self.dialog_result(out);
+        }
+        if let Some(t) = &mut self.theme_picker {
+            let key = match mouse.kind {
+                Down(Left) if !self.theme_rect.contains(pos) => KeyCode::Esc,
+                Down(Left) => {
+                    if let Some(ChromeHit::PopoverItem(i)) = hit {
+                        t.select_filtered(i);
+                        KeyCode::Enter
+                    } else {
+                        return;
+                    }
+                }
+                ScrollUp => KeyCode::Up,
+                ScrollDown => KeyCode::Down,
+                _ => return,
+            };
+            let out = t.handle_key(KeyEvent::from(key));
+            return self.theme_result(out);
+        }
+        if let Some(pop) = &mut self.popover {
+            let out = pop.handle_mouse(mouse);
+            return self.popover_result(out);
         }
         if let Some(menu) = &self.menu {
             return self.menu_result(menu.mouse(self.menu_area(), mouse));
+        }
+        if self.prompt.is_some() {
+            return;
+        }
+        if self.find_rect.contains(pos) {
+            if let (Down(Left), Some(ChromeHit::FindControl(name)), Some(bar)) =
+                (mouse.kind, hit, &mut self.find_bar)
+            {
+                let action = bar.click(name, mouse.column, mouse.row);
+                self.find_action(action);
+            }
+            return;
+        }
+        if matches!(mouse.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight) {
+            self.mini_bar.dismiss();
+        }
+        if self.divider.is_dragging() {
+            match mouse.kind {
+                Drag(Left) => {
+                    self.drawer_width = self.divider.update(
+                        mouse.column,
+                        16,
+                        self.vt
+                            .term_w
+                            .saturating_sub(self.layout.rail.width + 54)
+                            .max(16),
+                    );
+                    self.resize(self.vt.term_w, self.vt.term_h);
+                }
+                Up(Left) => {
+                    self.divider.end();
+                }
+                _ => {}
+            }
+            return;
         }
         if self.scroll_drag.is_dragging() {
             match mouse.kind {
@@ -5252,28 +6865,86 @@ impl CanvasApp {
                 _ => {}
             }
         }
-        if matches!(self.prompt, Some(Prompt::OpenConfirm(_))) {
-            return;
-        }
         let in_sidebar = self.layout.drawer.contains(pos);
-        if self.layout.drawer_overlay
-            && !in_sidebar
-            && matches!(mouse.kind, MouseEventKind::Down(_))
-            && self.prompt.is_none()
-            && self.menu.is_none()
-        {
-            return self.set_panel(None);
-        }
-        if mouse.row == 0
-            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && (self.panel == Some(Panel::Files) || !self.modal())
-            && self.prompt.is_none()
-        {
-            let column = usize::from(mouse.column);
-            if column < self.toolbar_name().width()
-                || label_span(&self.toolbar_text(), "│ Open").contains(&column)
+        if matches!(mouse.kind, Down(_)) {
+            self.ribbon.keytips = None;
+            if self.mini_rect.contains(pos) && !matches!(hit, Some(ChromeHit::MiniBar(_))) {
+                return;
+            }
+            if self.layout.drawer_overlay
+                && !in_sidebar
+                && self.layout.doc.contains(pos)
+                && !self.mini_rect.contains(pos)
             {
-                return self.toggle_panel(Panel::Files);
+                return self.set_panel(None);
+            }
+            if let Some(ref h) = hit {
+                if self.picker_open()
+                    && !in_sidebar
+                    && !matches!(
+                        h,
+                        ChromeHit::Title | ChromeHit::Qat(Cmd::OpenFile) | ChromeHit::Rail(_)
+                    )
+                {
+                    return;
+                }
+                if *h == ChromeHit::Title && mouse.kind == Down(Left) {
+                    return self.dispatch_command(Cmd::OpenFile);
+                }
+                self.anchor = self.hits.find_rect(|i| i == h).unwrap_or_default();
+                if mouse.kind == Down(Right) && *h == ChromeHit::Title {
+                    return self.dispatch_command(Cmd::Title);
+                }
+                if mouse.kind == Down(Left) {
+                    use ChromeHit::*;
+                    match h {
+                        DrawerItem(i) => return self.sidebar_click(*i),
+                        DrawerAction(a) => return self.drawer_action(a),
+                        DrawerDivider => {
+                            if self.clicks.record(pos) == ClickKind::Double {
+                                return self.dispatch_command(Cmd::DrawerWidth);
+                            }
+                            return rail::start_drawer_resize(
+                                &mut self.divider,
+                                &self.layout,
+                                mouse.column,
+                            );
+                        }
+                        RulerUnitToggle => return self.dispatch_command(Cmd::RulerUnit),
+                        RulerTabAlign => {
+                            self.active_tab_align = match self.active_tab_align {
+                                TabAlign::Left => TabAlign::Center,
+                                TabAlign::Center => TabAlign::Right,
+                                TabAlign::Right => TabAlign::Decimal,
+                                _ => TabAlign::Left,
+                            };
+                            return;
+                        }
+                        ScrollCorner => return self.dispatch_command(Cmd::ScrollHome),
+                        Tab(_) if self.clicks.record(pos) == ClickKind::Double => {
+                            return self.dispatch_command(Cmd::PinToggle)
+                        }
+                        SplitArrow(Cmd::Underline) => {
+                            return self.dispatch_command(Cmd::UnderlineStyle)
+                        }
+                        SplitArrow(Cmd::Bullets | Cmd::Numbering) => {
+                            return self.dispatch_command(Cmd::ListPicker)
+                        }
+                        SplitArrow(Cmd::Paste) => {
+                            return self.open_pop(popover::QuickMenu::PasteSpecial.menu())
+                        }
+                        _ => {
+                            if let Some(cmd) = ribbon::hover_command(h) {
+                                return self.dispatch_command(cmd);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.layout.doc.contains(pos) && !in_sidebar {
+                self.mini_bar.dismiss();
+                self.ribbon.close_transient();
+                self.sync_ribbon();
             }
         }
         if !self.modal() || (in_sidebar && self.prompt.is_none()) {
@@ -5281,11 +6952,6 @@ impl CanvasApp {
                 return self.context_menu(mouse, in_sidebar);
             }
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                if self.layout.corner.contains(pos) {
-                    self.scroll_x_px = 0;
-                    self.vt.scroll_y_px = 0;
-                    return self.clamp_scroll();
-                }
                 let vertical = self.layout.v_scroll.contains(pos);
                 if vertical || self.layout.h_scroll.contains(pos) {
                     self.dragging = false;
@@ -5357,42 +7023,8 @@ impl CanvasApp {
             MouseEventKind::Down(MouseButton::Left)
                 if self.modal() && !(in_sidebar && self.prompt.is_none()) => {}
             MouseEventKind::Down(MouseButton::Left) => {
-                let column = usize::from(mouse.column);
-                if mouse.row == 0 {
-                    let toolbar = self.toolbar_text();
-                    // The separator keeps the badge of a lock that names tracking out of it.
-                    let trk = label_span(&toolbar, "│ TRK");
-                    // `BIUS`, a separator, then the alignment badge.
-                    match column.checked_sub(self.toolbar_head().width()) {
-                        Some(flag @ 0..=2) => self.ctrl_key(['b', 'i', 'u'][flag], false),
-                        Some(3) => self.ctrl_key('x', true),
-                        Some(7) => {
-                            let next = match self.para().map(|p| p.align) {
-                                Some(ParagraphAlign::Left) => ParagraphAlign::Center,
-                                Some(ParagraphAlign::Center) => ParagraphAlign::Right,
-                                Some(ParagraphAlign::Right) => ParagraphAlign::Justify,
-                                _ => ParagraphAlign::Left,
-                            };
-                            self.set_align(next);
-                        }
-                        _ if label_span(&toolbar, "•").contains(&column) => self.toggle_bullets(),
-                        _ if label_span(&toolbar, "1.").contains(&column) => self.cycle_numbering(),
-                        _ if label_span(&toolbar, "F2 ").contains(&column) => self.toggle_hangul(),
-                        _ if (trk.start + 2..trk.end).contains(&column) => {
-                            self.toggle_track_changes();
-                        }
-                        _ => {}
-                    }
-                    return;
-                }
-                // The live count is the first thing on the status bar.
-                let status = self.status_text();
-                let count_w = status.find(" │").map_or(0, |n| status[..n].width());
-                if mouse.row + 1 == self.vt.term_h && self.prompt.is_none() && column < count_w {
-                    return self.toggle_panel(Panel::Stats);
-                }
                 if in_sidebar {
-                    return self.sidebar_click(mouse.row, mouse.column);
+                    return;
                 }
                 if let Some((x, y)) = self.cell_point(mouse.column, mouse.row) {
                     // A header or footer of the print view is edited in its prompt; the caret
@@ -5429,6 +7061,9 @@ impl CanvasApp {
                     self.sdt = None;
                     self.point_at(x, y, true);
                     self.select_click(click, glyph);
+                    self.ribbon
+                        .sync_focus_context(self.ribbon_snapshot().focus_context, true);
+                    self.sync_ribbon();
                     if self.format_painter.is_some() && self.image.is_some() {
                         // The painter formats text: on an image it lets go and changes nothing.
                         self.format_painter = None;
@@ -5457,6 +7092,7 @@ impl CanvasApp {
             }
             MouseEventKind::Up(MouseButton::Left) if std::mem::take(&mut self.dragging) => {
                 self.paint_format();
+                self.show_selection();
             }
             _ => {}
         }
@@ -5464,63 +7100,11 @@ impl CanvasApp {
 
     // ---- frame --------------------------------------------------------------------------------
 
-    fn toolbar_name(&self) -> String {
-        let name = self.path.as_ref().and_then(|p| p.file_name()).map_or_else(
-            || "Untitled".to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        format!(
-            " {}{}",
-            sanitize_terminal_inline(&name),
-            if self.dirty() { "*" } else { "" }
-        )
-    }
-
-    /// The toolbar up to the `BIUS` flags, which are clicked by their column.
-    fn toolbar_head(&self) -> String {
-        // The painter is on right after the name, where a narrow terminal still shows it.
-        format!(
-            "{} │ {}{} {}pt │ ",
-            self.toolbar_name(),
-            if self.format_painter.is_some() {
-                "PAINT │ "
-            } else {
-                ""
-            },
-            sanitize_terminal_inline(self.style.font.as_deref().unwrap_or(layout::DEFAULT_FONT)),
-            f32::from(self.style.font_size_half_pt.unwrap_or(DEFAULT_HALF_PT)) / 2.0,
-        )
-    }
-
-    pub fn toolbar_text(&self) -> String {
-        let flag = |on: bool, ch: char| if on { ch } else { '·' };
-        format!(
-            "{}{}{}{}{} │ {} │ • │ 1. │ #{} │ F2 {} │ {} │ {}F6:Text │ Open │ F1 Help",
-            self.toolbar_head(),
-            flag(self.style.bold, 'B'),
-            flag(self.style.italic, 'I'),
-            flag(self.style.underline, 'U'),
-            flag(self.style.strike, 'S'),
-            match self.para().map(|p| p.align) {
-                Some(ParagraphAlign::Center) => 'C',
-                Some(ParagraphAlign::Right) => 'R',
-                Some(ParagraphAlign::Justify) => 'J',
-                _ => 'L',
-            },
-            self.style.color.as_deref().unwrap_or(PALETTE[0]),
-            if self.hangul_mode { "한" } else { "EN" },
-            if self.track_all_changes {
-                "TRK ON"
-            } else {
-                "TRK"
-            },
-            self.lock()
-                .map_or(String::new(), |(_, badge, _)| format!("{badge} │ ")),
-        )
-    }
-
     pub fn status_text(&self) -> String {
         if self.prompt.is_none() {
+            if matches!(self.panel, Some(Panel::Palette(_))) {
+                return "Enter · Run    Shift+Enter · Text authoring    Esc · Close".into();
+            }
             if let Some(picker) = &self.file_picker {
                 return picker
                     .selected_preview()
@@ -5530,24 +7114,6 @@ impl CanvasApp {
         let line = match &self.prompt {
             Some(Prompt::OpenConfirm(path)) => picker::open_confirmation(path),
             Some(Prompt::SaveAs(name)) => format!(" Save as: {name}_   (Enter save · Esc cancel)"),
-            Some(Prompt::Find(query)) => {
-                format!(" Find: {query}_   (Enter next · Shift+Enter previous · Esc close)")
-            }
-            Some(Prompt::Replace {
-                find,
-                replace,
-                editing_replace,
-            }) => {
-                let (in_find, in_replace) = if *editing_replace {
-                    ("", "_")
-                } else {
-                    ("_", "")
-                };
-                format!(
-                    " Replace: [{find}{in_find}] -> [{replace}{in_replace}]  (Tab switch · Enter \
-                     replace/next · Alt+A replace all · Esc)"
-                )
-            }
             Some(Prompt::Quit) => " Unsaved changes: Save (S) / Discard (D) / Cancel (Esc)".into(),
             Some(Prompt::Table(size)) => {
                 format!(" Table (rows x cols, default 2x3): {size}_   (Enter insert · Esc cancel)")
@@ -5611,37 +7177,8 @@ impl CanvasApp {
             Some(Prompt::OverwriteExternal) => {
                 " File changed on disk — o overwrite, F10 reload, Esc cancel".into()
             }
-            None => {
-                let stats = self.doc_stats();
-                // The page in the middle of the print view, and its zoom.
-                let page = self.page_view().map(|(layout, view)| {
-                    let at = layout.page_at_y(view.to_doc(0, self.vt.px_h as i32 / 2).1);
-                    format!("P{}/{} · {}% │ ", at + 1, layout.pages.len(), self.zoom_pct())
-                });
-                // What was last said comes right after the counts, ahead of the frame times
-                // that a narrow terminal cuts off.
-                let said = match self.status.as_str() {
-                    "" => String::new(),
-                    said => format!("{said} │ "),
-                };
-                // Stays until a reload or a save, whatever is said after it.
-                let changed = if self.external_change {
-                    "File changed on disk — F10 reload │ "
-                } else {
-                    ""
-                };
-                format!(
-                    " {}자 · {}단어 │ {changed}{said}{}{} · render {:.1}ms · encode {:.1}ms · {}/{} rows",
-                    stats.chars_with_spaces,
-                    stats.words,
-                    page.unwrap_or_else(||format!("{}% │ ",self.zoom_pct())),
-                    self.caps.protocol.as_str(),
-                    self.stats.render_ms,
-                    self.stats.encode_ms,
-                    self.stats.dirty_rows,
-                    self.vt.canvas_rows,
-                )
-            }
+            None if self.external_change => format!("File changed on disk — F10 reload │ {}", self.status),
+            None => self.status.clone(),
         };
         match sanitize_terminal_inline(&line) {
             std::borrow::Cow::Borrowed(_) => line,
@@ -5665,7 +7202,7 @@ impl CanvasApp {
         self.clamp_scroll();
         let view = self.print_view();
         let vt = self.vt;
-        let show_caret = !self.modal();
+        let show_caret = !self.modal() && self.find_bar.is_none();
         let focus = self.focus();
         let look = CanvasLook {
             editing_story: None,
@@ -5713,21 +7250,19 @@ impl CanvasApp {
         &self.cur_rgba
     }
 
-    // Terminal graphics can cover even freshly written cells. While the menu is open,
-    // send only the four disjoint pieces around it. The document cannot change under it.
-    fn emit_around_menu(&mut self, out: &mut impl Write, popup: Rect) -> Result<()> {
+    fn emit_pieces(&mut self, out: &mut impl Write, overlays: &[Rect]) -> Result<()> {
         let vt = self.vt;
         let canvas = self.layout.doc;
-        let drawer = if self.layout.drawer_overlay {
-            self.layout.drawer
-        } else {
-            Rect::ZERO
-        };
-        let pieces = outside_popup(canvas, drawer)
-            .into_iter()
-            .flat_map(|piece| outside_popup(piece, popup));
+        let mut pieces = vec![canvas];
+        for &overlay in overlays {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|piece| outside_popup(piece, overlay))
+                .filter(|r| !r.is_empty())
+                .collect();
+        }
         let (cw, ch) = (vt.cell_w as usize, vt.cell_h as usize);
-        for (i, r) in pieces.filter(|r| !r.is_empty()).enumerate() {
+        for (i, r) in pieces.into_iter().enumerate() {
             let x = usize::from(r.x - canvas.x) * cw;
             let y = usize::from(r.y - canvas.y) * ch;
             let w = usize::from(r.width) * cw;
@@ -5741,18 +7276,29 @@ impl CanvasApp {
             let payload = match self.caps.protocol {
                 TerminalImageProtocol::Kitty => {
                     self.tracker.mark_kitty_used();
+                    self.kitty_overlay_count = i + 1;
                     encode_kitty_band_rgba(
                         &rgba,
                         w,
                         h,
                         r.width,
                         r.height,
-                        KITTY_BAND_ID_BASE + i as u32,
+                        KITTY_OVERLAY_ID_BASE + i as u32,
                     )?
                 }
                 TerminalImageProtocol::Sixel => {
                     let safe_h =
                         bitefoundry_media::compute_sixel_safe_pixel_height(r.height, ch as u16);
+                    // Erase the final partial cell *before* the aligned strip covers it.
+                    for row in safe_h / ch as u32..r.height.into() {
+                        write!(
+                            out,
+                            "\x1b[{};{}H\x1b[{}X",
+                            r.y as u32 + row + 1,
+                            r.x + 1,
+                            r.width
+                        )?;
+                    }
                     if safe_h == 0 {
                         continue;
                     }
@@ -5769,132 +7315,407 @@ impl CanvasApp {
         self.chrome_dirty || self.pixel_dirty || self.force_full || self.osc52.is_some()
     }
 
-    fn build_chrome(&mut self) {
-        use ratatui::style::Color::Rgb;
-        let colors =
-            |((r, g, b), (fr, fg, fb))| Style::default().bg(Rgb(r, g, b)).fg(Rgb(fr, fg, fb));
+    pub fn ribbon_snapshot(&self) -> RibbonSnapshot {
+        let run = &self.style;
+        let p = self.para();
+        let stats = self.doc_stats();
+        let (page_cur, page_total) = self.page_view().map_or((1, 1), |(l, v)| {
+            (
+                l.page_at_y(v.to_doc(0, self.vt.px_h as i32 / 2).1) + 1,
+                l.pages.len(),
+            )
+        });
+        let in_table = matches!(self.focus(), Focus::Cell { .. });
+        let here = self.para().and_then(|p| p.orig_path.as_deref());
+        let focus_context = if self.image.is_some() {
+            FocusContext::Picture
+        } else if in_table {
+            FocusContext::Table
+        } else if self
+            .docx
+            .charts()
+            .iter()
+            .any(|c| Some(c.para_path.as_str()) == here)
+        {
+            FocusContext::Chart
+        } else if self
+            .docx
+            .textboxes()
+            .iter()
+            .any(|b| Some(b.anchor_path.as_str()) == here)
+        {
+            FocusContext::Textbox
+        } else if self
+            .docx
+            .equations()
+            .iter()
+            .any(|e| Some(e.para_path.as_str()) == here)
+        {
+            FocusContext::Equation
+        } else {
+            FocusContext::Body
+        };
+        let active_rail = match self.panel {
+            Some(Panel::Files) => Some(RailItem::Files),
+            Some(Panel::Outline) => Some(RailItem::Outline),
+            Some(Panel::Notes) => Some(RailItem::Notes),
+            Some(Panel::Comments) => Some(RailItem::Comments),
+            Some(Panel::Revisions) => Some(RailItem::Revisions),
+            Some(Panel::Bookmarks) => Some(RailItem::Bookmarks),
+            Some(Panel::Stats) => Some(RailItem::Stats),
+            _ => None,
+        };
+        let selected = self.selected_runs();
+        let tri = |flag: fn(&StyledRunInput) -> bool| {
+            let mut values = selected.iter().map(|r| flag(r));
+            let first = values.next().unwrap_or_else(|| flag(run));
+            if values.any(|v| v != first) {
+                TriState::Mixed
+            } else if first {
+                TriState::On
+            } else {
+                TriState::Off
+            }
+        };
+        let mut disabled_commands = vec![];
+        if self.image.is_none() {
+            for cmd in [Cmd::ImageSize, Cmd::DeleteImage, Cmd::ReplaceImage] {
+                disabled_commands.push((cmd, "Select a picture".into()));
+            }
+        }
+        RibbonSnapshot {
+            title: self.path.as_ref().and_then(|p| p.file_name()).map_or_else(
+                || "Untitled".into(),
+                |n| sanitize_terminal_inline(&n.to_string_lossy()).into_owned(),
+            ),
+            dirty: self.dirty(),
+            untitled: self.path.is_none(),
+            can_undo: self.undo.can_undo(),
+            can_redo: self.undo.can_redo(),
+            // print_draft runs synchronously and returns before the next frame.
+            printing: false,
+            has_selection: self.has_selection(),
+            in_table,
+            focus_context,
+            active_style: p
+                .and_then(|p| p.style_id.clone())
+                .unwrap_or_else(|| "Normal".into()),
+            font_name: run
+                .font
+                .clone()
+                .unwrap_or_else(|| layout::DEFAULT_FONT.into()),
+            font_size_half_pt: run.font_size_half_pt.unwrap_or(DEFAULT_HALF_PT),
+            bold: tri(|r| r.bold),
+            italic: tri(|r| r.italic),
+            underline: tri(|r| r.underline),
+            strike: tri(|r| r.strike),
+            double_strike: tri(|r| r.double_strike == Some(true)),
+            subscript: tri(|r| r.vert_align == Some(VertAlign::Subscript)),
+            superscript: tri(|r| r.vert_align == Some(VertAlign::Superscript)),
+            underline_style: run.underline_style.clone(),
+            text_color: run.color.clone(),
+            highlight: run.highlight.clone(),
+            align: p.map(|p| p.align),
+            list_kind: self.list_kind(),
+            line_spacing: p
+                .and_then(|p| p.spacing.as_ref()?.line)
+                .map(|v| format!("{}", v as f32 / 240.)),
+            format_painter: self.format_painter.is_some(),
+            markup: self.doc.markup,
+            track_session: self.track_all_changes,
+            track_file: self.docx.track_revisions(),
+            hangul: self.hangul_mode,
+            paginated: self.view_mode == ViewMode::Paginated,
+            zoom_mode: self.zoom_mode,
+            zoom_pct: self.zoom_pct(),
+            page_cur,
+            page_total,
+            words: stats.words,
+            chars: stats.chars_with_spaces,
+            show_ruler: self.show_ruler,
+            show_invisibles: self.show_invisibles,
+            dark_paper: self.dark_paper,
+            lock_badge: self.lock().map(|(_, badge, _)| badge.into()),
+            disabled_commands,
+            active_rail,
+            legacy_ctrl_equals_subscript: self.legacy_ctrl_equals_subscript,
+            status_notice: if self.external_change
+                || self.status.ends_with("is unavailable in this editor")
+                || self
+                    .status
+                    .starts_with("Select a paragraph containing a chart")
+            {
+                Some(self.status_text())
+            } else if self.format_painter.is_some() {
+                Some("PAINT".into())
+            } else {
+                None
+            },
+            unread_comments: self.docx.comments().iter().filter(|c| !c.resolved).count(),
+            unread_revisions: self.docx.revisions().len(),
+        }
+    }
+
+    fn ruler_snapshot(&self, page: usize) -> ruler::RulerSnapshot {
+        let p = self.para();
+        let indent = p
+            .and_then(|p| p.indent.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        let left = indent.left_twips.unwrap_or_default() as f64 / 15.;
+        let mut r = ruler::RulerSnapshot {
+            unit: self.ruler_unit,
+            active_tab_align: self.active_tab_align,
+            page_left_doc_x: 0.,
+            page_right_doc_x: self.vt.paper_w.into(),
+            text_left_doc_x: self.vt.web_point(0, 0)[0],
+            text_right_doc_x: self.vt.web_point(0, 0)[0] + self.vt.text_w as f64,
+            first_line_px: left
+                + (indent.first_line_twips.unwrap_or_default() as f64
+                    - indent.hanging_twips.unwrap_or_default() as f64)
+                    / 15.,
+            left_indent_px: left,
+            right_indent_px: indent.right_twips.unwrap_or_default() as f64 / 15.,
+            tabs: p.map(|p| p.tabs.clone()).unwrap_or_default(),
+            is_paginated: self.view_mode == ViewMode::Paginated,
+        };
+        if let Some((layout, _)) = self.page_view() {
+            if let Some(sheet) = layout.pages.get(page) {
+                r.page_left_doc_x = ((layout.max_page_w_px - sheet.width_px) / 2).into();
+                r.page_right_doc_x = r.page_left_doc_x + sheet.width_px as f64;
+                r.text_left_doc_x = r.page_left_doc_x + sheet.content_rect_px.0 as f64;
+                r.text_right_doc_x = r.text_left_doc_x + sheet.content_rect_px.2 as f64;
+            }
+        }
+        r
+    }
+
+    fn confirm_spec(&self) -> Option<ConfirmSpec> {
+        let title = match self.prompt {
+            Some(Prompt::ReloadConfirm | Prompt::OpenConfirm(_)) => "Discard unsaved edits?",
+            Some(Prompt::OverwriteExternal) => "Overwrite changed file?",
+            _ => return None,
+        };
+        Some(ConfirmSpec::standard(title, self.status_text()))
+    }
+
+    /// Rebuild the cell layer and return the opaque cuts in paint order.
+    fn build_chrome(&mut self) -> (Buffer, Vec<Rect>) {
         let l = self.layout;
-        let mut buf = Buffer::empty(self.menu_area());
-        if buf.area.is_empty() {
-            self.targets.clear();
-            self.chrome_base = buf;
-            return;
+        let area = self.menu_area();
+        let mut buf = Buffer::empty(area);
+        let mut cuts = vec![];
+        let hover = self
+            .hover
+            .pos
+            .and_then(|p| self.hits.hit_ref(p.x, p.y))
+            .cloned();
+        self.hits.clear();
+        if area.is_empty() {
+            return (buf, cuts);
         }
-        let bar = colors(TOOLBAR);
-        let track = bar.fg(Rgb(90, 105, 125));
-        let thumb = bar.fg(Rgb(190, 210, 235));
-        for rect in [
-            l.ribbon,
-            l.rail,
-            l.ruler,
-            l.drawer_divider,
-            l.v_scroll,
-            l.h_scroll,
-            l.corner,
-        ] {
-            buf.set_style(rect, track);
+        let snap = self.ribbon_snapshot();
+        if !snap.has_selection {
+            self.mini_bar.dismiss();
         }
-        let toolbar = self.toolbar_text();
-        let status = self.status_text();
-        self.targets.clear();
-        for (rect, label, style) in [
-            (l.tab_bar, &toolbar, bar),
-            (l.status, &status, colors(STATUS)),
-        ] {
-            buf.set_style(rect, style);
-            buf.set_stringn(rect.x, rect.y, label, rect.width as usize, style);
-            let mut x = 0;
-            for part in label.split(" │ ") {
-                let width = part.width() as u16;
-                let target = Rect::new(x, rect.y, width, 1).intersection(rect);
-                self.targets.push(target, target);
-                x = x.saturating_add(width).saturating_add(3);
+        let ruler = self.ruler_snapshot(snap.page_cur - 1);
+        let proj = self.projection();
+        let sidebar = self.sidebar();
+        let (h, v) = (self.horizontal_bar(), self.vertical_bar());
+        let confirm = self.confirm_spec();
+        let notice = self.status_text();
+        let mut ctx = ribbon::ChromeRenderCtx::new(
+            &mut buf,
+            &mut self.hits,
+            l,
+            &self.theme,
+            TerminalColorTier::TrueColor,
+            hover.as_ref(),
+        );
+        self.ribbon.sync_focus_context(snap.focus_context, false);
+        ribbon::render_top_chrome(&mut ctx, &mut self.ribbon, &snap);
+        self.ruler_hits = Some(ruler.paint(ctx.buf, l.ruler, &proj, self.vt.cell_w.into()));
+        for x in l.ruler.x..l.ruler.right() {
+            if let Some((hit, _)) = self.ruler_hits.as_ref().unwrap().hit(x, l.ruler.y) {
+                ctx.hits.add_line(x, l.ruler.y, 1, hit);
             }
         }
-        let flags = self.toolbar_head().width() as u16;
-        for i in 0..4 {
-            let r = Rect::new(flags + i, l.tab_bar.y, 1, 1);
-            self.targets.push(r, r);
+        rail::render_rail(&mut ctx, &snap);
+        let track = ctx.frame.bar;
+        let thumb = ctx.frame.active_pill;
+        for (rect, symbol, hit) in [
+            (l.v_scroll, "│", ChromeHit::VScroll),
+            (l.h_scroll, "─", ChromeHit::HScroll),
+            (l.corner, "┘", ChromeHit::ScrollCorner),
+        ] {
+            for row in rect.rows() {
+                ctx.buf
+                    .set_string(row.x, row.y, symbol.repeat(row.width.into()), track);
+            }
+            ctx.hits.push(rect, hit);
         }
-        for y in l.v_scroll.y..l.v_scroll.bottom() {
-            buf[(l.v_scroll.x, y)].set_symbol("│");
-        }
-        for x in l.h_scroll.x..l.h_scroll.right() {
-            buf[(x, l.h_scroll.y)].set_symbol("─");
-        }
-        buf[(l.corner.x, l.corner.y)].set_symbol("┘");
-        render_horizontal_scrollbar(
-            &mut buf,
-            self.horizontal_bar(),
-            thumb,
-            track,
-            ScrollbarStyle::TrackAndThumb,
-        );
-        render_scrollbar(
-            &mut buf,
-            self.vertical_bar(),
-            thumb,
-            track,
-            ScrollbarStyle::TrackAndThumb,
-        );
-        for rect in [l.v_scroll, l.h_scroll, l.corner] {
-            self.targets.push(rect, rect);
-        }
-        let d = l.drawer;
-        if !d.is_empty() {
-            let (title, items, selected) = self.sidebar();
-            let offset = self.sidebar_offset(items.len(), selected);
-            let sidebar = colors(PaperPalette::of(self.dark_paper).sidebar);
-            for y in d.y..d.bottom() {
-                let rect = Rect::new(d.x, y, d.width, 1);
-                let (label, style) = if y == d.y {
-                    (title.clone(), bar)
-                } else {
-                    let i = usize::from(y - d.y - 1) + offset;
-                    let label = items.get(i).map_or("", |item| item.label.as_str());
-                    (
-                        format!(" {label}"),
-                        if selected == Some(i) && i < items.len() {
-                            colors(SIDEBAR_PICK)
-                        } else {
-                            sidebar
-                        },
+        render_horizontal_scrollbar(ctx.buf, h, thumb, track, ScrollbarStyle::TrackAndThumb);
+        render_scrollbar(ctx.buf, v, thumb, track, ScrollbarStyle::TrackAndThumb);
+        ribbon::render_status_bar(&mut ctx, &snap);
+        let hint = hover
+            .as_ref()
+            .and_then(ribbon::hover_command)
+            .map(|cmd| snap.tooltip(cmd));
+        if self.prompt.is_some()
+            || self.file_picker.is_some()
+            || matches!(self.panel, Some(Panel::Palette(_)))
+        {
+            frame::fill_surface(ctx.buf, l.status, track);
+            ctx.buf
+                .set_stringn(0, l.status.y, notice, area.width as usize, track);
+        } else {
+            let left = ctx
+                .hits
+                .find_rect(|h| {
+                    matches!(
+                        h,
+                        ChromeHit::Status(chrome_contract::StatusControl::ViewContinuous)
                     )
-                };
-                buf.set_style(rect, style);
-                buf.set_stringn(d.x, y, label, d.width as usize, style);
-                self.targets.push(rect, rect);
+                })
+                .map_or(0, |r| r.right());
+            let right = ctx
+                .hits
+                .find_rect(|h| {
+                    matches!(
+                        h,
+                        ChromeHit::Status(chrome_contract::StatusControl::ZoomOut)
+                    )
+                })
+                .map_or(0, |r| r.x);
+            if left > 0 && left < right {
+                ctx.buf.set_stringn(
+                    left,
+                    l.status.y,
+                    hint.as_ref().unwrap_or(&notice),
+                    (right - left) as usize,
+                    track,
+                );
             }
         }
-        if let Some(menu) = &self.menu {
-            let area = self.menu_area();
-            render_context_menu(
-                &mut buf,
-                area,
-                &menu.state,
-                &SemanticStyles::new(editorial_dark()),
+        if !l.drawer.is_empty() {
+            let actions: &[&str] = match self.panel {
+                Some(Panel::Bookmarks) => &["Jump", "+Add", "Del"],
+                Some(Panel::Comments) => &["+Add", "Reply", "Resolve", "Del", "Edit"],
+                Some(Panel::Notes) => &["+Fn", "+En", "Edit", "Del", "Rich"],
+                Some(Panel::Revisions) => &["Acc", "Rej", "All✓", "All✗"],
+                _ => &[],
+            };
+            self.sidebar_scroll = rail::render_drawer(
+                &mut ctx,
+                &rail::DrawerView {
+                    title: &sidebar.0,
+                    actions,
+                    items: &sidebar.1.into_iter().map(|i| i.label).collect::<Vec<_>>(),
+                    selected: sidebar.2,
+                    offset: self.sidebar_scroll,
+                    empty_message: "No items",
+                    dragging: self.divider.is_dragging(),
+                    ..Default::default()
+                },
             );
-            self.targets.clear();
-            for (rect, _) in menu.state.item_hit_rects(area) {
-                self.targets.push(rect, rect);
+            if l.drawer_overlay {
+                cuts.push(l.drawer);
             }
         }
-        self.chrome_base = buf;
+        let styles = &ctx.frame;
+        self.mini_rect = self
+            .mini_bar
+            .render(ctx.buf, l.doc, styles, ctx.hits, &cuts);
+        cuts.push(self.mini_rect);
+        self.find_rect = self
+            .find_bar
+            .as_mut()
+            .map_or(Rect::ZERO, |b| b.render(ctx.buf, l.doc, styles, ctx.hits));
+        cuts.push(self.find_rect);
+        if let Some(menu) = &self.menu {
+            render_context_menu(ctx.buf, area, &menu.state, &self.theme);
+            cuts.push(menu.state.popup_rect(area));
+            for (i, (rect, _)) in menu.state.item_hit_rects(area).into_iter().enumerate() {
+                ctx.hits.push(rect, ChromeHit::PopoverItem(i));
+            }
+        }
+        if let Some(pop) = &mut self.popover {
+            cuts.push(pop.render(ctx.buf, area, styles, ctx.hits));
+        }
+        if let Some(t) = &mut self.theme_picker {
+            let w = area.width.min(44);
+            let h = area.height.min(20);
+            let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+            self.theme_rect = r;
+            let inner = frame::draw_elevated_card(ctx.buf, r, "Theme", None, styles);
+            let mut rows = inner.rows();
+            if let Some(row) = rows.next() {
+                ctx.buf.set_stringn(
+                    row.x,
+                    row.y,
+                    format!("/ {}", sanitize_terminal_inline(&t.query)),
+                    row.width as usize,
+                    styles.pill,
+                );
+            }
+            t.scroll = bitefoundry_tui_chrome::selection_offset(
+                t.selected,
+                t.filtered.len(),
+                inner.height.saturating_sub(1) as usize,
+                t.scroll,
+            );
+            for (row, (i, &index)) in rows.zip(t.filtered.iter().enumerate().skip(t.scroll)) {
+                let style = if i == t.selected {
+                    styles.selected
+                } else {
+                    styles.body
+                };
+                frame::fill_surface(ctx.buf, row, style);
+                ctx.buf.set_stringn(
+                    row.x,
+                    row.y,
+                    &t.entries[index].label,
+                    row.width as usize,
+                    style,
+                );
+                ctx.hits.push(row, ChromeHit::PopoverItem(i));
+            }
+            cuts.push(r);
+        }
+        if let Some(d) = &mut self.form_dialog {
+            cuts.push(d.render(ctx.buf, area, styles));
+        }
+        self.confirm_modal =
+            confirm.map(|spec| render_confirm_modal_with_layout(ctx.buf, area, &spec, &self.theme));
+        if let Some(c) = &self.confirm_modal {
+            cuts.push(c.modal);
+        }
+        cuts.retain(|r| r.intersects(l.doc) && !r.is_empty());
+        (buf, cuts)
+    }
+
+    pub fn paint_count(&self) -> u64 {
+        self.paint_count
+    }
+
+    pub fn chrome(&mut self) -> Buffer {
+        self.build_chrome().0
     }
 
     pub fn emit_frame<W: Write>(&mut self, out: &mut W) -> Result<()> {
         if !self.needs_frame() {
             return Ok(());
         }
-        let show_caret = !self.modal();
+        let show_caret = !self.modal() && self.find_bar.is_none();
         let repaint = self.force_full;
         let pixels = repaint || self.pixel_dirty;
         if pixels {
             let started = Instant::now();
             self.paint();
             self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.;
-            self.build_chrome();
         }
+        let (buf, cuts) = self.build_chrome();
+        let moved = cuts != self.last_overlay_rects;
         let vt = self.vt;
         if repaint {
             // Old pixels sit at a stale position or size: drop them and repaint everything.
@@ -5904,26 +7725,33 @@ impl CanvasApp {
             out.write_all(b"\x1b[2J")?;
             self.prev_rgba.clear();
         }
-        let mut buf = self.chrome_base.clone();
-        if let Some(rect) = self.hover.pos.and_then(|p| self.targets.hit(p.x, p.y)) {
-            buf.set_style(
-                rect,
-                Style::default()
-                    .bg(ratatui::style::Color::Rgb(49, 95, 145))
-                    .fg(ratatui::style::Color::White),
-            );
+        if moved && !repaint {
+            if self.caps.protocol == TerminalImageProtocol::Kitty {
+                if self.last_overlay_rects.is_empty() {
+                    out.write_all(kitty_cleanup_sequence())?;
+                } else {
+                    for id in 0..self.kitty_overlay_count {
+                        write!(
+                            out,
+                            "\x1b_Ga=d,d=I,i={}\x1b\\",
+                            KITTY_OVERLAY_ID_BASE + id as u32
+                        )?;
+                    }
+                }
+            } else {
+                for row in self.layout.doc.rows() {
+                    write!(out, "\x1b[{};{}H\x1b[{}X", row.y + 1, row.x + 1, row.width)?;
+                }
+            }
+            self.prev_rgba.clear();
         }
-        write_chrome(out, &buf, (!pixels).then_some(&self.chrome))?;
-        if pixels && !self.layout.doc.is_empty() {
+        write_chrome(out, &buf, (!(repaint || moved)).then_some(&self.chrome))?;
+        if (pixels || moved) && !self.layout.doc.is_empty() {
             let started = Instant::now();
             let geom = vt.band_geom();
-            if self.menu.is_some() || self.layout.drawer_overlay {
-                let popup = self
-                    .menu
-                    .as_ref()
-                    .map_or(Rect::ZERO, |menu| menu.state.popup_rect(self.menu_area()));
-                if repaint || self.cur_rgba != self.prev_rgba {
-                    self.emit_around_menu(out, popup)?;
+            if !cuts.is_empty() {
+                if self.cur_rgba != self.prev_rgba {
+                    self.emit_pieces(out, &cuts)?;
                     self.prev_rgba.clone_from(&self.cur_rgba);
                 }
             } else if self.caps.protocol == TerminalImageProtocol::Sixel {
@@ -5977,7 +7805,7 @@ impl CanvasApp {
         }
         match self
             .caret_cell()
-            .filter(|&(x, y)| show_caret && !self.layout.drawer.contains((x, y).into()))
+            .filter(|&(x, y)| show_caret && !cuts.iter().any(|r| r.contains((x, y).into())))
         {
             Some((col, row)) => write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1)?,
             None => out.write_all(b"\x1b[?25l")?,
@@ -5986,6 +7814,7 @@ impl CanvasApp {
             out.write_all(bitefoundry_tui_mouse::encode_osc52(text).as_bytes())?;
             self.osc52 = None;
         }
+        self.last_overlay_rects = cuts;
         self.chrome = buf;
         self.force_full = false;
         self.chrome_dirty = false;
@@ -5998,6 +7827,57 @@ impl CanvasApp {
         flush_kitty_cleanup_if_used(out, self.tracker.was_kitty_used())?;
         out.flush()
     }
+}
+
+fn select_field(d: &mut FormDialog, label: &str, value: usize) {
+    if let dialog::FieldKind::Select { selected, .. } = &mut d.field_mut(label).kind {
+        *selected = value;
+    }
+}
+fn twips(mm: f64) -> u32 {
+    (mm * 1440. / 25.4).round() as u32
+}
+fn map_change<T, U>(v: PropChange<T>, f: impl FnOnce(T) -> U) -> PropChange<U> {
+    match v {
+        PropChange::Keep => PropChange::Keep,
+        PropChange::Clear => PropChange::Clear,
+        PropChange::Set(v) => PropChange::Set(f(v)),
+    }
+}
+fn border(color: String) -> BorderSpec {
+    BorderSpec {
+        style: "single".into(),
+        size_eighths_pt: Some(8),
+        color: Some(color),
+    }
+}
+fn cell_borders(color: String) -> Box<bitefoundry_docx::CellBorders> {
+    let side = Some(border(color));
+    Box::new(bitefoundry_docx::CellBorders {
+        top: side.clone(),
+        right: side.clone(),
+        bottom: side.clone(),
+        left: side,
+        ..Default::default()
+    })
+}
+fn cell_margins(values: [PropChange<f64>; 4]) -> Option<PropChange<bitefoundry_docx::CellMargins>> {
+    if values.iter().all(PropChange::is_keep) {
+        return None;
+    }
+    let [top, right, bottom, left] = values.map(|v| {
+        if let PropChange::Set(mm) = v {
+            Some(twips(mm))
+        } else {
+            None
+        }
+    });
+    Some(PropChange::Set(bitefoundry_docx::CellMargins {
+        top,
+        right,
+        bottom,
+        left,
+    }))
 }
 
 fn outside_popup(canvas: Rect, popup: Rect) -> [Rect; 4] {
@@ -6018,17 +7898,24 @@ fn outside_popup(canvas: Rect, popup: Rect) -> [Rect; 4] {
     ]
 }
 
-fn write_chrome(out: &mut impl Write, buf: &Buffer, prev: Option<&Buffer>) -> io::Result<()> {
+pub fn write_chrome(out: &mut impl Write, buf: &Buffer, prev: Option<&Buffer>) -> io::Result<()> {
     let rect = buf.area;
+    let prev = prev.filter(|b| b.area == rect);
     use bitefoundry_media::color_to_rgb;
     for y in rect.y..rect.bottom() {
         let mut x = rect.x;
         while x < rect.right() {
             let changed = |x| {
                 let cell = &buf[(x, y)];
-                prev.map_or(cell.bg != ratatui::style::Color::Reset, |old| {
-                    old[(x, y)] != *cell
-                })
+                prev.map_or_else(
+                    || cell != &ratatui::buffer::Cell::default(),
+                    |old| {
+                        old[(x, y)] != *cell
+                            || (x > rect.x
+                                && old[(x - 1, y)].symbol().width() == 2
+                                && buf[(x - 1, y)].symbol().width() != 2)
+                    },
+                )
             };
             if !changed(x) {
                 x += buf[(x, y)].symbol().width().max(1) as u16;
@@ -6039,7 +7926,9 @@ fn write_chrome(out: &mut impl Write, buf: &Buffer, prev: Option<&Buffer>) -> io
             let mut text = String::new();
             while x < rect.right() {
                 let cell = &buf[(x, y)];
-                if !changed(x) || (cell.bg, cell.fg) != (first.bg, first.fg) {
+                if !changed(x)
+                    || (cell.bg, cell.fg, cell.modifier) != (first.bg, first.fg, first.modifier)
+                {
                     break;
                 }
                 text.push_str(cell.symbol());
@@ -6049,14 +7938,25 @@ fn write_chrome(out: &mut impl Write, buf: &Buffer, prev: Option<&Buffer>) -> io
                 color_to_rgb(first.bg, TOOLBAR.0),
                 color_to_rgb(first.fg, TOOLBAR.1),
             );
+            use ratatui::style::Modifier as M;
+            for (flag, code) in [
+                (M::BOLD, 1),
+                (M::DIM, 2),
+                (M::ITALIC, 3),
+                (M::UNDERLINED, 4),
+                (M::REVERSED, 7),
+                (M::CROSSED_OUT, 9),
+            ] {
+                if first.modifier.contains(flag) {
+                    write!(out, "\x1b[{code}m")?;
+                }
+            }
             render::write_cells(out, (start, y), x - start, colors, &text)?;
         }
     }
     Ok(())
 }
 
-/// Terminal columns of the indicator that starts at the last `label` in a toolbar or status
-/// `line` and runs up to the next separator.
 /// What an `Alt+B` command changes on a paragraph that has the tab stops `tabs`; `None` for a
 /// command that is not one. Keywords ignore case; a tab stop is given in millimetres.
 fn parse_para_box(spec: &str, mut tabs: Vec<TabStop>) -> Option<BoxChange> {
@@ -6188,22 +8088,6 @@ pub fn thread_order(all: &[CommentItem]) -> Vec<&CommentItem> {
         threads.extend(replies.map(|(c, _)| c));
     }
     threads
-}
-
-pub fn label_span(line: &str, label: &str) -> std::ops::Range<usize> {
-    let at = line.rfind(label).unwrap_or(line.len());
-    let end = line[at..].find(" │").map_or(line.len(), |n| at + n);
-    line[..at].width()..line[..end].width()
-}
-
-/// The `[button]` that covers terminal column `column` of an action bar drawn from column `0`.
-fn button_at(bar: &str, column: usize) -> Option<&str> {
-    let mut start = 0;
-    bar.split_inclusive(']').find_map(|part| {
-        let b = part.trim_start();
-        start += part.width();
-        (start - b.width()..start).contains(&column).then_some(b)
-    })
 }
 
 /// Runs the interactive WYSIWYG pixel canvas editor until quit or `F6` mode switch.
@@ -6539,7 +8423,12 @@ mod shell_ux {
         let reply = a.threads()[1].id.clone();
         a.set_panel(Some(Panel::Comments));
         a.comment_selected = 0;
-        a.handle_mouse(mouse(Down(Right), (5, 5)));
+        a.chrome();
+        let r = a
+            .hits
+            .find_rect(|h| *h == ChromeHit::DrawerItem(1))
+            .unwrap();
+        a.handle_mouse(mouse(Down(Right), (r.x, r.y)));
         a.handle_mouse(mouse(MouseEventKind::ScrollDown, (5, 5)));
         assert_eq!(a.comment_selected, 0);
         choose(&mut a, "Edit comment");
@@ -6547,11 +8436,12 @@ mod shell_ux {
         a.paste(" updated");
         a.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(a.threads()[1].text, "response updated");
-        let title = a.sidebar().0;
-        a.sidebar_click(
-            a.layout.drawer.y,
-            a.layout.drawer.x + label_span(&title, "[Edit]").start as u16,
-        );
+        a.build_chrome();
+        let r = a
+            .hits
+            .find_rect(|h| *h == ChromeHit::DrawerAction("Edit".into()))
+            .unwrap();
+        a.handle_mouse(mouse(Down(Left), (r.x, r.y)));
         assert!(matches!(&a.prompt,Some(Prompt::EditComment{id,..}) if *id==reply));
         a.handle_key(KeyEvent::from(KeyCode::Esc));
         a.comment_action("[unknown]");

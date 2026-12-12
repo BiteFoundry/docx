@@ -194,6 +194,7 @@ fn tab_label(tab: Tab, compact: bool) -> &'static str {
 macro_rules! catalog {
     ($($section:ident { $($cmd:ident: $code:literal, $group:literal, $label:literal, $short:literal, $key:literal, $split:literal, $desc:literal;)* })*) => {
         $(const $section: &[RibbonCommand] = &[$($cmd,)*];)*
+        pub(super) const CATALOG: &[RibbonCommand] = &[$($($cmd,)*)*];
         pub fn command_meta(cmd: RibbonCommand, legacy_ctrl_equals: bool) -> CommandMeta {
             let mut meta = match cmd {
                 SelectTab(tab) => CommandMeta { code: "Q02", group: "Tabs", label: tab_label(tab, false),
@@ -1096,7 +1097,7 @@ fn status_command(control: StatusControl) -> RibbonCommand {
     }
 }
 
-fn hover_command(hit: &ChromeHit) -> Option<RibbonCommand> {
+pub(super) fn hover_command(hit: &ChromeHit) -> Option<RibbonCommand> {
     Some(match *hit {
         ChromeHit::FileMenu => FileMenu,
         ChromeHit::Tab(t) => SelectTab(t),
@@ -1428,7 +1429,8 @@ pub fn render_status_bar(ctx: &mut ChromeRenderCtx<'_>, snap: &RibbonSnapshot) {
         (S::FitPage, "Fit Page".into(), "FP".into()),
     ];
     let full = items.iter().map(|(_, s, _)| cells(s) + 2).sum::<u16>();
-    if row.width < 100 || row.width < full {
+    // Keep space between view and zoom for the current action or button hint.
+    if row.width < 100 || row.width < full.saturating_add(24) {
         for (_, s, short) in &mut items {
             *s = std::mem::take(short)
         }

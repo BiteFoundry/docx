@@ -535,7 +535,7 @@ fn arm(app: &mut CanvasApp) {
     click(app, source);
     press(app, KeyCode::Char('f'), ALT);
     assert!(app.format_painter.is_some(), "{}", app.status);
-    assert!(app.toolbar_text().contains("│ PAINT │"));
+    assert!(app.ribbon_snapshot().format_painter);
 }
 
 fn cell_focus(app: &CanvasApp) -> Focus {
@@ -553,14 +553,14 @@ fn alt_f_paints_the_format_on_a_clicked_word_and_a_dragged_selection_as_one_undo
     let mut app = launch(painter_doc(), None);
     let (second, third) = (Focus::Paragraph(1), Focus::Paragraph(2));
     let before = all_runs(&app);
-    assert!(sampled(&before[0][0]) && !app.toolbar_text().contains("PAINT"));
+    assert!(sampled(&before[0][0]) && !app.ribbon_snapshot().format_painter);
 
     // A click paints the word under it, once.
     arm(&mut app);
     let word = cell_of_word(&mut app, second, "paragraph");
     click(&mut app, word);
     assert!(app.format_painter.is_none(), "the painter lets go");
-    assert!(!app.toolbar_text().contains("PAINT"));
+    assert!(!app.ribbon_snapshot().format_painter);
     let painted = runs(&app, second);
     let texts: Vec<&str> = painted.iter().map(|r| r.text.as_str()).collect();
     assert_eq!(texts, ["second ", "paragraph", " of plain words"]);
@@ -678,7 +678,7 @@ fn alt_f_keeps_the_composed_syllable_and_lets_go_on_esc_f6_and_an_image() {
     press(&mut app, KeyCode::Char('f'), ALT);
     let composed = app.doc.para(0).unwrap();
     assert_eq!((composed.text().as_str(), composed.preedit), ("한", None));
-    assert!(app.format_painter.is_some() && app.toolbar_text().contains("PAINT"));
+    assert!(app.format_painter.is_some() && app.ribbon_snapshot().format_painter);
     // The next letter starts a new syllable.
     type_str(&mut app, "r");
     assert_eq!(app.doc.para(0).unwrap().text(), "한ㄱ");
@@ -690,7 +690,7 @@ fn alt_f_keeps_the_composed_syllable_and_lets_go_on_esc_f6_and_an_image() {
     press(&mut app, KeyCode::Char('f'), ALT);
     assert!(app.format_painter.is_some());
     press(&mut app, KeyCode::Esc, NONE);
-    assert!(app.format_painter.is_none() && !app.toolbar_text().contains("PAINT"));
+    assert!(app.format_painter.is_none() && !app.ribbon_snapshot().format_painter);
     assert_eq!(app.doc.para(0).unwrap().text(), "한ㄱ");
 
     // F6 lets go: the painter does not come back from the text viewer.

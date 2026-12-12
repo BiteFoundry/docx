@@ -156,7 +156,10 @@ fn cmd(app: &mut CanvasApp, name: &str) {
     app.status.clear();
     key(app, KeyCode::F(9));
     app.paste(name);
-    key(app, KeyCode::Enter);
+    app.handle_key(KeyEvent::new(
+        KeyCode::Enter,
+        crossterm::event::KeyModifiers::SHIFT,
+    ));
     assert!(app.panel.is_none(), "{name}: {}", app.status);
 }
 

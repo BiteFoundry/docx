@@ -7,9 +7,10 @@ use bitefoundry_docx::{
 use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol};
 use cosmic_text::{Edit, SwashCache};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use docx_cli::canvas::chrome_contract::{ChromeHit, RibbonCommand as Cmd};
 use docx_cli::canvas::render::paint_canvas;
+use docx_cli::canvas::ribbon::TriState::{Off, On};
 use docx_cli::canvas::{CanvasApp, CanvasLaunch, Focus, Panel};
-use unicode_width::UnicodeWidthStr;
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -73,9 +74,17 @@ fn mouse(app: &mut CanvasApp, kind: MouseEventKind, (column, row): (u16, u16)) {
     });
 }
 
-fn click_toolbar(app: &mut CanvasApp, column: usize) {
-    let down = MouseEventKind::Down(MouseButton::Left);
-    mouse(app, down, (column as u16, 0));
+fn click_toolbar(app: &mut CanvasApp, cmd: Cmd) {
+    app.chrome();
+    let r = app
+        .hits
+        .find_rect(|h| *h == ChromeHit::Button(cmd))
+        .unwrap();
+    mouse(app, MouseEventKind::Down(MouseButton::Left), (r.x, r.y));
+}
+fn flags(app: &CanvasApp) -> [docx_cli::canvas::ribbon::TriState; 4] {
+    let s = app.ribbon_snapshot();
+    [s.bold, s.italic, s.underline, s.strike]
 }
 
 fn paint(app: &mut CanvasApp) -> Vec<u8> {
@@ -228,10 +237,10 @@ fn ctrl_l_e_r_j_align_the_paragraph_the_selection_or_every_selected_paragraph() 
     let (left, center) = (ParagraphAlign::Left, ParagraphAlign::Center);
     ctrl(&mut app, 'e');
     assert_eq!(aligns(&app), [left, center]);
-    assert!(app.toolbar_text().contains("│ C │"));
+    assert!(app.ribbon_snapshot().align == Some(ParagraphAlign::Center));
     ctrl(&mut app, 'z');
     assert_eq!(aligns(&app), [left, left]);
-    assert!(app.toolbar_text().contains("│ L │"));
+    assert!(app.ribbon_snapshot().align == Some(ParagraphAlign::Left));
 
     press(&mut app, KeyCode::Left, SHIFT);
     press(&mut app, KeyCode::Left, SHIFT);
@@ -478,7 +487,7 @@ fn a_style_toggle_turns_mixed_text_on_and_uniform_text_off() {
     ctrl(&mut app, 'b');
     assert_eq!(run_texts(&app, 0), ["Bold plain"]);
     assert!(runs(&app, 0)[0].bold && app.style.bold);
-    assert!(app.toolbar_text().contains("B···"));
+    assert!(flags(&app) == [On, Off, Off, Off]);
     ctrl(&mut app, 'b');
     assert_eq!(run_texts(&app, 0), ["Bold plain"]);
     assert!(!runs(&app, 0)[0].bold && !app.style.bold);
@@ -501,7 +510,7 @@ fn word_chords_for_strike_size_sub_super_and_clear_formatting() {
     let first = |app: &CanvasApp| runs(app, 0)[0].clone();
 
     press(&mut app, KeyCode::Char('x'), CTRL | SHIFT);
-    assert!(first(&app).strike && app.toolbar_text().contains("···S"));
+    assert!(first(&app).strike && flags(&app) == [Off, Off, Off, On]);
     press(&mut app, KeyCode::Char('s'), ALT);
     assert!(!first(&app).strike);
     assert_eq!(texts(&app), ["text"], "Ctrl+Shift+X does not cut");
@@ -566,29 +575,29 @@ fn ctrl_tab_is_italic_and_never_types_a_tab() {
 #[test]
 fn the_toolbar_flags_and_the_alignment_badge_are_clickable() {
     let mut app = typed(&["text"]);
-    let toolbar = app.toolbar_text();
-    let flags = toolbar[..toolbar.find("····").expect("BIUS all off")].width();
-    assert!(toolbar.contains("│ ···· │ L │"));
-    for column in 0..4 {
-        click_toolbar(&mut app, flags + column);
+    app.resize(350, 32);
+    assert_eq!(flags(&app), [Off; 4]);
+    assert_eq!(app.ribbon_snapshot().align, Some(ParagraphAlign::Left));
+    for cmd in [Cmd::Bold, Cmd::Italic, Cmd::Underline, Cmd::Strikethrough] {
+        click_toolbar(&mut app, cmd);
     }
     let style = &app.style;
     assert!(style.bold && style.italic && style.underline && style.strike);
-    assert!(app.toolbar_text().contains("│ BIUS │ L │"));
-    click_toolbar(&mut app, flags + 3);
+    assert_eq!(flags(&app), [On; 4]);
+    assert_eq!(app.ribbon_snapshot().align, Some(ParagraphAlign::Left));
+    click_toolbar(&mut app, Cmd::Strikethrough);
     assert!(!app.style.strike);
 
     let expected = [
-        (ParagraphAlign::Center, 'C'),
-        (ParagraphAlign::Right, 'R'),
-        (ParagraphAlign::Justify, 'J'),
-        (ParagraphAlign::Left, 'L'),
+        (ParagraphAlign::Center, Cmd::AlignCenter),
+        (ParagraphAlign::Right, Cmd::AlignRight),
+        (ParagraphAlign::Justify, Cmd::Justify),
+        (ParagraphAlign::Left, Cmd::AlignLeft),
     ];
-    for (align, badge) in expected {
-        let toolbar = app.toolbar_text();
-        let at = toolbar[..toolbar.find("BIU").unwrap()].width() + 7;
-        click_toolbar(&mut app, at);
+    for (align, cmd) in expected {
+        click_toolbar(&mut app, cmd);
         assert_eq!(aligns(&app), [align]);
-        assert!(app.toolbar_text().contains(&format!("│ BIU· │ {badge} │")));
+        assert_eq!(flags(&app), [On, On, On, Off]);
+        assert_eq!(app.ribbon_snapshot().align, Some(align));
     }
 }

@@ -1,6 +1,7 @@
 //! v0.3.0 canvas editor: lists, rich tables (shading, vertical alignment, merged cells),
 //! hyperlinks with bookmarks, and page breaks.
 
+use docx_cli::canvas::chrome_contract::{ChromeHit, RibbonCommand as Cmd};
 use std::path::{Path, PathBuf};
 
 use bitefoundry_docx::{
@@ -12,7 +13,7 @@ use cosmic_text::SwashCache;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use docx_cli::canvas::layout::{diff_to_edits, LIST_INDENT, PAGE_BREAK_H};
 use docx_cli::canvas::render::paint_canvas;
-use docx_cli::canvas::{label_span, CanvasApp, CanvasExit, CanvasLaunch, Focus, Prompt};
+use docx_cli::canvas::{CanvasApp, CanvasExit, CanvasLaunch, Focus, Prompt};
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -296,16 +297,26 @@ fn the_toolbar_list_badges_are_clickable_and_a_selection_lists_every_paragraph()
     type_str(&mut app, "one");
     enter(&mut app);
     type_str(&mut app, "two");
-    let toolbar = app.toolbar_text();
-    assert!(toolbar.contains("│ ···· │ L │ • │ 1. │"));
-
-    click_cell(&mut app, label_span(&toolbar, "•").start, 0);
-    assert_eq!(markers(&app), ["", "•"]);
-    click_cell(&mut app, label_span(&toolbar, "1.").start, 0);
-    assert_eq!(markers(&app), ["", "1."]);
-    click_cell(&mut app, label_span(&toolbar, "1.").start + 1, 0);
-    assert_eq!(markers(&app), ["", "가."]);
-
+    app.resize(650, 32);
+    let snap = app.ribbon_snapshot();
+    assert_eq!(snap.align, Some(bitefoundry_docx::ParagraphAlign::Left));
+    assert_eq!(
+        [snap.bold, snap.italic, snap.underline, snap.strike],
+        [docx_cli::canvas::ribbon::TriState::Off; 4]
+    );
+    for (cmd, label) in [
+        (Cmd::Bullets, "•"),
+        (Cmd::Numbering, "1."),
+        (Cmd::Numbering, "가."),
+    ] {
+        app.chrome();
+        let r = app
+            .hits
+            .find_rect(|h| *h == ChromeHit::Button(cmd))
+            .unwrap();
+        click_cell(&mut app, r.x as usize, r.y);
+        assert_eq!(markers(&app), ["", label]);
+    }
     ctrl(&mut app, 'a');
     alt(&mut app, 'u');
     assert_eq!(markers(&app), ["•", "•"]);

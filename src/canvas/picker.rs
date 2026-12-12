@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
+use super::{chrome_contract::RibbonCommand, ribbon};
 use crate::index::{DocIndex, ScanStats};
 use bitefoundry_docx::StyleSummary;
 use bitefoundry_runtime::sanitize_terminal_inline;
@@ -448,6 +449,7 @@ pub enum PaletteAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteDispatch {
+    Ribbon(RibbonCommand),
     Key(KeyCode, KeyModifiers),
     Action(PaletteAction),
 }
@@ -598,4 +600,153 @@ pub fn filter_commands(query: &str) -> Vec<&'static PaletteEntry> {
 pub struct PalettePicker {
     pub query: String,
     pub selected: usize,
+}
+
+impl PaletteEntry {
+    pub fn ribbon_command(&self) -> RibbonCommand {
+        use PaletteDispatch::*;
+        use RibbonCommand::*;
+        match self.dispatch {
+            Ribbon(cmd) => cmd,
+            Key(KeyCode::Char('s'), C) => Save,
+            Key(KeyCode::Char('s'), CS) => SaveAs,
+            Key(KeyCode::Char('o'), C) => OpenFile,
+            Key(KeyCode::Char('p'), C) => ExportPdf,
+            Key(KeyCode::F(10), N) => Reload,
+            Key(KeyCode::Char('f'), C) => Find,
+            Key(KeyCode::Char('h'), C) => Replace,
+            Key(KeyCode::Char('z'), C) => Undo,
+            Key(KeyCode::Char('y'), C) => Redo,
+            Key(KeyCode::Char('b'), C) => Bold,
+            Key(KeyCode::Char('i'), C) => Italic,
+            Key(KeyCode::Char('u'), C) => Underline,
+            Key(KeyCode::Char('x'), CS) => Strikethrough,
+            Key(KeyCode::Char('l'), C) => AlignLeft,
+            Key(KeyCode::Char('e'), C) => AlignCenter,
+            Key(KeyCode::Char('r'), C) => AlignRight,
+            Key(KeyCode::Char('j'), C) => Justify,
+            Key(KeyCode::Char(' '), C) => ClearFormatting,
+            Key(KeyCode::F(7), N) => StylePicker,
+            Key(KeyCode::F(5), N) => FontPicker,
+            Key(KeyCode::Char('f'), A) => FormatPainter,
+            Key(KeyCode::Char('k'), A) => TextColor,
+            Key(KeyCode::Char('h'), A) => Highlight,
+            Key(KeyCode::Char('l'), A) => LineSpacing,
+            Key(KeyCode::Char('b'), A) => ParagraphBox,
+            Key(KeyCode::Char('u'), A) => Bullets,
+            Key(KeyCode::Char('1'), A) => Numbering,
+            Key(KeyCode::Char('t'), A) => InsertTable,
+            Key(KeyCode::Char('i'), A) => InsertImage,
+            Key(KeyCode::Char('k'), C) => Hyperlink,
+            Key(KeyCode::Enter, C) => PageBreak,
+            Key(KeyCode::Char('d'), A) => DarkPaper,
+            Key(KeyCode::Char('v'), A) => ToggleView,
+            Key(KeyCode::Char('='), A) => ZoomIn,
+            Key(KeyCode::Char('-'), A) => ZoomOut,
+            Key(KeyCode::Char('0'), A) => ZoomReset,
+            Key(KeyCode::F(8), N) => ShowInvisibles,
+            Key(KeyCode::Char('g'), A) => PageSetup,
+            Key(KeyCode::Char('e'), A) => HeaderFooter,
+            Key(KeyCode::Char('n'), A) => Footnote,
+            Key(KeyCode::Char('n'), AS) => Notes,
+            Key(KeyCode::Char('2'), A) => Watermark,
+            Key(KeyCode::Char('q'), A) => InsertEquation,
+            Key(KeyCode::Char('4'), A) => SetSdtValue,
+            Key(KeyCode::Char('e'), CS) => TrackChanges,
+            Key(KeyCode::Char('r'), A) => Revisions,
+            Key(KeyCode::Char('m'), A) => MarkupMenu,
+            Key(KeyCode::Char('o'), A) => Outline,
+            Key(KeyCode::Char('c'), A) => Comments,
+            Key(KeyCode::Char('c'), AS) => AddComment,
+            Key(KeyCode::Char('w'), A) => Stats,
+            Key(KeyCode::F(2), N) => HangulToggle,
+            Key(KeyCode::F(6), N) => TextViewer,
+            Key(KeyCode::F(1), N) => Help,
+            Action(PaletteAction::DoubleStrike) => DoubleStrike,
+            Action(PaletteAction::UnderlineStyle) => UnderlineStyle,
+            Action(PaletteAction::ClearHighlight) => ClearHighlight,
+            Action(PaletteAction::LetterSpacing) => LetterSpacing,
+            Action(PaletteAction::EastAsianFont) => EastAsianFont,
+            Action(PaletteAction::UpsertStyle) => UpsertStyle,
+            Action(PaletteAction::Defaults) => Defaults,
+            Action(PaletteAction::List) => ListPicker,
+            Action(PaletteAction::Restart) => RestartList,
+            Action(PaletteAction::Table) => TableProperties,
+            Action(PaletteAction::Row) => RowHeight,
+            Action(PaletteAction::Cell) => CellMargins,
+            Action(PaletteAction::Properties) => Properties,
+            Action(PaletteAction::Protection) => Protection,
+            Action(PaletteAction::TrackFile) => TrackFile,
+            Action(PaletteAction::InsertSection) => InsertSection,
+            Action(PaletteAction::DeleteSection) => DeleteSection,
+            Action(PaletteAction::Decorations) => PageDecorations,
+            Action(PaletteAction::AddBookmark) => AddBookmark,
+            Action(PaletteAction::DeleteBookmark) => DeleteBookmark,
+            Action(PaletteAction::Field) => InsertField,
+            Action(PaletteAction::Refresh) => RefreshFields,
+            Action(PaletteAction::InlineImage) => InlineImage,
+            Action(PaletteAction::ReplaceImage) => ReplaceImage,
+            Action(PaletteAction::InsertTextbox) => InsertTextbox,
+            Action(PaletteAction::EditTextbox) => EditTextbox,
+            Action(PaletteAction::DeleteTextbox) => DeleteTextbox,
+            Action(PaletteAction::DeleteEquation) => DeleteEquation,
+            Action(PaletteAction::UpdateChart) => UpdateChart,
+            Action(PaletteAction::DeleteChart) => DeleteChart,
+            Key(..) => unreachable!("shortcut missing from the canvas palette"),
+        }
+    }
+}
+
+/// Keep legacy search terms and ranking while including the entire ribbon catalog.
+pub fn palette_matches(query: &str) -> Vec<PaletteEntry> {
+    use RibbonCommand::*;
+    let mut matches: Vec<_> = filter_commands(query).into_iter().copied().collect();
+    let query = query.trim().to_lowercase();
+    let legacy_prefix = matches
+        .iter()
+        .any(|e| e.title.to_lowercase().starts_with(&query));
+    for &command in ribbon::CATALOG {
+        let legacy = COMMANDS.iter().find(|e| e.ribbon_command() == command);
+        if legacy.is_some_and(|e| matches.iter().any(|m| m.title == e.title)) {
+            continue;
+        }
+        let meta = ribbon::command_meta(command, false);
+        let korean = match command {
+            Theme => "테마",
+            ShowRuler | RulerUnit => "눈금자",
+            GoTo | PageJump => "이동",
+            FitPage => "한 페이지",
+            FitWidth => "너비 맞춤",
+            ZoomMenu => "확대 축소 배율",
+            Bookmarks => "책갈피",
+            Preferences => "환경 설정",
+            FontSize => "글자 크기",
+            InsertSdt => "양식 삽입",
+            InsertChart => "차트 삽입",
+            Margins => "여백",
+            PaperSize => "용지",
+            Columns => "단",
+            Orientation => "방향",
+            Subscript => "아래 첨자",
+            Superscript => "위 첨자",
+            _ => "",
+        };
+        let hay = format!(
+            "{} {} {} {} {} {}",
+            meta.label, meta.group, meta.description, meta.shortcut, meta.code, korean
+        )
+        .to_lowercase();
+        if query.split_whitespace().all(|token| hay.contains(token)) {
+            matches.push(legacy.copied().unwrap_or(PaletteEntry {
+                title: meta.label,
+                keywords: korean,
+                shortcut: meta.shortcut,
+                dispatch: PaletteDispatch::Ribbon(command),
+            }));
+        }
+    }
+    if !legacy_prefix {
+        matches.sort_by_key(|entry| !entry.title.eq_ignore_ascii_case(query.trim()));
+    }
+    matches
 }

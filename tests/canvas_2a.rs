@@ -17,7 +17,7 @@ use docx_cli::canvas::layout::{
 use docx_cli::canvas::picker::{filter_families, STAPLES};
 use docx_cli::canvas::render::{paint_canvas, ViewportTransform};
 use docx_cli::canvas::undo::{UndoBlockData, UndoSnapshot, UndoStack, UNDO_LIMIT};
-use docx_cli::canvas::{CanvasApp, CanvasExit, CanvasLaunch, ExitRequest, Panel, Prompt};
+use docx_cli::canvas::{CanvasApp, CanvasExit, CanvasLaunch, ExitRequest, Panel};
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -875,12 +875,12 @@ fn prompt_composition_flushes_when_switching_keyboards() {
     press(&mut app, KeyCode::F(2), NONE);
     type_str(&mut app, "gksrmf");
     press(&mut app, KeyCode::Backspace, NONE);
-    assert_eq!(app.prompt, Some(Prompt::Find("한그".into())));
+    assert_eq!(app.find_bar.as_ref().unwrap().query, "한그");
     press(&mut app, KeyCode::Char(' '), KeyModifiers::SHIFT);
     type_str(&mut app, "X");
     press(&mut app, KeyCode::F(2), NONE);
     type_str(&mut app, "rk");
-    assert_eq!(app.prompt, Some(Prompt::Find("한그X가".into())));
+    assert_eq!(app.find_bar.as_ref().unwrap().query, "한그X가");
 }
 
 #[test]

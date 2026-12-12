@@ -140,7 +140,10 @@ fn a_picked_command_replays_its_shortcut() {
     assert_eq!(app.status, "Dark paper: on");
 
     run_command(&mut app, "워터");
-    assert!(matches!(app.prompt, Some(Prompt::Watermark(_))));
+    assert!(matches!(
+        app.form_dialog.as_ref().map(|d| d.kind),
+        Some(docx_cli::canvas::dialog::DialogKind::Watermark)
+    ));
     press(&mut app, KeyCode::Esc, NONE);
 
     // A paste goes into the filter, and Down moves the picked row.
@@ -153,12 +156,9 @@ fn a_picked_command_replays_its_shortcut() {
     assert_eq!(app.panel, Some(Panel::Palette(typed)));
     press(&mut app, KeyCode::Down, NONE);
     press(&mut app, KeyCode::Down, NONE);
-    press(&mut app, KeyCode::Down, NONE);
+    assert!(docx_cli::canvas::picker::palette_matches("zoom").len() > 3);
     press(&mut app, KeyCode::Enter, NONE);
-    assert_eq!(
-        app.status, "Zoom: 100%",
-        "the last of the three zoom commands"
-    );
+    assert_eq!(app.status, "Zoom: 100%", "the third zoom command");
 
     // A click on a row picks it: the first row is two below the top of the terminal.
     press(&mut app, KeyCode::F(9), NONE);

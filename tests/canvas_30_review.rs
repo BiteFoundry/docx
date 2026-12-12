@@ -18,8 +18,6 @@ const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 
-const REVISION_BAR: &str = " [Acc] [Rej] [All✓] [All✗]";
-const COMMENT_BAR: &str = " [+Add][Reply][Resolve][Del]";
 const BLUE: [u8; 4] = [0x1D, 0x4E, 0xD8, 0xFF];
 const CRIMSON: [u8; 4] = [0xB9, 0x1C, 0x1C, 0xFF];
 
@@ -131,9 +129,10 @@ fn type_str(app: &mut CanvasApp, text: &str) {
     }
 }
 
-fn click(app: &mut CanvasApp, column: u16, row: u16) {
-    let column = app.layout.drawer.x + column;
-    let row = app.layout.drawer.y + row - 1;
+fn click(app: &mut CanvasApp, hit: docx_cli::canvas::chrome_contract::ChromeHit) {
+    app.chrome();
+    let r = app.hits.find_rect(|h| *h == hit).unwrap();
+    let (column, row) = (r.x, r.y);
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column,
@@ -148,10 +147,17 @@ fn click(app: &mut CanvasApp, column: u16, row: u16) {
     });
 }
 
-/// Clicks `button` of the action bar `bar` on the second row of the open panel.
-fn click_button(app: &mut CanvasApp, bar: &str, button: &str) {
-    let before = &bar[..bar.find(button).unwrap()];
-    click(app, before.chars().count() as u16 + 1, 2);
+fn click_button(app: &mut CanvasApp, button: &str) {
+    click(
+        app,
+        docx_cli::canvas::chrome_contract::ChromeHit::DrawerAction(button.into()),
+    );
+}
+
+fn visible(app: &mut CanvasApp) -> String {
+    let mut bytes = vec![];
+    docx_cli::canvas::write_chrome(&mut bytes, &app.chrome(), None).unwrap();
+    String::from_utf8(bytes).unwrap()
 }
 
 fn frame(app: &mut CanvasApp) -> String {
@@ -323,9 +329,12 @@ fn comments_anchor_to_the_selection_and_threads_reply_resolve_delete_undo_and_sa
     // The panel lists the threads; the fixture's comment 30 has no `w14:paraId` yet.
     press(&mut app, KeyCode::Char('c'), ALT);
     assert_eq!(app.panel, Some(Panel::Comments));
-    let shown = frame(&mut app);
+    let shown = visible(&mut app);
     assert!(
-        shown.contains(" Comments (4)") && shown.contains(COMMENT_BAR),
+        shown.contains(" Comments (4)")
+            && ["+Add", "Reply", "Resolve", "Del", "Edit"]
+                .iter()
+                .all(|x| shown.contains(&format!("[{x}]"))),
         "{shown}"
     );
     let order: Vec<String> = comment_texts(app.docx())
@@ -333,8 +342,11 @@ fn comments_anchor_to_the_selection_and_threads_reply_resolve_delete_undo_and_sa
         .map(|t| t.to_string())
         .collect();
     let legacy = order.iter().position(|t| t == "재무팀 승인 완료").unwrap();
-    click(&mut app, 5, 3 + legacy as u16);
-    click_button(&mut app, COMMENT_BAR, "[Reply]");
+    click(
+        &mut app,
+        docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(legacy),
+    );
+    click_button(&mut app, "Reply");
     let reply_prompt = Prompt::CommentReply {
         parent_id: "30".to_string(),
         text: String::new(),
@@ -350,12 +362,15 @@ fn comments_anchor_to_the_selection_and_threads_reply_resolve_delete_undo_and_sa
         .find(|c| c.text == "네, 확인했습니다");
     assert_eq!(reply.unwrap().parent_id.as_deref(), Some("30"));
     // The reply is listed right under its thread.
-    let shown = frame(&mut app);
+    let shown = visible(&mut app);
     let (root_at, reply_at) = (shown.find("재무팀 승인 완료"), shown.find("  ↳ tester: 네"));
     assert!(root_at.is_some() && root_at < reply_at, "{shown}");
 
     // Resolving with the reply picked resolves its thread, and toggles back.
-    click(&mut app, 5, 4 + legacy as u16);
+    click(
+        &mut app,
+        docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(legacy + 1),
+    );
     let resolved = |app: &CanvasApp| {
         app.docx()
             .comments()
@@ -364,18 +379,21 @@ fn comments_anchor_to_the_selection_and_threads_reply_resolve_delete_undo_and_sa
             .unwrap()
             .resolved
     };
-    click_button(&mut app, COMMENT_BAR, "[Resolve]");
+    click_button(&mut app, "Resolve");
     assert_eq!(app.status, "Comment resolved");
     assert!(resolved(&app));
-    assert!(frame(&mut app).contains("[✓] 박PM: 재무팀 승인 완료"));
-    click_button(&mut app, COMMENT_BAR, "[Resolve]");
+    assert!(visible(&mut app).contains("[✓] 박PM: 재무팀 승인 완료"));
+    click_button(&mut app, "Resolve");
     assert!(!resolved(&app));
-    assert!(!frame(&mut app).contains("[✓]"));
-    click_button(&mut app, COMMENT_BAR, "[Resolve]");
+    assert!(!visible(&mut app).contains("[✓]"));
+    click_button(&mut app, "Resolve");
 
     // Deleting the top-level comment takes its reply along; undo and redo restore and repeat.
-    click(&mut app, 5, 3 + legacy as u16);
-    click_button(&mut app, COMMENT_BAR, "[Del]");
+    click(
+        &mut app,
+        docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(legacy),
+    );
+    click_button(&mut app, "Del");
     assert_eq!(app.status, "Comment deleted");
     let left = ["용어 확인", "두 문단", "문단 전체"];
     let mut now = comment_texts(app.docx());
@@ -417,10 +435,12 @@ fn comment_prompts_compose_hangul_and_alt_c_still_toggles_the_panel() {
 
     press(&mut app, KeyCode::Char('c'), ALT);
     assert_eq!(app.panel, Some(Panel::Comments));
-    click_button(&mut app, COMMENT_BAR, "[+Add]");
-    assert_eq!(app.prompt, Some(Prompt::Comment(String::new())));
+    click_button(&mut app, "+Add");
+    assert!(
+        matches!(app.form_dialog.as_ref(),Some(d) if d.kind==docx_cli::canvas::dialog::DialogKind::Comment && d.field("Text").value.is_empty())
+    );
     press(&mut app, KeyCode::Esc, NONE);
-    click_button(&mut app, COMMENT_BAR, "[Reply]");
+    click_button(&mut app, "Reply");
     type_str(&mut app, "sp");
     assert!(matches!(&app.prompt, Some(Prompt::CommentReply { text, .. }) if text == "네"));
     press(&mut app, KeyCode::Esc, NONE);
@@ -511,9 +531,12 @@ fn revisions_panel_accepts_rejects_one_or_all_with_undo_and_redo() {
     let mut app = contract(dir.path());
     press(&mut app, KeyCode::Char('r'), ALT);
     assert_eq!(app.panel, Some(Panel::Revisions));
-    let shown = frame(&mut app);
+    let shown = visible(&mut app);
     assert!(
-        shown.contains(" Revisions (3)") && shown.contains(REVISION_BAR),
+        shown.contains(" Revisions (3)")
+            && ["Acc", "Rej", "All✓", "All✗"]
+                .iter()
+                .all(|x| shown.contains(&format!("[{x}]"))),
         "{shown}"
     );
     assert!(
@@ -523,11 +546,17 @@ fn revisions_panel_accepts_rejects_one_or_all_with_undo_and_redo() {
     assert_eq!(revision_ids(app.docx()), ["21", "20", "22"]);
 
     // Picking a row jumps to its paragraph; `[Reject]` brings the deleted text back.
-    click(&mut app, 5, 5);
+    click(
+        &mut app,
+        docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(2),
+    );
     assert_eq!(app.active, 2);
-    click(&mut app, 5, 3);
+    click(
+        &mut app,
+        docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(0),
+    );
     assert_eq!(app.active, 1);
-    click_button(&mut app, REVISION_BAR, "[Rej]");
+    click_button(&mut app, "Rej");
     assert_eq!(app.status, "Rejected revision #21");
     assert_eq!(revision_ids(app.docx()), ["20", "22"]);
     assert_eq!(texts(&app)[1], "지급 기한은 30일15일 이내입니다.");
@@ -537,15 +566,18 @@ fn revisions_panel_accepts_rejects_one_or_all_with_undo_and_redo() {
     press(&mut app, KeyCode::Char('y'), CTRL);
     assert_eq!(revision_ids(app.docx()), ["20", "22"]);
 
-    click(&mut app, 5, 3);
-    click_button(&mut app, REVISION_BAR, "[Acc]");
+    click(
+        &mut app,
+        docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(0),
+    );
+    click_button(&mut app, "Acc");
     assert_eq!(app.status, "Accepted revision #20");
     assert_eq!(revision_ids(app.docx()), ["22"]);
 
-    click_button(&mut app, REVISION_BAR, "[All✗]");
+    click_button(&mut app, "All✗");
     assert_eq!(app.status, "Rejected all revisions");
     assert!(app.docx().revisions().is_empty());
-    assert!(frame(&mut app).contains(" Revisions (0)"));
+    assert!(visible(&mut app).contains(" Revisions (0)"));
     // Undo brings back the paragraph's mark and what all markup draws, not only the list.
     let marked = |app: &CanvasApp| {
         let p = app.doc.para(2).unwrap();
@@ -555,10 +587,10 @@ fn revisions_panel_accepts_rejects_one_or_all_with_undo_and_redo() {
     press(&mut app, KeyCode::Char('z'), CTRL);
     assert_eq!(revision_ids(app.docx()), ["22"]);
     assert_eq!(marked(&app), (true, true));
-    click_button(&mut app, REVISION_BAR, "[All✓]");
+    click_button(&mut app, "All✓");
     assert_eq!(app.status, "Accepted all revisions");
     assert!(app.docx().revisions().is_empty());
-    click_button(&mut app, REVISION_BAR, "[Acc]");
+    click_button(&mut app, "Acc");
     assert_eq!(app.status, "No revisions");
 
     press(&mut app, KeyCode::Char('s'), CTRL);
