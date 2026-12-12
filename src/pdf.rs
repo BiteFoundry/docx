@@ -12,9 +12,7 @@ use bitefoundry_docx::{
     BorderSpec, CellBorders, DocxDocument, NoteKind, StyledRunInput, WatermarkSpec,
 };
 use bitefoundry_runtime::canonicalize_existing_ancestor;
-use cosmic_text::{
-    fontdb, Attrs, Buffer, Color, FontSystem, LayoutRun, Metrics, Shaping, UnderlineStyle,
-};
+use cosmic_text::{fontdb, Attrs, Buffer, Color, FontSystem, LayoutRun, Metrics, Shaping};
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{LinkAnnotation, Target};
 use krilla::color::rgb;
@@ -33,17 +31,17 @@ use serde::Serialize;
 
 use crate::canvas::image::ImageItem;
 use crate::canvas::layout::{
-    glyph_highlight, glyph_shading, run_leaders, watermark_buffer, BoxPaint, CanvasBlock,
-    CanvasDoc, InlineAnchor, InlineAnchorKind, InstalledFonts, MarkupView, ParaBlock,
-    DELETED_COLOR, INK,
+    decorations, glyph_highlight, glyph_shading, run_leaders, watermark_buffer, BoxPaint,
+    CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind, InstalledFonts, MarkupView, OffsetMap,
+    ParaBlock, DELETED_COLOR, INK,
 };
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
-    export_copy, extras, paginate, shown, PageLayout, PageSheet, PageSliceKind, PaginatedTable,
-    ResolvedStoryPara, StoryBlock, CELL_PAD_X_PX, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
-    FOOTNOTE_RULE_GAP_PX,
+    paginate, PageLayout, PageSheet, PageSliceKind, PaginatedTable, ResolvedStoryPara, StoryBlock,
+    CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX, FOOTNOTE_RULE_GAP_PX,
 };
-use crate::canvas::table::{has_deleted_table_rows, strip_deleted_table_rows, TableBlock};
+use crate::canvas::render::{legible, PaperPalette};
+use crate::canvas::table::TableBlock;
 
 /// CSS pixels (96 dpi) to PDF points (72 dpi).
 pub const PX_TO_PT: f32 = 0.75;
@@ -192,7 +190,11 @@ fn draw_run(
         let font_id = first.font_id;
         let weight = first.font_weight.0;
         let size_px = first.font_size;
-        let color = first.color_opt.unwrap_or(default_color);
+        let color_of = |g: &cosmic_text::LayoutGlyph| {
+            g.color_opt
+                .map_or(default_color, |c| legible(default_color, c))
+        };
+        let color = color_of(first);
         let vert = first.metadata & 3;
         let mut end = i + 1;
         while end < glyphs.len() {
@@ -200,8 +202,8 @@ fn draw_run(
             if g.font_id != font_id
                 || g.font_weight.0 != weight
                 || (g.font_size - size_px).abs() > f32::EPSILON
-                || g.color_opt.unwrap_or(default_color) != color
-                || (g.metadata & 3) != vert
+                || color_of(g) != color
+                || g.metadata != first.metadata
             {
                 break;
             }
@@ -332,7 +334,15 @@ pub fn add_uri_link(page: &mut Page<'_>, rect_pt: Rect, uri: String) {
 }
 
 pub fn add_internal_link(page: &mut Page<'_>, rect_pt: Rect, target_page: usize, y_pt: f32) {
-    let dest = XyzDestination::new(target_page, Point::from_xy(0.0, y_pt));
+    add_bookmark_link(page, rect_pt, (target_page, 0., y_pt));
+}
+
+fn add_bookmark_link(
+    page: &mut Page<'_>,
+    rect_pt: Rect,
+    (target_page, x_pt, y_pt): (usize, f32, f32),
+) {
+    let dest = XyzDestination::new(target_page, Point::from_xy(x_pt, y_pt));
     page.add_annotation(
         LinkAnnotation::new(rect_pt, Target::Destination(Destination::Xyz(dest))).into(),
     );
@@ -370,8 +380,8 @@ fn hex_rgb(hex: &str) -> Option<[u8; 3]> {
 }
 
 /// Paints the box of a paragraph, as the canvas does: its shading, then its border lines.
-fn draw_box(surface: &mut Surface<'_>, paint: &BoxPaint) {
-    let (ink_r, ink_g, ink_b, ink_a) = INK.as_rgba_tuple();
+fn draw_box(surface: &mut Surface<'_>, paint: &BoxPaint, ink: Color) -> Color {
+    let (ink_r, ink_g, ink_b, ink_a) = ink.as_rgba_tuple();
     let fill = paint.fill.iter().copied();
     let lines = paint
         .lines
@@ -381,6 +391,9 @@ fn draw_box(surface: &mut Surface<'_>, paint: &BoxPaint) {
         let pt = |v: i32| v as f32 * PX_TO_PT;
         fill_rect_pt(surface, pt(x), pt(y), pt(w), pt(h), color);
     }
+    paint
+        .fill
+        .map_or(ink, |(_, c)| PaperPalette::LIGHT.ink_on(Some(c)))
 }
 
 /// What one export paints with, and the links of the page being painted.
@@ -393,21 +406,22 @@ struct Painter<'a> {
     watermark: Option<&'a WatermarkSpec>,
     /// How tracked changes print.
     markup: MarkupView,
+    ink: Color,
 }
 
 /// The text a buffer was shaped from: its runs, the note references in them and, for a paragraph
-/// of the body or of a cell, the paragraph with whether its page breaks are line breaks.
+/// of the body or of a cell, its editable source and the map into the shaped buffer.
 type TextSource<'a> = (
     &'a [StyledRunInput],
     &'a [InlineAnchor],
-    Option<(&'a ParaBlock, bool)>,
+    Option<(&'a ParaBlock, &'a OffsetMap)>,
 );
 
 impl Painter<'_> {
     /// The bar left of a paragraph with tracked changes, 3 px wide from `x`, as the canvas
     /// draws it.
     fn revision_bar(&self, surface: &mut Surface<'_>, p: &ParaBlock, (x, y, h): (i32, i32, i32)) {
-        if p.has_revisions && self.markup != MarkupView::NoMarkup {
+        if p.has_revisions && self.markup.bars() {
             let (r, g, b, a) = DELETED_COLOR.as_rgba_tuple();
             let pt = |v: i32| v as f32 * PX_TO_PT;
             fill_rect_pt(surface, pt(x), pt(y), pt(3), pt(h), [r, g, b, a]);
@@ -458,7 +472,7 @@ impl Painter<'_> {
         label.shape_until_scroll(self.fonts, false);
         for run in label.layout_runs() {
             let x = if right { x - run.line_w } else { x };
-            draw_layout_run(surface, self.fonts, self.cache, &run, x, y, INK)?;
+            draw_layout_run(surface, self.fonts, self.cache, &run, x, y, self.ink)?;
         }
         Ok(())
     }
@@ -481,10 +495,7 @@ impl Painter<'_> {
             starts.push(len);
             len += line.text().len() + 1;
         }
-        let extra = own.map_or_else(Vec::new, |(p, breaks)| {
-            extras(p, len.saturating_sub(1), breaks)
-        });
-        let to_shaped = |at: usize| shown(&extra, at);
+        let to_shaped = |at: usize| own.map_or(at, |(_, map)| map.shown(at));
         let (mut links, mut at) = (Vec::new(), 0);
         for run in runs {
             let end = at + run.text.len();
@@ -517,9 +528,9 @@ impl Painter<'_> {
                     fill_rect_pt(surface, x, top * PX_TO_PT, w, line_h * PX_TO_PT, color);
                 }
             }
-            draw_layout_run(surface, self.fonts, self.cache, &run, ox, oy, INK)?;
+            draw_layout_run(surface, self.fonts, self.cache, &run, ox, oy, self.ink)?;
             for span in run_leaders(&run, i) {
-                let (r, g, b, a) = span.color.unwrap_or(INK).as_rgba_tuple();
+                let (r, g, b, a) = span.color.unwrap_or(self.ink).as_rgba_tuple();
                 for (x, y, w, h) in span.marks() {
                     let (x, y) = ((ox + x) * PX_TO_PT, (oy + y) * PX_TO_PT);
                     fill_rect_pt(surface, x, y, w * PX_TO_PT, h * PX_TO_PT, [r, g, b, a]);
@@ -531,25 +542,16 @@ impl Painter<'_> {
                 let ends = picked.map(|(_, g)| (g.x, g.x + g.w));
                 ends.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
             };
-            for span in run.decorations {
-                let Some((x0, x1)) = extent(&|i| span.glyph_range.contains(&i)) else {
-                    continue;
-                };
-                let (deco, size) = (&span.data, span.font_size);
-                let (r, g, b, a) = span.color_opt.unwrap_or(INK).as_rgba_tuple();
-                let mut line = |m: cosmic_text::DecorationMetrics| {
-                    let y = (oy + run.line_y - m.offset * size) * PX_TO_PT;
-                    let h = (m.thickness * size).max(1.0) * PX_TO_PT;
-                    let (x, w) = ((ox + x0) * PX_TO_PT, (x1 - x0) * PX_TO_PT);
-                    fill_rect_pt(surface, x, y, w, h, [r, g, b, a]);
-                };
-                if !matches!(deco.text_decoration.underline, UnderlineStyle::None) {
-                    line(deco.underline_metrics);
-                }
-                if deco.text_decoration.strikethrough {
-                    line(deco.strikethrough_metrics);
-                }
-            }
+            decorations(&run, self.ink, |x, y, w, h, color| {
+                fill_rect_pt(
+                    surface,
+                    (ox + x as f32) * PX_TO_PT,
+                    (oy + y as f32) * PX_TO_PT,
+                    w as f32 * PX_TO_PT,
+                    h as f32 * PX_TO_PT,
+                    color.as_rgba(),
+                );
+            });
             let base = starts[run.line_i];
             for (start, end, target) in &links {
                 let inside = |i: usize| (*start..*end).contains(&(base + run.glyphs[i].start));
@@ -635,11 +637,12 @@ impl Painter<'_> {
                 pb.push_rect(rect);
             }
             let Some(path) = pb.finish() else { continue };
+            let (pad_l, pad_r) = t.padding[f.physical_row][f.physical_col];
+            let outer_ink = self.ink;
             let first_link = self.links.len();
             with_clip(surface, &path, |surface| {
-                let shading = cell.shading.as_deref();
-                let shading = shading.or_else(|| styled.and_then(|s| s.shading.as_deref()));
-                if let Some([r, g, b]) = shading.and_then(hex_rgb) {
+                if let Some([r, g, b]) = cell.shading(&src.format).and_then(hex_rgb) {
+                    self.ink = PaperPalette::LIGHT.ink_on(Some([r, g, b, 255]));
                     fill_rect_pt(surface, x0, y0, x1 - x0, y1 - y0, [r, g, b, 0xFF]);
                 }
                 let paras = t.cells[f.physical_row][f.physical_col].iter();
@@ -650,13 +653,15 @@ impl Painter<'_> {
                     let first = boxes().take_while(|line| line.1 <= clip.0).count();
                     let lines = first..boxes().take_while(|line| line.0 < clip.1).count();
                     let (x, y) = (
-                        edge(f.col_start) + CELL_PAD_X_PX + para.left_indent_px,
+                        edge(f.col_start) + pad_l + para.left_indent_px,
                         table_top + para.y_offset_px,
                     );
                     if !lines.is_empty() {
-                        let width = edge(right) - CELL_PAD_X_PX - x;
+                        let width = edge(right) - pad_r - x;
                         let rect = (x, y, width, para.height_px);
-                        draw_box(surface, &p.box_paint(rect, (true, true), p.join));
+                        let cell_ink = self.ink;
+                        self.ink =
+                            draw_box(surface, &p.box_paint(rect, (true, true), p.join), cell_ink);
                         self.revision_bar(surface, p, (edge(f.col_start) + 3, y, para.height_px));
                         let (x, y) = (x as f32, y as f32);
                         if let Some(list) = p.list.as_ref().filter(|_| first == 0) {
@@ -664,8 +669,9 @@ impl Painter<'_> {
                                 ((&*list.marker, p.font_at(0)), para.buffer.metrics());
                             self.label(surface, marker, metrics, (x - 6.0, y), true)?;
                         }
-                        let src = (&p.runs[..], &p.inline_anchors[..], Some((p, false)));
+                        let src = (&p.runs[..], &p.inline_anchors[..], Some((p, &para.offsets)));
                         self.text(surface, &para.buffer, src, lines, (x, y))?;
+                        self.ink = cell_ink;
                     }
                     // The images on this part of the row, each drawn whole: the clip crops it.
                     for (image, &(ix, iy, iw, ih)) in p.images.iter().zip(&para.image_rects) {
@@ -683,7 +689,7 @@ impl Painter<'_> {
                         let (from, to) = ((y + ry).max(band.0), (y + ry + rh).min(band.1));
                         if from < to {
                             let part = (from - y - ry, to - y - ry);
-                            let at = (edge(f.col_start) + CELL_PAD_X_PX, table_top + from);
+                            let at = (edge(f.col_start) + pad_l, table_top + from);
                             self.table_row(surface, (shaped, nested), r, part, at)?;
                         }
                     }
@@ -691,6 +697,7 @@ impl Painter<'_> {
                 Ok(())
             })?;
             // A link outside this part of the row belongs to another part.
+            self.ink = outer_ink;
             let mut at = 0;
             self.links.retain(|(rect, _)| {
                 at += 1;
@@ -710,17 +717,21 @@ impl Painter<'_> {
                 let color = spec.color.as_deref().and_then(hex_rgb).unwrap_or(LINE_RGB);
                 (!matches!(spec.style.as_str(), "none" | "nil")).then_some((width, color))
             };
-            let (rows, cols) = (t.row_hs.len(), t.col_xs.len());
+            let cols = t.col_xs.len();
             let starts = f.row_start == row && clip.0 == 0;
             let ends = bottom == row + 1 && clip.1 == t.row_hs[row];
             let edges = [
                 (
-                    stroke(|b| &b.top, |b| &b.inside_h, f.row_start == 0),
+                    stroke(|b| &b.top, |b| &b.inside_h, t.row_ys[f.row_start] == 0),
                     starts,
                     (x0, y0, x1, y0),
                 ),
                 (
-                    stroke(|b| &b.bottom, |b| &b.inside_h, bottom == rows),
+                    stroke(
+                        |b| &b.bottom,
+                        |b| &b.inside_h,
+                        t.row_ys[bottom - 1] + t.row_hs[bottom - 1] + 1 == t.total_h_px,
+                    ),
                     ends,
                     (x0, y1, x1, y1),
                 ),
@@ -743,11 +754,14 @@ impl Painter<'_> {
         }
         // A row with a pending tracked deletion: the bar left of it, as the canvas draws it,
         // and with all markup a wash over it.
-        if src.rows[row].deleted && self.markup != MarkupView::NoMarkup {
+        if (src.rows[row].deleted || src.rows[row].inserted) && self.markup.bars() {
             let (r, g, b, _) = DELETED_COLOR.as_rgba_tuple();
-            let (x, w) = (left as f32 * PX_TO_PT, table_end as f32 * PX_TO_PT);
+            let (x, w) = (
+                edge(0) as f32 * PX_TO_PT,
+                (table_end - t.edge(0)) as f32 * PX_TO_PT,
+            );
             fill_rect_pt(surface, x - 4.5, y0, 2.25, y1 - y0, [r, g, b, 0xFF]);
-            if self.markup == MarkupView::All {
+            if src.rows[row].deleted && self.markup == MarkupView::All {
                 fill_rect_pt(surface, x, y0, w, y1 - y0, [r, g, b, 0x30]);
             }
         }
@@ -799,7 +813,11 @@ impl Painter<'_> {
         ] {
             stroke_line_pt(surface, ax, ay, bx, by, PX_TO_PT, line);
         }
-        self.story(surface, paras, (x + FLOAT_PAD_PX, y + FLOAT_PAD_PX))
+        let ink = self.ink;
+        self.ink = PaperPalette::LIGHT.ink_on(Some([r, g, b, 255]));
+        self.story(surface, paras, (x + FLOAT_PAD_PX, y + FLOAT_PAD_PX))?;
+        self.ink = ink;
+        Ok(())
     }
 
     /// Draws what the document prints on `sheet`: header, footer, body and notes.
@@ -811,6 +829,13 @@ impl Painter<'_> {
         blocks: &[CanvasBlock],
         first_endnote: Option<i32>,
     ) -> Result<()> {
+        self.ink = PaperPalette::LIGHT.ink_on(sheet.background);
+        if let Some(c) = sheet.background {
+            fill_rect_pt(surface, 0., 0., sheet.width_pt, sheet.height_pt, c);
+        }
+        if sheet.borders_behind {
+            draw_box(surface, &sheet.borders, self.ink);
+        }
         self.watermark(surface, sheet)?;
         self.floats(surface, sheet, true)?;
         for story in sheet.header.iter().chain(&sheet.footer) {
@@ -851,8 +876,9 @@ impl Painter<'_> {
                         continue;
                     };
                     let (x, y) = (slice.x_px as f32, (slice.y_px - src_y_px) as f32);
+                    let ink = self.ink;
                     if let Some(paint) = layout.para_box(sheet, nth, blocks) {
-                        draw_box(surface, &paint);
+                        self.ink = draw_box(surface, &paint, ink);
                     }
                     let bar_x = slice.x_px - para.left_indent_px - 12;
                     self.revision_bar(surface, src, (bar_x, slice.y_px, slice.h_px));
@@ -861,8 +887,13 @@ impl Painter<'_> {
                             ((&*list.marker, src.font_at(0)), para.buffer.metrics());
                         self.label(surface, marker, metrics, (x - 6.0, y), true)?;
                     }
-                    let text = (&src.runs[..], &src.inline_anchors[..], Some((src, true)));
+                    let text = (
+                        &src.runs[..],
+                        &src.inline_anchors[..],
+                        Some((src, &para.offsets)),
+                    );
                     self.text(surface, &para.buffer, text, *line_start..*line_end, (x, y))?;
+                    self.ink = ink;
                     let images = src.images.iter().zip(&para.image_rects);
                     // A floating drawing is drawn with the floats of its page.
                     let images = images.take(*image_end).skip(*image_start);
@@ -896,7 +927,7 @@ impl Painter<'_> {
         }
         for eq in &sheet.equations {
             let at = (eq.rect_px.0 as f32, (eq.rect_px.1 + EQUATION_PAD_PX) as f32);
-            paint_math_box_pdf(surface, self.fonts, self.cache, &eq.math_box, at, INK)?;
+            paint_math_box_pdf(surface, self.fonts, self.cache, &eq.math_box, at, self.ink)?;
         }
         for chart in &sheet.charts {
             self.boxed_story(
@@ -915,7 +946,6 @@ impl Painter<'_> {
             );
             stroke_line_pt(surface, x, y0, x, y1, 0.5, LINE_RGB);
         }
-        self.floats(surface, sheet, false)?;
         // The rule above the notes is a third of the text width, as Word draws it.
         let (left, _, content_w, _) = sheet.content_rect_px;
         let mut rule = |y: i32| {
@@ -943,6 +973,19 @@ impl Painter<'_> {
         }
         for note in notes {
             self.story(surface, &note.paragraphs, (note.rect_px.0, note.rect_px.1))?;
+        }
+        for label in &sheet.line_labels {
+            self.label(
+                surface,
+                (&label.number.to_string(), None),
+                Metrics::new(12., 16.),
+                (label.x as f32, label.y as f32),
+                true,
+            )?;
+        }
+        self.floats(surface, sheet, false)?;
+        if !sheet.borders_behind {
+            draw_box(surface, &sheet.borders, self.ink);
         }
         Ok(())
     }
@@ -975,7 +1018,7 @@ fn outline(layout: &PageLayout, blocks: &[CanvasBlock]) -> Option<Outline> {
             let Some(CanvasBlock::Paragraph(p)) = blocks.get(*block_idx) else {
                 continue;
             };
-            let (Some(level), text) = (p.heading_level, p.text()) else {
+            let (Some(level), text) = (p.heading_level, &layout.paras[block_idx].text) else {
                 continue;
             };
             if text.trim().is_empty() {
@@ -1021,7 +1064,7 @@ pub fn export_docx_to_pdf_with_markup(
     output_path: &Path,
     markup: MarkupView,
 ) -> Result<PdfExportOutcome> {
-    let (mut doc, _) = CanvasDoc::from_docx(FontSystem::new(), docx, 600.0);
+    let (mut doc, _) = CanvasDoc::try_from_docx(FontSystem::new(), docx, 600.0)?;
     let paths = (source_path, output_path);
     let cache = &mut PdfFontCache::default();
     export_draft(&mut doc.fonts, &doc.blocks, docx, paths, markup, cache)
@@ -1068,7 +1111,7 @@ impl PdfExporter {
             self.cache = PdfFontCache::default();
             FontSystem::new()
         });
-        let (mut canvas, _) = CanvasDoc::from_docx(fonts, docx, 602.0);
+        let (mut canvas, _) = CanvasDoc::try_from_docx(fonts, docx, 602.0)?;
         let (fonts, blocks) = (&mut canvas.fonts, &canvas.blocks);
         let result = export_draft(fonts, blocks, docx, (None, out), markup, &mut self.cache);
         self.fonts = Some(canvas.fonts);
@@ -1091,13 +1134,6 @@ fn export_draft(
             output_path.display()
         );
     }
-    // Without markup a table row with a pending deletion is not printed.
-    let stripped = (markup == MarkupView::NoMarkup && has_deleted_table_rows(blocks)).then(|| {
-        let mut copy = export_copy(fonts, blocks);
-        strip_deleted_table_rows(&mut copy);
-        copy
-    });
-    let blocks = stripped.as_deref().unwrap_or(blocks);
     let layout = paginate(fonts, blocks, docx, markup);
     let first_endnote = docx.notes().iter().find(|n| n.kind == NoteKind::Endnote);
     let first_endnote = first_endnote.map(|n| n.id);
@@ -1106,6 +1142,7 @@ fn export_draft(
         cache,
         links: Vec::new(),
         watermark: docx.watermark(),
+        ink: INK,
         markup,
     };
     let mut pdf_doc = Document::new();
@@ -1121,8 +1158,8 @@ fn export_draft(
         for (rect, target) in painter.links.drain(..) {
             match target.strip_prefix('#') {
                 Some(name) => {
-                    if let Some(&(to_page, _, y_pt)) = layout.bookmark_targets.get(name) {
-                        add_internal_link(&mut page, rect, to_page, y_pt);
+                    if let Some(&destination) = layout.bookmark_targets.get(name) {
+                        add_bookmark_link(&mut page, rect, destination);
                     }
                 }
                 None => add_uri_link(&mut page, rect, target),

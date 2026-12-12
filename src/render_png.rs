@@ -12,7 +12,6 @@ use serde::Serialize;
 use crate::canvas::layout::{CanvasBlock, CanvasDoc, MarkupView};
 use crate::canvas::paginate::paginate;
 use crate::canvas::render::paint_page_rgba;
-use crate::canvas::table::strip_deleted_table_rows;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RenderedPageInfo {
@@ -65,7 +64,7 @@ pub fn render_pages(
     pages: Option<&str>,
     markup: MarkupView,
 ) -> Result<RenderPagesOutcome> {
-    let (mut doc, _) = CanvasDoc::from_docx(FontSystem::new(), docx, 600.0);
+    let (mut doc, _) = CanvasDoc::try_from_docx(FontSystem::new(), docx, 600.0)?;
     doc.markup = markup;
     // The canvas marks a paragraph that has comments; a printed page does not.
     for block in &mut doc.blocks {
@@ -78,10 +77,6 @@ pub fn render_pages(
                     .for_each(|p| p.comment_ids.clear());
             }
         }
-    }
-    // Without markup a table row with a pending deletion is not printed.
-    if markup == MarkupView::NoMarkup {
-        strip_deleted_table_rows(&mut doc.blocks);
     }
     let layout = paginate(&mut doc.fonts, &doc.blocks, docx, markup);
     let total_pages = layout.pages.len();
