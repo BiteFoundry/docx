@@ -1077,6 +1077,15 @@ pub fn export_docx_to_pdf_with_markup(
     output_path: &Path,
     markup: MarkupView,
 ) -> Result<PdfExportOutcome> {
+    export_pdf_range_as(docx, source_path, output_path, markup, None)
+}
+pub fn export_pdf_range_as(
+    docx: &DocxDocument,
+    source_path: Option<&Path>,
+    output_path: &Path,
+    markup: MarkupView,
+    pages: Option<&str>,
+) -> Result<PdfExportOutcome> {
     let (mut doc, _) = CanvasDoc::try_from_docx(FontSystem::new(), docx, 600.0)?;
     let paths = (source_path, output_path);
     let cache = &mut PdfFontCache::default();
@@ -1086,7 +1095,7 @@ pub fn export_docx_to_pdf_with_markup(
         docx,
         paths,
         markup,
-        None,
+        pages,
         cache,
     )
 }

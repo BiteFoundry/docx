@@ -687,18 +687,17 @@ fn alt_t_inserts_tables_and_edits_rows_and_columns_with_undo_and_redo() {
     assert_eq!(app.focus(), Focus::Paragraph(0));
     assert!(!app.dirty());
 
-    // Columns of a table with merged cells are left alone, with a message.
+    // Grid boundaries remain editable in a table marked as merged.
     let mut app = contract();
     let block = table_index(&app);
     click_cell(&mut app, block, 0, 1);
     if let Some(docx_cli::canvas::layout::CanvasBlock::Table(t)) = app.doc.blocks.get_mut(block) {
         t.has_merged_cells = true;
     }
-    for key in ['c', 'x'] {
-        table_key(&mut app, key);
-        assert!(app.status.contains("merged cells"), "{}", app.status);
-        assert_eq!(shape(&app, block), (1, 2));
-    }
+    table_key(&mut app, 'c');
+    assert_eq!(shape(&app, block), (1, 3), "{}", app.status);
+    app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(shape(&app, block), (1, 2));
     assert!(!app.dirty());
 }
 

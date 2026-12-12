@@ -37,6 +37,30 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 
+use bitefoundry_theme::{ThemePickerOutcome, ThemePickerState};
+use canvas::{
+    chrome_contract::RibbonCommand as Cmd,
+    dialog::{DialogKind as D, DialogOutcome, DialogResult, FormDialog, SignedSaveChoice},
+};
+
+const ACTION_MENU: &[(Cmd, &str)] = &[
+    (Cmd::SaveCopy, "Save Copy"),
+    (Cmd::ExportMarkdown, "Export Markdown"),
+    (Cmd::ExportRtf, "Export RTF"),
+    (Cmd::Sanitize, "Sanitize"),
+    (Cmd::ExportPdf, "Export PDF"),
+    (Cmd::PrintPreview, "Print Preview"),
+    (Cmd::Print, "Print range"),
+    (Cmd::Properties, "Properties"),
+    (Cmd::Protection, "Protection"),
+    (Cmd::PageSetup, "Page setup"),
+    (Cmd::HeaderFooter, "Header / Footer"),
+    (Cmd::Bookmarks, "Bookmarks"),
+    (Cmd::Theme, "Theme"),
+    (Cmd::Fill, "Fill template"),
+    (Cmd::Merge, "Mail merge"),
+    (Cmd::ImportMarkdown, "Import Markdown"),
+];
 use crate::{
     canvas::{
         self,
@@ -66,7 +90,9 @@ const fn action(
     }
 }
 
-static ACTIONS: [ActionDescriptor<u8, ()>; 27] = [
+static ACTIONS: [ActionDescriptor<u8, ()>; 29] = [
+    action(&["F9"], "File, export, layout and themes", "Document"),
+    action(&["b"], "Bookmarks", "Drawer"),
     action(
         &["Ctrl+O"],
         "Open / search files (click filename or Ctrl+O)",
@@ -231,6 +257,41 @@ impl<T> ShellMenu<T> {
     }
 }
 
+pub(crate) fn output_draft<T>(
+    request: ops::DraftOutput,
+    doc: &DocxDocument,
+    path: Option<&Path>,
+    desktop_enabled: bool,
+    files: &mut Vec<tempfile::TempPath>,
+    menu: &mut Option<ShellMenu<T>>,
+) -> Result<String, String> {
+    use canvas::chrome_contract::RibbonCommand::{Print, PrintPreview};
+    if matches!(request.command, Print | PrintPreview) {
+        let status = print_draft(
+            (desktop_enabled && request.command == Print).then_some(desktop::print_pdf),
+            files,
+            menu,
+            |file| {
+                crate::pdf::export_pdf_range_as(
+                    doc,
+                    path,
+                    file,
+                    request.markup,
+                    request.pages.as_deref(),
+                )
+                .map(|_| ())
+            },
+        );
+        if desktop_enabled && request.command == PrintPreview && status.starts_with("Print PDF: ") {
+            return Ok(open_saved(true, files.last().unwrap()));
+        }
+        return Ok(status);
+    }
+    request
+        .write(doc, path, &ops::PathScope::default())
+        .map_err(|e| e.to_string())
+}
+
 type PrintPdf = fn(&Path) -> Result<(), desktop::DesktopError>;
 
 pub(crate) fn print_draft<T>(
@@ -290,6 +351,7 @@ enum Divider {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drawer {
+    Bookmarks,
     Files,
     Outline,
     Comments,
@@ -438,6 +500,10 @@ pub struct App {
     /// The paragraph that `e`, `i` and `d` act on.
     cursor_path: Option<String>,
     prompt: Option<Prompt>,
+    pub form_dialog: Option<FormDialog>,
+    pub theme_picker: Option<ThemePickerState>,
+    theme_id: String,
+    theme_hits: HitMap<usize>,
     confirm: Option<Confirm>,
     hangul_mode: bool,
     composer: HangulComposer,
@@ -513,6 +579,10 @@ impl App {
             author: ops::default_author(),
             cursor_path,
             prompt: None,
+            form_dialog: None,
+            theme_picker: None,
+            theme_id: "editorial-dark".into(),
+            theme_hits: HitMap::default(),
             confirm: None,
             hangul_mode: false,
             composer: HangulComposer::default(),
@@ -631,16 +701,21 @@ impl App {
     /// Applies `edit` as one undo step. When the engine refuses it (a protected document, a
     /// stale path), nothing changes and the footer says why.
     fn apply(&mut self, edit: DocEdit) -> Option<EditOutcome> {
-        let opts = edit_options(&self.author, self.effective_track_changes());
-        let applied = self
-            .doc
-            .apply_edits_bytes(&[edit], &opts)
-            .and_then(|(bytes, outcome)| {
-                Ok((
-                    DocxDocument::from_bytes(bytes, OpcConfig::default())?,
-                    outcome,
-                ))
-            });
+        self.apply_batch(
+            &[edit],
+            edit_options(&self.author, self.effective_track_changes()),
+        )
+    }
+    fn apply_batch(&mut self, edits: &[DocEdit], opts: EditOptions) -> Option<EditOutcome> {
+        let applied =
+            bitefoundry_docx::protection::check_edits_allowed(self.doc.protection(), edits, &opts)
+                .and_then(|_| self.doc.apply_edits_bytes(edits, &opts))
+                .and_then(|(bytes, outcome)| {
+                    Ok((
+                        DocxDocument::from_bytes(bytes, OpcConfig::default())?,
+                        outcome,
+                    ))
+                });
         match applied {
             Ok((doc, outcome)) => {
                 let before = std::mem::replace(&mut self.doc, doc);
@@ -821,11 +896,30 @@ impl App {
     }
 
     fn save_to(&mut self, path: PathBuf) {
+        if self.originally_signed && self.path.as_ref().is_some_and(|p| ops::same_file(p, &path)) {
+            if self.dirty {
+                self.form_dialog = Some(FormDialog::new(D::SignedSave));
+            } else {
+                self.status = Some("Signed original unchanged".into());
+            }
+            return;
+        }
+        self.write_document(path);
+    }
+    fn write_document(&mut self, path: PathBuf) {
+        let path = match ops::PathScope::default().resolve(&path.to_string_lossy()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = Some(e.to_string());
+                return;
+            }
+        };
         match ops::write_replacing(&path, self.doc.source_bytes()) {
             Ok(()) => {
                 self.dirty = false;
                 self.disk_stamp = FileStamp::capture(&path);
                 self.external_change = false;
+                self.originally_signed = self.doc.outline().digitally_signed;
                 self.name = file_name(&path);
                 self.status = Some(format!("Saved {}", ops::shown(&path)));
                 if let Some(index) = &self.index {
@@ -870,6 +964,7 @@ impl App {
                 let idx = self.cursor_index().unwrap_or(0);
                 self.print_files.clear();
                 self.inspect(None);
+                self.originally_signed = doc.outline().digitally_signed;
                 self.doc = doc;
                 self.set_cursor(self.cursor_index().unwrap_or(idx));
                 self.clamp_drawer();
@@ -964,6 +1059,7 @@ impl App {
     fn drawer_len(&self) -> usize {
         match self.drawer {
             Some(Drawer::Files) => self.file_picker.as_ref().map_or(0, |p| p.matches().len()),
+            Some(Drawer::Bookmarks) => self.doc.bookmarks().len(),
             Some(Drawer::Outline) => self.doc.outline().headings.len(),
             Some(Drawer::Comments) => self.doc.comments().len(),
             Some(Drawer::Revisions) => self.doc.revisions().len(),
@@ -1037,6 +1133,11 @@ impl App {
         self.selected = idx;
         let path = match self.drawer {
             Some(Drawer::Files) => return self.activate_file(idx),
+            Some(Drawer::Bookmarks) => self
+                .doc
+                .bookmarks()
+                .get(idx)
+                .and_then(|b| b.start_path.clone()),
             Some(Drawer::Outline) => self.doc.outline().headings.get(idx).map(|h| h.path.clone()),
             Some(Drawer::Comments) => self
                 .doc
@@ -1086,6 +1187,9 @@ impl App {
         match self.drawer? {
             Drawer::Comments => Some(DocHit::Comment(self.doc.comments().get(idx)?.id.clone())),
             Drawer::Revisions => Some(DocHit::Revision(self.doc.revisions().get(idx)?.id.clone())),
+            Drawer::Bookmarks => Some(DocHit::BlockPath(
+                self.doc.bookmarks().get(idx)?.start_path.clone()?,
+            )),
             Drawer::Outline => Some(DocHit::BlockPath(
                 self.doc.outline().headings.get(idx)?.path.clone(),
             )),
@@ -1155,6 +1259,9 @@ impl App {
             return;
         }
         let action = item.label.as_str();
+        if let Some(&(cmd, _)) = ACTION_MENU.iter().find(|(_, label)| *label == action) {
+            return self.dispatch_command(cmd);
+        }
         match action {
             PRINT => return self.print(),
             OPEN_APP => {
@@ -1226,7 +1333,111 @@ impl App {
         self.inspect(target);
     }
 
+    pub fn dispatch_command(&mut self, cmd: Cmd) {
+        if cmd == Cmd::Bookmarks {
+            return self.toggle(Drawer::Bookmarks);
+        }
+        if cmd == Cmd::Theme {
+            self.theme_picker = Some(ThemePickerState::new(
+                bitefoundry_theme::ThemeCatalog {
+                    entries: bitefoundry_theme::builtin_entries(),
+                },
+                &self.theme_id,
+            ));
+            return;
+        }
+        if self.read_only.is_some() {
+            return;
+        }
+        let mut d = match cmd {
+            Cmd::Properties => FormDialog::properties(&self.doc.core_properties()),
+            Cmd::Protection => FormDialog::new(D::Protection),
+            Cmd::PageSetup => {
+                let mut d = FormDialog::new(D::PageSetup);
+                canvas::preset_page(
+                    &mut d,
+                    &self.doc,
+                    self.doc.sections().len().saturating_sub(1),
+                );
+                d
+            }
+            Cmd::HeaderFooter => FormDialog::new(D::Story),
+            _ if ACTION_MENU.iter().any(|a| a.0 == cmd) => FormDialog::new(D::Output(cmd)),
+            _ => return,
+        };
+        d.editor.hangul = self.hangul_mode;
+        self.form_dialog = Some(d);
+    }
+
+    fn submitted(&mut self, out: DialogOutcome) {
+        if out == DialogOutcome::Pending {
+            return;
+        }
+        self.form_dialog = None;
+        let DialogOutcome::Submitted(result) = out else {
+            return;
+        };
+        let status = match *result {
+            DialogResult::SignedSave(choice) => {
+                let Some(path) = self.path.clone() else {
+                    return;
+                };
+                match choice {
+                    SignedSaveChoice::Cancel => return,
+                    SignedSaveChoice::OverwriteOriginal => return self.write_document(path),
+                    SignedSaveChoice::SaveUnsignedCopy => {
+                        ops::save_unsigned(&self.doc, &path).map_err(|e| e.to_string())
+                    }
+                }
+            }
+            DialogResult::Output(req) => output_draft(
+                req,
+                &self.doc,
+                self.path.as_deref(),
+                self.desktop_enabled,
+                &mut self.print_files,
+                &mut self.menu,
+            ),
+            result => {
+                let mut opts = edit_options(&self.author, self.effective_track_changes());
+                canvas::document_edits(&self.doc, result, &mut opts).map(|batch| {
+                    self.apply_batch(&batch, opts).map_or_else(
+                        || self.status.clone().unwrap_or_default(),
+                        |_| "Applied".into(),
+                    )
+                })
+            }
+        };
+        self.status = Some(status.unwrap_or_else(|e| e));
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if !is_actionable_key(key) {
+            return;
+        }
+        if let Some(d) = &mut self.form_dialog {
+            let out = d.handle_key(key);
+            return self.submitted(out);
+        }
+        if let Some(t) = &mut self.theme_picker {
+            let id = match t.handle_key(key) {
+                ThemePickerOutcome::Confirmed(id) => {
+                    self.theme_picker = None;
+                    id
+                }
+                ThemePickerOutcome::Cancelled { revert_to } => {
+                    self.theme_picker = None;
+                    revert_to
+                }
+                ThemePickerOutcome::PreviewChanged(id) => id,
+                _ => return,
+            };
+            if let Some(tokens) = builtin_theme(&id) {
+                self.styles = SemanticStyles::new(tokens);
+                self.theme_id = id;
+            }
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             let result = menu.state.handle_key(key);
             return self.menu_result(result);
@@ -1380,6 +1591,20 @@ impl App {
             KeyCode::F(6) if self.can_switch_canvas => self.switch_to_canvas = true,
             KeyCode::F(10) => self.reload(false),
             KeyCode::Char('?') => self.help = true,
+            KeyCode::F(9) => {
+                self.menu = Some(ShellMenu {
+                    target: None,
+                    state: ContextMenuState::new(
+                        "Document",
+                        (1, 1),
+                        ACTION_MENU
+                            .iter()
+                            .map(|(_, l)| ContextMenuItem::new(*l, None))
+                            .collect(),
+                    ),
+                })
+            }
+            KeyCode::Char('b') => self.toggle(Drawer::Bookmarks),
             KeyCode::Char('o') => self.toggle(Drawer::Outline),
             KeyCode::Char('c') => self.toggle(Drawer::Comments),
             KeyCode::Char('v') => self.toggle(Drawer::Revisions),
@@ -1439,6 +1664,9 @@ impl App {
     /// Pasted text goes into the search query or the footer prompt while typing one. Paragraph
     /// text keeps its tabs and line breaks; a file name is the first line.
     pub fn paste(&mut self, text: &str) {
+        if let Some(d) = &mut self.form_dialog {
+            return d.handle_paste(text);
+        }
         if self.menu.is_some() {
             return;
         }
@@ -1464,6 +1692,22 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent) {
+        if let Some(d) = &mut self.form_dialog {
+            let out = d.handle_mouse(m);
+            return self.submitted(out);
+        }
+        if let Some(t) = &mut self.theme_picker {
+            if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                let key = if let Some(i) = self.theme_hits.hit(m.column, m.row) {
+                    t.select_filtered(i);
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Esc
+                };
+                self.handle_key(key.into());
+            }
+            return;
+        }
         if let Some(menu) = &self.menu {
             return self.menu_result(menu.mouse(self.last_area, m));
         }
@@ -1708,6 +1952,15 @@ impl App {
         if let Some(x) = self.draw_footer(frame.buffer_mut(), footer, &fs) {
             frame.set_cursor_position((x, footer.y));
         }
+        if let Some(d) = &mut self.form_dialog {
+            d.render(frame.buffer_mut(), area, &fs);
+        }
+        if let Some(t) = &mut self.theme_picker {
+            self.theme_hits.clear();
+            canvas::draw_theme(t, area, frame.buffer_mut(), &fs, |r, i| {
+                self.theme_hits.push(r, i)
+            });
+        }
         if self.help {
             let cfg = HelpModalConfig {
                 title: "docx keys",
@@ -1794,6 +2047,12 @@ impl App {
                 .flat_map(|p| p.matches())
                 .map(|e| e.name.clone())
                 .collect(),
+            Drawer::Bookmarks => self
+                .doc
+                .bookmarks()
+                .iter()
+                .map(|b| format!("{}  {}", b.name, b.text))
+                .collect(),
             Drawer::Outline => self
                 .doc
                 .outline()
@@ -1841,6 +2100,7 @@ impl App {
                 format!("Search {}", items.len())
             }
             Drawer::Files => format!("Files {}", items.len()),
+            Drawer::Bookmarks => format!("Bookmarks {}", items.len()),
             Drawer::Outline => format!("Outline {}", items.len()),
             Drawer::Comments => format!("Comments {}", items.len()),
             Drawer::Revisions => format!("Revisions {}", items.len()),

@@ -2314,6 +2314,28 @@ pub struct DirectOverlay<'a> {
     pub swash: &'a mut SwashCache,
 }
 impl DirectOverlay<'_> {
+    pub fn story_caret(&mut self, point: [f64; 2], height: f64) {
+        paint_cursor(
+            self.rgba,
+            self.view,
+            point,
+            height as i32,
+            false,
+            Color::rgb(37, 99, 235),
+        );
+    }
+    pub fn selection(&mut self, left: i32, top: i32, right: i32, bottom: i32) {
+        let [x, y] = self.point(left, top);
+        let [r, b] = self.point(right, bottom);
+        let (w, h) = self.size();
+        blend_rect(
+            self.rgba,
+            w,
+            h,
+            (x, y, r - x, b - y),
+            Color::rgba(37, 99, 235, 60),
+        );
+    }
     fn size(&self) -> (i32, i32) {
         (
             self.view.viewport_px[0] as i32,

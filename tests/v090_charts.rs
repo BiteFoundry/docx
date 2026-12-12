@@ -722,21 +722,22 @@ fn canvas_updates_the_second_chart_in_a_paragraph_then_deletes_the_first() {
     let command = |app: &mut CanvasApp, name: &str| {
         app.handle_key(KeyEvent::from(KeyCode::F(9)));
         app.paste(name);
-        app.handle_key(KeyEvent::new(
-            KeyCode::Enter,
-            crossterm::event::KeyModifiers::SHIFT,
-        ));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
     };
-    command(&mut app, "Update Chart");
-    app.handle_key(KeyEvent::from(KeyCode::Down));
+    use docx_cli::canvas::chrome_contract::RibbonCommand::SelectObject;
+    app.dispatch_command(SelectObject);
+    app.dispatch_command(SelectObject);
     assert!(
         app.status_text().contains("/body/p[1]/chart[2]"),
         "{}",
         app.status_text()
     );
-    assert!(app.status_text().contains("Quarterly Sales"));
-    app.paste(r#"{"title":"Updated","categories":["A","B","C","D"]}"#);
-    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    command(&mut app, "Update Chart");
+    assert_eq!(
+        app.form_dialog.as_ref().unwrap().field("Title").value,
+        "Quarterly Sales"
+    );
+    chart(&mut app, "Updated", &["A", "B", "C", "D"]);
     assert_eq!(
         app.docx().charts()[1].title.as_deref(),
         Some("Updated"),
@@ -756,3 +757,8 @@ fn canvas_updates_the_second_chart_in_a_paragraph_then_deletes_the_first() {
     assert_eq!(app.docx().charts().len(), 1, "{}", app.status);
     assert_eq!(app.docx().charts()[0].title.as_deref(), Some("Updated"));
 }
+
+#[path = "support/forms.rs"]
+mod forms;
+
+include!("support/chart.rs");

@@ -836,43 +836,38 @@ fn a_click_on_a_header_of_the_print_view_edits_the_header_of_that_section() {
     for outside in [Some(above), margin.copied()].into_iter().flatten() {
         click(&mut app, outside);
         assert_eq!(app.prompt, None, "click at {outside:?}");
-        assert_eq!(
-            (app.focus(), app.caret()),
-            (Focus::Paragraph(0), 0),
-            "click at {outside:?}"
-        );
+        assert_eq!((app.focus(), app.caret()), caret, "click at {outside:?}");
     }
 
     click(&mut app, in_body);
     assert_eq!((app.focus(), app.caret()), caret);
     // The header opens its prompt; the body keeps its caret and no drag starts.
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), on_header);
-    assert_eq!(
-        app.prompt,
-        Some(Prompt::HeaderFooter("header ".to_string()))
-    );
+    assert_eq!(app.editing_story, None);
+    click(&mut app, on_header);
+    assert_eq!(app.editing_story, Some(story));
     mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), in_body);
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), in_body);
     assert_eq!((app.focus(), app.caret()), caret);
     assert_eq!(app.doc.para(0).unwrap().selection(), None);
 
-    type_str(&mut app, "Edited one");
-    press(&mut app, KeyCode::Enter, NONE);
-    assert_eq!(app.status, "Header updated");
+    press(&mut app, KeyCode::Char('a'), CTRL);
+    app.paste("Edited one");
+    press(&mut app, KeyCode::Esc, NONE);
     assert_eq!(headers(app.docx()), ["Edited one", "Chapter two"]);
     assert_eq!((app.focus(), app.caret()), caret);
 
     // Alt+E still sets the header of the last section, also after a click that was cancelled.
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), on_header);
-    assert_eq!(
-        app.prompt,
-        Some(Prompt::HeaderFooter("header ".to_string()))
-    );
+    assert_eq!(app.editing_story, None);
+    click(&mut app, on_header);
+    assert_eq!(app.editing_story, Some(story));
     press(&mut app, KeyCode::Esc, NONE);
     press(&mut app, KeyCode::Char('e'), ALT);
-    assert_eq!(app.prompt, Some(Prompt::HeaderFooter(String::new())));
-    type_str(&mut app, "header Edited two");
-    press(&mut app, KeyCode::Enter, NONE);
+    app.dispatch_command(docx_cli::canvas::chrome_contract::RibbonCommand::NextSection);
+    press(&mut app, KeyCode::Char('a'), CTRL);
+    app.paste("Edited two");
+    press(&mut app, KeyCode::Esc, NONE);
     assert_eq!(headers(app.docx()), ["Edited one", "Edited two"]);
 
     // One undo step each.

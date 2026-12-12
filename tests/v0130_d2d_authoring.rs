@@ -86,8 +86,16 @@ fn command(a: &mut CanvasApp, name: &str) {
     key(a, F(9));
     assert!(matches!(a.panel, Some(Panel::Palette(_))));
     a.paste(name);
-    a.handle_key(KeyEvent::new(Enter, Mods::SHIFT));
-    assert!(a.panel.is_none(), "{name}");
+    key(a, Enter);
+    assert_eq!(
+        a.panel,
+        if name == "Delete Bookmark" {
+            Some(Panel::Bookmarks)
+        } else {
+            None
+        },
+        "{name}"
+    );
 }
 fn submit(a: &mut CanvasApp, s: &str) {
     assert!(a.prompt.is_some(), "{}", a.status);
@@ -95,10 +103,14 @@ fn submit(a: &mut CanvasApp, s: &str) {
     key(a, Enter);
     assert!(!a.status.contains("failed"), "{s}: {}", a.status);
 }
-fn edit(a: &mut CanvasApp, name: &str, s: &str) {
-    command(a, name);
-    submit(a, s);
+#[path = "support/forms.rs"]
+mod forms;
+use docx_cli::canvas::chrome_contract::RibbonCommand as Cmd;
+fn form(app: &mut CanvasApp, cmd: Cmd, fields: &[(&str, &str)]) {
+    app.dispatch_command(cmd);
+    forms::submit_form(app, fields);
 }
+
 fn click(a: &mut CanvasApp, column: u16, row: u16) {
     for kind in [
         MouseEventKind::Down(MouseButton::Left),
@@ -136,10 +148,16 @@ fn styles_apply_at_the_caret_and_over_a_selection_in_one_step() {
             },
         ],
     )]);
-    edit(
+    form(
         &mut a,
-        "Upsert Style",
-        "Accent; Emphasis; character; bold color=123456",
+        Cmd::UpsertStyle,
+        &[
+            ("ID", "Accent"),
+            ("Kind", "Character"),
+            ("Bold", "Yes"),
+            ("Name", "Emphasis"),
+            ("Color", "123456"),
+        ],
     );
     key(&mut a, F(7));
     let Some(Panel::Styles(picker)) = &a.panel else {
@@ -201,10 +219,17 @@ fn typography_and_document_defaults_keep_explicit_values() {
         command(&mut a, "이중 취소선");
         assert_eq!(a.doc.para(0).unwrap().runs[0].double_strike, Some(value));
     }
-    for v in [
+    for (i, v) in [
         "single", "double", "dotted", "dash", "wave", "thick", "words", "none",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         command(&mut a, "Underline Style");
+        for _ in 0..i {
+            key(&mut a, Down);
+        }
+        key(&mut a, Enter);
         assert_eq!(
             a.doc.para(0).unwrap().runs[0].underline_style.as_deref(),
             Some(v)
@@ -221,22 +246,33 @@ fn typography_and_document_defaults_keep_explicit_values() {
         Some("none")
     );
     command(&mut a, "Clear Highlight");
-    edit(&mut a, "Letter Spacing", "12");
-    edit(&mut a, "자간", "clear");
-    edit(&mut a, "East Asian Font", "Gulim");
+    form(&mut a, Cmd::LetterSpacing, &[("Spacing", "12")]);
+    form(&mut a, Cmd::LetterSpacing, &[("Spacing", "<clear>")]);
+    a.dispatch_command(Cmd::EastAsianFont);
+    a.paste("Gulim");
+    a.handle_key(KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
     assert_eq!(
         a.doc.para(0).unwrap().runs[0].east_asia_font.as_deref(),
         Some("Gulim")
     );
-    edit(&mut a, "East Asian Font", "clear");
+    a.dispatch_command(Cmd::EastAsianFont);
+    a.handle_key(KeyEvent::new(Delete, Mods::CONTROL));
     let r = &a.doc.para(0).unwrap().runs[0];
     assert_eq!(r.east_asia_font, None);
     assert_eq!(r.highlight.as_deref(), Some("none"));
     assert_eq!(r.letter_spacing_twips, Some(0));
-    edit(
+    form(
         &mut a,
-        "Set Document Defaults",
-        "font=Arial; ea=Malgun Gothic; size=28; line=300",
+        Cmd::Defaults,
+        &[
+            ("Font", "Arial"),
+            ("East Asia", "Malgun Gothic"),
+            ("Size", "14"),
+            ("Line", "300"),
+        ],
     );
     let d = a.docx().doc_defaults();
     assert_eq!(d.font.as_deref(), Some("Arial"));
@@ -268,14 +304,19 @@ fn lists_and_reserved_keys() {
     .enumerate()
     {
         command(&mut a, "List Picker");
-        for _ in 0..i {
-            key(&mut a, Down)
+        for _ in 0..i / 3 {
+            key(&mut a, Down);
+        }
+        for _ in 0..i % 3 {
+            key(&mut a, Right)
         }
         key(&mut a, Enter);
         assert_eq!(a.doc.para(0).unwrap().list.as_ref().unwrap().kind, kind);
     }
-    edit(&mut a, "List Picker", "Decimal");
-    edit(&mut a, "Restart List", "0");
+    a.dispatch_command(Cmd::ListPicker);
+    key(&mut a, Right);
+    key(&mut a, Enter);
+    form(&mut a, Cmd::RestartList, &[("Start", "0")]);
     assert_eq!(a.doc.para(0).unwrap().list.as_ref().unwrap().marker, "0.");
     alt(&mut a, 'p');
     assert!(a.doc.para(0).unwrap().page_break_before);
@@ -296,7 +337,7 @@ fn tracked_delete_then_bookmark_uses_physical_paragraph_and_scalar_range() {
         .para_mut(0)
         .unwrap()
         .select("한😀".len(), "한😀글".len());
-    edit(&mut a, "Add Bookmark", "Here");
+    form(&mut a, Cmd::AddBookmark, &[("Name", "Here")]);
     let b = &a.docx().bookmarks()[0];
     assert_eq!(b.start_path.as_deref(), Some(P2));
     assert_eq!(b.text, "글");
@@ -304,7 +345,8 @@ fn tracked_delete_then_bookmark_uses_physical_paragraph_and_scalar_range() {
     assert!(a.docx().bookmarks().is_empty());
     assert_eq!(a.doc.blocks.len(), 1);
     ctrl(&mut a, 'y');
-    edit(&mut a, "Delete Bookmark", "Here");
+    a.dispatch_command(Cmd::Bookmarks);
+    a.dispatch_command(Cmd::DeleteBookmark);
     assert!(a.docx().bookmarks().is_empty());
 }
 
@@ -329,7 +371,7 @@ fn tracked_cell_delete_and_row_delete_preserve_physical_targets() {
     cell.paras.remove(0);
     cell.order.pop();
     a.active = 1;
-    edit(&mut a, "Add Bookmark", "Cell");
+    form(&mut a, Cmd::AddBookmark, &[("Name", "Cell")]);
     assert_eq!(
         a.docx().bookmarks()[0].start_path.as_deref(),
         Some("/body/tbl[1]/tr[2]/tc[1]/p[2]")
@@ -340,10 +382,14 @@ fn tracked_cell_delete_and_row_delete_preserve_physical_targets() {
 fn refresh_uses_unsaved_text_and_roundtrips_undo_redo_f6_save() {
     let mut a = make(&[set(P, vec![run("source")]), after(P, "Ref: ")]);
     a.doc.para_mut(0).unwrap().select(0, 6);
-    edit(&mut a, "Add Bookmark", "Source");
+    form(&mut a, Cmd::AddBookmark, &[("Name", "Source")]);
     a.active = 1;
     key(&mut a, End);
-    edit(&mut a, "Insert Field", "REF Source; stale");
+    form(
+        &mut a,
+        Cmd::InsertField,
+        &[("Field", "REF"), ("Cached text", "stale")],
+    );
     a.active = 0;
     a.doc.para_mut(0).unwrap().set_caret(3);
     key(&mut a, Char('X'));
@@ -393,7 +439,11 @@ fn refresh_uses_unsaved_text_and_roundtrips_undo_redo_f6_save() {
 #[test]
 fn protection_requires_explicit_force_and_failed_refresh_keeps_undo() {
     let mut a = app();
-    edit(&mut a, "Protection", "readonly");
+    form(
+        &mut a,
+        Cmd::RestrictEditing,
+        &[("Restriction", "Read only")],
+    );
     assert_eq!(
         a.docx().protection().unwrap().kind,
         ProtectionKind::ReadOnly
@@ -402,27 +452,43 @@ fn protection_requires_explicit_force_and_failed_refresh_keeps_undo() {
     command(&mut a, "Refresh Fields");
     assert!(a.status.to_lowercase().contains("protect"), "{}", a.status);
     assert_eq!(bytes, a.docx().source_bytes());
-    command(&mut a, "Protection");
-    a.paste("clear");
+    a.dispatch_command(Cmd::Unprotect);
     key(&mut a, Enter);
     assert!(a.status.contains("force_unprotect"));
+    key(&mut a, Esc);
     assert_eq!(bytes, a.docx().source_bytes());
     ctrl(&mut a, 'z');
     assert!(!a.dirty());
     ctrl(&mut a, 'y');
-    edit(&mut a, "Protection", "clear force_unprotect");
+    form(
+        &mut a,
+        Cmd::RestrictEditing,
+        &[
+            ("Restriction", "Remove"),
+            ("Replace existing protection and password", "true"),
+        ],
+    );
     assert!(a.docx().protection().is_none());
 }
 
 #[test]
 fn properties_are_partial_and_file_tracking_is_distinct_from_session() {
     let mut a = app();
-    edit(
+    form(
         &mut a,
-        "Document Properties",
-        "title=Old; author=writer; subject=Sample; created=2024-01-02T00:00:00Z",
+        Cmd::Properties,
+        &[
+            ("Title", "Old"),
+            ("Author", "writer"),
+            ("Subject", "Sample"),
+            ("Created", "2024-01-02T00:00:00Z"),
+        ],
     );
-    edit(&mut a, "Document Properties", "title=New; clear subject");
+    form(
+        &mut a,
+        Cmd::Properties,
+        &[("Title", "New"), ("Subject", "<clear>")],
+    );
     command(&mut a, "File Track");
     assert!(a.docx().track_revisions() && !a.track_all_changes);
     let props = saved(&mut a).core_properties();
@@ -437,17 +503,27 @@ fn table_row_and_cell_properties_survive_reopen() {
     let mut a = app();
     alt(&mut a, 't');
     submit(&mut a, "2x2");
-    edit(
+    form(
         &mut a,
-        "Table Properties",
-        "align=center; indent=120; look=first_row,last_column; margins=80; shading=ABCDEF",
+        Cmd::TableProperties,
+        &[
+            ("Alignment", "Center"),
+            ("Indent", "2.12"),
+            ("Top", "1.41"),
+            ("Right", "1.41"),
+            ("Bottom", "1.41"),
+            ("Left", "1.41"),
+            ("Shading", "ABCDEF"),
+        ],
     );
-    for (v, rule) in [
-        ("auto", RowHeightRule::Auto),
-        ("at_least 280", RowHeightRule::AtLeast),
-        ("exact 360", RowHeightRule::Exact),
+    a.dispatch_command(Cmd::FirstRow);
+    a.dispatch_command(Cmd::LastColumn);
+    for (v, h, rule) in [
+        ("Auto", "0", RowHeightRule::Auto),
+        ("At least", "4.94", RowHeightRule::AtLeast),
+        ("Exact", "6.35", RowHeightRule::Exact),
     ] {
-        edit(&mut a, "Row Height", v);
+        form(&mut a, Cmd::RowHeight, &[("Height", h), ("Rule", v)]);
         assert_eq!(
             a.docx().table_format("/body/tbl[1]").unwrap().rows[0]
                 .height
@@ -456,7 +532,17 @@ fn table_row_and_cell_properties_survive_reopen() {
             rule
         );
     }
-    edit(&mut a, "Cell Margins", "margins=0,20,30,40; nowrap=true");
+    form(
+        &mut a,
+        Cmd::CellMargins,
+        &[
+            ("Top", "0"),
+            ("Right", "0.35"),
+            ("Bottom", "0.53"),
+            ("Left", "0.71"),
+            ("No wrap", "Yes"),
+        ],
+    );
     let f = saved(&mut a).table_format("/body/tbl[1]").unwrap();
     assert_eq!(f.align, Some(ParagraphAlign::Center));
     assert_eq!(f.indent_dxa, Some(120));
@@ -487,7 +573,11 @@ fn deleting_the_first_picture_then_replacing_the_second_uses_surviving_drawing()
             .para_mut(0)
             .unwrap()
             .set_caret(["한", "한😀", "한😀글"][i].len());
-        edit(&mut a, "Insert Inline Image", path.to_str().unwrap());
+        form(
+            &mut a,
+            Cmd::InlineImage,
+            &[("Path", path.to_str().unwrap())],
+        );
     }
     let p = a.doc.para(0).unwrap();
     assert_eq!(p.images.len(), 3);
@@ -499,7 +589,11 @@ fn deleting_the_first_picture_then_replacing_the_second_uses_surviving_drawing()
     a.image = Some(0);
     let new = dir.path().join("replacement.webp");
     picture(&new, 255);
-    edit(&mut a, "Replace Selected Image", new.to_str().unwrap());
+    form(
+        &mut a,
+        Cmd::ReplaceImage,
+        &[("Path", new.to_str().unwrap())],
+    );
     let p = a.doc.para(0).unwrap();
     assert_eq!(p.images.len(), 2);
     assert_eq!(p.images[0].pixels.as_ref().unwrap().rgba[0], 255);
@@ -536,12 +630,23 @@ fn sections_decorations_and_original_edit_notice() {
     key(&mut a, Char('x'));
     assert_eq!(a.doc.markup, MarkupView::Simple);
     assert!(a.status.contains("Simple"));
-    edit(&mut a, "Insert Section Break", "continuous");
+    a.dispatch_command(Cmd::InsertSection);
+    for _ in 0..3 {
+        key(&mut a, Down);
+    }
+    key(&mut a, Enter);
     assert_eq!(a.docx().sections().len(), 2);
-    edit(
+    form(
         &mut a,
-        "Page Decorations",
-        "background=#ABCDEF; border=112233; align=bottom; lines=2; section=1",
+        Cmd::PageDecorations,
+        &[
+            ("Page background", "ABCDEF"),
+            ("Borders", "112233"),
+            ("Section", "1"),
+            ("Vertical alignment", "Bottom"),
+            ("Line numbers", "true"),
+            ("Count by", "2"),
+        ],
     );
     assert_eq!(a.docx().page_background(), Some("ABCDEF"));
     let s = &a.docx().sections()[0];
@@ -558,9 +663,13 @@ fn sections_decorations_and_original_edit_notice() {
             .as_deref(),
         Some("112233")
     );
-    edit(&mut a, "Page Decorations", "background=clear");
+    form(
+        &mut a,
+        Cmd::PageDecorations,
+        &[("Page background", "<clear>")],
+    );
     assert_eq!(a.docx().page_background(), None);
-    edit(&mut a, "Delete Section Break", "");
+    a.dispatch_command(Cmd::DeleteSection);
     assert_eq!(saved(&mut a).sections().len(), 1);
 }
 
@@ -568,26 +677,32 @@ fn sections_decorations_and_original_edit_notice() {
 fn textbox_and_equation_pickers_use_live_targets() {
     let mut a = make(&[set(P, vec![run("remove")]), after(P, "body")]);
     a.active = 1;
-    edit(&mut a, "Insert Textbox", "one");
-    edit(&mut a, "Insert Textbox", "two");
+    form(&mut a, Cmd::InsertTextbox, &[("Text", "one")]);
+    form(&mut a, Cmd::InsertTextbox, &[("Text", "two")]);
     assert_eq!(a.docx().textboxes()[1].anchor_path, P2);
     a.doc.blocks.remove(0);
     a.active = 0;
+    a.dispatch_command(Cmd::SelectObject);
+    a.dispatch_command(Cmd::SelectObject);
     command(&mut a, "Edit Textbox");
-    key(&mut a, Down);
     assert!(a.status_text().contains(P), "{}", a.status_text());
-    submit(&mut a, "new|text");
+    forms::submit_form(&mut a, &[("Text", "new\ntext")]);
     assert_eq!(a.docx().textboxes()[1].paragraphs, ["new", "text"]);
-    edit(&mut a, "Delete Textbox", "");
+    form(&mut a, Cmd::DeleteTextbox, &[]);
     assert_eq!(a.docx().textboxes().len(), 1);
     assert_eq!(a.docx().textboxes()[0].paragraphs, ["new", "text"]);
     alt(&mut a, 'q');
     submit(&mut a, "x");
     alt(&mut a, 'q');
     submit(&mut a, "y");
+    for _ in 0..3 {
+        a.dispatch_command(Cmd::SelectObject);
+        if a.status.contains("math[2]") {
+            break;
+        }
+    }
     command(&mut a, "Delete Equation");
-    key(&mut a, Down);
-    submit(&mut a, "");
+    forms::submit_form(&mut a, &[]);
     assert_eq!(a.docx().equations().len(), 1);
     assert_eq!(a.docx().equations()[0].latex, "x");
 }
@@ -646,7 +761,7 @@ fn rich_header_edits_keep_logo_watermark_fields_and_sibling_runs() {
         },
     ]);
     alt(&mut a, 'e');
-    submit(&mut a, "header rich");
+    assert!(a.editing_story.is_some());
     assert!(a.status_text().contains("old"), "{}", a.status_text());
     key(&mut a, Down);
     key(&mut a, Down);
@@ -654,8 +769,10 @@ fn rich_header_edits_keep_logo_watermark_fields_and_sibling_runs() {
     key(&mut a, Esc);
     assert!(!a.dirty());
     alt(&mut a, 'e');
-    submit(&mut a, "header rich");
-    submit(&mut a, "new");
+    assert!(a.editing_story.is_some());
+    ctrl(&mut a, 'a');
+    a.paste("new");
+    key(&mut a, Esc);
     let doc = saved(&mut a);
     let story = &doc.sections()[0].header_refs[0];
     let BodyBlock::Paragraph(p) = &story.blocks[0] else {
@@ -752,16 +869,28 @@ fn escape_from_authoring_prompts_preserves_draft_and_undo() {
         "Insert Inline Image",
         "Insert Textbox",
     ] {
+        if name == "Restart List" {
+            alt(&mut a, '1');
+        }
         command(&mut a, name);
-        assert!(a.prompt.is_some(), "{name}: {}", a.status);
-        a.paste("ignore");
+        assert!(
+            a.form_dialog.is_some() || a.popover.is_some() || a.panel == Some(Panel::Bookmarks),
+            "{name}: {}",
+            a.status
+        );
+        if name != "Delete Bookmark" {
+            a.paste("ignore");
+        }
         key(&mut a, Esc);
-        assert!(!a.dirty());
+        if name == "Restart List" {
+            ctrl(&mut a, 'z');
+        }
+        assert!(!a.dirty(), "{name}");
         assert_eq!(a.docx().source_bytes(), bytes);
     }
     key(&mut a, Char('x'));
     command(&mut a, "Document Properties");
-    a.paste("title=discard");
+    a.paste("discard");
     key(&mut a, Esc);
     ctrl(&mut a, 'z');
     assert!(!a.dirty());
@@ -797,10 +926,24 @@ fn refresh_retains_a_scalar_caret_when_a_cache_changes_to_korean() {
 #[test]
 fn clear_after_reopen_resets_inherited_character_formatting() {
     let mut a = app();
-    edit(&mut a, "Upsert Style", "Accent; Accent; character; bold");
+    form(
+        &mut a,
+        Cmd::UpsertStyle,
+        &[
+            ("ID", "Accent"),
+            ("Kind", "Character"),
+            ("Bold", "Yes"),
+            ("Name", "Accent"),
+        ],
+    );
     ctrl(&mut a, 'a');
     pick(&mut a, "Accent");
-    edit(&mut a, "East Asian Font", "Gulim");
+    a.dispatch_command(Cmd::EastAsianFont);
+    a.paste("Gulim");
+    a.handle_key(KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
     let mut a = launch(saved(&mut a));
     assert_eq!(
         a.doc.para(0).unwrap().runs[0].char_style.as_deref(),
@@ -815,7 +958,8 @@ fn clear_after_reopen_resets_inherited_character_formatting() {
     );
     ctrl(&mut a, 'y');
     ctrl(&mut a, 'a');
-    edit(&mut a, "East Asian Font", "clear");
+    a.dispatch_command(Cmd::EastAsianFont);
+    a.handle_key(KeyEvent::new(Delete, Mods::CONTROL));
     let doc = saved(&mut a);
     let BodyBlock::Paragraph(p) = &doc.blocks()[0] else {
         panic!()
@@ -829,7 +973,11 @@ fn clear_after_reopen_resets_inherited_character_formatting() {
 fn field_insertion_and_failed_refresh_keep_unicode_draft_and_history() {
     let mut a = app();
     a.doc.para_mut(0).unwrap().set_caret("한😀".len());
-    edit(&mut a, "Insert Field", "DATE; date");
+    form(
+        &mut a,
+        Cmd::InsertField,
+        &[("Field", "DATE"), ("Cached text", "date")],
+    );
     assert_eq!(a.doc.para(0).unwrap().text(), "한😀date글abc");
     // An invalid XML character cannot be serialized by the engine.
     a.paste("\u{1}");
@@ -849,7 +997,10 @@ fn field_insertion_and_failed_refresh_keep_unicode_draft_and_history() {
 fn footer_picker_edits_the_selected_paragraph_only() {
     let mut a = app();
     alt(&mut a, 'e');
-    submit(&mut a, "footer first line");
+    a.dispatch_command(Cmd::Footer);
+    a.dispatch_command(Cmd::FirstSlot);
+    a.paste("line");
+    key(&mut a, Esc);
     a.apply_semantic_edit(DocEdit::EditHeaderFooter {
         section_index: None,
         kind: HeaderFooterKind::Footer,
@@ -858,14 +1009,17 @@ fn footer_picker_edits_the_selected_paragraph_only() {
     })
     .unwrap();
     alt(&mut a, 'e');
-    submit(&mut a, "footer first rich");
+    a.dispatch_command(Cmd::Footer);
+    a.dispatch_command(Cmd::FirstSlot);
     key(&mut a, Down);
     assert!(
         a.status_text().contains("old second"),
         "{}",
         a.status_text()
     );
-    submit(&mut a, "new second");
+    ctrl(&mut a, 'a');
+    a.paste("new second");
+    key(&mut a, Esc);
     let doc = saved(&mut a);
     let story = doc.sections()[0]
         .footer_refs

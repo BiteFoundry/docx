@@ -3382,3 +3382,109 @@ impl PathScope {
         Ok(resolved)
     }
 }
+
+pub fn unsigned_copy_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{stem}-unsigned.{ext}"))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftOutput {
+    pub command: crate::canvas::chrome_contract::RibbonCommand,
+    pub output: String,
+    pub input: Option<String>,
+    pub pages: Option<String>,
+    pub markup: MarkupView,
+}
+impl DraftOutput {
+    pub fn write(
+        &self,
+        doc: &DocxDocument,
+        source: Option<&Path>,
+        scope: &PathScope,
+    ) -> Result<String> {
+        use crate::canvas::chrome_contract::RibbonCommand::*;
+        let dst = scope.resolve(self.output.trim())?;
+        if source.is_some_and(|p| same_file(p, &dst)) {
+            bail!("Choose a different path from the open document")
+        }
+        if dst.exists() && self.command != Merge {
+            bail!("{} already exists. Choose a new path", shown(&dst))
+        }
+        let input = || scope.resolve(self.input.as_deref().unwrap_or_default().trim());
+        let opts = EditOptions {
+            strip_signatures: true,
+            ..Default::default()
+        };
+        match self.command {
+            SaveCopy => {
+                doc.apply_edits_save(&dst, &[], &opts)?;
+            }
+            ExportMarkdown => {
+                write_replacing(&dst, doc.to_clean_markdown(&Default::default()).as_bytes())?
+            }
+            ExportRtf => doc.export_rtf_save(&dst)?,
+            ExportPdf => {
+                let pdf = crate::pdf::export_pdf_range_as(
+                    doc,
+                    source,
+                    &dst,
+                    self.markup,
+                    self.pages.as_deref(),
+                )?;
+                return Ok(format!(
+                    "Exported PDF: {} ({} pages)",
+                    pdf.output, pdf.pages
+                ));
+            }
+            Sanitize => {
+                doc.sanitize_save(
+                    &dst,
+                    &SanitizeParams {
+                        strip_signatures: true,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Fill => {
+                let data = input()?;
+                doc.fill_save_with_options(&dst, &load_vars_file(&data)?, &opts)?;
+            }
+            Merge => {
+                let data = input()?;
+                let records = merge_cli::load_records(&data)?;
+                merge_cli::merge_draft(
+                    doc,
+                    source.unwrap_or(Path::new("Untitled.docx")),
+                    Some(&data),
+                    &records,
+                    &dst,
+                    &MergeParams {
+                        strip_signatures: true,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            ImportMarkdown => {
+                import_md(&input()?, &dst)?;
+            }
+            NewFromTemplate => {
+                create_from_template(&input()?, &dst, true, false)?;
+            }
+            _ => bail!("Choose an output format"),
+        }
+        Ok(format!("Saved {}", shown(&dst)))
+    }
+}
+
+pub fn save_unsigned(doc: &DocxDocument, path: &Path) -> Result<String> {
+    DraftOutput {
+        command: crate::canvas::chrome_contract::RibbonCommand::SaveCopy,
+        output: unsigned_copy_path(path).to_string_lossy().into(),
+        input: None,
+        pages: None,
+        markup: MarkupView::NoMarkup,
+    }
+    .write(doc, Some(path), &PathScope::default())
+}

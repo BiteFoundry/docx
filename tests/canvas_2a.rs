@@ -344,6 +344,12 @@ fn saving_a_signed_document_reports_the_removed_signature() {
     );
     type_str(&mut app, "edit ");
     press(&mut app, KeyCode::Char('s'), CTRL);
+    assert_eq!(
+        app.form_dialog.as_ref().unwrap().kind,
+        docx_cli::canvas::dialog::DialogKind::SignedSave
+    );
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(app.status, "Saved (removed digital signature)");
     assert!(!app.dirty());
     assert!(file_texts(&path)[0].starts_with("edit "));

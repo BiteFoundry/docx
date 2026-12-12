@@ -1,37 +1,12 @@
 //! Canvas commands without keyboard shortcuts. Inputs use the same line editor as Alt+E.
 use super::*;
-use anyhow::{bail, Context};
-use bitefoundry_docx::types::{
-    BodyBlock, CellMargins, DocumentProtection, InlineSegment, LineNumbering, PageBorders,
-    PageVerticalAlign, ParagraphData, ParagraphSpacing, RowHeight, RowHeightRule, SectionBreakType,
-    TableLook,
-};
+use anyhow::Context;
+use bitefoundry_docx::types::{BodyBlock, InlineSegment, ParagraphData};
 use layout::BlockId;
-use picker::PaletteAction as Action;
-
-const LISTS: [ListKind; 10] = [
-    ListKind::Bullet,
-    ListKind::Decimal,
-    ListKind::Ganada,
-    ListKind::LowerLetter,
-    ListKind::UpperLetter,
-    ListKind::LowerRoman,
-    ListKind::UpperRoman,
-    ListKind::Chosung,
-    ListKind::KoreanCounting,
-    ListKind::DecimalEnclosedCircle,
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Story {
     Header(Option<usize>, HeaderFooterKind, HeaderFooterSlot),
     Note(NoteKind, i32),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Command {
-    Palette(Action),
-    Rich(Story),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,15 +18,15 @@ struct Choice {
 
 /// A line prompt with an optional list of document targets, navigated using Up/Down.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthorPrompt {
-    command: Command,
+pub struct RunPicker {
+    story: Story,
     hint: &'static str,
     choices: Vec<Choice>,
     selected: usize,
     pub(super) text: String,
 }
 
-impl AuthorPrompt {
+impl RunPicker {
     pub(super) fn step(&mut self, down: bool) {
         self.selected = self
             .selected
@@ -196,13 +171,13 @@ impl CanvasApp {
             .map_or(0, |p| p.text()[..byte].chars().count())
     }
 
-    fn live_doc(&self) -> Result<DocxDocument> {
+    pub(super) fn live_doc(&self) -> Result<DocxDocument> {
         let diff = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         let (bytes, _) = self.docx.apply_edits_bytes(&diff, &self.edit_options())?;
         Ok(DocxDocument::from_bytes(bytes, OpcConfig::default())?)
     }
 
-    fn refresh_fields(&mut self) -> Result<()> {
+    pub(super) fn refresh_fields(&mut self) -> Result<()> {
         let live = self.live_doc()?;
         let (bytes, count) = crate::ops::update_fields_draft_bytes(&live, &self.edit_options())?;
         self.commit_draft(bytes, None).map_err(anyhow::Error::msg)?;
@@ -241,9 +216,17 @@ impl CanvasApp {
             None => {
                 // The blank template has no character styles. A neutral style
                 // inherits from its paragraph without changing any other run.
-                edits.push(upsert_style(
-                    "DefaultParagraphFont; Default Paragraph Font; character",
-                )?);
+                edits.push(DocEdit::UpsertStyle {
+                    style_id: "DefaultParagraphFont".into(),
+                    name: Some("Default Paragraph Font".into()),
+                    is_character: true,
+                    run_props: None,
+                    based_on: None,
+                    next: None,
+                    is_default: None,
+                    quick_format: None,
+                    para_props: None,
+                });
                 "DefaultParagraphFont"
             }
         };
@@ -299,208 +282,6 @@ impl CanvasApp {
                 p.set_caret(caret);
             }
         }
-    }
-
-    fn cycle_underline(&mut self) {
-        if self.locked(Change::Format) {
-            return;
-        }
-        let styles = [
-            "single", "double", "dotted", "dash", "wave", "thick", "words", "none",
-        ];
-        let current = self
-            .style
-            .underline_style
-            .as_deref()
-            .or(self.style.underline.then_some("single"));
-        let i = styles
-            .iter()
-            .position(|s| Some(*s) == current)
-            .map_or(0, |n| (n + 1) % styles.len());
-        self.apply_style(|run| {
-            run.underline = styles[i] != "none";
-            run.underline_style = Some(styles[i].into());
-        });
-        self.status = format!("Underline: {}", styles[i]);
-    }
-
-    pub(super) fn start_authoring(&mut self, action: Action) {
-        if let Err(error) = self.start_action(action) {
-            self.status = format!("{error:#}");
-        }
-    }
-
-    fn start_action(&mut self, action: Action) -> Result<()> {
-        use Action::*;
-        let mut choices = Vec::new();
-        let mut selected = None;
-        let hint = match action {
-            DoubleStrike => {
-                self.toggle_style(
-                    |r| r.double_strike == Some(true),
-                    |r, on| r.double_strike = Some(on),
-                );
-                return Ok(());
-            }
-            UnderlineStyle => {
-                self.cycle_underline();
-                return Ok(());
-            }
-            ClearHighlight => {
-                self.apply_style(|r| r.highlight = Some("none".into()));
-                return Ok(());
-            }
-            Refresh => return self.refresh_fields(),
-            TrackFile => {
-                let enabled = !self.docx.track_revisions();
-                self.apply_semantic_edit(DocEdit::SetTrackRevisions { enabled })
-                    .map_err(anyhow::Error::msg)?;
-                self.status = format!(
-                    "File trackRevisions: {} (session TRK unchanged)",
-                    if enabled { "on" } else { "off" }
-                );
-                return Ok(());
-            }
-            LetterSpacing => "Letter spacing (twips or clear)",
-            EastAsianFont => "East Asian font (name or clear)",
-            UpsertStyle => "Style: id; name; paragraph|character; bold italic color=RRGGBB size=24",
-            Defaults => "Defaults: font=Arial; ea=Gulim; size=24 (half pt); line=240",
-            List => {
-                choices = LISTS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, k)| Choice {
-                        target: (i + 1).to_string(),
-                        summary: format!("{k:?}"),
-                        run: 0,
-                    })
-                    .collect();
-                "List (↑↓ or 1–10)"
-            }
-            Restart => "Restart list at (0 or higher)",
-            Table | Row | Cell if !matches!(self.focus(), Focus::Cell { .. }) => {
-                bail!("Select a table cell first")
-            }
-            Table => "Table: align=center; indent=0; look=first_row; margins=80; shading=EEEEEE",
-            Row => "Row height: auto | at_least 360 | exact 360 (twips)",
-            Cell => "Cell: margins=top,right,bottom,left; nowrap=true|false",
-            Properties => "Properties: title=...; creator=...; clear subject",
-            Protection => "Protection: readonly|forms|comments|tracked|clear [force_unprotect]",
-            InsertSection => "Break: next_page|continuous|odd_page|even_page|next_column",
-            DeleteSection => {
-                choices = self
-                    .docx
-                    .sections()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| {
-                        Some(Choice {
-                            target: (i + 1).to_string(),
-                            summary: s.end_para_path.clone()?,
-                            run: 0,
-                        })
-                    })
-                    .collect();
-                if choices.is_empty() {
-                    bail!("No section break")
-                };
-                "Delete break after section (↑↓ or number)"
-            }
-            Decorations => "Page: background=hex; border=hex; align=center; lines=1; section=1",
-            AddBookmark => "Bookmark name",
-            DeleteBookmark => {
-                choices = self
-                    .docx
-                    .bookmarks()
-                    .iter()
-                    .map(|b| Choice {
-                        target: b.name.clone(),
-                        summary: b.text.clone(),
-                        run: 0,
-                    })
-                    .collect();
-                "Delete bookmark (↑↓ or name)"
-            }
-            Field => "Field: DATE | PAGE | NUMPAGES | REF name [; cached text]",
-            InlineImage => "Insert image at caret (PNG/JPEG/BMP/WebP/GIF path)",
-            ReplaceImage => {
-                if self.image.is_none() {
-                    bail!("Select an image first")
-                }
-                "Replace image (PNG/JPEG/BMP/WebP/GIF path)"
-            }
-            InsertTextbox => "Textbox text (| separates paragraphs)",
-            EditTextbox | DeleteTextbox | DeleteEquation | UpdateChart | DeleteChart => {
-                // Re-read engine targets after the local diff. A paragraph may contain
-                // multiple charts, equations or boxes, each with its own ordinal.
-                let doc = self.live_doc()?;
-                let focus = self.live_path(self.focus());
-                let mut add = |path: &str, target: &str, summary: String| {
-                    if path == focus {
-                        selected.get_or_insert(choices.len());
-                    }
-                    choices.push(Choice {
-                        target: target.into(),
-                        summary,
-                        run: 0,
-                    });
-                };
-                let hint = match action {
-                    EditTextbox | DeleteTextbox => {
-                        for b in doc.textboxes() {
-                            add(&b.anchor_path, &b.target, b.paragraphs.join("|"));
-                        }
-                        if action == EditTextbox {
-                            "New text (| separates paragraphs)"
-                        } else {
-                            "Delete textbox"
-                        }
-                    }
-                    DeleteEquation => {
-                        for e in doc.equations() {
-                            add(&e.para_path, &e.target, e.latex.clone());
-                        }
-                        "Delete equation"
-                    }
-                    _ => {
-                        for c in doc.charts() {
-                            add(
-                                &c.para_path,
-                                &c.target,
-                                format!(
-                                    "{} {} ({} series)",
-                                    c.chart_type,
-                                    c.title.as_deref().unwrap_or_default(),
-                                    c.series.len()
-                                ),
-                            );
-                        }
-                        if action == UpdateChart {
-                            "New title or JSON (title/categories/series)"
-                        } else {
-                            "Delete chart"
-                        }
-                    }
-                };
-                if choices.is_empty() {
-                    bail!("No matching object in document")
-                }
-                hint
-            }
-        };
-        self.prompt = Some(Prompt::Author(Box::new(AuthorPrompt {
-            command: Command::Palette(action),
-            hint,
-            choices,
-            selected: selected.unwrap_or(0),
-            text: String::new(),
-        })));
-        Ok(())
-    }
-
-    pub(super) fn rich_header(&mut self, kind: HeaderFooterKind, slot: HeaderFooterSlot) {
-        let section = self.story_section.take();
-        self.rich_prompt(Story::Header(section, kind, slot));
     }
 
     pub(super) fn rich_note(&mut self, kind: NoteKind, id: i32) {
@@ -594,8 +375,8 @@ impl CanvasApp {
             self.status = "This story has no paragraph to edit".into();
             return;
         }
-        self.prompt = Some(Prompt::Author(Box::new(AuthorPrompt {
-            command: Command::Rich(story),
+        self.prompt = Some(Prompt::Run(Box::new(RunPicker {
+            story,
             choices,
             selected: 0,
             hint: "Replace run",
@@ -626,273 +407,17 @@ impl CanvasApp {
         })
     }
 
-    pub(super) fn submit_authoring(&mut self, prompt: AuthorPrompt) {
-        if let Err(err) = self.submit(prompt) {
-            self.status = format!("Edit failed: {err:#}");
-        }
-    }
-
-    fn submit(&mut self, prompt: AuthorPrompt) -> Result<()> {
-        use Action::*;
-        let choice = prompt.choices.get(prompt.selected);
-        let target = || {
-            choice
-                .context("Select a target")
-                .map(|item| item.target.clone())
-        };
-        let typed = prompt.text.trim();
-        let selected = || {
-            if typed.is_empty() {
-                target()
-            } else {
-                Ok(typed.to_string())
+    pub(super) fn submit_run(&mut self, p: RunPicker) {
+        match self.story_edit(p.story, &p.choices[p.selected], p.text) {
+            Ok(edit) => {
+                self.review_edit(edit, "Updated".into(), "Note");
             }
-        };
-        let path = || self.live_path(self.focus());
-        let at_char = Some(self.at_char(self.focus(), self.caret()));
-        let mut opts = self.edit_options();
-        let edit = match prompt.command {
-            Command::Rich(story) => self.story_edit(story, choice.unwrap(), prompt.text)?,
-            Command::Palette(action) => match action {
-                LetterSpacing => {
-                    let spacing = if typed == "clear" { 0 } else { typed.parse()? };
-                    self.apply_style(|r| r.letter_spacing_twips = Some(spacing));
-                    return Ok(());
-                }
-                EastAsianFont => {
-                    if typed.is_empty() || typed == "clear" {
-                        let defaults = self.docx.doc_defaults();
-                        let base = defaults
-                            .east_asia_font
-                            .clone()
-                            .or_else(|| defaults.font.clone());
-                        self.apply_style(|r| {
-                            r.east_asia_font = base
-                                .clone()
-                                .or_else(|| r.font.clone())
-                                .filter(|f| Some(f) != r.font.as_ref());
-                        });
-                    } else {
-                        self.apply_style(|r| r.east_asia_font = Some(typed.into()));
-                    }
-                    return Ok(());
-                }
-                UpsertStyle => upsert_style(typed)?,
-                Defaults => defaults(typed)?,
-                List => {
-                    let pick = selected()?;
-                    let kind = LISTS
-                        .iter()
-                        .enumerate()
-                        .find(|(i, k)| {
-                            pick == (i + 1).to_string()
-                                || format!("{k:?}").eq_ignore_ascii_case(&pick.replace('_', ""))
-                        })
-                        .context("Choose a list from 1 to 10")?
-                        .1;
-                    self.set_list(Some(*kind), None);
-                    return Ok(());
-                }
-                Restart => {
-                    let start: i32 = typed.parse()?;
-                    if start < 0 {
-                        bail!("Enter 0 or a positive list number")
-                    }
-                    let kind = self.list_kind().context("Select a numbered list")?;
-                    self.set_list(Some(kind), Some(start));
-                    return Ok(());
-                }
-                Table | Row | Cell => table_edit(action, &path(), typed)?,
-                Properties => {
-                    let mut props = self.docx.core_properties();
-                    for entry in entries(typed)? {
-                        let (name, value) = if let Some(name) = entry.strip_prefix("clear ") {
-                            (name.trim(), None)
-                        } else {
-                            let (name, value) = pair(entry)?;
-                            (name, Some(value.to_string()))
-                        };
-                        let field = match name {
-                            "title" => &mut props.title,
-                            "creator" | "author" => &mut props.creator,
-                            "subject" => &mut props.subject,
-                            "description" => &mut props.description,
-                            "keywords" => &mut props.keywords,
-                            "last_modified_by" => &mut props.last_modified_by,
-                            "category" => &mut props.category,
-                            "content_status" => &mut props.content_status,
-                            "created" => &mut props.created,
-                            "modified" => &mut props.modified,
-                            "revision" => &mut props.revision,
-                            _ => bail!("Unknown property {name}"),
-                        };
-                        *field = value;
-                    }
-                    DocEdit::SetCoreProperties(props)
-                }
-                Protection => {
-                    let (kind, force) = typed
-                        .strip_suffix(" force_unprotect")
-                        .map_or((typed, false), |k| (k.trim(), true));
-                    if self.docx.protection().is_some() && !force {
-                        bail!("Changing existing protection requires explicit force_unprotect")
-                    }
-                    opts.force_unprotect = force;
-                    let protection = match kind {
-                        "clear" => None,
-                        _ => Some(DocumentProtection {
-                            kind: match kind {
-                                "readonly" | "read_only" => ProtectionKind::ReadOnly,
-                                "comments" => ProtectionKind::Comments,
-                                "forms" => ProtectionKind::Forms,
-                                "tracked" | "tracked_changes" => ProtectionKind::TrackedChanges,
-                                _ => bail!("Enter readonly, forms, comments, tracked or clear"),
-                            },
-                            enforced: true,
-                            formatting: false,
-                        }),
-                    };
-                    DocEdit::SetDocumentProtection { protection }
-                }
-                InsertSection => DocEdit::InsertSectionBreak {
-                    after_path: path(),
-                    break_type: match typed {
-                        "" | "next_page" => SectionBreakType::NextPage,
-                        "continuous" => SectionBreakType::Continuous,
-                        "odd_page" => SectionBreakType::OddPage,
-                        "even_page" => SectionBreakType::EvenPage,
-                        "next_column" => SectionBreakType::NextColumn,
-                        _ => bail!("Unknown section break {typed}"),
-                    },
-                },
-                DeleteSection => DocEdit::DeleteSectionBreak {
-                    section_index: section_number(&selected()?)?,
-                },
-                Decorations => decorations(typed)?,
-                AddBookmark => {
-                    let slices = self.selected_slices();
-                    let (start_path, start_char, end_path, end_char) =
-                        match (slices.first(), slices.last()) {
-                            (Some(&(first, from, _)), Some(&(last, _, to))) => (
-                                self.live_path(first),
-                                Some(self.at_char(first, from)),
-                                (last != first).then(|| self.live_path(last)),
-                                Some(self.at_char(last, to)),
-                            ),
-                            _ => (path(), at_char, None, at_char),
-                        };
-                    DocEdit::AddBookmark {
-                        name: typed.into(),
-                        start_path,
-                        start_char,
-                        end_path,
-                        end_char,
-                    }
-                }
-                DeleteBookmark => DocEdit::DeleteBookmark { name: selected()? },
-                Field => {
-                    let (instruction, cached_result) =
-                        typed.split_once(';').map_or((typed, None), |(a, b)| {
-                            (a.trim(), Some(b.trim().to_string()))
-                        });
-                    DocEdit::InsertField {
-                        path: path(),
-                        at_char,
-                        instruction: instruction.into(),
-                        cached_result,
-                    }
-                }
-                InlineImage | ReplaceImage => {
-                    let (_, image_bytes, alt_name) = Self::read_image(typed)?;
-                    let extension = image::decode(&image_bytes)
-                        .map_err(anyhow::Error::msg)?
-                        .1
-                        .to_string();
-                    if action == InlineImage {
-                        DocEdit::InsertInlineImage {
-                            path: path(),
-                            at_char,
-                            image_bytes,
-                            extension,
-                            width_emu: None,
-                            height_emu: None,
-                            alt_name,
-                        }
-                    } else {
-                        let Focus::Image { block, image_idx } = self.focus() else {
-                            bail!("Select an image first")
-                        };
-                        DocEdit::ReplaceImage {
-                            path: path(),
-                            drawing_index: self.live_drawing(block, image_idx),
-                            image_bytes,
-                            extension,
-                            alt_name,
-                        }
-                    }
-                }
-                InsertTextbox | EditTextbox => {
-                    let paragraphs = prompt.text.split('|').map(str::to_string).collect();
-                    if action == InsertTextbox {
-                        DocEdit::InsertTextbox {
-                            path: path(),
-                            paragraphs,
-                            width_emu: 3_600_000,
-                            height_emu: 1_080_000,
-                            x_emu: 0,
-                            y_emu: 0,
-                            wrap: Default::default(),
-                            fill_color: None,
-                            border_color: None,
-                        }
-                    } else {
-                        DocEdit::SetTextboxText {
-                            target: target()?,
-                            paragraphs,
-                        }
-                    }
-                }
-                DeleteTextbox => DocEdit::DeleteTextbox { target: target()? },
-                DeleteEquation => DocEdit::DeleteEquation { target: target()? },
-                DeleteChart => DocEdit::DeleteChart { target: target()? },
-                UpdateChart => {
-                    #[derive(serde::Deserialize)]
-                    #[serde(deny_unknown_fields)]
-                    struct Data {
-                        title: Option<String>,
-                        categories: Option<Vec<String>>,
-                        series: Option<Vec<bitefoundry_docx::ChartSeriesInput>>,
-                    }
-                    let data = if typed.starts_with('{') {
-                        serde_json::from_str(typed)?
-                    } else {
-                        Data {
-                            title: Some(typed.into()),
-                            categories: None,
-                            series: None,
-                        }
-                    };
-                    DocEdit::UpdateChart {
-                        target: target()?,
-                        title: data.title,
-                        categories: data.categories,
-                        series: data.series,
-                        embedded_xlsx_bytes: None,
-                    }
-                }
-                TrackFile | DoubleStrike | UnderlineStyle | ClearHighlight | Refresh => {
-                    unreachable!("immediate action")
-                }
-            },
-        };
-        self.apply_with_options(edit, opts)
-            .map_err(anyhow::Error::msg)?;
-        self.status = "Document updated".into();
-        Ok(())
+            Err(e) => self.status = e.to_string(),
+        }
     }
 }
 
-fn set_runs(path: String, runs: Vec<StyledRunInput>) -> DocEdit {
+pub(super) fn set_runs(path: String, runs: Vec<StyledRunInput>) -> DocEdit {
     DocEdit::SetParagraph {
         path,
         runs,
@@ -905,269 +430,526 @@ fn set_runs(path: String, runs: Vec<StyledRunInput>) -> DocEdit {
     }
 }
 
-fn entries(input: &str) -> Result<impl Iterator<Item = &str>> {
-    if input.is_empty() {
-        bail!("Enter a property and value")
+impl CanvasApp {
+    pub(super) fn section(&self) -> usize {
+        self.editing_story
+            .map(|v| v.0)
+            .or_else(|| {
+                let layout = self.paginated.as_ref()?;
+                let page = layout
+                    .caret_in_pages(self.focus(), self.caret(), &self.doc.blocks)?
+                    .page_index;
+                Some(layout.pages[page].section_index)
+            })
+            .unwrap_or_default()
     }
-    Ok(input.split(';').map(str::trim))
-}
 
-fn pair(entry: &str) -> Result<(&str, &str)> {
-    let (key, value) = entry.split_once('=').context("Use name=value")?;
-    if value.trim().is_empty() {
-        bail!("Supply a value for {key} or use clear")
+    pub(super) fn begin_story(
+        &mut self,
+        section: usize,
+        kind: HeaderFooterKind,
+        slot: HeaderFooterSlot,
+    ) {
+        self.end_composition();
+        self.story_return.get_or_insert((
+            self.view_mode,
+            self.scroll_x_px,
+            self.vt.scroll_y_px,
+            self.focus(),
+            self.caret(),
+        ));
+        self.view_mode = ViewMode::Paginated;
+        self.ensure_paginated();
+        let target = (section, kind, slot);
+        self.editing_story = Some(target);
+        self.story_highlight = None;
+        self.story_typing = false;
+        self.sdt = None;
+        self.story_run = 0;
+        self.story_byte = 0;
+        self.ribbon
+            .sync_focus_context(FocusContext::HeaderFooter, true);
+        self.sync_ribbon();
+        self.story_status();
+        self.reveal_story();
     }
-    Ok((key.trim(), value.trim()))
-}
 
-fn defaults(input: &str) -> Result<DocEdit> {
-    let (mut font, mut east_asia_font, mut font_size_half_pt, mut spacing, mut color) =
-        (None, None, None, None, None);
-    for entry in entries(input)? {
-        let (key, v) = pair(entry)?;
-        match key {
-            "font" => font = Some(v.into()),
-            "ea" | "east_asia_font" => east_asia_font = Some(v.into()),
-            "size" => font_size_half_pt = Some(v.parse()?),
-            "color" => color = Some(v.trim_start_matches('#').into()),
-            "line" => {
-                spacing = Some(ParagraphSpacing {
-                    line: Some(v.parse()?),
-                    line_rule: Some("auto".into()),
-                    ..Default::default()
+    pub(super) fn story_caret(&self) -> Option<([f64; 2], f64)> {
+        let (i, kind, slot) = self.editing_story?;
+        let (layout, v) = self.page_view()?;
+        let page = layout
+            .pages
+            .iter()
+            .filter(|p| p.section_index == i)
+            .min_by_key(|p| {
+                (
+                    p.story_slot != slot,
+                    (p.sheet_y_px - v.to_doc(0, 0).1).abs(),
+                )
+            })?;
+        let (_, y, _, _) = page.story_band(kind).rect_px;
+        let story = if kind == HeaderFooterKind::Header {
+            &page.header
+        } else {
+            &page.footer
+        };
+        let (x, y) = story
+            .as_ref()
+            .filter(|s| s.slot == slot)
+            .map_or((page.content_rect_px.0, y + 12), |s| {
+                (s.rect_px.0, s.rect_px.1)
+            });
+        let origin = [
+            (layout.max_page_w_px - page.width_px) / 2 + x,
+            page.sheet_y_px + y,
+        ];
+        let (path, at) = self.story_position();
+        let index = path
+            .rsplit_once("/p[")?
+            .1
+            .trim_end_matches(']')
+            .parse::<usize>()
+            .ok()?
+            - 1;
+        if let Some(p) = story
+            .as_ref()
+            .filter(|s| s.slot == slot)
+            .and_then(|s| s.paragraphs().nth(index))
+        {
+            let byte = p
+                .runs
+                .iter()
+                .flat_map(|r| r.text.chars())
+                .take(at?)
+                .map(char::len_utf8)
+                .sum();
+            let (dx, dy, h) = layout::cursor_rect(&p.buffer, layout::cursor_at(&p.buffer, byte));
+            return Some((
+                [
+                    (origin[0] + dx).into(),
+                    (origin[1] + dy + p.y_offset_px).into(),
+                ],
+                h.into(),
+            ));
+        }
+        Some((origin.map(f64::from), 18.))
+    }
+    fn reveal_story(&mut self) {
+        let Some((i, kind, slot)) = self.editing_story else {
+            return;
+        };
+        self.ensure_paginated();
+        if let Some((l, v)) = self.page_view() {
+            if let Some(page) = l
+                .pages
+                .iter()
+                .filter(|p| p.section_index == i)
+                .min_by_key(|p| {
+                    (
+                        p.story_slot != slot,
+                        (p.sheet_y_px - v.to_doc(0, 0).1).abs(),
+                    )
                 })
+            {
+                let (_, y, _, h) = page.story_band(kind).rect_px;
+                let top = v.to_canvas(0, page.sheet_y_px + y).1;
+                self.vt.scroll_y_px += top.min(0).max(-self.vt.scroll_y_px)
+                    + (top + (h as f64 * v.projection.scale) as i32 - self.vt.px_h as i32).max(0);
+                self.clamp_scroll();
             }
-            _ => bail!("Unknown default {key}"),
         }
     }
-    Ok(DocEdit::SetDocDefaults {
-        font,
-        east_asia_font,
-        font_size_half_pt,
-        color,
-        spacing,
-        align: None,
-    })
-}
-
-fn upsert_style(input: &str) -> Result<DocEdit> {
-    let mut fields = entries(input)?;
-    let style_id = fields.next().unwrap().into();
-    let name = fields.next().filter(|s| !s.is_empty()).map(str::to_string);
-    let is_character = match fields.next() {
-        Some("character" | "char") => true,
-        Some("paragraph" | "para") => false,
-        _ => bail!("Use id; name; paragraph|character; bold italic"),
-    };
-    let mut run_props = None;
-    for attr in fields.flat_map(str::split_whitespace) {
-        let r = run_props.get_or_insert_with(|| Box::new(StyledRunInput::default()));
-        match attr {
-            "bold" => r.bold = true,
-            "italic" => r.italic = true,
-            "underline" => r.underline = true,
-            _ => match pair(attr)? {
-                ("color", v) => r.color = Some(v.trim_start_matches('#').into()),
-                ("size", v) => r.font_size_half_pt = Some(v.parse()?),
-                ("font", v) => r.font = Some(v.into()),
-                _ => bail!("Unknown style attribute {attr}"),
-            },
+    pub(super) fn close_story(&mut self) {
+        self.story_typing = false;
+        self.prompt_composer.flush();
+        self.editing_story = None;
+        self.story_highlight = None;
+        if let Some((mode, x, y, focus, caret)) = self.story_return.take() {
+            self.view_mode = mode;
+            self.place(focus);
+            self.clamp_focus();
+            if let Some(p) = self.para_mut() {
+                p.set_caret(caret);
+            }
+            self.sync_style();
+            self.sync_ribbon();
+            self.scroll_x_px = x;
+            self.vt.scroll_y_px = y;
+            self.status = "Body".into();
         }
     }
-    Ok(DocEdit::UpsertStyle {
-        style_id,
-        name,
-        is_character,
-        run_props,
-        based_on: None,
-        next: None,
-        is_default: None,
-        quick_format: None,
-        para_props: None,
-    })
-}
 
-fn change<T>(value: &str, parse: impl FnOnce(&str) -> Result<T>) -> Result<PropChange<T>> {
-    if value == "clear" {
-        Ok(PropChange::Clear)
-    } else {
-        Ok(PropChange::Set(parse(value)?))
-    }
-}
-
-fn color(value: &str) -> Result<String> {
-    let hex = value.trim_start_matches('#');
-    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("Use a six-digit RGB color")
-    }
-    Ok(hex.to_string())
-}
-
-fn margins(input: &str) -> Result<CellMargins> {
-    let values = input
-        .split(',')
-        .map(|s| s.trim().parse::<u32>())
-        .collect::<Result<Vec<_>, _>>()?;
-    let (top, right, bottom, left) = match *values.as_slice() {
-        [x] => (x, x, x, x),
-        [t, r, b, l] => (t, r, b, l),
-        _ => bail!("Margins: one value or top,right,bottom,left in twips"),
-    };
-    Ok(CellMargins {
-        top: Some(top),
-        right: Some(right),
-        bottom: Some(bottom),
-        left: Some(left),
-    })
-}
-
-fn table_edit(action: Action, path: &str, input: &str) -> Result<DocEdit> {
-    let (cell, _) = path.rsplit_once("/p[").context("Select a cell")?;
-    let (table, tail) = cell.split_once("/tr[").context("Select a table")?;
-    let table_path = table.into();
-    if action == Action::Row {
-        let row = tail.split(']').next().unwrap().parse()?;
-        let height = change(input, |s| {
-            let (rule, val_twips) = match s.split_whitespace().collect::<Vec<_>>().as_slice() {
-                ["auto"] => (RowHeightRule::Auto, 0),
-                ["at_least" | "atleast", v] => (RowHeightRule::AtLeast, v.parse()?),
-                ["exact", v] => (RowHeightRule::Exact, v.parse()?),
-                _ => bail!("Use auto, at_least N or exact N"),
-            };
-            Ok(RowHeight { val_twips, rule })
-        })?;
-        return Ok(DocEdit::SetTableRowProps {
-            table_path,
-            row,
-            height: Some(height),
-            cant_split: None,
-            tbl_header: None,
-        });
-    }
-    let (mut align, mut indent_dxa, mut tbl_look, mut shading, mut cell_margins, mut no_wrap) =
-        (None, None, None, None, None, None);
-    for entry in entries(input)? {
-        let (key, v) = pair(entry)?;
-        match (action, key) {
-            (_, "margins") => cell_margins = Some(change(v, margins)?),
-            (Action::Cell, "nowrap" | "no_wrap") => no_wrap = Some(v.parse()?),
-            (Action::Table, "align") => {
-                align = Some(change(v, |s| {
-                    Ok(match s {
-                        "left" => ParagraphAlign::Left,
-                        "center" => ParagraphAlign::Center,
-                        "right" => ParagraphAlign::Right,
-                        _ => bail!("Choose left, center or right"),
-                    })
-                })?)
-            }
-            (Action::Table, "indent") => indent_dxa = Some(change(v, |s| Ok(s.parse()?))?),
-            (Action::Table, "shading") => shading = Some(change(v, color)?),
-            (Action::Table, "look") => {
-                let mut look = TableLook::default();
-                for flag in v.split(',').map(str::trim) {
-                    match flag {
-                        "first_row" => look.first_row = true,
-                        "last_row" => look.last_row = true,
-                        "first_column" => look.first_column = true,
-                        "last_column" => look.last_column = true,
-                        "no_h_band" => look.no_h_band = true,
-                        "no_v_band" => look.no_v_band = true,
-                        "none" => {}
-                        _ => bail!("Unknown table look {flag}"),
-                    }
+    pub(super) fn active_run(&self) -> (String, Vec<StyledRunInput>, usize) {
+        let (i, k, s) = self.editing_story.unwrap();
+        let (blocks, part) = self.story_blocks(Story::Header(Some(i), k, s));
+        let mut n = self.story_run;
+        let mut last = None;
+        for b in blocks {
+            if let BodyBlock::Paragraph(p) = b {
+                let (runs, indices) = self.story_runs(p, part);
+                let idx = indices[n.min(indices.len() - 1)];
+                last = Some((p.path.clone(), runs, idx));
+                if n < indices.len() {
+                    break;
                 }
-                tbl_look = Some(look);
+                n -= indices.len();
             }
-            _ => bail!("Unknown property {key}"),
+        }
+        last.unwrap_or_else(|| {
+            (
+                (if k == HeaderFooterKind::Header {
+                    "/hdr/p[1]"
+                } else {
+                    "/ftr/p[1]"
+                })
+                .into(),
+                vec![StyledRunInput::default()],
+                0,
+            )
+        })
+    }
+    pub(super) fn story_position(&self) -> (String, Option<usize>) {
+        let (path, runs, i) = self.active_run();
+        (
+            path,
+            Some(
+                runs[..i]
+                    .iter()
+                    .map(|r| r.text.chars().count())
+                    .sum::<usize>()
+                    + self.story_byte.min(runs[i].text.chars().count()),
+            ),
+        )
+    }
+    pub(super) fn story_hit(
+        &self,
+        x: i32,
+        y: i32,
+        (section, kind, slot): StoryTarget,
+    ) -> Option<(usize, usize)> {
+        let (l, _) = self.page_view()?;
+        let page = l.pages.get(l.page_at_y(y))?;
+        let area = if kind == HeaderFooterKind::Header {
+            page.header.as_ref()?
+        } else {
+            page.footer.as_ref()?
+        };
+        let x = x - (l.max_page_w_px - page.width_px) / 2 - area.rect_px.0;
+        let y = y - page.sheet_y_px - area.rect_px.1;
+        let (blocks, part) = self.story_blocks(Story::Header(Some(section), kind, slot));
+        let mut index = 0;
+        for (p, shaped) in blocks
+            .iter()
+            .filter_map(|b| match b {
+                BodyBlock::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .zip(area.paragraphs())
+        {
+            let (runs, editable) = self.story_runs(p, part);
+            let dy = y - shaped.y_offset_px;
+            if (0..shaped.height_px).contains(&dy) {
+                let hit = shaped.buffer.hit(x as f32, dy as f32)?;
+                let mut byte = layout::offset_of(&shaped.buffer, hit);
+                for (i, r) in runs.iter().enumerate() {
+                    if let Some(j) = editable.iter().position(|k| *k == i) {
+                        if byte <= r.text.len() || j + 1 == editable.len() {
+                            return Some((
+                                index + j,
+                                r.text.get(..byte).unwrap_or(&r.text).chars().count(),
+                            ));
+                        }
+                    }
+                    byte = byte.saturating_sub(r.text.len());
+                }
+            }
+            index += editable.len();
+        }
+        None
+    }
+    pub(super) fn story_status(&mut self) {
+        let (path, runs, i) = self.active_run();
+        self.style = runs[i].clone();
+        self.status = format!(
+            "{} · run {} [{}] · ↑↓ runs · Esc close",
+            path,
+            i + 1,
+            self.style.text
+        );
+    }
+    pub(super) fn story_apply(&mut self, edits: Vec<DocEdit>) -> Result<(), String> {
+        let (i, kind, slot) = self.editing_story.unwrap();
+        self.apply_semantic_edit(DocEdit::EditHeaderFooter {
+            section_index: Some(i),
+            kind,
+            slot,
+            edits,
+        })?;
+        self.story_status();
+        self.reveal_story();
+        Ok(())
+    }
+    pub(super) fn update_story_run(&mut self, f: impl FnOnce(&mut StyledRunInput)) {
+        let (path, mut runs, i) = self.active_run();
+        f(&mut runs[i]);
+        if let Err(e) = self.story_apply(vec![set_runs(path, runs)]) {
+            self.status = e;
         }
     }
-    Ok(if action == Action::Cell {
-        DocEdit::TableStyleCell {
-            cell_path: cell.into(),
-            margins: cell_margins,
-            no_wrap,
-            shading: PropChange::Keep,
-            v_align: PropChange::Keep,
-            borders: None,
-            text_direction: None,
+    pub(super) fn story_type(&mut self, text: &str, back: bool) {
+        let mut pos = self.story_byte;
+        if pos == 0 && back && text.is_empty() {
+            return;
         }
-    } else {
-        DocEdit::SetTableProps {
-            table_path,
-            align,
-            indent_dxa,
-            tbl_look,
-            shading,
-            cell_margins,
-            borders: None,
-            tbl_style: None,
-            layout_fixed: None,
+        let self_select = pos == usize::MAX;
+        self.update_story_run(|r| {
+            let mut chars: Vec<_> = r.text.chars().collect();
+            pos = pos.min(chars.len());
+            let start = if self_select {
+                0
+            } else {
+                pos.saturating_sub(usize::from(back))
+            };
+            chars.splice(start..pos, text.chars());
+            r.text = chars.into_iter().collect();
+            pos = start + text.chars().count();
+        });
+        self.story_byte = pos;
+    }
+    pub(super) fn story_key(&mut self, key: KeyEvent) -> bool {
+        use KeyCode::*;
+        if let Some(ch) = printable_text_char(key) {
+            if self.hangul_mode && ch.is_ascii_alphabetic() {
+                let back = self.prompt_composer.current_char().is_some();
+                if let Some(part) = self.prompt_composer.push_ascii(ch) {
+                    let mut s = part.committed.to_string();
+                    s.extend(part.preedit);
+                    self.story_type(&s, back);
+                    self.story_typing = true;
+                    return true;
+                }
+            }
+            self.story_type(&ch.to_string(), false);
+            self.story_typing = true;
+            return true;
         }
-    })
-}
-
-fn section_number(input: &str) -> Result<usize> {
-    input
-        .parse::<usize>()?
-        .checked_sub(1)
-        .context("Sections start at 1")
-}
-
-fn decorations(input: &str) -> Result<DocEdit> {
-    let mut section_index = None;
-    let mut page_borders = PropChange::Keep;
-    let mut page_background = PropChange::Keep;
-    let mut vertical_align = PropChange::Keep;
-    let mut line_numbering = PropChange::Keep;
-    for entry in entries(input)? {
-        let (key, v) = pair(entry)?;
-        match key {
-            "section" => section_index = Some(section_number(v)?),
-            "background" => page_background = change(v, color)?,
-            "border" => {
-                page_borders = change(v, |s| {
-                    let side = Some(BorderSpec {
-                        style: "single".into(),
-                        size_eighths_pt: Some(8),
-                        color: Some(color(s)?),
-                    });
-                    Ok(PageBorders {
-                        top: side.clone(),
-                        bottom: side.clone(),
-                        left: side.clone(),
-                        right: side,
-                        ..Default::default()
-                    })
-                })?
+        self.prompt_composer.flush();
+        let n = self.style.text.chars().count();
+        match key.code {
+            Esc => self.close_story(),
+            Up | Down | Tab | BackTab => {
+                self.story_run =
+                    self.story_run
+                        .saturating_add_signed(if matches!(key.code, Up | BackTab) {
+                            -1
+                        } else {
+                            1
+                        });
+                self.story_byte = 0;
+                self.story_status();
             }
-            "align" => {
-                vertical_align = change(v, |s| {
-                    Ok(match s {
-                        "top" => PageVerticalAlign::Top,
-                        "center" => PageVerticalAlign::Center,
-                        "bottom" => PageVerticalAlign::Bottom,
-                        "both" => PageVerticalAlign::Both,
-                        _ => bail!("Choose top, center, bottom or both"),
-                    })
-                })?
+            Home => self.story_byte = 0,
+            End => self.story_byte = n,
+            Left => self.story_byte = self.story_byte.min(n).saturating_sub(1),
+            Right => self.story_byte = self.story_byte.saturating_add(1).min(n),
+            Backspace => self.story_type("", true),
+            Delete if self.story_byte < n => {
+                self.story_byte += 1;
+                self.story_type("", true);
             }
-            "lines" => {
-                line_numbering = change(v, |s| {
-                    Ok(LineNumbering {
-                        count_by: Some(s.parse()?),
-                        ..Default::default()
-                    })
-                })?
+            Enter => {
+                let edit = DocEdit::InsertParagraphAfter {
+                    after_path: Some(self.story_position().0),
+                    runs: vec![],
+                    heading_level: None,
+                    align: None,
+                    style_id: None,
+                    list: None,
+                };
+                match self.story_apply(vec![edit]) {
+                    Ok(()) => {
+                        self.story_run += 1;
+                        self.story_byte = 0;
+                        self.story_status();
+                    }
+                    Err(e) => self.status = e,
+                }
             }
-            _ => bail!("Unknown decoration {key}"),
+            Char(ch @ ('v' | 'c' | 'x')) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.ctrl_key(ch, false)
+            }
+            Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.story_byte = usize::MAX
+            }
+            Char('s' | 'z' | 'y' | 'b' | 'i' | 'u' | 'p')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                return false
+            }
+            Char('e' | 'E') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.story_command(Cmd::SwitchStory)
+            }
+            F(6) | F(9) => return false,
+            _ => {}
+        }
+        true
+    }
+    pub(super) fn story_field(&mut self, name: &str) {
+        let (path, at_char) = self.story_position();
+        let edit = DocEdit::InsertField {
+            path,
+            at_char,
+            instruction: name.into(),
+            cached_result: None,
+        };
+        if let Err(e) = self.story_apply(vec![edit]) {
+            self.status = e;
         }
     }
-    Ok(DocEdit::SetPageDecorations {
-        section_index,
-        page_borders,
-        page_background,
-        vertical_align,
-        line_numbering,
-    })
+    pub(super) fn story_command(&mut self, cmd: Cmd) {
+        use Cmd::*;
+        use HeaderFooterSlot::*;
+        let (mut sec, mut kind, mut slot) = self
+            .editing_story
+            .or(self.story_highlight)
+            .unwrap_or((self.section(), HeaderFooterKind::Header, Default));
+        match cmd {
+            CloseStory => return self.close_story(),
+            Header => kind = HeaderFooterKind::Header,
+            Footer => kind = HeaderFooterKind::Footer,
+            SwitchStory if self.editing_story.is_some() => {
+                kind = if kind == HeaderFooterKind::Header {
+                    HeaderFooterKind::Footer
+                } else {
+                    HeaderFooterKind::Header
+                }
+            }
+            PreviousSection => sec = sec.saturating_sub(1),
+            NextSection => sec = (sec + 1).min(self.docx.sections().len().saturating_sub(1)),
+            FirstSlot | DifferentFirst => slot = First,
+            EvenSlot | DifferentEven => slot = Even,
+            DefaultSlot => slot = Default,
+            RemoveStory | LinkPrevious => {
+                let action = if cmd == RemoveStory {
+                    HeaderFooterAction::Clear
+                } else {
+                    HeaderFooterAction::Inherit
+                };
+                self.review_edit(
+                    DocEdit::SetHeaderFooter {
+                        section_index: Some(sec),
+                        kind,
+                        slot,
+                        action,
+                    },
+                    "Story updated".into(),
+                    "Story",
+                );
+                return;
+            }
+            StoryImage => return self.dispatch_command(InlineImage),
+            StoryTable => return self.dispatch_command(InsertTable),
+            StoryPosition => return self.dispatch_command(PageSetup),
+            StoryDate => return self.story_field("DATE"),
+            PageCount => return self.story_field("NUMPAGES"),
+            StoryProperty => return self.open_dialog(DialogKind::InsertField),
+            _ => {}
+        }
+        self.begin_story(sec, kind, slot);
+        if matches!(cmd, UnlinkPrevious | DifferentEven | DifferentFirst) {
+            self.update_story_run(|_| {});
+        }
+    }
+}
+
+impl CanvasApp {
+    pub(super) fn transform_selection(&mut self, cmd: Cmd) {
+        let slices = self.selected_slices();
+        if slices.is_empty() {
+            self.status = "Select paragraphs first".into();
+            return;
+        }
+        let mut paras = self.selection_clip().paras;
+        let upper = paras
+            .iter()
+            .flatten()
+            .any(|r| r.text.chars().any(char::is_lowercase));
+        let mut batch = vec![];
+        if cmd != Cmd::ChangeCase
+            && slices.iter().any(|&(at, a, b)| {
+                !matches!(at, Focus::Paragraph(_))
+                    || a != 0
+                    || self
+                        .doc
+                        .para_at(at)
+                        .is_none_or(|p| p.text().len() != b || !p.images.is_empty())
+            })
+        {
+            self.status = "Select whole text paragraphs".into();
+            return;
+        }
+        if cmd == Cmd::TextToTable {
+            let clip = RichClip { paras };
+            let grid = clip.grid();
+            let cols = grid[0].len();
+            let at = slices.last().unwrap().0;
+            let (_, order) =
+                layout::diff_and_order(&self.baseline, &self.doc, self.track_all_changes);
+            let n = order
+                .iter()
+                .take_while(|v| v.0 != self.doc.blocks[at.block()].id())
+                .filter(|v| v.1)
+                .count()
+                + 1;
+            batch.push(DocEdit::InsertTable {
+                after_path: Some(self.live_path(at)),
+                rows: grid.len(),
+                cols,
+            });
+            for (i, row) in grid.into_iter().enumerate() {
+                if row.len() != cols {
+                    self.status = "Use equal numbers of tab-separated columns".into();
+                    return;
+                }
+                for (j, runs) in row.into_iter().enumerate() {
+                    batch.push(set_runs(
+                        format!("/body/tbl[{n}]/tr[{}]/tc[{}]/p[1]", i + 1, j + 1),
+                        runs,
+                    ));
+                }
+            }
+            batch.extend(slices.iter().rev().map(|s| DocEdit::DeleteParagraph {
+                path: self.live_path(s.0),
+            }));
+        } else {
+            if cmd == Cmd::Sort {
+                paras.sort_by_cached_key(|runs| {
+                    runs.iter().map(|r| r.text.as_str()).collect::<String>()
+                });
+            }
+            for (i, (at, a, b)) in slices.into_iter().enumerate() {
+                let p = self.doc.para_at(at).unwrap();
+                let runs = if cmd == Cmd::Sort {
+                    paras[i].clone()
+                } else {
+                    let mut runs = p.runs_in(0, a);
+                    let mut mid = p.runs_in(a, b);
+                    for r in &mut mid {
+                        r.text = if upper {
+                            r.text.to_uppercase()
+                        } else {
+                            r.text.to_lowercase()
+                        };
+                    }
+                    runs.extend(mid);
+                    runs.extend(p.runs_in(b, p.text().len()));
+                    runs
+                };
+                batch.push(set_runs(self.live_path(at), runs));
+            }
+        }
+        if let Err(e) = self.apply_edits_with_options(&batch, self.edit_options()) {
+            self.status = e;
+        }
+    }
 }
