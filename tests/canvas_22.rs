@@ -28,7 +28,11 @@ fn launch(hangul_mode: bool) -> CanvasApp {
         pending_edits: Vec::new(),
         hangul_mode,
         dirty: false,
-        view_state: None,
+        view_state: Some(docx_cli::canvas::CanvasViewState {
+            view_mode: docx_cli::canvas::ViewMode::Continuous,
+            hangul_mode,
+            ..Default::default()
+        }),
     };
     CanvasApp::new(DocxDocument::create_blank().unwrap(), launch, (110, 32))
 }
@@ -436,7 +440,7 @@ fn a_mouse_drag_selects_across_paragraphs() {
         let p = app.doc.para(block).unwrap();
         app.vt.doc_to_cell(x, p.y_top + p.height / 2).unwrap()
     };
-    let (from, to) = (cell_of(&app, 0, 1), cell_of(&app, 2, 400));
+    let (from, to) = (cell_of(&app, 0, -3), cell_of(&app, 2, 400));
     let all = [Some((0, 5)), Some((0, 6)), Some((0, 5))];
     let selected = |app: &CanvasApp| [0, 1, 2].map(|i| selection(app, i));
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), from);
@@ -514,6 +518,7 @@ fn word_chords_for_strike_size_sub_super_and_clear_formatting() {
     press(&mut app, KeyCode::F(4), NONE);
     assert_eq!(size(&app), Some(22));
 
+    app.legacy_ctrl_equals_subscript = true;
     ctrl(&mut app, '=');
     assert_eq!(first(&app).vert_align, Some(VertAlign::Subscript));
     press(&mut app, KeyCode::Char('='), CTRL | SHIFT);

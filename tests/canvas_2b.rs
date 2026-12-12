@@ -49,7 +49,10 @@ fn launch(doc: DocxDocument, path: Option<PathBuf>, pending_edits: Vec<DocEdit>)
         pending_edits,
         hangul_mode: false,
         dirty: false,
-        view_state: None,
+        view_state: Some(docx_cli::canvas::CanvasViewState {
+            view_mode: docx_cli::canvas::ViewMode::Continuous,
+            ..Default::default()
+        }),
     };
     CanvasApp::new(doc, launch, (110, 32))
 }

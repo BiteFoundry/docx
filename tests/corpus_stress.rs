@@ -302,7 +302,7 @@ fn launch(bytes: &[u8], view: ViewMode) -> CanvasApp {
         view_state: None,
     };
     let mut app = CanvasApp::new(open(bytes), launch, VIEWPORT);
-    if view == ViewMode::Paginated {
+    if view == ViewMode::Continuous {
         press(&mut app, KeyCode::Char('v'), ALT);
     }
     assert_eq!(app.view_mode, view);

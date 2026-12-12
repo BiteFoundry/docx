@@ -3,10 +3,11 @@
 use std::io::{self, Write};
 use std::ops::Range;
 
+use super::chrome_contract::CanvasProjection;
 use bitefoundry_docx::{BorderSpec, CellBorders, CellFootprint, WatermarkSpec};
 use bitefoundry_media::CanvasBandGeom;
 use cosmic_text::{Attrs, Buffer, Color, Edit, Family, FontSystem, Metrics, Shaping, SwashCache};
-use image::{imageops, RgbaImage};
+use ratatui::layout::Rect as CellRect;
 use unicode_width::UnicodeWidthChar;
 
 use super::image::{blit, blit_clipped, ImageItem};
@@ -124,6 +125,11 @@ impl PaperPalette {
 /// How the canvas is painted, beyond what the document says.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CanvasLook {
+    pub editing_story: Option<(
+        usize,
+        bitefoundry_docx::HeaderFooterKind,
+        bitefoundry_docx::HeaderFooterSlot,
+    )>,
     /// `Alt+D`.
     pub dark_paper: bool,
     /// `F8`: marks for spaces, tabs, line breaks and paragraph ends.
@@ -166,11 +172,7 @@ const BREAK_MARK: Mark = &[
 const PILCROW_MARK: Mark = &[
     ".#####", "###.#.", "###.#.", ".##.#.", "..#.#.", "..#.#.", "..#.#.", "..#.#.",
 ];
-/// Gap between the edge of the canvas and the pages of the print view, in canvas pixels.
-const PAGE_PAD: i32 = 16;
-
-/// Gap between the top of the canvas and the paper, and between the paper edge and the text.
-const PAPER_TOP: i32 = 14;
+const PAPER_TOP: i32 = 16;
 const PAD_Y: i32 = 28;
 
 /// The one mapping between terminal cells, canvas pixels and document coordinates. Painting,
@@ -185,6 +187,7 @@ pub struct ViewportTransform {
     pub cell_h: u32,
     /// Width of the docked left sidebar in cells; `0` when closed.
     pub sidebar_w: u16,
+    pub origin_row: u16,
     pub canvas_col0: u16,
     pub canvas_cols: u16,
     pub canvas_rows: u16,
@@ -195,18 +198,14 @@ pub struct ViewportTransform {
     pub text_x: i32,
     pub text_w: f32,
     pub scroll_y_px: i32,
+    pub(super) web: Option<CanvasProjection>,
 }
 
 impl ViewportTransform {
-    pub(super) fn set_h_scrollbar(&mut self, visible: bool) {
-        self.canvas_rows = self.term_h.saturating_sub(2 + u16::from(visible));
-        self.px_h = u32::from(self.canvas_rows) * self.cell_h;
-    }
-
     pub fn band_geom(&self) -> CanvasBandGeom {
         CanvasBandGeom {
             origin_col: self.canvas_col0,
-            origin_row: 1,
+            origin_row: self.origin_row,
             cols: self.canvas_cols,
             rows: self.canvas_rows,
             px_w: self.px_w,
@@ -220,16 +219,28 @@ impl ViewportTransform {
         sidebar_open: bool,
         scroll_y_px: i32,
     ) -> Self {
-        let (term_w, term_h) = term;
-        let cell_w = u32::from(cell_px.0.max(4));
-        let cell_h = u32::from(cell_px.1.max(8));
-        let sidebar_w = if sidebar_open && term_w >= 30 {
-            32u16.min(term_w / 3)
+        let sidebar_w = if sidebar_open && term.0 >= 30 {
+            32u16.min(term.0 / 3)
         } else {
             0
         };
-        let canvas_cols = term_w - sidebar_w;
-        let canvas_rows = term_h.saturating_sub(2);
+        let rect = CellRect::new(sidebar_w, 1, term.0 - sidebar_w, term.1.saturating_sub(2));
+        Self {
+            sidebar_w,
+            ..Self::from_rect(term, cell_px, rect, scroll_y_px)
+        }
+    }
+
+    pub fn from_rect(
+        term: (u16, u16),
+        cell_px: (u16, u16),
+        doc: CellRect,
+        scroll_y_px: i32,
+    ) -> Self {
+        let (term_w, term_h) = term;
+        let cell_w = u32::from(cell_px.0.max(4));
+        let cell_h = u32::from(cell_px.1.max(8));
+        let (canvas_cols, canvas_rows) = (doc.width, doc.height);
         let px_w = u32::from(canvas_cols) * cell_w;
         let px_h = u32::from(canvas_rows) * cell_h;
         let paper_w = (px_w as i32 - 40).clamp(220, 880);
@@ -240,8 +251,10 @@ impl ViewportTransform {
             term_h,
             cell_w,
             cell_h,
-            sidebar_w,
-            canvas_col0: sidebar_w,
+            sidebar_w: 0,
+            web: None,
+            origin_row: doc.y,
+            canvas_col0: doc.x,
             canvas_cols,
             canvas_rows,
             px_w,
@@ -254,23 +267,46 @@ impl ViewportTransform {
         }
     }
 
+    pub fn viewport_px(&self) -> [f64; 2] {
+        [self.px_w.into(), self.px_h.into()]
+    }
+
+    pub(super) fn web_size(&self, height: i32) -> [f64; 2] {
+        [self.paper_w.into(), (height + 2 * PAD_Y).into()]
+    }
+
+    pub(super) fn web_point(&self, x: i32, y: i32) -> [f64; 2] {
+        [(self.text_x - self.paper_x + x).into(), (PAD_Y + y).into()]
+    }
+
     pub fn doc_to_canvas(&self, x: i32, y: i32) -> (i32, i32) {
+        if let Some(web) = self.web {
+            let [x, y] = web.screen(self.web_point(x, y));
+            return (x.round() as i32, y.round() as i32);
+        }
         (self.text_x + x, PAPER_TOP + PAD_Y + y - self.scroll_y_px)
     }
-
-    pub fn canvas_to_doc(&self, px: i32, py: i32) -> (i32, i32) {
-        (px - self.text_x, py - PAPER_TOP - PAD_Y + self.scroll_y_px)
+    pub fn canvas_to_doc(&self, x: impl Into<f64>, y: impl Into<f64>) -> (i32, i32) {
+        let (x, y) = (x.into(), y.into());
+        if let Some(web) = self.web {
+            let [x, y] = web.doc([x, y]);
+            let [left, top] = self.web_point(0, 0);
+            return ((x - left).floor() as i32, (y - top).floor() as i32);
+        }
+        (
+            x.floor() as i32 - self.text_x,
+            y.floor() as i32 - PAPER_TOP - PAD_Y + self.scroll_y_px,
+        )
     }
-
-    /// Canvas pixel at the centre of terminal cell `(col, row)`; `None` on the toolbar, the
-    /// status bar or the sidebar.
-    pub fn cell_to_canvas(&self, col: u16, row: u16) -> Option<(i32, i32)> {
-        let on_canvas =
-            row >= 1 && row <= self.canvas_rows && col >= self.canvas_col0 && col < self.term_w;
-        on_canvas.then(|| {
-            let px = u32::from(col - self.canvas_col0) * self.cell_w + self.cell_w / 2;
-            let py = u32::from(row - 1) * self.cell_h + self.cell_h / 2;
-            (px as i32, py as i32)
+    /// Exact cell centre, including the half pixel on an odd-sized grid.
+    pub fn cell_to_canvas(&self, col: u16, row: u16) -> Option<(f64, f64)> {
+        let x = col.checked_sub(self.canvas_col0)?;
+        let y = row.checked_sub(self.origin_row)?;
+        (x < self.canvas_cols && y < self.canvas_rows).then(|| {
+            (
+                (f64::from(x) + 0.5) * f64::from(self.cell_w),
+                (f64::from(y) + 0.5) * f64::from(self.cell_h),
+            )
         })
     }
 
@@ -282,24 +318,31 @@ impl ViewportTransform {
 
     /// Terminal cell showing document point `(x, y)`; `None` when it is scrolled out of view.
     pub fn doc_to_cell(&self, x: i32, y: i32) -> Option<(u16, u16)> {
+        if let Some(web) = self.web {
+            let [px, py] = web.screen(self.web_point(x, y));
+            return self.canvas_to_cell(px, py);
+        }
         let (px, py) = self.doc_to_canvas(x, y);
         self.canvas_to_cell(px, py)
     }
 
-    /// Terminal cell showing canvas pixel `(px, py)`; `None` when it is outside the canvas.
-    pub fn canvas_to_cell(&self, px: i32, py: i32) -> Option<(u16, u16)> {
-        let visible = px >= 0 && py >= 0 && (px as u32) < self.px_w && (py as u32) < self.px_h;
-        visible.then(|| {
-            (
-                self.canvas_col0 + (px as u32 / self.cell_w) as u16,
-                1 + (py as u32 / self.cell_h) as u16,
-            )
-        })
+    pub fn canvas_to_cell(&self, px: impl Into<f64>, py: impl Into<f64>) -> Option<(u16, u16)> {
+        let (px, py) = (px.into(), py.into());
+        ((0.0..self.px_w.into()).contains(&px) && (0.0..self.px_h.into()).contains(&py)).then(
+            || {
+                (
+                    self.canvas_col0 + (px / f64::from(self.cell_w)) as u16,
+                    self.origin_row + (py / f64::from(self.cell_h)) as u16,
+                )
+            },
+        )
     }
 
     /// Largest useful scroll offset for a document `doc_h` pixels tall.
     pub fn max_scroll(&self, doc_h: i32) -> i32 {
-        (doc_h + 2 * (PAPER_TOP + PAD_Y) - self.px_h as i32).max(0)
+        let scale = self.web.map_or(1., |web| web.scale);
+        CanvasProjection::new(self.viewport_px(), self.web_size(doc_h), scale, [0.; 2]).limit[1]
+            .ceil() as i32
     }
 }
 
@@ -308,57 +351,103 @@ impl ViewportTransform {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageView {
     pub vt: ViewportTransform,
-    pub scale: f32,
-    /// Page coordinates of the top-left pixel of the canvas.
-    pub x0: i32,
-    pub y0: i32,
-    /// Largest horizontal pan and vertical scroll, in canvas pixels.
+    pub projection: CanvasProjection,
     pub max_scroll_x: i32,
     pub max_scroll_y: i32,
 }
 
 impl PageView {
-    /// Pages narrower than the canvas are centred; wider ones pan by `scroll_x_px`.
     pub fn new(
         vt: &ViewportTransform,
         layout: &PageLayout,
         zoom_pct: u16,
         scroll_x_px: i32,
     ) -> Self {
-        let scale = f32::from(zoom_pct) / 100.0;
-        let scaled = |px: i32| (px as f32 * scale).round() as i32;
-        let (pages_w, view_w) = (scaled(layout.max_page_w_px), vt.px_w as i32);
-        let max_scroll_x = if pages_w <= view_w {
-            0
-        } else {
-            pages_w + 2 * PAGE_PAD - view_w
-        };
-        let origin_x = if pages_w <= view_w {
-            (view_w - pages_w) / 2
-        } else {
-            PAGE_PAD - scroll_x_px.clamp(0, max_scroll_x)
-        };
-        let pages_h = scaled(layout.total_height_px) + 2 * PAGE_PAD;
+        Self::project(
+            *vt,
+            CanvasProjection::new(
+                vt.viewport_px(),
+                [layout.max_page_w_px.into(), layout.total_height_px.into()],
+                f64::from(zoom_pct) / 100.,
+                [scroll_x_px.into(), vt.scroll_y_px.into()],
+            ),
+        )
+    }
+    pub(super) fn project(vt: ViewportTransform, projection: CanvasProjection) -> Self {
         Self {
-            vt: *vt,
-            scale,
-            x0: (-origin_x as f32 / scale).round() as i32,
-            y0: ((vt.scroll_y_px - PAGE_PAD) as f32 / scale).round() as i32,
-            max_scroll_x,
-            max_scroll_y: (pages_h - vt.px_h as i32).max(0),
+            vt,
+            projection,
+            max_scroll_x: projection.limit[0].ceil() as i32,
+            max_scroll_y: projection.limit[1].ceil() as i32,
+        }
+    }
+    pub fn to_doc(&self, x: impl Into<f64>, y: impl Into<f64>) -> (i32, i32) {
+        let [x, y] = self.projection.doc([x.into(), y.into()]);
+        (x.floor() as i32, y.floor() as i32)
+    }
+    pub fn to_canvas(&self, x: i32, y: i32) -> (i32, i32) {
+        let [x, y] = self.projection.screen([x.into(), y.into()]);
+        (x.round() as i32, y.round() as i32)
+    }
+}
+
+/// The integer scratch raster encloses the logical window. Sample at the inverse
+/// projection of each destination pixel centre, independent of the rounded extent.
+struct Raster {
+    start: [i32; 2],
+    size: [i32; 2],
+    projection: CanvasProjection,
+}
+impl Raster {
+    fn new(projection: CanvasProjection) -> Self {
+        let mut start = projection.doc([0.; 2]).map(|v| v.floor() as i32);
+        let mut end = projection.doc(projection.viewport_px);
+        // Tiny fit scales can leave thousands of logical pixels of empty desk.
+        // Keep only the sheet and its shadow, extending the outermost pixels.
+        if projection.scale < 1. {
+            for i in 0..2 {
+                start[i] = start[i].max(-8);
+                end[i] = end[i].min(projection.doc_size[i] + 8.);
+            }
+        }
+        let size = std::array::from_fn(|i| end[i].ceil() as i32 - start[i]);
+        Self {
+            start,
+            size,
+            projection,
         }
     }
 
-    /// Page point shown at canvas pixel `(px, py)`.
-    pub fn to_doc(&self, px: i32, py: i32) -> (i32, i32) {
-        let unscaled = |v: i32| (v as f32 / self.scale) as i32;
-        (self.x0 + unscaled(px), self.y0 + unscaled(py))
-    }
-
-    /// Canvas pixel showing page point `(x, y)`.
-    pub fn to_canvas(&self, x: i32, y: i32) -> (i32, i32) {
-        let scaled = |v: i32| (v as f32 * self.scale) as i32;
-        (scaled(x - self.x0), scaled(y - self.y0))
+    fn finish(&self, canvas: Vec<u8>, out: &mut Vec<u8>) {
+        let [w, h] = self.projection.viewport_px.map(|v| v as usize);
+        let [width, height] = self.size.map(|v| v as usize);
+        if self.projection.scale == 1. && (w, h) == (width, height) {
+            *out = canvas;
+            return;
+        }
+        out.resize(w * h * 4, 0);
+        let offset = self.projection.doc([0.5; 2]);
+        let sample = |axis: usize, i: usize| {
+            let p =
+                offset[axis] + i as f64 / self.projection.scale - f64::from(self.start[axis]) - 0.5;
+            let p = p.clamp(0., f64::from(self.size[axis] - 1));
+            (p as usize, (p.fract() * 256.) as u32)
+        };
+        let xs: Vec<_> = (0..w).map(|x| sample(0, x)).collect();
+        for y in 0..h {
+            let (sy, fy) = sample(1, y);
+            for (x, &(sx, fx)) in xs.iter().enumerate() {
+                let row = |r: usize, c: usize| {
+                    let at = |u: usize| u32::from(canvas[(r * width + u) * 4 + c]);
+                    at(sx) * (256 - fx) + at((sx + 1).min(width - 1)) * fx
+                };
+                for c in 0..4 {
+                    out[(y * w + x) * 4 + c] =
+                        ((row(sy, c) * (256 - fy) + row((sy + 1).min(height - 1), c) * fy + 32768)
+                            >> 16) as u8;
+                }
+            }
+        }
     }
 }
 
@@ -1578,6 +1667,39 @@ pub fn paint_canvas_as(
     look: CanvasLook,
     rgba: &mut Vec<u8>,
 ) {
+    if let Some(web) = vt.web {
+        let raster = Raster::new(web);
+        let [x, y] = raster.start;
+        let [w, h] = raster.size;
+        let local = ViewportTransform {
+            web: None,
+            px_w: w as u32,
+            px_h: h as u32,
+            paper_x: -x,
+            text_x: vt.text_x - vt.paper_x - x,
+            scroll_y_px: PAPER_TOP + y,
+            ..*vt
+        };
+        let mut canvas = std::mem::take(rgba);
+        paint_canvas_as(doc, swash, &local, focus, false, look, &mut canvas);
+        raster.finish(canvas, rgba);
+        if let Some(p) = doc
+            .para_at(focus)
+            .filter(|_| show_caret && !matches!(focus, Focus::Image { .. }))
+        {
+            let (x, y, height) = p.caret_rect();
+            let point = vt.web_point(p.x_left + x, p.y_top + y);
+            paint_cursor(
+                rgba,
+                web,
+                point,
+                height,
+                false,
+                PaperPalette::of(look.dark_paper).cursor,
+            );
+        }
+        return;
+    }
     let pal = PaperPalette::of(look.dark_paper);
     let (w, h) = (vt.px_w as i32, vt.px_h as i32);
     rgba.resize((vt.px_w as usize) * (vt.px_h as usize) * 4, 0);
@@ -1585,7 +1707,7 @@ pub fn paint_canvas_as(
         *px = pal.desk;
     }
     let paper_y = PAPER_TOP - vt.scroll_y_px;
-    let paper_h = doc.height + 2 * PAD_Y;
+    let paper_h = (doc.height + 2 * PAD_Y).max(h - paper_y);
     let paper = (vt.paper_x, paper_y, vt.paper_w, paper_h);
     fill_rect(
         rgba,
@@ -1671,6 +1793,16 @@ pub fn paint_canvas_as(
 pub fn paint_control_mark(doc: &CanvasDoc, vt: &ViewportTransform, focus: Focus, rgba: &mut [u8]) {
     let Some(p) = doc.para_at(focus) else { return };
     let (cx, cy, line_h) = p.caret_rect();
+    if let Some(web) = vt.web {
+        return paint_cursor(
+            rgba,
+            web,
+            vt.web_point(p.x_left + cx, p.y_top + cy),
+            line_h,
+            true,
+            Color::rgb(0, 0, 0),
+        );
+    }
     let (x, y) = vt.doc_to_canvas(p.x_left + cx, p.y_top + cy);
     let bar = (x - CONTROL_BAR_W - 2, y, CONTROL_BAR_W, line_h);
     fill_rect(rgba, vt.px_w as i32, vt.px_h as i32, bar, FOCUS_BORDER);
@@ -1711,15 +1843,9 @@ fn paint_pages(
     rgba: &mut Vec<u8>,
 ) {
     let pal = PaperPalette::of(look.dark_paper);
-    let (px_w, px_h) = (view.vt.px_w, view.vt.px_h);
-    let zoomed = view.scale != 1.0;
-    let unscaled = |px: u32| (px as f32 / view.scale).ceil() as i32;
-    let (w, h) = (unscaled(px_w), unscaled(px_h));
-    let mut canvas = if zoomed {
-        Vec::new()
-    } else {
-        std::mem::take(rgba)
-    };
+    let raster = Raster::new(view.projection);
+    let [w, h] = raster.size;
+    let mut canvas = std::mem::take(rgba);
     canvas.resize((w as usize) * (h as usize) * 4, 0);
     for px in canvas.as_chunks_mut::<4>().0 {
         *px = pal.desk;
@@ -1729,7 +1855,7 @@ fn paint_pages(
     let caret = caret.and_then(|byte| layout.caret_in_pages(focus, byte, &doc.blocks));
     let origin = |page: &PageSheet| {
         let centred = (layout.max_page_w_px - page.width_px) / 2;
-        (centred - view.x0, page.sheet_y_px - view.y0)
+        (centred - raster.start[0], page.sheet_y_px - raster.start[1])
     };
     let mut painter = Painter {
         rgba: &mut canvas,
@@ -1828,25 +1954,43 @@ fn paint_pages(
             painter.boxed(&page.borders, (left, top));
         }
     }
+    raster.finish(canvas, rgba);
     if let Some(c) = caret {
-        let (left, top) = origin(&layout.pages[c.page_index]);
-        let (x, y) = (left + c.sheet_x_px, top + c.sheet_y_px);
-        if marks.control {
-            painter.fill(
-                (x - CONTROL_BAR_W - 2, y, CONTROL_BAR_W, c.height_px),
-                FOCUS_BORDER,
-            );
-        } else {
-            painter.blend((x, y, 2, c.height_px), pal.cursor);
-        }
+        let page = &layout.pages[c.page_index];
+        let x = (layout.max_page_w_px - page.width_px) / 2 + c.sheet_x_px;
+        paint_cursor(
+            rgba,
+            view.projection,
+            [x.into(), c.doc_y_px.into()],
+            c.height_px,
+            marks.control,
+            pal.cursor,
+        );
     }
-    *rgba = match RgbaImage::from_raw(w as u32, h as u32, canvas) {
-        Some(pages) if zoomed => {
-            imageops::resize(&pages, px_w, px_h, imageops::FilterType::Triangle).into_raw()
-        }
-        Some(pages) => pages.into_raw(),
-        None => Vec::new(),
-    };
+}
+
+fn paint_cursor(
+    rgba: &mut [u8],
+    view: CanvasProjection,
+    point: [f64; 2],
+    height: i32,
+    control: bool,
+    color: Color,
+) {
+    let [w, h] = view.viewport_px.map(|v| v as i32);
+    let [x, y] = view.screen(point).map(|v| v.round() as i32);
+    let height = (f64::from(height) * view.scale).round().max(1.) as i32;
+    if control {
+        fill_rect(
+            rgba,
+            w,
+            h,
+            (x - CONTROL_BAR_W - 2, y, CONTROL_BAR_W, height),
+            FOCUS_BORDER,
+        );
+    } else {
+        blend_rect(rgba, w, h, (x, y, 2, height), color);
+    }
 }
 
 /// Page `page_index` of `layout` alone, as it prints: `(width, height, RGBA)` at 96 dpi on
@@ -1864,14 +2008,12 @@ pub fn paint_page_rgba(
     // The print view reads only the pixel size of the viewport.
     let mut vt = ViewportTransform::new((0, 0), (0, 0), false, 0);
     (vt.px_w, vt.px_h) = (w, h);
-    let view = PageView {
-        vt,
-        scale: 1.0,
-        x0: (layout.max_page_w_px - page.width_px) / 2,
-        y0: page.sheet_y_px,
-        max_scroll_x: 0,
-        max_scroll_y: 0,
-    };
+    let mut print = CanvasProjection::new(vt.viewport_px(), vt.viewport_px(), 1., [0.; 2]);
+    print.origin = [
+        -f64::from((layout.max_page_w_px - page.width_px) / 2),
+        -f64::from(page.sheet_y_px),
+    ];
+    let view = PageView::project(vt, print);
     let marks = PageMarks {
         watermark,
         control: false,

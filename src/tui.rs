@@ -414,6 +414,7 @@ pub struct App {
     index: Option<DocIndex>,
     bar_open_hit: Option<Rect>,
     pub(crate) doc_replaced: bool,
+    originally_signed: bool,
     /// Selected heading, comment or revision.
     pub selected: usize,
     drawer_offset: usize,
@@ -523,6 +524,7 @@ impl App {
             disk_stamp: None,
             external_change: false,
             name,
+            originally_signed: doc.outline().digitally_signed,
             doc,
             state: DocViewState::new(),
             revision_mode: RevisionViewMode::AllMarkup,
@@ -561,6 +563,8 @@ impl App {
                 self.select_at(cp);
             }
             self.track_all_changes = view.track_all_changes;
+            self.hangul_mode = view.hangul_mode;
+            self.originally_signed |= view.originally_signed;
             (self.disk_stamp, self.external_change) = (view.disk_stamp, view.external_change);
         } else {
             self.disk_stamp = self.path.as_deref().and_then(FileStamp::capture);
@@ -800,6 +804,7 @@ impl App {
                 self.dirty = false;
                 self.external_change = false;
                 self.doc_replaced = true;
+                self.originally_signed = self.doc.outline().digitally_signed;
                 if let Some(index) = &self.index {
                     let _ = index.record_open(path);
                 }
@@ -2083,7 +2088,11 @@ pub fn apply_text_return_to_view_state(
         vs.caret = 0;
         vs.scroll_x_px = 0;
         vs.scroll_y_px = 0;
+        vs.fit_page_anchor = 0;
+        vs.relative_y = None;
     }
+    vs.hangul_mode = app.hangul_mode;
+    vs.originally_signed = app.originally_signed;
     vs.track_all_changes = app.track_all_changes;
     (vs.disk_stamp, vs.external_change) = (app.disk_stamp, app.external_change);
     vs.cursor_path.clone_from(&app.cursor_path);

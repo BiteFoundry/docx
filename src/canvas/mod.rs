@@ -2,9 +2,16 @@
 
 mod authoring;
 pub use authoring::AuthorPrompt;
+pub mod chrome_contract;
 pub mod clipboard;
+pub mod dialog;
 pub mod image;
 pub mod layout;
+pub mod popover;
+pub mod rail;
+pub mod ribbon;
+pub mod ruler;
+
 pub mod math_layout;
 pub mod paginate;
 pub mod picker;
@@ -40,7 +47,8 @@ use bitefoundry_tui_chrome::{
     ContextMenuOutcome, HangulComposer, SyncGuard, TerminalGuard, TerminalOptions,
 };
 use bitefoundry_tui_mouse::{
-    render_horizontal_scrollbar, HorizontalScrollbarGeom, ScrollbarDrag, ScrollbarStyle,
+    render_horizontal_scrollbar, render_scrollbar, ClickKind, ClickTracker, HitMap,
+    HorizontalScrollbarGeom, HoverState, ScrollbarDrag, ScrollbarGeom, ScrollbarStyle,
 };
 use cosmic_text::{Action, Edit, FontSystem, Motion, Selection, SwashCache};
 use crossterm::event::{
@@ -50,6 +58,7 @@ use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 use unicode_width::UnicodeWidthStr;
 
 use crate::index::DocIndex;
+pub use chrome_contract::{CanvasLayoutRects, CanvasProjection, ZoomMode};
 use clipboard::{RichClip, RichClipboard};
 use layout::{
     diff_to_edits, diff_to_edits_with, CanvasBlock, CanvasDoc, CanvasList, ParaBlock,
@@ -64,12 +73,12 @@ use picker::{
 use render::{CanvasLook, PageMarks, PageView, PaperPalette, ViewportTransform};
 use undo::{UndoSnapshot, UndoStack};
 
-/// Canvas viewing mode: scrolling continuous sheet (`Continuous`, launch default) or physical
+/// Canvas viewing mode: scrolling continuous sheet (`Continuous`) or physical
 /// A4/Letter/section print pages (`Paginated`, toggled by `Alt+V`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ViewMode {
-    #[default]
     Continuous,
+    #[default]
     Paginated,
 }
 
@@ -80,9 +89,19 @@ pub struct CanvasViewState {
     pub cursor_path: Option<String>,
     pub caret: usize,
     pub view_mode: ViewMode,
-    pub zoom_pct: u16,
+    pub zoom_mode: ZoomMode,
+    pub show_ruler: bool,
+    pub ribbon_expanded: bool,
+    pub drawer_width: Option<u16>,
+    pub fit_page_anchor: usize,
+    pub legacy_ctrl_equals_subscript: bool,
     pub scroll_x_px: i32,
     pub scroll_y_px: i32,
+    pub relative_y: Option<(i32, u32)>,
+    pub markup: MarkupView,
+    pub drawer: Option<Panel>,
+    pub hangul_mode: bool,
+    pub originally_signed: bool,
     /// `Alt+D` and `F8`.
     pub dark_paper: bool,
     pub show_invisibles: bool,
@@ -100,10 +119,20 @@ impl Default for CanvasViewState {
             focus: Focus::Paragraph(0),
             cursor_path: None,
             caret: 0,
-            view_mode: ViewMode::Continuous,
-            zoom_pct: 100,
+            view_mode: ViewMode::default(),
+            zoom_mode: ZoomMode::default(),
+            show_ruler: true,
+            ribbon_expanded: true,
+            drawer_width: None,
+            fit_page_anchor: 0,
+            legacy_ctrl_equals_subscript: false,
             scroll_x_px: 0,
             scroll_y_px: 0,
+            relative_y: None,
+            markup: MarkupView::default(),
+            drawer: None,
+            hangul_mode: false,
+            originally_signed: false,
             dark_paper: false,
             show_invisibles: false,
             track_all_changes: false,
@@ -178,7 +207,7 @@ const LINE_SPACINGS: [u32; 4] = [240, 276, 360, 480];
 /// Cell fills cycled by `H` in the table menu, after which the fill goes again.
 const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 /// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
-const ZOOM_STOPS: [u16; 6] = [75, 90, 100, 125, 150, 200];
+const ZOOM_STOPS: [u16; 10] = [50, 67, 75, 90, 100, 110, 125, 150, 175, 200];
 
 const KEYMAP: [&str; 65] = [
     "Ctrl+O        open / search files",
@@ -190,8 +219,8 @@ const KEYMAP: [&str; 65] = [
     "Ctrl+Shift+X  strikethrough (Alt+S)",
     "Ctrl+L E R J  align / justify",
     "Ctrl+] / [    larger / smaller",
-    "Ctrl+= / +    subscript / superscript",
     "Alt+, / .     subscript / superscript",
+    "Ctrl+=/-/0    zoom +/-/100%",
     "Ctrl+Space    clear formatting",
     "F5            font picker",
     "F7            paragraph style",
@@ -226,7 +255,7 @@ const KEYMAP: [&str; 65] = [
     "Alt+Shift+Y/X accept / reject all revisions",
     "Alt+M         markup: simple, all, none",
     "Alt+V         print view (pages)",
-    "Alt+= / - / 0 zoom in / out / 100%",
+    "Alt+=/-/0     zoom +/-/100%",
     "Alt+D         dark paper",
     "F8            show invisibles",
     "Alt+G         page setup",
@@ -253,7 +282,7 @@ const STATUS: ((u8, u8, u8), (u8, u8, u8)) = ((30, 41, 59), (203, 213, 225));
 const SIDEBAR_PICK: ((u8, u8, u8), (u8, u8, u8)) = ((29, 78, 216), (255, 255, 255));
 /// Buttons on the first row of the revisions and the comments panel.
 const REVISION_BAR: &str = "[Acc] [Rej] [All✓] [All✗]";
-const COMMENT_BAR: &str = "[+Add] [Reply] [Resolve] [Del]";
+const COMMENT_BAR: &str = "[+Add][Reply][Resolve][Del]";
 const NOTE_BAR: &str = "[+Fn] [+En] [Edit] [Del]";
 
 /// Docked left panel. Searchable pickers take over the keyboard.
@@ -438,7 +467,7 @@ pub struct CanvasApp {
     desktop_enabled: bool,
     print_files: Vec<tempfile::TempPath>,
     menu: Option<ShellMenu<CanvasTarget>>,
-    h_drag: ScrollbarDrag,
+    scroll_drag: ScrollbarDrag,
     docx: DocxDocument,
     working_doc_bytes: Option<Arc<Vec<u8>>>,
     baseline_arc: Option<Arc<SavedBaseline>>,
@@ -478,8 +507,14 @@ pub struct CanvasApp {
     /// Every edit of the next save is written as a tracked change.
     pub track_all_changes: bool,
     pub vt: ViewportTransform,
+    pub layout: CanvasLayoutRects,
     pub view_mode: ViewMode,
-    pub zoom_pct: u16,
+    pub zoom_mode: ZoomMode,
+    pub show_ruler: bool,
+    pub ribbon_expanded: bool,
+    pub drawer_width: Option<u16>,
+    pub fit_page_anchor: usize,
+    pub legacy_ctrl_equals_subscript: bool,
     pub scroll_x_px: i32,
     /// `Alt+D`: the canvas shows light ink on dark paper. Only the canvas: a PDF prints as ever.
     pub dark_paper: bool,
@@ -524,14 +559,22 @@ pub struct CanvasApp {
     force_full: bool,
     tracker: PixelLayerTracker,
     stats: FrameStats,
-    last_click: Option<(Instant, u16, u16)>,
+    clicks: ClickTracker,
+    hover: HoverState,
+    targets: HitMap<Rect>,
+    chrome_dirty: bool,
+    pixel_dirty: bool,
+    paint_count: u64,
+    chrome: Buffer,
+    chrome_base: Buffer,
     dragging: bool,
     pub exit: Option<ExitRequest>,
 }
 
 impl CanvasApp {
     pub fn new(docx: DocxDocument, launch: CanvasLaunch, term: (u16, u16)) -> Self {
-        let vt = ViewportTransform::new(term, launch.caps.cell_px, false, 0);
+        let layout = CanvasLayoutRects::compute(term.0, term.1, true, true, false, None);
+        let vt = ViewportTransform::from_rect(term, launch.caps.cell_px, layout.doc, 0);
         let (mut doc, baseline) = CanvasDoc::from_docx(FontSystem::new(), &docx, vt.text_w);
         doc.apply_edits(&launch.pending_edits);
         let families = font_families(doc.fonts.db());
@@ -549,7 +592,7 @@ impl CanvasApp {
             desktop_enabled: false,
             print_files: Vec::new(),
             menu: None,
-            h_drag: ScrollbarDrag::new(),
+            scroll_drag: ScrollbarDrag::new(),
             docx,
             working_doc_bytes: None,
             baseline_arc: None,
@@ -577,8 +620,13 @@ impl CanvasApp {
             ime_hint_shown: false,
             track_all_changes: false,
             vt,
-            view_mode: ViewMode::Continuous,
-            zoom_pct: 100,
+            view_mode: ViewMode::default(),
+            zoom_mode: ZoomMode::default(),
+            show_ruler: true,
+            ribbon_expanded: true,
+            drawer_width: None,
+            fit_page_anchor: 0,
+            legacy_ctrl_equals_subscript: false,
             scroll_x_px: 0,
             dark_paper: false,
             show_invisibles: false,
@@ -608,7 +656,15 @@ impl CanvasApp {
             force_full: true,
             tracker: PixelLayerTracker::new(),
             stats: FrameStats::default(),
-            last_click: None,
+            clicks: ClickTracker::default(),
+            hover: HoverState::default(),
+            targets: HitMap::default(),
+            chrome_dirty: true,
+            pixel_dirty: true,
+            paint_count: 0,
+            chrome: Buffer::empty(Rect::ZERO),
+            chrome_base: Buffer::empty(Rect::ZERO),
+            layout,
             dragging: false,
             exit: None,
         };
@@ -616,7 +672,20 @@ impl CanvasApp {
         if let Some(vs) = launch.view_state {
             track_carried = vs.track_all_changes;
             app.view_mode = vs.view_mode;
-            app.zoom_pct = vs.zoom_pct.clamp(75, 200);
+            app.zoom_mode = vs.zoom_mode;
+            app.legacy_ctrl_equals_subscript = vs.legacy_ctrl_equals_subscript;
+            app.drawer_width = vs.drawer_width;
+            app.show_ruler = vs.show_ruler;
+            app.ribbon_expanded = vs.ribbon_expanded;
+            app.fit_page_anchor = vs.fit_page_anchor;
+            app.originally_signed |= vs.originally_signed;
+            app.hangul_mode = vs.hangul_mode;
+            app.doc.set_markup(vs.markup);
+            app.panel = vs.drawer;
+            if app.panel == Some(Panel::Files) {
+                app.set_panel(Some(Panel::Files));
+            }
+            app.relayout(term);
             app.scroll_x_px = vs.scroll_x_px.max(0);
             (app.dark_paper, app.show_invisibles) = (vs.dark_paper, vs.show_invisibles);
             app.place(vs.focus);
@@ -634,6 +703,19 @@ impl CanvasApp {
             {
                 app.jump_to_focus(target);
             }
+            if vs
+                .relative_y
+                .is_some_and(|(_, height)| height != app.vt.px_h)
+                || app.focus() != vs.focus
+            {
+                app.restore_y(vs.relative_y);
+            }
+        } else {
+            app.ensure_paginated();
+            if app.projection().doc_size[0] + 32. > f64::from(app.vt.px_w) {
+                app.zoom_mode = ZoomMode::FitWidth;
+            }
+            app.scroll_to_caret();
         }
         if let Some(error) = &app.doc.table_format_error {
             app.status = format!("Table formatting unavailable: {error}");
@@ -707,7 +789,24 @@ impl CanvasApp {
                 .then(|| self.live_path(self.focus())),
             caret: self.caret(),
             view_mode: self.view_mode,
-            zoom_pct: self.zoom_pct,
+            zoom_mode: self.zoom_mode,
+            show_ruler: self.show_ruler,
+            ribbon_expanded: self.ribbon_expanded,
+            drawer_width: self.drawer_width,
+            hangul_mode: self.hangul_mode,
+            legacy_ctrl_equals_subscript: self.legacy_ctrl_equals_subscript,
+            drawer: self.panel.clone(),
+            markup: self.doc.markup,
+            fit_page_anchor: self.fit_page_anchor,
+            originally_signed: self.originally_signed,
+            relative_y: if self.vt.scroll_y_px == 0
+                && self.caret() == 0
+                && self.focus() == Focus::Paragraph(0)
+            {
+                None
+            } else {
+                self.relative_y()
+            },
             scroll_x_px: self.scroll_x_px,
             scroll_y_px: self.vt.scroll_y_px,
             dark_paper: self.dark_paper,
@@ -773,6 +872,7 @@ impl CanvasApp {
     /// The draft or the file under it is about to change or just did: the pages of the print
     /// view, the dirty flag and the counts are worked out again when next asked for.
     fn touch(&mut self) {
+        self.pixel_dirty = true;
         self.paginated = None;
         self.dirty_cache.set(None);
         self.stats_cache.set(None);
@@ -781,6 +881,7 @@ impl CanvasApp {
     /// As [`Self::touch`], keeping `self.paginated` until [`Self::finish_para_text_edit`] checks
     /// whether the edited paragraph stayed the same height and line count.
     fn touch_text(&mut self) {
+        self.pixel_dirty = true;
         self.dirty_cache.set(None);
         self.stats_cache.set(None);
     }
@@ -868,13 +969,43 @@ impl CanvasApp {
     /// Terminal cell under the caret, where the hardware cursor goes so the OS IME composes
     /// there; `None` while the caret is scrolled out of view.
     pub fn caret_cell(&self) -> Option<(u16, u16)> {
+        let [x, y] = self.caret_center()?;
+        self.vt.canvas_to_cell(x, y)
+    }
+
+    fn caret_center(&self) -> Option<[f64; 2]> {
+        let (point, height) = self.caret_logical()?;
+        Some(self.projection().screen([point[0], point[1] + height / 2.]))
+    }
+
+    // Keep the source viewport height so an unchanged F6 round-trip can
+    // restore the original pixel scroll without any rounding.
+    fn relative_y(&self) -> Option<(i32, u32)> {
+        self.caret_center()
+            .map(|p| (p[1].round() as i32, self.vt.px_h.max(1)))
+    }
+    fn restore_y(&mut self, relative: Option<(i32, u32)>) {
+        if let (Some((value, height)), Some([_, y])) = (relative, self.caret_center()) {
+            self.vt.scroll_y_px +=
+                (y - f64::from(value) * f64::from(self.vt.px_h) / f64::from(height)).round() as i32;
+            self.clamp_scroll();
+        }
+    }
+
+    fn caret_logical(&self) -> Option<([f64; 2], f64)> {
         if self.view_mode == ViewMode::Paginated {
-            let (x, y, h) = self.page_caret()?;
-            return self.vt.canvas_to_cell(x, y + h / 2);
+            let layout = self.paginated.as_ref()?;
+            let caret = layout.caret_in_pages(self.focus(), self.caret(), &self.doc.blocks)?;
+            let sheet = &layout.pages[caret.page_index];
+            let centred = (layout.max_page_w_px - sheet.width_px) / 2;
+            return Some((
+                [(centred + caret.sheet_x_px).into(), caret.doc_y_px.into()],
+                caret.height_px.into(),
+            ));
         }
         let p = self.para()?;
         let (x, y, h) = p.caret_rect();
-        self.vt.doc_to_cell(p.x_left + x, p.y_top + y + h / 2)
+        Some((self.vt.web_point(p.x_left + x, p.y_top + y), h.into()))
     }
 
     fn modal(&self) -> bool {
@@ -1693,6 +1824,7 @@ impl CanvasApp {
             p.select(start, end);
         }
         self.apply_style(|run| run.hyperlink.clone_from(&url));
+        self.ensure_paginated();
         if let (Some(_), Some(p)) = (run, self.para_mut()) {
             p.editor.set_selection(Selection::None);
             p.set_caret(caret);
@@ -1702,13 +1834,7 @@ impl CanvasApp {
 
     /// `Ctrl+Click`: jumps to the bookmark that the link under the caret names, or shows where
     /// the link goes.
-    fn follow_link(&mut self) {
-        let Some(p) = self.para() else {
-            return;
-        };
-        let at = p.caret();
-        let link = p.style_at(at + 1).hyperlink.or(p.style_at(at).hyperlink);
-        let Some(target) = link else { return };
+    fn open_link(&mut self, target: String) {
         if !target.starts_with('#') {
             self.status = tui::open_url(self.desktop_enabled, &target);
             return;
@@ -1963,48 +2089,42 @@ impl CanvasApp {
     }
 
     fn clamp_scroll(&mut self) {
-        if let Some(view) = self.print_view() {
-            self.vt.scroll_y_px = self.vt.scroll_y_px.clamp(0, view.max_scroll_y);
-            self.scroll_x_px = self.scroll_x_px.clamp(0, view.max_scroll_x);
-            return;
-        }
-        let max = self.vt.max_scroll(self.doc.height);
-        self.vt.scroll_y_px = self.vt.scroll_y_px.clamp(0, max);
+        self.ensure_paginated();
+        let projection = self.projection();
+        self.scroll_x_px = projection.scroll[0].ceil() as i32;
+        self.vt.scroll_y_px = projection.scroll[1].ceil() as i32;
+        self.vt.web = (self.view_mode == ViewMode::Continuous).then_some(projection);
     }
 
     fn scroll_to_caret(&mut self) {
-        if self.print_view().is_some() {
-            // In the print view a zoomed page also pans sideways to the caret.
-            if let Some((x, y, h)) = self.page_caret() {
-                let (view_w, view_h) = (self.vt.px_w as i32, self.vt.px_h as i32);
-                if y < 0 {
-                    self.vt.scroll_y_px += y - 8;
-                } else if y + h > view_h {
-                    self.vt.scroll_y_px += y + h - view_h + 8;
-                }
-                if x < 0 {
-                    self.scroll_x_px += x - 24;
-                } else if x >= view_w {
-                    self.scroll_x_px += x - view_w + 24;
-                }
-            }
-            return self.clamp_scroll();
-        }
-        let Some(p) = self.para() else { return };
-        // A selected image is what has to be in view, not the caret above it.
-        let (y, h) = match self.image.and_then(|idx| p.images.get(idx)) {
-            Some(image) => (image.rect.1, image.rect.3),
-            None => {
-                let (_, y, h) = p.caret_rect();
-                (y, h)
-            }
+        self.clamp_scroll();
+        let Some((mut point, mut height)) = self.caret_logical() else {
+            return;
         };
-        let (_, top) = self.vt.doc_to_canvas(0, p.y_top + y);
-        let view_h = self.vt.px_h as i32;
-        if top < 0 {
-            self.vt.scroll_y_px += top - 8;
-        } else if top + h > view_h {
-            self.vt.scroll_y_px += top + h - view_h + 8;
+        if self.view_mode == ViewMode::Continuous {
+            if let Some((p, image)) = self
+                .para()
+                .and_then(|p| Some((p, p.images.get(self.image?)?)))
+            {
+                point = self
+                    .vt
+                    .web_point(p.x_left + image.rect.0, p.y_top + image.rect.1);
+                height = image.rect.3.into();
+            }
+        }
+        let projection = self.projection();
+        let [x, y] = projection.screen(point);
+        let [w, h] = projection.viewport_px;
+        let bottom = y + height * projection.scale;
+        if y < 0. {
+            self.vt.scroll_y_px += y.floor() as i32 - 8;
+        } else if bottom > h {
+            self.vt.scroll_y_px += (bottom - h).ceil() as i32 + 8;
+        }
+        if x < 0. {
+            self.scroll_x_px += x.floor() as i32 - 24;
+        } else if x >= w {
+            self.scroll_x_px += (x - w).ceil() as i32 + 24;
         }
         self.clamp_scroll();
     }
@@ -2187,11 +2307,19 @@ impl CanvasApp {
     }
 
     /// Mouse press or drag at document point `(x, y)`.
-    fn point_at(&mut self, x: i32, y: i32, press: bool, double: bool) {
+    fn point_at(&mut self, mut x: i32, mut y: i32, press: bool) {
         if self.view_mode == ViewMode::Paginated {
             return self.page_point(x, y, press);
         }
         if press {
+            if y < 0 {
+                x = 0;
+                y = 0;
+            }
+            if y >= self.doc.height {
+                x = self.vt.paper_w;
+                y = (self.doc.height - 1).max(0);
+            }
             let Some(idx) = self.doc.block_at_y(y) else {
                 return;
             };
@@ -2216,10 +2344,10 @@ impl CanvasApp {
             return;
         };
         let (x, y) = (x - left, y - top);
-        self.act(match (press, double) {
-            (true, true) => Action::DoubleClick { x, y },
-            (false, _) if over.is_none() => Action::Drag { x, y },
-            _ => Action::Click { x, y },
+        self.act(if !press && over.is_none() {
+            Action::Drag { x, y }
+        } else {
+            Action::Click { x, y }
         });
         self.sync_multi_selection();
         self.sync_style();
@@ -2245,7 +2373,7 @@ impl CanvasApp {
         self.vt.scroll_y_px += by;
         self.clamp_scroll();
         let (x, y) = self.vt.canvas_to_doc(on_screen.0, on_screen.1);
-        self.point_at(x, y.clamp(0, self.doc.height - 1), true, false);
+        self.point_at(x, y.clamp(0, self.doc.height - 1), true);
     }
 
     /// Scrolls the paragraph at `to` to the top of the view and puts the caret at its start.
@@ -2258,86 +2386,121 @@ impl CanvasApp {
             p.editor.set_selection(Selection::None);
             p.set_caret(0);
         }
+        if self.zoom_mode == ZoomMode::FitPage {
+            self.sync_style();
+            return self.set_zoom_mode(ZoomMode::FitPage);
+        }
         if self.view_mode == ViewMode::Paginated {
             return self.after_move();
         }
-        self.vt.scroll_y_px = top;
+        self.vt.scroll_y_px = (f64::from(top) * self.projection().scale).round() as i32;
         self.clamp_scroll();
         self.sync_style();
     }
 
     // ---- print view ---------------------------------------------------------------------------
 
-    /// The print view with its pages laid out; `None` in the continuous view.
-    fn print_view(&mut self) -> Option<PageView> {
-        if self.view_mode != ViewMode::Paginated {
-            self.vt.set_h_scrollbar(false);
-            return None;
+    fn ensure_paginated(&mut self) {
+        if self.view_mode == ViewMode::Paginated || self.zoom_mode == ZoomMode::FitPage {
+            let Self {
+                doc,
+                docx,
+                paginated,
+                ..
+            } = self;
+            paginated.get_or_insert_with(|| {
+                paginate::paginate(&mut doc.fonts, &doc.blocks, docx, doc.markup)
+            });
         }
-        let Self {
-            paginated,
-            doc,
-            docx,
-            ..
-        } = self;
-        let layout = paginated.get_or_insert_with(|| {
-            paginate::paginate(&mut doc.fonts, &doc.blocks, docx, doc.markup)
-        });
-        let view = PageView::new(&self.vt, layout, self.zoom_pct, self.scroll_x_px);
-        self.vt
-            .set_h_scrollbar(self.zoom_pct > 100 && view.max_scroll_x > 0);
-        if self.vt.canvas_rows != view.vt.canvas_rows {
-            self.force_full = true;
-            self.h_drag.cancel();
-            return Some(PageView::new(
-                &self.vt,
-                layout,
-                self.zoom_pct,
-                self.scroll_x_px,
-            ));
-        }
-        Some(view)
     }
 
-    fn horizontal_bar(&self) -> Option<HorizontalScrollbarGeom> {
-        let (_, view) = self.page_view()?;
-        if self.zoom_pct <= 100 || view.max_scroll_x <= 0 {
-            return None;
+    fn print_view(&mut self) -> Option<PageView> {
+        self.ensure_paginated();
+        self.page_view().map(|(_, v)| v)
+    }
+
+    pub fn projection(&self) -> CanvasProjection {
+        let viewport = self.vt.viewport_px();
+        let size = match (&self.paginated, self.view_mode) {
+            (Some(pages), ViewMode::Paginated) => {
+                [pages.max_page_w_px.into(), pages.total_height_px.into()]
+            }
+            _ => self.vt.web_size(self.doc.height),
+        };
+        let scale = match self.zoom_mode {
+            ZoomMode::Manual(pct) => f64::from(pct.clamp(50, 200)) / 100.,
+            ZoomMode::FitWidth => CanvasProjection::fit_width_scale(viewport, size[0]),
+            ZoomMode::FitPage => {
+                let page = self
+                    .fit_sheet()
+                    .map_or(size, |p| [p.width_px.into(), p.height_px.into()]);
+                CanvasProjection::fit_page_scale(viewport, page)
+            }
+        };
+        CanvasProjection::new(
+            viewport,
+            size,
+            scale,
+            [self.scroll_x_px.into(), self.vt.scroll_y_px.into()],
+        )
+    }
+
+    fn fit_sheet(&self) -> Option<&paginate::PageSheet> {
+        let pages = &self.paginated.as_ref()?.pages;
+        pages.get(self.fit_page_anchor).or_else(|| pages.last())
+    }
+
+    pub fn zoom_pct(&self) -> u16 {
+        match self.zoom_mode {
+            ZoomMode::Manual(pct) => pct.clamp(50, 200),
+            _ => CanvasProjection::display_pct(self.projection().scale),
         }
-        let vt = self.vt;
-        let track = Rect::new(vt.canvas_col0, vt.canvas_rows + 1, vt.canvas_cols, 1);
-        let width = vt.px_w as usize;
-        Some(HorizontalScrollbarGeom::new(
-            track,
-            width + view.max_scroll_x as usize,
-            width,
+    }
+
+    fn horizontal_bar(&self) -> HorizontalScrollbarGeom {
+        let w = self.vt.px_w as usize;
+        HorizontalScrollbarGeom::new(
+            self.layout.h_scroll,
+            w + self.projection().limit[0].ceil() as usize,
+            w,
             self.scroll_x_px as usize,
-        ))
+        )
+    }
+
+    fn vertical_bar(&self) -> ScrollbarGeom {
+        let h = self.vt.px_h as usize;
+        ScrollbarGeom::new(
+            self.layout.v_scroll,
+            h + self.projection().limit[1].ceil() as usize,
+            h,
+            self.vt.scroll_y_px as usize,
+        )
     }
 
     fn cancel_pan(&mut self) {
-        self.h_drag.cancel();
+        self.scroll_drag.cancel();
+        self.dragging = false;
+        self.clicks.reset();
         self.force_full = true;
     }
 
-    /// The pages as last laid out and how the print view shows them; `None` in the continuous
-    /// view, and after an edit until the next frame lays the pages out again.
     pub fn page_view(&self) -> Option<(&PageLayout, PageView)> {
-        let shown = self.view_mode == ViewMode::Paginated;
-        let layout = self.paginated.as_ref().filter(|_| shown)?;
-        let view = PageView::new(&self.vt, layout, self.zoom_pct, self.scroll_x_px);
-        Some((layout, view))
+        let layout = self
+            .paginated
+            .as_ref()
+            .filter(|_| self.view_mode == ViewMode::Paginated)?;
+        Some((layout, PageView::project(self.vt, self.projection())))
     }
 
-    /// Canvas pixel of the top of the caret, or of the selected image, in the print view, and
-    /// its height there.
     fn page_caret(&self) -> Option<(i32, i32, i32)> {
-        let (layout, view) = self.page_view()?;
-        let caret = layout.caret_in_pages(self.focus(), self.caret(), &self.doc.blocks)?;
-        let sheet = &layout.pages[caret.page_index];
-        let centred = (layout.max_page_w_px - sheet.width_px) / 2;
-        let (x, y) = view.to_canvas(centred + caret.sheet_x_px, caret.doc_y_px);
-        Some((x, y, (caret.height_px as f32 * view.scale) as i32))
+        let (point, h) = self.caret_logical()?;
+        let view = self.projection();
+        let [x, y] = view.screen(point);
+        Some((
+            x.round() as i32,
+            y.round() as i32,
+            (h * view.scale).round() as i32,
+        ))
     }
 
     /// Point under terminal cell `(col, row)`: of the document in the continuous view, of the
@@ -2352,15 +2515,129 @@ impl CanvasApp {
         }
     }
 
-    /// Mouse press or drag at point `(x, y)` of the stacked pages. In a page gap, a margin, a
-    /// header, a footer or a note nothing moves.
+    /// A nearest-slice result alone never authorizes a link or word hit.
+    fn glyph_at(&self, x: i32, y: i32) -> Option<usize> {
+        let glyph = |buffer: &cosmic_text::Buffer, x: i32, y: i32| {
+            let (x, y) = (x as f32, y as f32);
+            let run = buffer
+                .layout_runs()
+                .find(|run| (run.line_top..run.line_top + run.line_height).contains(&y))?;
+            let g = run.glyphs.iter().find(|g| (g.x..g.x + g.w).contains(&x))?;
+            Some(
+                buffer.lines[..run.line_i]
+                    .iter()
+                    .map(|l| l.text().len() + 1)
+                    .sum::<usize>()
+                    + g.start,
+            )
+        };
+        if let Some((layout, _)) = self.page_view() {
+            let hit = layout.hit_test_body(x, y, &self.doc.blocks)?;
+            let page = &layout.pages[hit.page_index];
+            if !page.slices.iter().any(|s| {
+                (s.y_px..s.y_px + s.h_px).contains(&(y - page.sheet_y_px))
+                    && (s.x_px..s.x_px + s.w_px)
+                        .contains(&(x - (layout.max_page_w_px - page.width_px) / 2))
+            }) {
+                return None;
+            }
+            let (buffer, offsets) = match hit.focus {
+                Focus::Paragraph(i) => {
+                    let p = layout.paras.get(&i)?;
+                    (&p.buffer, &p.offsets)
+                }
+                Focus::Cell {
+                    block,
+                    row,
+                    col,
+                    para,
+                } => {
+                    let p = &layout.tables.get(&block)?.cells[row][col][para];
+                    (&p.buffer, &p.offsets)
+                }
+                _ => return None,
+            };
+            return Some(offsets.edited(glyph(buffer, hit.local_x_px, hit.local_y_px)?));
+        }
+        let idx = self.doc.block_at_y(y)?;
+        let focus = self.doc.focus_at(idx, x, y);
+        let p = self.doc.para_at(focus)?;
+        let (x, y) = (x - p.x_left, y - p.y_top);
+        match p.shown_markup() {
+            Some(shown) => Some(shown.offsets.edited(glyph(&shown.buffer, x, y)?)),
+            None => p.editor.with_buffer(|b| glyph(b, x, y)),
+        }
+    }
+
+    fn select_click(&mut self, kind: ClickKind, at: Option<usize>) {
+        if kind == ClickKind::Single || self.image.is_some() {
+            return;
+        }
+        let Some(p) = self.para_mut() else { return };
+        let text = p.text();
+        let (start, end) = if kind == ClickKind::Triple {
+            (0, text.len())
+        } else {
+            let Some(at) = at else { return };
+            let Some(ch) = text.get(at..).and_then(|v| v.chars().next()) else {
+                return;
+            };
+            let same = |c: char| {
+                if ch.is_whitespace() {
+                    c.is_whitespace()
+                } else if ch.is_alphanumeric() {
+                    c.is_alphanumeric()
+                } else {
+                    c == ch
+                }
+            };
+            let start = text[..at].trim_end_matches(same).len();
+            let end = text.len() - text[at..].trim_start_matches(same).len();
+            (start, end)
+        };
+        p.select(start, end);
+    }
+
+    /// Keep strict page hit testing separate from caret placement on blank paper.
     fn page_point(&mut self, x: i32, y: i32, press: bool) {
         let Some(layout) = &self.paginated else {
             return;
         };
-        let Some(hit) = layout.hit_test_body(x, y, &self.doc.blocks) else {
+        let Some(page) = layout.pages.get(layout.page_at_y(y)) else {
             return;
         };
+        let left = (layout.max_page_w_px - page.width_px) / 2;
+        let (px, py) = (x - left, y - page.sheet_y_px);
+        if !(0..page.width_px).contains(&px) || !(0..page.height_px).contains(&py) {
+            return;
+        }
+        let (l, t, w, h) = page.content_rect_px;
+        let bottom = page.footnote_rule_y_px.unwrap_or(t + h);
+        let cy = py.clamp(t, (bottom - 1).max(t));
+        let cx = px.clamp(l, (l + w - 1).max(l));
+        let nearest = page.slices.iter().min_by_key(|s| {
+            let dx = (s.x_px - cx).max(cx - s.x_px - s.w_px + 1).max(0);
+            let dy = (s.y_px - cy).max(cy - s.y_px - s.h_px + 1).max(0);
+            (dx, dy)
+        });
+        let Some(slice) = nearest else { return };
+        let above = py < slice.y_px;
+        let below = py >= slice.y_px + slice.h_px;
+        let sx = if above {
+            slice.x_px
+        } else if below {
+            slice.x_px + slice.w_px - 1
+        } else {
+            cx.clamp(slice.x_px, slice.x_px + (slice.w_px - 1).max(0))
+        };
+        let Some(mut hit) = layout.hit_test_body(left + sx, page.sheet_y_px + cy, &self.doc.blocks)
+        else {
+            return;
+        };
+        if (above || below || px != cx) && hit.image_idx.is_some() {
+            hit.focus = Focus::Paragraph(hit.focus.block());
+            hit.image_idx = None;
+        }
         let offset = layout.hit_to_caret_offset(hit, &self.doc.blocks);
         if press {
             self.set_focus(hit.focus);
@@ -2395,11 +2672,13 @@ impl CanvasApp {
     fn toggle_view(&mut self) {
         self.cancel_pan();
         self.end_composition();
+        let relative = self.relative_y();
         self.view_mode = match self.view_mode {
             ViewMode::Continuous => ViewMode::Paginated,
             ViewMode::Paginated => ViewMode::Continuous,
         };
-        self.scroll_to_caret();
+        self.clamp_scroll();
+        self.restore_y(relative);
         let pages = self.page_view().map(|(layout, _)| layout.pages.len());
         self.status = match pages {
             Some(pages) => format!("View: Paginated ({pages} pages)"),
@@ -2407,21 +2686,83 @@ impl CanvasApp {
         };
     }
 
-    /// Sets the zoom of the print view; what is at the top of the view stays there.
-    fn set_zoom(&mut self, pct: u16) {
-        self.cancel_pan();
-        self.vt.scroll_y_px = self.vt.scroll_y_px * i32::from(pct) / i32::from(self.zoom_pct);
-        self.zoom_pct = pct;
-        self.clamp_scroll();
-        self.status = format!("Zoom: {pct}%");
+    pub fn set_zoom_mode(&mut self, mode: ZoomMode) {
+        let anchor = self
+            .caret_center()
+            .filter(|[x, y]| self.vt.canvas_to_cell(*x, *y).is_some())
+            .unwrap_or_else(|| self.vt.viewport_px().map(|v| v / 2.));
+        self.zoom_at(mode, anchor);
     }
 
-    /// `Alt+=` / `Alt+-`: the next or the previous zoom stop.
+    fn zoom_at(&mut self, mode: ZoomMode, anchor: [f64; 2]) {
+        let old = self.projection();
+        self.cancel_pan();
+        self.zoom_mode = match mode {
+            ZoomMode::Manual(pct) => ZoomMode::Manual(pct.clamp(50, 200)),
+            _ => mode,
+        };
+        self.ensure_paginated();
+        if mode == ZoomMode::FitPage {
+            if let Some(layout) = &self.paginated {
+                self.fit_page_anchor = layout
+                    .caret_in_pages(self.focus(), self.caret(), &self.doc.blocks)
+                    .map_or(0, |c| c.page_index);
+            }
+        }
+        let next = old.zoom_preserving_anchor(self.projection().scale, anchor);
+        self.scroll_x_px = if mode == ZoomMode::Manual(100) {
+            0
+        } else {
+            next.scroll[0].round() as i32
+        };
+        self.vt.scroll_y_px = next.scroll[1].round() as i32;
+        self.clamp_scroll();
+        if mode == ZoomMode::FitPage {
+            self.center_sheet();
+        }
+        self.status = format!("Zoom: {}%", self.zoom_pct());
+    }
+
+    fn center_sheet(&mut self) {
+        let Some(page) = self.fit_sheet() else { return };
+        let projection = self.projection();
+        let center = if self.view_mode == ViewMode::Paginated {
+            [
+                projection.doc_size[0] / 2.,
+                f64::from(page.sheet_y_px) + f64::from(page.height_px) / 2.,
+            ]
+        } else {
+            [
+                projection.doc_size[0] / 2.,
+                self.caret_logical().map_or(0., |c| c.0[1]),
+            ]
+        };
+        let [x, y] = projection.screen(center);
+        self.scroll_x_px += (x - projection.viewport_px[0] / 2.).round() as i32;
+        self.vt.scroll_y_px += (y - projection.viewport_px[1] / 2.).round() as i32;
+        self.clamp_scroll();
+    }
+
+    fn set_zoom(&mut self, pct: u16) {
+        self.set_zoom_mode(ZoomMode::Manual(pct));
+    }
+    fn next_zoom(&self, step: isize) -> u16 {
+        let current = self.projection().scale;
+        if step > 0 {
+            ZOOM_STOPS
+                .into_iter()
+                .find(|p| f64::from(*p) / 100. > current)
+                .unwrap_or(200)
+        } else {
+            ZOOM_STOPS
+                .into_iter()
+                .rev()
+                .find(|p| f64::from(*p) / 100. < current)
+                .unwrap_or(50)
+        }
+    }
     fn zoom(&mut self, step: isize) {
-        let last = ZOOM_STOPS.len() - 1;
-        let at = ZOOM_STOPS.iter().position(|&stop| stop >= self.zoom_pct);
-        let next = at.unwrap_or(last).saturating_add_signed(step).min(last);
-        self.set_zoom(ZOOM_STOPS[next]);
+        self.set_zoom(self.next_zoom(step));
     }
 
     // ---- page setup, headers, notes, PDF ------------------------------------------------------
@@ -2939,9 +3280,21 @@ impl CanvasApp {
     /// Recomputes the geometry for a terminal size or sidebar change and repaints from scratch.
     fn relayout(&mut self, term: (u16, u16)) {
         let scroll = self.vt.scroll_y_px;
-        self.vt = ViewportTransform::new(term, self.caps.cell_px, self.panel.is_some(), scroll);
+        self.layout = CanvasLayoutRects::compute(
+            term.0,
+            term.1,
+            self.ribbon_expanded,
+            self.show_ruler,
+            self.panel.is_some(),
+            self.drawer_width,
+        );
+        self.vt = ViewportTransform::from_rect(term, self.caps.cell_px, self.layout.doc, scroll);
+        self.vt.sidebar_w = self.layout.drawer.width;
         self.doc.set_width(self.vt.text_w);
         self.clamp_scroll();
+        if self.zoom_mode == ZoomMode::FitPage {
+            self.center_sheet();
+        }
         self.cancel_pan();
     }
 
@@ -3157,7 +3510,11 @@ impl CanvasApp {
                 let items = KEYMAP
                     .iter()
                     .map(|line| SidebarItem {
-                        label: (*line).to_string(),
+                        label: if self.legacy_ctrl_equals_subscript && line.starts_with("Ctrl+=") {
+                            "Ctrl+=        subscript".into()
+                        } else {
+                            (*line).to_string()
+                        },
                         target: None,
                     })
                     .collect();
@@ -3188,7 +3545,7 @@ impl CanvasApp {
     /// First of the `len` sidebar items shown: so that the selected one stays visible, or as
     /// far as a panel without one was scrolled.
     fn sidebar_offset(&self, len: usize, selected: Option<usize>) -> usize {
-        let visible = usize::from(self.vt.canvas_rows.saturating_sub(1));
+        let visible = usize::from(self.layout.drawer.height.saturating_sub(1));
         match selected {
             Some(s) => (s + 1).saturating_sub(visible),
             None => self.sidebar_scroll.min(len.saturating_sub(visible)),
@@ -3199,7 +3556,7 @@ impl CanvasApp {
     /// panel that has one by `by` rows and scrolls the rows of the others.
     fn sidebar_move(&mut self, by: isize) {
         let (_, items, _) = self.sidebar();
-        let visible = usize::from(self.vt.canvas_rows.saturating_sub(1));
+        let visible = usize::from(self.layout.drawer.height.saturating_sub(1));
         let last = items.len().saturating_sub(1);
         // The review panels pick a row below their buttons.
         let (row, max) = match &mut self.panel {
@@ -3224,6 +3581,8 @@ impl CanvasApp {
     }
 
     fn sidebar_click(&mut self, row: u16, column: u16) {
+        let column = column - self.layout.drawer.x;
+        let row = row - self.layout.drawer.y + 1;
         let (title, items, selected) = self.sidebar();
         if row == 1
             && self.panel == Some(Panel::Notes)
@@ -3308,7 +3667,12 @@ impl CanvasApp {
             Ok(docx) => {
                 let view = CanvasViewState {
                     view_mode: self.view_mode,
-                    zoom_pct: self.zoom_pct,
+                    zoom_mode: self.zoom_mode,
+                    show_ruler: self.show_ruler,
+                    ribbon_expanded: self.ribbon_expanded,
+                    drawer_width: self.drawer_width,
+                    hangul_mode: self.hangul_mode,
+                    legacy_ctrl_equals_subscript: self.legacy_ctrl_equals_subscript,
                     dark_paper: self.dark_paper,
                     show_invisibles: self.show_invisibles,
                     track_all_changes: self.track_all_changes,
@@ -4121,6 +4485,8 @@ impl CanvasApp {
             disk_stamp: None,
             external_change: false,
             cursor_path: None,
+            fit_page_anchor: 0,
+            originally_signed: docx.outline().digitally_signed,
             ..self.view_state()
         };
         self.replace_document(docx, path, view, "Reloaded from disk".into());
@@ -4175,6 +4541,10 @@ impl CanvasApp {
 
     pub fn handle_event(&mut self, event: Event) {
         match event {
+            Event::FocusLost => {
+                self.cancel_pan();
+                self.hover.clear();
+            }
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => self.paste(&text),
@@ -4187,6 +4557,7 @@ impl CanvasApp {
     /// or picker, else all of it into the text. A content control that has the keyboard takes
     /// none of it.
     pub fn paste(&mut self, text: &str) {
+        self.pixel_dirty = true;
         if self.menu.is_some() {
             return;
         }
@@ -4218,6 +4589,17 @@ impl CanvasApp {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.dispatch_key(key);
+        self.ensure_paginated();
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) {
+        self.pixel_dirty = true;
+        self.clicks.reset();
+        if key.code == KeyCode::Esc {
+            self.dragging = false;
+            self.scroll_drag.cancel();
+        }
         if let Some(menu) = &mut self.menu {
             let outcome = menu.state.handle_key(key);
             return self.menu_result(outcome);
@@ -4283,10 +4665,7 @@ impl CanvasApp {
             // With Shift held some keyboards send `+` for `=`.
             KeyCode::Char('=' | '+') if alt => self.zoom(1),
             KeyCode::Char('-') if alt => self.zoom(-1),
-            KeyCode::Char('0') if alt => {
-                self.scroll_x_px = 0;
-                self.set_zoom(100);
-            }
+            KeyCode::Char('0') if alt => self.set_zoom(100),
             KeyCode::Char('n' | 'N') if alt && shift => self.toggle_panel(Panel::Notes),
             KeyCode::Char('n' | 'N') if alt => self.begin_note(NoteKind::Footnote),
             KeyCode::Char('g' | 'G') if alt => {
@@ -4424,7 +4803,7 @@ impl CanvasApp {
                 self.resize_selected_image(if key.code == KeyCode::Right { 1.1 } else { 0.9 });
             }
             // A zoomed page that is wider than the view pans sideways.
-            KeyCode::Left | KeyCode::Right if alt && self.view_mode == ViewMode::Paginated => {
+            KeyCode::Left | KeyCode::Right if alt => {
                 let step = 4 * self.vt.cell_w as i32;
                 self.scroll_x_px += if key.code == KeyCode::Right {
                     step
@@ -4459,7 +4838,7 @@ impl CanvasApp {
             KeyCode::Home => self.motion(Motion::Home, shift),
             KeyCode::End => self.motion(Motion::End, shift),
             KeyCode::PageUp | KeyCode::PageDown if alt && self.panel.is_some() => {
-                let rows = self.vt.canvas_rows.saturating_sub(2).max(1) as isize;
+                let rows = self.layout.drawer.height.saturating_sub(2).max(1) as isize;
                 self.sidebar_move(if key.code == KeyCode::PageDown {
                     rows
                 } else {
@@ -4535,7 +4914,12 @@ impl CanvasApp {
             // With Shift held some terminals send the shifted symbol.
             (']', _) | ('.' | '>', true) => self.resize_font(2),
             ('[', _) | (',' | '<', true) => self.resize_font(-2),
-            ('=', false) => self.toggle_vert_align(VertAlign::Subscript),
+            ('=', false) if self.legacy_ctrl_equals_subscript => {
+                self.toggle_vert_align(VertAlign::Subscript)
+            }
+            ('=', false) => self.zoom(1),
+            ('-', _) => self.zoom(-1),
+            ('0', _) => self.set_zoom(100),
             ('=' | '+', _) => self.toggle_vert_align(VertAlign::Superscript),
             (' ', _) => self.apply_style(|run| {
                 let text = std::mem::take(&mut run.text);
@@ -4632,7 +5016,8 @@ impl CanvasApp {
 
     fn sidebar_target(&self, row: u16) -> Option<CanvasTarget> {
         let (_, items, selected) = self.sidebar();
-        let index = usize::from(row.checked_sub(2)?) + self.sidebar_offset(items.len(), selected);
+        let index = usize::from(row.checked_sub(self.layout.drawer.y + 1)?)
+            + self.sidebar_offset(items.len(), selected);
         let item = items.get(index)?;
         if let Some(picker) = &self.file_picker {
             let entries = picker.matches();
@@ -4825,19 +5210,43 @@ impl CanvasApp {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let pos = (mouse.column, mouse.row).into();
+        if mouse.kind == MouseEventKind::Moved {
+            self.chrome_dirty |= self
+                .hover
+                .set_pos_changed_target(Some((mouse.column, mouse.row)), &self.targets);
+            return;
+        }
+        self.pixel_dirty = true;
+        if !matches!(
+            mouse.kind,
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+        ) || !self.layout.doc.contains(pos)
+        {
+            self.clicks.reset();
+        }
         if let Some(menu) = &self.menu {
             return self.menu_result(menu.mouse(self.menu_area(), mouse));
         }
-        if self.h_drag.is_dragging() {
+        if self.scroll_drag.is_dragging() {
             match mouse.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
-                    if let Some(x) = self.h_drag.update(mouse.column) {
-                        self.scroll_x_px = x as i32;
+                    let vertical = self.scroll_drag.active_id() == Some(1);
+                    if let Some(x) =
+                        self.scroll_drag
+                            .update(if vertical { mouse.row } else { mouse.column })
+                    {
+                        if vertical {
+                            self.vt.scroll_y_px = x as i32;
+                        } else {
+                            self.scroll_x_px = x as i32;
+                        }
+                        self.clamp_scroll();
                     }
                     return;
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
-                    self.h_drag.end();
+                    self.scroll_drag.end();
                     return;
                 }
                 _ => {}
@@ -4845,6 +5254,15 @@ impl CanvasApp {
         }
         if matches!(self.prompt, Some(Prompt::OpenConfirm(_))) {
             return;
+        }
+        let in_sidebar = self.layout.drawer.contains(pos);
+        if self.layout.drawer_overlay
+            && !in_sidebar
+            && matches!(mouse.kind, MouseEventKind::Down(_))
+            && self.prompt.is_none()
+            && self.menu.is_none()
+        {
+            return self.set_panel(None);
         }
         if mouse.row == 0
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -4858,47 +5276,80 @@ impl CanvasApp {
                 return self.toggle_panel(Panel::Files);
             }
         }
-        let wheel = 3 * self.vt.cell_h as i32;
-        let in_rows = mouse.row >= 1 && mouse.row <= self.vt.canvas_rows;
-        let in_sidebar = in_rows && mouse.column < self.vt.sidebar_w;
         if !self.modal() || (in_sidebar && self.prompt.is_none()) {
             if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
                 return self.context_menu(mouse, in_sidebar);
             }
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                if let Some(bar) = self
-                    .horizontal_bar()
-                    .filter(|bar| bar.track.contains((mouse.column, mouse.row).into()))
-                {
+                if self.layout.corner.contains(pos) {
+                    self.scroll_x_px = 0;
+                    self.vt.scroll_y_px = 0;
+                    return self.clamp_scroll();
+                }
+                let vertical = self.layout.v_scroll.contains(pos);
+                if vertical || self.layout.h_scroll.contains(pos) {
                     self.dragging = false;
-                    if let Some(x) = self
-                        .h_drag
-                        .handle_click(0, bar.as_transposed(), mouse.column)
-                    {
-                        self.scroll_x_px = x as i32;
+                    let (geom, at) = if vertical {
+                        (self.vertical_bar(), mouse.row)
+                    } else {
+                        (self.horizontal_bar().as_transposed(), mouse.column)
+                    };
+                    if let Some(offset) = self.scroll_drag.handle_action(
+                        u8::from(vertical),
+                        geom,
+                        geom.click_action(at),
+                        geom.viewport_len,
+                    ) {
+                        if vertical {
+                            self.vt.scroll_y_px = offset as i32;
+                        } else {
+                            self.scroll_x_px = offset as i32;
+                        }
+                        self.clamp_scroll();
                     }
                     return;
                 }
             }
         }
         match mouse.kind {
-            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
-                if !in_sidebar && self.view_mode == ViewMode::Paginated =>
-            {
-                let step = self.vt.cell_w as i32 * 3;
-                self.scroll_x_px += if mouse.kind == MouseEventKind::ScrollLeft {
-                    -step
+            MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {
+                let direction = if matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollDown | MouseEventKind::ScrollRight
+                ) {
+                    1
                 } else {
-                    step
+                    -1
                 };
-                self.clamp_scroll();
-            }
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let down = mouse.kind == MouseEventKind::ScrollDown;
                 if in_sidebar {
-                    return self.sidebar_move(if down { 3 } else { -3 });
+                    return self.sidebar_move(direction * 3);
                 }
-                self.vt.scroll_y_px += if down { wheel } else { -wheel };
+                if self.modal() {
+                    return;
+                }
+                let horizontal = matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                );
+                if let Some((x, y)) = self.vt.cell_to_canvas(mouse.column, mouse.row) {
+                    if mouse.modifiers.contains(KeyModifiers::CONTROL) && !horizontal {
+                        return self.zoom_at(ZoomMode::Manual(self.next_zoom(-direction)), [x, y]);
+                    }
+                } else if !self.layout.v_scroll.contains(pos) && !self.layout.h_scroll.contains(pos)
+                {
+                    return;
+                }
+                if horizontal
+                    || mouse.modifiers.contains(KeyModifiers::SHIFT)
+                    || self.layout.h_scroll.contains(pos)
+                {
+                    self.scroll_x_px += direction as i32 * 3 * self.vt.cell_w as i32;
+                } else {
+                    self.vt.scroll_y_px += direction as i32 * 3 * self.vt.cell_h as i32;
+                }
                 self.clamp_scroll();
             }
             // A prompt or a picker has the keyboard: a click goes to the list of the picker
@@ -4951,18 +5402,33 @@ impl CanvasApp {
                     if let Some((section, kind, slot)) = story {
                         return self.begin_story(section, kind, slot);
                     }
-                    let on_text = match pages {
-                        Some(layout) => layout.hit_test_body(x, y, &self.doc.blocks).is_some(),
-                        None => self.doc.block_at_y(y).is_some(),
+                    let paper = match pages {
+                        Some(layout) => layout.pages.get(layout.page_at_y(y)).is_some_and(|page| {
+                            let left = (layout.max_page_w_px - page.width_px) / 2;
+                            (left..left + page.width_px).contains(&x)
+                                && (page.sheet_y_px..page.sheet_y_px + page.height_px).contains(&y)
+                        }),
+                        None => {
+                            let [px, py] = self.vt.web_point(x, y);
+                            (0.0..f64::from(self.vt.paper_w)).contains(&px) && py >= 0.
+                        }
                     };
-                    let double = self.last_click.is_some_and(|(at, col, row)| {
-                        at.elapsed() < Duration::from_millis(380)
-                            && (col, row) == (mouse.column, mouse.row)
-                    });
-                    self.last_click = Some((Instant::now(), mouse.column, mouse.row));
+                    if !paper {
+                        self.clicks.reset();
+                        return;
+                    }
+                    let glyph = self.glyph_at(x, y);
+                    let on_text = glyph.is_some();
+                    let click = if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+                        self.clicks.reset();
+                        ClickKind::Single
+                    } else {
+                        self.clicks.record(pos)
+                    };
                     self.dragging = true;
                     self.sdt = None;
-                    self.point_at(x, y, true, double);
+                    self.point_at(x, y, true);
+                    self.select_click(click, glyph);
                     if self.format_painter.is_some() && self.image.is_some() {
                         // The painter formats text: on an image it lets go and changes nothing.
                         self.format_painter = None;
@@ -4975,13 +5441,18 @@ impl CanvasApp {
                         && self.image.is_none()
                         && mouse.modifiers.contains(KeyModifiers::CONTROL)
                     {
-                        self.follow_link();
+                        if let Some(target) =
+                            self.para().and_then(|p| p.style_at(glyph? + 1).hyperlink)
+                        {
+                            self.open_link(target);
+                        }
                     }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
                 if let Some((x, y)) = self.cell_point(mouse.column, mouse.row) {
-                    self.point_at(x, y, false, false);
+                    self.clicks.reset();
+                    self.point_at(x, y, false);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) if std::mem::take(&mut self.dragging) => {
@@ -5145,7 +5616,7 @@ impl CanvasApp {
                 // The page in the middle of the print view, and its zoom.
                 let page = self.page_view().map(|(layout, view)| {
                     let at = layout.page_at_y(view.to_doc(0, self.vt.px_h as i32 / 2).1);
-                    format!("P{}/{} · {}% │ ", at + 1, layout.pages.len(), self.zoom_pct)
+                    format!("P{}/{} · {}% │ ", at + 1, layout.pages.len(), self.zoom_pct())
                 });
                 // What was last said comes right after the counts, ahead of the frame times
                 // that a narrow terminal cuts off.
@@ -5163,7 +5634,7 @@ impl CanvasApp {
                     " {}자 · {}단어 │ {changed}{said}{}{} · render {:.1}ms · encode {:.1}ms · {}/{} rows",
                     stats.chars_with_spaces,
                     stats.words,
-                    page.unwrap_or_default(),
+                    page.unwrap_or_else(||format!("{}% │ ",self.zoom_pct())),
                     self.caps.protocol.as_str(),
                     self.stats.render_ms,
                     self.stats.encode_ms,
@@ -5186,11 +5657,18 @@ impl CanvasApp {
     /// Paints the canvas as it is now, in the view and on the paper that are on, and returns
     /// its pixels: `vt.px_w` x `vt.px_h` of RGBA.
     pub fn paint(&mut self) -> &[u8] {
+        self.paint_count += 1;
+        if self.layout.doc.is_empty() {
+            self.cur_rgba.clear();
+            return &self.cur_rgba;
+        }
+        self.clamp_scroll();
         let view = self.print_view();
         let vt = self.vt;
         let show_caret = !self.modal();
         let focus = self.focus();
         let look = CanvasLook {
+            editing_story: None,
             dark_paper: self.dark_paper,
             show_invisibles: self.show_invisibles,
         };
@@ -5239,10 +5717,17 @@ impl CanvasApp {
     // send only the four disjoint pieces around it. The document cannot change under it.
     fn emit_around_menu(&mut self, out: &mut impl Write, popup: Rect) -> Result<()> {
         let vt = self.vt;
-        let canvas = Rect::new(vt.canvas_col0, 1, vt.canvas_cols, vt.canvas_rows);
-        let pieces = outside_popup(canvas, popup);
+        let canvas = self.layout.doc;
+        let drawer = if self.layout.drawer_overlay {
+            self.layout.drawer
+        } else {
+            Rect::ZERO
+        };
+        let pieces = outside_popup(canvas, drawer)
+            .into_iter()
+            .flat_map(|piece| outside_popup(piece, popup));
         let (cw, ch) = (vt.cell_w as usize, vt.cell_h as usize);
-        for (i, r) in pieces.into_iter().filter(|r| !r.is_empty()).enumerate() {
+        for (i, r) in pieces.filter(|r| !r.is_empty()).enumerate() {
             let x = usize::from(r.x - canvas.x) * cw;
             let y = usize::from(r.y - canvas.y) * ch;
             let w = usize::from(r.width) * cw;
@@ -5268,6 +5753,9 @@ impl CanvasApp {
                 TerminalImageProtocol::Sixel => {
                     let safe_h =
                         bitefoundry_media::compute_sixel_safe_pixel_height(r.height, ch as u16);
+                    if safe_h == 0 {
+                        continue;
+                    }
                     encode_sixel_rgba(&rgba[..safe_h as usize * w as usize * 4], w, safe_h)
                 }
                 _ => encode_iterm2_rgba(&rgba, w, h, r.width, r.height)?,
@@ -5277,15 +5765,137 @@ impl CanvasApp {
         Ok(())
     }
 
-    /// Paints one frame: native toolbar, status bar and sidebar cells, then the changed canvas
-    /// pixels, then the hardware cursor at the caret.
+    fn needs_frame(&self) -> bool {
+        self.chrome_dirty || self.pixel_dirty || self.force_full || self.osc52.is_some()
+    }
+
+    fn build_chrome(&mut self) {
+        use ratatui::style::Color::Rgb;
+        let colors =
+            |((r, g, b), (fr, fg, fb))| Style::default().bg(Rgb(r, g, b)).fg(Rgb(fr, fg, fb));
+        let l = self.layout;
+        let mut buf = Buffer::empty(self.menu_area());
+        if buf.area.is_empty() {
+            self.targets.clear();
+            self.chrome_base = buf;
+            return;
+        }
+        let bar = colors(TOOLBAR);
+        let track = bar.fg(Rgb(90, 105, 125));
+        let thumb = bar.fg(Rgb(190, 210, 235));
+        for rect in [
+            l.ribbon,
+            l.rail,
+            l.ruler,
+            l.drawer_divider,
+            l.v_scroll,
+            l.h_scroll,
+            l.corner,
+        ] {
+            buf.set_style(rect, track);
+        }
+        let toolbar = self.toolbar_text();
+        let status = self.status_text();
+        self.targets.clear();
+        for (rect, label, style) in [
+            (l.tab_bar, &toolbar, bar),
+            (l.status, &status, colors(STATUS)),
+        ] {
+            buf.set_style(rect, style);
+            buf.set_stringn(rect.x, rect.y, label, rect.width as usize, style);
+            let mut x = 0;
+            for part in label.split(" │ ") {
+                let width = part.width() as u16;
+                let target = Rect::new(x, rect.y, width, 1).intersection(rect);
+                self.targets.push(target, target);
+                x = x.saturating_add(width).saturating_add(3);
+            }
+        }
+        let flags = self.toolbar_head().width() as u16;
+        for i in 0..4 {
+            let r = Rect::new(flags + i, l.tab_bar.y, 1, 1);
+            self.targets.push(r, r);
+        }
+        for y in l.v_scroll.y..l.v_scroll.bottom() {
+            buf[(l.v_scroll.x, y)].set_symbol("│");
+        }
+        for x in l.h_scroll.x..l.h_scroll.right() {
+            buf[(x, l.h_scroll.y)].set_symbol("─");
+        }
+        buf[(l.corner.x, l.corner.y)].set_symbol("┘");
+        render_horizontal_scrollbar(
+            &mut buf,
+            self.horizontal_bar(),
+            thumb,
+            track,
+            ScrollbarStyle::TrackAndThumb,
+        );
+        render_scrollbar(
+            &mut buf,
+            self.vertical_bar(),
+            thumb,
+            track,
+            ScrollbarStyle::TrackAndThumb,
+        );
+        for rect in [l.v_scroll, l.h_scroll, l.corner] {
+            self.targets.push(rect, rect);
+        }
+        let d = l.drawer;
+        if !d.is_empty() {
+            let (title, items, selected) = self.sidebar();
+            let offset = self.sidebar_offset(items.len(), selected);
+            let sidebar = colors(PaperPalette::of(self.dark_paper).sidebar);
+            for y in d.y..d.bottom() {
+                let rect = Rect::new(d.x, y, d.width, 1);
+                let (label, style) = if y == d.y {
+                    (title.clone(), bar)
+                } else {
+                    let i = usize::from(y - d.y - 1) + offset;
+                    let label = items.get(i).map_or("", |item| item.label.as_str());
+                    (
+                        format!(" {label}"),
+                        if selected == Some(i) && i < items.len() {
+                            colors(SIDEBAR_PICK)
+                        } else {
+                            sidebar
+                        },
+                    )
+                };
+                buf.set_style(rect, style);
+                buf.set_stringn(d.x, y, label, d.width as usize, style);
+                self.targets.push(rect, rect);
+            }
+        }
+        if let Some(menu) = &self.menu {
+            let area = self.menu_area();
+            render_context_menu(
+                &mut buf,
+                area,
+                &menu.state,
+                &SemanticStyles::new(editorial_dark()),
+            );
+            self.targets.clear();
+            for (rect, _) in menu.state.item_hit_rects(area) {
+                self.targets.push(rect, rect);
+            }
+        }
+        self.chrome_base = buf;
+    }
+
     pub fn emit_frame<W: Write>(&mut self, out: &mut W) -> Result<()> {
-        let started = Instant::now();
+        if !self.needs_frame() {
+            return Ok(());
+        }
         let show_caret = !self.modal();
-        self.paint();
-        self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let repaint = self.force_full;
+        let pixels = repaint || self.pixel_dirty;
+        if pixels {
+            let started = Instant::now();
+            self.paint();
+            self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.;
+            self.build_chrome();
+        }
         let vt = self.vt;
-        let repaint = std::mem::take(&mut self.force_full);
         if repaint {
             // Old pixels sit at a stale position or size: drop them and repaint everything.
             if self.tracker.was_kitty_used() {
@@ -5294,104 +5904,92 @@ impl CanvasApp {
             out.write_all(b"\x1b[2J")?;
             self.prev_rgba.clear();
         }
-        let palette = PaperPalette::of(self.dark_paper);
-
-        render::write_cells(out, (0, 0), vt.term_w, TOOLBAR, &self.toolbar_text())?;
-        let status_row = vt.term_h.saturating_sub(1);
-        render::write_cells(out, (0, status_row), vt.term_w, STATUS, &self.status_text())?;
-        if vt.sidebar_w > 0 {
-            let (title, items, selected) = self.sidebar();
-            let offset = self.sidebar_offset(items.len(), selected);
-            render::write_cells(out, (0, 1), vt.sidebar_w, TOOLBAR, &title)?;
-            for row in 2..=vt.canvas_rows {
-                let item = usize::from(row - 2) + offset;
-                let label = items.get(item).map_or("", |i| i.label.as_str());
-                let colors = if selected == Some(item) && item < items.len() {
-                    SIDEBAR_PICK
-                } else {
-                    palette.sidebar
-                };
-                render::write_cells(out, (0, row), vt.sidebar_w, colors, &format!(" {label}"))?;
-            }
-        }
-
-        let started = Instant::now();
-        let geom = vt.band_geom();
-        if let Some(bar) = self.horizontal_bar() {
-            let mut buf = Buffer::empty(bar.track);
-            render_horizontal_scrollbar(
-                &mut buf,
-                bar,
-                Style::default(),
-                Style::default(),
-                ScrollbarStyle::TrackAndThumb,
+        let mut buf = self.chrome_base.clone();
+        if let Some(rect) = self.hover.pos.and_then(|p| self.targets.hit(p.x, p.y)) {
+            buf.set_style(
+                rect,
+                Style::default()
+                    .bg(ratatui::style::Color::Rgb(49, 95, 145))
+                    .fg(ratatui::style::Color::White),
             );
-            write_chrome(out, &buf, bar.track)?;
         }
-        if let Some(menu) = &self.menu {
-            let area = self.menu_area();
-            let mut buf = Buffer::empty(area);
-            let popup = render_context_menu(
-                &mut buf,
-                area,
-                &menu.state,
-                &SemanticStyles::new(editorial_dark()),
-            );
-            if repaint {
-                self.emit_around_menu(out, popup)?;
-            }
-            write_chrome(out, &buf, popup)?;
-        } else if self.caps.protocol == TerminalImageProtocol::Sixel {
-            let strip = compute_dirty_sixel_strip(&self.cur_rgba, &self.prev_rgba, geom)?;
-            self.stats.dirty_rows = strip.map_or(0, |s| s.rows);
-            if let Some(strip) = strip {
-                emit_sixel_strip(out, &self.cur_rgba, &mut self.prev_rgba, geom, strip)?;
-            }
-        } else if self.caps.protocol == TerminalImageProtocol::Kitty {
-            let (rows, bytes) =
-                emit_kitty_dirty_bands(out, &self.cur_rgba, &mut self.prev_rgba, geom)?;
-            self.stats.dirty_rows = rows;
-            if rows > 0 {
-                // The tracker remembers that Kitty images are up, so they are deleted on a
-                // resize and on leaving.
+        write_chrome(out, &buf, (!pixels).then_some(&self.chrome))?;
+        if pixels && !self.layout.doc.is_empty() {
+            let started = Instant::now();
+            let geom = vt.band_geom();
+            if self.menu.is_some() || self.layout.drawer_overlay {
+                let popup = self
+                    .menu
+                    .as_ref()
+                    .map_or(Rect::ZERO, |menu| menu.state.popup_rect(self.menu_area()));
+                if repaint || self.cur_rgba != self.prev_rgba {
+                    self.emit_around_menu(out, popup)?;
+                    self.prev_rgba.clone_from(&self.cur_rgba);
+                }
+            } else if self.caps.protocol == TerminalImageProtocol::Sixel {
+                let strip = compute_dirty_sixel_strip(&self.cur_rgba, &self.prev_rgba, geom)?;
+                self.stats.dirty_rows = strip.map_or(0, |s| s.rows);
+                if let Some(strip) = strip {
+                    emit_sixel_strip(out, &self.cur_rgba, &mut self.prev_rgba, geom, strip)?;
+                }
+            } else if self.caps.protocol == TerminalImageProtocol::Kitty {
+                let (rows, bytes) =
+                    emit_kitty_dirty_bands(out, &self.cur_rgba, &mut self.prev_rgba, geom)?;
+                self.stats.dirty_rows = rows;
+                if rows > 0 {
+                    // The tracker remembers that Kitty images are up, so they are deleted on a
+                    // resize and on leaving.
+                    let placed = ActivePixelGraphic::new(
+                        "canvas",
+                        self.layout.doc,
+                        self.caps.protocol,
+                        bytes,
+                    );
+                    self.tracker.commit(vec![placed], (vt.term_w, vt.term_h));
+                }
+            } else if self.cur_rgba != self.prev_rgba {
+                let payload = encode_iterm2_rgba(
+                    &self.cur_rgba,
+                    vt.px_w,
+                    vt.px_h,
+                    vt.canvas_cols,
+                    vt.canvas_rows,
+                )?;
+                write!(
+                    out,
+                    "\x1b[{};{}H{payload}",
+                    vt.origin_row + 1,
+                    vt.canvas_col0 + 1
+                )?;
+                self.prev_rgba.clone_from(&self.cur_rgba);
+                self.stats.dirty_rows = vt.canvas_rows;
                 let placed = ActivePixelGraphic::new(
                     "canvas",
-                    Rect::new(vt.canvas_col0, 1, vt.canvas_cols, vt.canvas_rows),
+                    self.layout.doc,
                     self.caps.protocol,
-                    bytes,
+                    payload.len(),
                 );
                 self.tracker.commit(vec![placed], (vt.term_w, vt.term_h));
+            } else {
+                self.stats.dirty_rows = 0;
             }
-        } else if self.cur_rgba != self.prev_rgba {
-            let payload = encode_iterm2_rgba(
-                &self.cur_rgba,
-                vt.px_w,
-                vt.px_h,
-                vt.canvas_cols,
-                vt.canvas_rows,
-            )?;
-            write!(out, "\x1b[2;{}H{payload}", vt.canvas_col0 + 1)?;
-            self.prev_rgba.clone_from(&self.cur_rgba);
-            self.stats.dirty_rows = vt.canvas_rows;
-            let placed = ActivePixelGraphic::new(
-                "canvas",
-                Rect::new(vt.canvas_col0, 1, vt.canvas_cols, vt.canvas_rows),
-                self.caps.protocol,
-                payload.len(),
-            );
-            self.tracker.commit(vec![placed], (vt.term_w, vt.term_h));
-        } else {
-            self.stats.dirty_rows = 0;
+            self.stats.encode_ms = started.elapsed().as_secs_f32() * 1000.0;
         }
-        self.stats.encode_ms = started.elapsed().as_secs_f32() * 1000.0;
-
-        match self.caret_cell().filter(|_| show_caret) {
+        match self
+            .caret_cell()
+            .filter(|&(x, y)| show_caret && !self.layout.drawer.contains((x, y).into()))
+        {
             Some((col, row)) => write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1)?,
             None => out.write_all(b"\x1b[?25l")?,
         }
-        if let Some(text) = self.osc52.take() {
-            out.write_all(bitefoundry_tui_mouse::encode_osc52(&text).as_bytes())?;
+        if let Some(text) = &self.osc52 {
+            out.write_all(bitefoundry_tui_mouse::encode_osc52(text).as_bytes())?;
+            self.osc52 = None;
         }
+        self.chrome = buf;
+        self.force_full = false;
+        self.chrome_dirty = false;
+        self.pixel_dirty = false;
         Ok(())
     }
 
@@ -5420,21 +6018,32 @@ fn outside_popup(canvas: Rect, popup: Rect) -> [Rect; 4] {
     ]
 }
 
-fn write_chrome(out: &mut impl Write, buf: &Buffer, rect: Rect) -> io::Result<()> {
+fn write_chrome(out: &mut impl Write, buf: &Buffer, prev: Option<&Buffer>) -> io::Result<()> {
+    let rect = buf.area;
     use bitefoundry_media::color_to_rgb;
     for y in rect.y..rect.bottom() {
         let mut x = rect.x;
         while x < rect.right() {
+            let changed = |x| {
+                let cell = &buf[(x, y)];
+                prev.map_or(cell.bg != ratatui::style::Color::Reset, |old| {
+                    old[(x, y)] != *cell
+                })
+            };
+            if !changed(x) {
+                x += buf[(x, y)].symbol().width().max(1) as u16;
+                continue;
+            }
             let first = &buf[(x, y)];
             let start = x;
             let mut text = String::new();
             while x < rect.right() {
                 let cell = &buf[(x, y)];
-                if (cell.bg, cell.fg) != (first.bg, first.fg) {
+                if !changed(x) || (cell.bg, cell.fg) != (first.bg, first.fg) {
                     break;
                 }
                 text.push_str(cell.symbol());
-                x += 1;
+                x += cell.symbol().width().max(1) as u16;
             }
             let colors = (
                 color_to_rgb(first.bg, TOOLBAR.0),
@@ -5590,10 +6199,10 @@ pub fn label_span(line: &str, label: &str) -> std::ops::Range<usize> {
 /// The `[button]` that covers terminal column `column` of an action bar drawn from column `0`.
 fn button_at(bar: &str, column: usize) -> Option<&str> {
     let mut start = 0;
-    bar.split(' ').find(|button| {
-        let span = start..start + button.width();
-        start = span.end + 1;
-        span.contains(&column)
+    bar.split_inclusive(']').find_map(|part| {
+        let b = part.trim_start();
+        start += part.width();
+        (start - b.width()..start).contains(&column).then_some(b)
     })
 }
 
@@ -5607,17 +6216,22 @@ pub fn run_canvas_with_index(
     launch: CanvasLaunch,
     index: Option<DocIndex>,
 ) -> Result<CanvasExit> {
-    let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
+    let _guard = TerminalGuard::enter_with_options(TerminalOptions {
+        focus_change: true,
+        ..Default::default()
+    })?;
     let mut app = CanvasApp::new(doc, launch, crossterm::terminal::size()?);
     app.set_index(index);
     app.desktop_enabled = true;
     app.enable_os_clipboard();
     let mut out = BufWriter::with_capacity(256 * 1024, io::stdout());
     while app.exit.is_none() {
-        let sync = SyncGuard::begin()?;
-        app.emit_frame(&mut out)?;
-        out.flush()?;
-        sync.finish()?;
+        if app.needs_frame() {
+            let sync = SyncGuard::begin()?;
+            app.emit_frame(&mut out)?;
+            out.flush()?;
+            sync.finish()?;
+        }
         // An idle second looks at the file on disk and paints only when it has just changed.
         let changed = loop {
             if app.poll_file_scan() {
@@ -5632,12 +6246,35 @@ pub fn run_canvas_with_index(
             }
         };
         if changed {
+            app.pixel_dirty = true;
             continue;
         }
-        app.handle_event(event::read()?);
-        // Drain what is already queued so fast typing or dragging paints once.
-        while app.exit.is_none() && event::poll(Duration::ZERO)? {
-            app.handle_event(event::read()?);
+        let started = Instant::now();
+        let mut batch = Vec::new();
+        loop {
+            let ev = event::read()?;
+            let moving = matches!(
+                ev,
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    ..
+                })
+            );
+            bitefoundry_tui_chrome::terminal::coalesce_pushed_event(&mut batch, ev);
+            let more =
+                started.elapsed() < Duration::from_millis(16) && event::poll(Duration::ZERO)?;
+            if moving && more {
+                continue;
+            }
+            for ev in batch.drain(..) {
+                if matches!(ev, Event::Resize(..)) {
+                    bitefoundry_media::refresh_cell_pixel_size(&mut app.caps);
+                }
+                app.handle_event(ev);
+            }
+            if !more || app.exit.is_some() {
+                break;
+            }
         }
     }
     app.leave(&mut out)?;
@@ -5702,7 +6339,7 @@ mod shell_ux {
         assert!(!a.desktop_enabled);
         a.paste("unsaved draft");
         a.set_hyperlink("https://example.org/");
-        a.follow_link();
+        a.open_link(a.para().unwrap().style_at(a.caret()).hyperlink.unwrap());
         assert_eq!(a.status, "Link: https://example.org/");
         a.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert!(matches!(a.prompt, Some(Prompt::ExportPdf(_))));
@@ -5754,11 +6391,17 @@ mod shell_ux {
         let mut a = app();
         a.paste("link");
         a.set_hyperlink("https://example.org/");
-        a.toggle_view();
+        let (x, y) = a.caret_cell().unwrap();
         a.status.clear();
-        let mut click = mouse(Down(Left), (0, 1));
+        let mut exact = mouse(Down(Left), (x - 1, y));
+        exact.modifiers = KeyModifiers::CONTROL;
+        a.handle_mouse(exact);
+        assert_eq!(a.status, "Link: https://example.org/");
+        a.status.clear();
+        let mut click = mouse(Down(Left), (6, y));
         click.modifiers = KeyModifiers::CONTROL;
         a.handle_mouse(click);
+        assert_eq!(a.caret(), 0);
         assert!(a.status.is_empty());
     }
 
@@ -5770,6 +6413,7 @@ mod shell_ux {
             (ITerm2, "\x1b]1337;"),
         ] {
             let mut a = app();
+            a.toggle_view();
             a.caps.protocol = protocol;
             a.paste("select these words");
             a.ctrl_key('a', false);
@@ -5780,10 +6424,12 @@ mod shell_ux {
             let mut right = mouse(Down(Right), point);
             right.modifiers = KeyModifiers::CONTROL;
             a.handle_mouse(right);
-            assert!(a.force_full && !a.dragging && a.last_click.is_none());
+            assert!(
+                a.force_full && !a.dragging && a.clicks.record(point.into()) == ClickKind::Single
+            );
             assert_eq!(a.selected_slices(), ranges);
             let popup = a.menu.as_ref().unwrap().state.popup_rect(a.menu_area());
-            let canvas = Rect::new(0, 1, 80, 26);
+            let canvas = Rect::new(3, 3, 76, 23);
             let pieces = outside_popup(canvas, popup);
             assert!(pieces.iter().all(|r| r.intersection(popup).is_empty()));
             assert_eq!(
@@ -5829,6 +6475,7 @@ mod shell_ux {
     #[test]
     fn right_click_freezes_table_and_image_without_selecting_them() {
         let mut a = app();
+        a.toggle_view();
         a.apply_semantic_edit(DocEdit::InsertTable {
             after_path: Some("/body/p[1]".into()),
             rows: 2,
@@ -5846,6 +6493,7 @@ mod shell_ux {
         assert!(matches!(a.focus(), Focus::Cell { row: 1, col: 1, .. }));
         assert_eq!(a.prompt, Some(Prompt::TableAction));
         let mut a = app();
+        a.toggle_view();
         a.apply_semantic_edit(DocEdit::InsertImage {
             after_path: Some("/body/p[1]".into()),
             image_bytes: bitefoundry_media::encode_png_rgba_fast(&[255; 16], 2, 2).unwrap(),
@@ -5891,8 +6539,8 @@ mod shell_ux {
         let reply = a.threads()[1].id.clone();
         a.set_panel(Some(Panel::Comments));
         a.comment_selected = 0;
-        a.handle_mouse(mouse(Down(Right), (2, 4)));
-        a.handle_mouse(mouse(MouseEventKind::ScrollDown, (2, 4)));
+        a.handle_mouse(mouse(Down(Right), (5, 5)));
+        a.handle_mouse(mouse(MouseEventKind::ScrollDown, (5, 5)));
         assert_eq!(a.comment_selected, 0);
         choose(&mut a, "Edit comment");
         assert!(matches!(&a.prompt,Some(Prompt::EditComment{id,..}) if *id==reply));
@@ -5900,7 +6548,10 @@ mod shell_ux {
         a.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(a.threads()[1].text, "response updated");
         let title = a.sidebar().0;
-        a.sidebar_click(1, label_span(&title, "[Edit]").start as u16);
+        a.sidebar_click(
+            a.layout.drawer.y,
+            a.layout.drawer.x + label_span(&title, "[Edit]").start as u16,
+        );
         assert!(matches!(&a.prompt,Some(Prompt::EditComment{id,..}) if *id==reply));
         a.handle_key(KeyEvent::from(KeyCode::Esc));
         a.comment_action("[unknown]");
@@ -5916,58 +6567,83 @@ mod shell_ux {
         assert_eq!(a.docx.notes().len(), 1);
     }
 
+    #[test]
+    fn chrome_motion_never_rasterizes_or_discards_pending_edits() {
+        for protocol in [Kitty, Sixel, ITerm2] {
+            let mut a = app();
+            a.caps.protocol = protocol;
+            frame(&mut a);
+            let paints = a.paint_count;
+            for pos in [(1, 0), (2, 0), (2, 27)] {
+                a.handle_mouse(mouse(MouseEventKind::Moved, pos));
+                assert_eq!(frame(&mut a).is_empty(), pos == (2, 0));
+                assert_eq!(a.paint_count, paints);
+            }
+            a.paste("한글");
+            a.handle_mouse(mouse(MouseEventKind::Moved, (2, 27)));
+            assert!(a.needs_frame());
+            frame(&mut a);
+            assert_eq!(a.paint_count, paints + 1);
+            a.set_zoom(150);
+            grab(&mut a);
+            a.handle_event(Event::FocusLost);
+            assert!(!a.scroll_drag.is_dragging() && !a.dragging && a.hover.pos.is_none());
+        }
+    }
+
     fn grab(a: &mut CanvasApp) {
-        let bar = a.horizontal_bar().unwrap();
+        let bar = a.horizontal_bar();
         a.handle_mouse(mouse(Down(Left), (bar.thumb_left, bar.track.y)));
-        assert!(a.h_drag.is_dragging());
+        assert!(a.scroll_drag.is_dragging());
     }
 
     #[test]
     fn paginated_bar_reserves_one_row_and_cancels_on_geometry_or_shell_changes() {
         let mut a = app();
         let full = a.vt;
-        assert!(a.horizontal_bar().is_none());
-        a.toggle_view();
+        assert!(!a.horizontal_bar().is_scrollable());
+        a.set_zoom(100);
         assert!(a.page_view().unwrap().1.max_scroll_x > 0);
-        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (26, 416));
-        assert!(a.horizontal_bar().is_none());
+        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (23, 368));
+        assert!(a.horizontal_bar().is_scrollable());
         a.set_zoom(150);
-        let bar = a.horizontal_bar().unwrap();
-        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (25, 400));
+        let bar = a.horizontal_bar();
+        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (23, 368));
         assert_eq!(a.page_view().unwrap().1.vt, a.vt);
-        assert_eq!(a.paint().len(), 640 * 400 * 4);
+        assert_eq!(a.paint().len(), 608 * 368 * 4);
         assert!(frame(&mut a).contains('━'));
         assert!(a.vt.cell_to_canvas(0, bar.track.y).is_none());
-        a.handle_mouse(mouse(Down(Left), (79, bar.track.y)));
+        a.handle_mouse(mouse(Down(Left), (78, bar.track.y)));
         let moved = a.scroll_x_px;
         assert!(moved > 0 && !a.dragging);
-        a.handle_mouse(mouse(MouseEventKind::ScrollLeft, (0, 1)));
+        a.handle_mouse(mouse(MouseEventKind::ScrollLeft, (6, 4)));
         assert!(a.scroll_x_px < moved);
-        a.handle_mouse(mouse(MouseEventKind::ScrollRight, (0, 1)));
+        a.handle_mouse(mouse(MouseEventKind::ScrollRight, (6, 4)));
         assert_eq!(a.scroll_x_px, moved);
         grab(&mut a);
         a.handle_mouse(mouse(Drag(Left), (0, bar.track.y)));
         a.handle_mouse(mouse(Up(Left), (0, bar.track.y)));
         assert_eq!(a.scroll_x_px, 0);
-        assert!(!a.h_drag.is_dragging());
+        assert!(!a.scroll_drag.is_dragging());
         grab(&mut a);
         a.set_zoom(125);
-        assert!(!a.h_drag.is_dragging() && a.force_full);
+        assert!(!a.scroll_drag.is_dragging() && a.force_full);
         grab(&mut a);
         a.resize(200, 28);
-        assert!(!a.h_drag.is_dragging() && a.horizontal_bar().is_none());
+        assert!(!a.scroll_drag.is_dragging() && !a.horizontal_bar().is_scrollable());
         assert_eq!(a.vt.px_h, full.px_h);
         a.resize(80, 28);
         grab(&mut a);
         a.set_panel(Some(Panel::Notes));
-        assert!(!a.h_drag.is_dragging());
+        assert!(!a.scroll_drag.is_dragging());
+        a.set_panel(None);
         grab(&mut a);
         a.toggle_view();
-        assert!(a.horizontal_bar().is_none() && !a.h_drag.is_dragging());
+        assert!(a.horizontal_bar().is_scrollable() && !a.scroll_drag.is_dragging());
         assert_eq!(a.vt.px_h, full.px_h);
         a.toggle_view();
         grab(&mut a);
         a.handle_key(KeyEvent::from(KeyCode::F(6)));
-        assert!(!a.h_drag.is_dragging() && a.force_full);
+        assert!(!a.scroll_drag.is_dragging() && a.force_full);
     }
 }

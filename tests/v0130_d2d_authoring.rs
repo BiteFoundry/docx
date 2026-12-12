@@ -699,7 +699,7 @@ fn notes_panel_rich_edit_preserves_runs_and_siblings() {
     })
     .unwrap();
     a.handle_key(KeyEvent::new(Char('n'), Mods::ALT | Mods::SHIFT));
-    click(&mut a, 12, 1);
+    click(&mut a, 16, 2);
     assert!(a.status_text().contains("old"), "{}", a.status_text());
     submit(&mut a, "new");
     let doc = saved(&mut a);
@@ -711,7 +711,7 @@ fn notes_panel_rich_edit_preserves_runs_and_siblings() {
     };
     assert!(runs_from_paragraph(p)[0].italic);
     assert_eq!(notes[0].anchor_path.as_deref(), Some(P));
-    click(&mut a, 14, 2);
+    click(&mut a, 18, 3);
     assert!(matches!(a.prompt, Some(Prompt::EditNote { .. })));
     submit(&mut a, " plain");
     assert!(a.docx().notes()[0].text.ends_with(" plain"));

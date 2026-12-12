@@ -453,6 +453,6 @@ fn the_revisions_panel_jumps_from_a_deleted_row_to_its_first_cell_paragraph() {
     press(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
     assert_eq!(app.panel, Some(Panel::Revisions));
     // Row 2 holds the buttons; the first revision is below it.
-    click(&mut app, 5, 3);
+    click(&mut app, 9, 4);
     assert_eq!(app.focus(), cell(1, 1, 0));
 }

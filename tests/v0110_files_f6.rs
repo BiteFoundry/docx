@@ -168,7 +168,7 @@ fn canvas_open_entry_points_share_the_picker_and_keep_paste_and_formatting_modal
     assert_eq!(app.doc.para(0).unwrap().text(), "original");
     assert_eq!(app.focus(), Focus::Paragraph(0));
     assert!(!app.dirty());
-    app.handle_mouse(click(2, 2));
+    app.handle_mouse(click(app.layout.drawer.x + 2, app.layout.drawer.y + 1));
     assert_eq!(app.path.as_deref(), Some(b.as_path()));
     assert!(app.status_text().contains("beta.docm") && app.toolbar_text().contains("beta.docm"));
     assert!(!app.status.contains('\u{202e}') && !app.toolbar_text().contains('\u{202e}'));
@@ -455,7 +455,7 @@ fn opening_b_or_b_then_a_invalidates_canvas_position_and_carries_the_open_file_s
         app.active = 9;
         app.handle_key(key(KeyCode::Right));
         app.vt.scroll_y_px = 90;
-        app.zoom_pct = 125;
+        app.set_zoom_mode(docx_cli::canvas::ZoomMode::Manual(125));
         app.dark_paper = true;
         app.show_invisibles = true;
         app.track_all_changes = true;
@@ -492,7 +492,7 @@ fn opening_b_or_b_then_a_invalidates_canvas_position_and_carries_the_open_file_s
                 && vs.dark_paper
                 && vs.show_invisibles
                 && vs.track_all_changes
-                && vs.zoom_pct == 125
+                && vs.zoom_mode == docx_cli::canvas::ZoomMode::Manual(125)
         );
         let back = return_to_canvas(text, view, selected);
         assert_eq!(back.focus(), Focus::Paragraph(1));
