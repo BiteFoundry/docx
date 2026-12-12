@@ -1697,12 +1697,13 @@ impl CanvasApp {
 
     // ---- review: markup, revisions, comments --------------------------------------------------
 
-    /// `Alt+M`: simple markup, all markup, no markup.
+    /// `Alt+M`: simple markup, all markup, no markup, original.
     fn cycle_markup(&mut self) {
         let (next, name) = match self.doc.markup {
             MarkupView::Simple => (MarkupView::All, "All"),
             MarkupView::All => (MarkupView::NoMarkup, "No Markup"),
-            MarkupView::NoMarkup => (MarkupView::Simple, "Simple"),
+            MarkupView::NoMarkup => (MarkupView::Original, "Original"),
+            MarkupView::Original => (MarkupView::Simple, "Simple"),
         };
         self.doc.set_markup(next);
         self.paginated = None;
