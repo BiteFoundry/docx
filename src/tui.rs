@@ -14,15 +14,19 @@ use bitefoundry_docx::{
 use bitefoundry_media::{
     detect_graphics_caps_auto, probe_terminal_graphics_caps, ImageProtocolPreference,
 };
-use bitefoundry_runtime::{sanitize_terminal_inline, watch::FileStamp};
+use bitefoundry_runtime::{desktop, sanitize_terminal_inline, watch::FileStamp};
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
+use bitefoundry_tui_chrome::wrap_plain_text;
 use bitefoundry_tui_chrome::{
     fill_surface, is_actionable_key, normalize_ime_key, open_resilient_stdout,
-    paint_vertical_divider, printable_text_char, render_help_modal, render_responsive_keycap_hints,
-    render_section_header, selection_offset, truncate_width, ActionDescriptor, ActionRegistry,
-    FrameStyles, HangulComposer, HelpModalConfig, TerminalGuard, TerminalOptions,
+    paint_horizontal_divider, paint_vertical_divider, printable_text_char, render_context_menu,
+    render_help_modal, render_responsive_keycap_hints, render_section_header, selection_offset,
+    truncate_width, ActionDescriptor, ActionRegistry, ContextMenuItem, ContextMenuOutcome,
+    ContextMenuState, FrameStyles, HangulComposer, HelpModalConfig, TerminalGuard, TerminalOptions,
 };
-use bitefoundry_tui_mouse::HitMap;
+use bitefoundry_tui_mouse::{
+    divider_hit_rect, horizontal_divider_hit_rect, HitMap, PaneDividerDrag,
+};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{
@@ -62,7 +66,7 @@ const fn action(
     }
 }
 
-static ACTIONS: [ActionDescriptor<u8, ()>; 24] = [
+static ACTIONS: [ActionDescriptor<u8, ()>; 27] = [
     action(
         &["Ctrl+O"],
         "Open / search files (click filename or Ctrl+O)",
@@ -90,6 +94,9 @@ static ACTIONS: [ActionDescriptor<u8, ()>; 24] = [
         "Drawer",
     ),
     action(&["e", "Enter"], "Edit the paragraph (Esc cancels)", "Edit"),
+    action(&["Shift+I"], "Inspect notes or comment thread", "View"),
+    action(&["Right click"], "Context menu", "View"),
+    action(&["Alt+Shift+P"], "Print draft", "View"),
     action(&["i"], "Insert a paragraph after it", "Edit"),
     action(&["d"], "Delete the paragraph", "Edit"),
     action(&["u Ctrl+Z", "Ctrl+Y"], "Undo / redo", "Edit"),
@@ -113,6 +120,7 @@ const KEYMAP: ActionRegistry<u8, ()> = ActionRegistry::new(&ACTIONS);
 const HINTS_FULL: &[(&str, &str)] = &[
     ("e", "edit"),
     ("i", "insert"),
+    ("Shift+I", "inspect"),
     ("d", "delete"),
     ("^S", "save"),
     ("F10", "reload"),
@@ -126,6 +134,7 @@ const HINTS_FULL_CANVAS: &[(&str, &str)] = &[
     ("F6", "canvas"),
     ("e", "edit"),
     ("i", "insert"),
+    ("Shift+I", "inspect"),
     ("d", "delete"),
     ("^S", "save"),
     ("F10", "reload"),
@@ -139,6 +148,145 @@ const HINTS_SHORT_CANVAS: &[(&str, &str)] = &[("F6", "canvas"), ("?", "help"), (
 const UNTITLED: &str = "untitled";
 
 const DRAWER_WIDTH: u16 = 36;
+
+pub(crate) const OPEN_APP: &str = "Open in Default App";
+pub(crate) const PRINT: &str = "Print";
+
+pub(crate) fn open_url(enabled: bool, target: &str) -> String {
+    if enabled && !target.starts_with('#') {
+        if let Err(err) = desktop::open_external_url(target) {
+            return err.to_string();
+        }
+    }
+    format!("Link: {target}")
+}
+
+fn open_saved(enabled: bool, path: &Path) -> String {
+    if !enabled {
+        return format!("{OPEN_APP}: {}", path.display());
+    }
+    match desktop::open_local_file(path) {
+        Ok(()) => format!("Opened {}", path.display()),
+        Err(err) => err.to_string(),
+    }
+}
+
+pub(crate) struct ShellMenu<T> {
+    pub state: ContextMenuState,
+    // A print fallback opens the same session-owned PDF instead of the document.
+    pub target: Option<T>,
+}
+
+impl<T> ShellMenu<T> {
+    pub fn new(
+        target: T,
+        title: &str,
+        mouse: MouseEvent,
+        mut items: Vec<ContextMenuItem>,
+        saved: bool,
+    ) -> Self {
+        items.extend([
+            ContextMenuItem::separator(),
+            ContextMenuItem::new(OPEN_APP, None).with_enabled(saved),
+            ContextMenuItem::new(PRINT, Some("Alt+Shift+P")),
+        ]);
+        Self {
+            state: ContextMenuState::new(
+                format!("{title} · Esc closes"),
+                (mouse.column, mouse.row),
+                items,
+            ),
+            target: Some(target),
+        }
+    }
+
+    pub fn open(
+        &self,
+        enabled: bool,
+        saved: Option<&Path>,
+        files: &[tempfile::TempPath],
+    ) -> Option<String> {
+        let path = if self.target.is_some() {
+            saved?
+        } else {
+            files.last()?.as_ref()
+        };
+        Some(open_saved(enabled, path))
+    }
+
+    pub fn mouse(&self, area: Rect, m: MouseEvent) -> ContextMenuOutcome {
+        let point = (m.column, m.row).into();
+        if matches!(m.kind, MouseEventKind::Down(_)) && !self.state.popup_rect(area).contains(point)
+        {
+            return ContextMenuOutcome::Closed;
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            for (rect, i) in self.state.item_hit_rects(area) {
+                if rect.contains(point) && self.state.items[i].enabled {
+                    return ContextMenuOutcome::Selected(i);
+                }
+            }
+        }
+        ContextMenuOutcome::Handled
+    }
+}
+
+type PrintPdf = fn(&Path) -> Result<(), desktop::DesktopError>;
+
+pub(crate) fn print_draft<T>(
+    printer: Option<PrintPdf>,
+    files: &mut Vec<tempfile::TempPath>,
+    menu: &mut Option<ShellMenu<T>>,
+    export: impl FnOnce(&Path) -> Result<()>,
+) -> String {
+    // Close the handle before the exporter replaces its output, retaining ownership by path.
+    let file = match tempfile::Builder::new()
+        .prefix("docx-print-")
+        .suffix(".pdf")
+        .tempfile()
+    {
+        Ok(file) => file.into_temp_path(),
+        Err(err) => return format!("Cannot create print PDF: {err}"),
+    };
+    if let Err(err) = export(&file) {
+        return format!("PDF export failed: {err}");
+    }
+    let Some(print) = printer else {
+        let status = format!("Print PDF: {}", file.display());
+        files.push(file);
+        return status;
+    };
+    match print(&file) {
+        Ok(()) => {
+            if cfg!(windows) {
+                files.push(file);
+            }
+            "Sent PDF to printer".into()
+        }
+        Err(err @ desktop::DesktopError::NoPrintAssociation(_)) => {
+            files.push(file);
+            *menu = Some(ShellMenu {
+                state: ContextMenuState::new(
+                    "Print PDF in viewer",
+                    (1, 1),
+                    vec![
+                        ContextMenuItem::new(OPEN_APP, None),
+                        ContextMenuItem::new("Cancel", Some("Esc")),
+                    ],
+                ),
+                target: None,
+            });
+            err.to_string()
+        }
+        Err(err) => err.to_string(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Divider {
+    Drawer,
+    Inspector,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drawer {
@@ -246,6 +394,17 @@ pub fn materialize_for_text(
 }
 
 pub struct App {
+    desktop_enabled: bool,
+    print_files: Vec<tempfile::TempPath>,
+    menu: Option<ShellMenu<DocHit>>,
+    last_area: Rect,
+    divider: PaneDividerDrag<Divider>,
+    drawer_width: Option<u16>,
+    drawer_hit: Rect,
+    inspector: Option<DocHit>,
+    inspector_hit: Rect,
+    inspector_height: u16,
+    inspector_scroll: usize,
     name: String,
     doc: DocxDocument,
     pub state: DocViewState,
@@ -338,6 +497,17 @@ impl App {
         paragraphs(doc.blocks(), &mut first);
         let cursor_path = first.first().map(|p| p.path.clone());
         Self {
+            desktop_enabled: false,
+            print_files: Vec::new(),
+            menu: None,
+            last_area: Rect::ZERO,
+            divider: PaneDividerDrag::new(),
+            drawer_width: None,
+            drawer_hit: Rect::ZERO,
+            inspector: None,
+            inspector_hit: Rect::ZERO,
+            inspector_height: 6,
+            inspector_scroll: 0,
             path: None,
             author: ops::default_author(),
             cursor_path,
@@ -617,6 +787,8 @@ impl App {
     fn open_file(&mut self, path: &Path) {
         match ops::open(path) {
             Ok(doc) => {
+                self.print_files.clear();
+                self.inspect(None);
                 self.doc = doc;
                 self.path = Some(path.to_owned());
                 self.name = file_name(path);
@@ -691,6 +863,8 @@ impl App {
                 self.disk_stamp = FileStamp::capture(path);
                 self.status = Some(format!("Reloaded {}", ops::shown(path)));
                 let idx = self.cursor_index().unwrap_or(0);
+                self.print_files.clear();
+                self.inspect(None);
                 self.doc = doc;
                 self.set_cursor(self.cursor_index().unwrap_or(idx));
                 self.clamp_drawer();
@@ -844,6 +1018,7 @@ impl App {
             return;
         }
         self.quit_armed = false;
+        self.reset_dividers();
         self.drawer = (self.drawer != Some(drawer)).then_some(drawer);
         self.file_picker = (self.drawer == Some(Drawer::Files))
             .then(|| FilePicker::for_path_with_index(self.path.as_deref(), self.index.clone()));
@@ -874,7 +1049,183 @@ impl App {
         }
     }
 
+    fn print(&mut self) {
+        self.status = Some(print_draft(
+            self.desktop_enabled.then_some(desktop::print_pdf),
+            &mut self.print_files,
+            &mut self.menu,
+            |file| {
+                crate::pdf::export_docx_to_pdf(&self.doc, self.path.as_deref(), file).map(|_| ())
+            },
+        ));
+    }
+
+    fn follow_link(&mut self, target: &str) {
+        let Some(name) = target.strip_prefix('#') else {
+            self.status = Some(open_url(self.desktop_enabled, target));
+            return;
+        };
+        if let Some(idx) = self
+            .paras()
+            .iter()
+            .position(|p| p.bookmark_names.iter().any(|b| b == name))
+        {
+            self.set_cursor(idx);
+            self.status = Some(format!("Jumped to {target}"));
+        } else {
+            self.status = Some(format!("Bookmark not found: {target}"));
+        }
+    }
+
+    fn drawer_target(&self, idx: usize) -> Option<DocHit> {
+        match self.drawer? {
+            Drawer::Comments => Some(DocHit::Comment(self.doc.comments().get(idx)?.id.clone())),
+            Drawer::Revisions => Some(DocHit::Revision(self.doc.revisions().get(idx)?.id.clone())),
+            Drawer::Outline => Some(DocHit::BlockPath(
+                self.doc.outline().headings.get(idx)?.path.clone(),
+            )),
+            Drawer::Files => None,
+        }
+    }
+
+    fn context_menu(&mut self, mouse: MouseEvent) {
+        let (x, y) = (mouse.column, mouse.row);
+        let hit = self
+            .drawer_hits
+            .hit(x, y)
+            .and_then(|idx| self.drawer_target(idx))
+            .or_else(|| self.state.hit_test(x, y).cloned());
+        let Some(target) = hit else { return };
+        let edit = |name| ContextMenuItem::new(name, None).with_enabled(self.read_only.is_none());
+        let inspect = ContextMenuItem::new("Inspect", Some("Shift+I"));
+        let (title, items) = match target {
+            DocHit::BlockPath(_) => (
+                "Paragraph",
+                vec![
+                    inspect,
+                    edit("Edit"),
+                    edit("Insert after"),
+                    edit("Delete paragraph"),
+                ],
+            ),
+            DocHit::Comment(_) => (
+                "Comment",
+                vec![
+                    inspect,
+                    edit("Reply"),
+                    edit("Resolve / reopen"),
+                    edit("Delete comment"),
+                ],
+            ),
+            DocHit::Revision(_) => (
+                "Revision",
+                vec![
+                    ContextMenuItem::new("Go to revision", None),
+                    edit("Accept"),
+                    edit("Reject"),
+                ],
+            ),
+            DocHit::Hyperlink(_) => ("Hyperlink", vec![ContextMenuItem::new("Follow link", None)]),
+            DocHit::Note { .. } => ("Note", vec![inspect]),
+        };
+        self.divider.cancel();
+        self.menu = Some(ShellMenu::new(
+            target,
+            title,
+            mouse,
+            items,
+            self.path.is_some(),
+        ));
+    }
+
+    fn menu_result(&mut self, outcome: ContextMenuOutcome) {
+        if outcome == ContextMenuOutcome::Handled {
+            return;
+        }
+        let (ContextMenuOutcome::Selected(i), Some(menu)) = (outcome, self.menu.take()) else {
+            return;
+        };
+        let item = &menu.state.items[i];
+        if !item.enabled {
+            return;
+        }
+        let action = item.label.as_str();
+        match action {
+            PRINT => return self.print(),
+            OPEN_APP => {
+                self.status = menu.open(
+                    self.desktop_enabled,
+                    self.path.as_deref(),
+                    &self.print_files,
+                );
+                return;
+            }
+            "Inspect" => return self.inspect(menu.target),
+            _ => {}
+        }
+        let (drawer, idx) = match menu.target {
+            Some(DocHit::BlockPath(path)) => {
+                self.select_at(&path);
+                return match action {
+                    "Edit" => self.open_prompt(PromptKind::Edit),
+                    "Insert after" => self.open_prompt(PromptKind::Insert),
+                    "Delete paragraph" => self.delete(),
+                    _ => {}
+                };
+            }
+            Some(DocHit::Hyperlink(url)) => return self.follow_link(&url),
+            Some(DocHit::Comment(id)) => (
+                Drawer::Comments,
+                self.doc.comments().iter().position(|c| c.id == id),
+            ),
+            Some(DocHit::Revision(id)) => (
+                Drawer::Revisions,
+                self.doc
+                    .revisions()
+                    .iter()
+                    .position(|r| r.id == id || r.path == id),
+            ),
+            _ => return,
+        };
+        if let Some(idx) = idx {
+            self.drawer = Some(drawer);
+            self.selected = idx;
+            match action {
+                "Go to revision" => self.jump(idx),
+                "Accept" => self.drawer_action('a'),
+                "Reply" => self.drawer_action('r'),
+                "Reject" | "Resolve / reopen" => self.drawer_action('x'),
+                "Delete comment" => self.drawer_action('d'),
+                _ => {}
+            }
+        }
+    }
+
+    fn reset_dividers(&mut self) {
+        self.divider.cancel();
+        self.inspector_hit = Rect::ZERO;
+        self.drawer_hit = Rect::ZERO;
+    }
+
+    fn inspect(&mut self, target: Option<DocHit>) {
+        self.reset_dividers();
+        self.inspector = target;
+        self.inspector_scroll = 0;
+    }
+
+    fn toggle_inspector(&mut self) {
+        let target = self.inspector.is_none().then(|| {
+            self.drawer_target(self.selected)
+                .unwrap_or_else(|| DocHit::BlockPath(self.cursor_path.clone().unwrap_or_default()))
+        });
+        self.inspect(target);
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if let Some(menu) = &mut self.menu {
+            let result = menu.state.handle_key(key);
+            return self.menu_result(result);
+        }
         if !is_actionable_key(key) {
             return;
         }
@@ -970,6 +1321,28 @@ impl App {
             }
             return;
         }
+        if key.modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::Char('P' | 'p'))
+        {
+            return self.print();
+        }
+        if key.code == KeyCode::Char('I') && (key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            return self.toggle_inspector();
+        }
+        if self.inspector.is_some() {
+            match key.code {
+                KeyCode::Esc => return self.inspect(None),
+                KeyCode::Up => {
+                    self.inspector_scroll = self.inspector_scroll.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.inspector_scroll += 1;
+                    return;
+                }
+                _ => {}
+            }
+        }
         let edits = match key.code {
             KeyCode::Char('s' | 'z' | 'y') if ctrl => true,
             KeyCode::Char('e' | 'i' | 'd') | KeyCode::Enter => !in_drawer && !ctrl,
@@ -1061,6 +1434,9 @@ impl App {
     /// Pasted text goes into the search query or the footer prompt while typing one. Paragraph
     /// text keeps its tabs and line breaks; a file name is the first line.
     pub fn paste(&mut self, text: &str) {
+        if self.menu.is_some() {
+            return;
+        }
         if let Some(query) = &mut self.search_input {
             query.push_str(text.lines().next().unwrap_or_default());
             self.state.set_search_query(query.as_str());
@@ -1083,6 +1459,9 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent) {
+        if let Some(menu) = &self.menu {
+            return self.menu_result(menu.mouse(self.last_area, m));
+        }
         if self.help
             || self.search_input.is_some()
             || self.prompt.is_some()
@@ -1090,7 +1469,53 @@ impl App {
         {
             return;
         }
+        let point = (m.column, m.row).into();
         match m.kind {
+            MouseEventKind::Down(MouseButton::Right) if self.file_picker.is_none() => {
+                self.context_menu(m)
+            }
+            MouseEventKind::Down(MouseButton::Left) if self.drawer_hit.contains(point) => {
+                self.divider.start(
+                    Divider::Drawer,
+                    m.column,
+                    self.drawer_hit.x + 1 - self.last_area.x,
+                );
+            }
+            MouseEventKind::Down(MouseButton::Left) if self.inspector_hit.contains(point) => {
+                self.divider.start(
+                    Divider::Inspector,
+                    m.row,
+                    self.last_area.bottom() - self.inspector_hit.y - 2,
+                );
+            }
+            MouseEventKind::Drag(MouseButton::Left) => match self.divider.active_id() {
+                Some(Divider::Drawer) => {
+                    self.drawer_width =
+                        self.divider
+                            .update(m.column, 4, self.last_area.width.saturating_sub(4))
+                }
+                Some(Divider::Inspector) => {
+                    self.inspector_height = self
+                        .divider
+                        .update_reversed(m.row, 2, self.last_area.height.saturating_sub(4))
+                        .unwrap()
+                }
+                None => {}
+            },
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.divider.end();
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self.inspector_hit.height > 0 && m.row > self.inspector_hit.y =>
+            {
+                self.inspector_scroll = self.inspector_scroll.saturating_add_signed(
+                    if m.kind == MouseEventKind::ScrollDown {
+                        3
+                    } else {
+                        -3
+                    },
+                );
+            }
             MouseEventKind::ScrollDown => self.state.scroll_down(3),
             MouseEventKind::ScrollUp => self.state.scroll_up(3),
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1126,6 +1551,7 @@ impl App {
                         }
                     }
                     Some(DocHit::Note { kind, id }) => {
+                        self.inspect(Some(DocHit::Note { kind, id }));
                         if let Some(note) = self
                             .doc
                             .notes()
@@ -1139,22 +1565,7 @@ impl App {
                             }
                         }
                     }
-                    Some(DocHit::Hyperlink(target)) => {
-                        if let Some(name) = target.strip_prefix('#') {
-                            if let Some(idx) = self
-                                .paras()
-                                .iter()
-                                .position(|p| p.bookmark_names.iter().any(|b| b == name))
-                            {
-                                self.set_cursor(idx);
-                                self.status = Some(format!("Jumped to {target}"));
-                            } else {
-                                self.status = Some(format!("Bookmark not found: {target}"));
-                            }
-                        } else {
-                            self.status = Some(target);
-                        }
-                    }
+                    Some(DocHit::Hyperlink(target)) => self.follow_link(&target),
                     Some(DocHit::BlockPath(path)) => self.select_at(&path),
                     None => {}
                 }
@@ -1163,8 +1574,92 @@ impl App {
         }
     }
 
+    fn draw_inspector(&mut self, buf: &mut Buffer, mut body: Rect, fs: &FrameStyles) -> Rect {
+        let Some(hit) = &self.inspector else {
+            return body;
+        };
+        if body.height < 4 {
+            return body;
+        }
+        let height = self.inspector_height.min(body.height - 2);
+        body.height -= height + 1;
+        let y = body.bottom();
+        self.inspector_hit = horizontal_divider_hit_rect(body.x, y, body.width, 0);
+        paint_horizontal_divider(
+            buf,
+            body.x,
+            y,
+            body.width,
+            self.divider.active_id() == Some(Divider::Inspector),
+            fs,
+        );
+        let pane = Rect::new(body.x, y + 1, body.width, height);
+        fill_surface(buf, pane, fs.sidebar);
+
+        let mut lines = Vec::new();
+        let mut add = |text: String| {
+            lines.extend(wrap_plain_text(
+                &sanitize_terminal_inline(&text),
+                usize::from(body.width - 2),
+            ))
+        };
+        let comments = self.doc.comments();
+        let thread = match hit {
+            DocHit::Comment(id) => comments.iter().find(|c| c.id == *id),
+            DocHit::BlockPath(path) => comments
+                .iter()
+                .find(|c| c.anchor_path.as_ref() == Some(path)),
+            _ => None,
+        };
+        let title = if let Some(c) = thread {
+            let root = c.parent_id.as_ref().unwrap_or(&c.id);
+            for entry in comments
+                .iter()
+                .filter(|c| c.id == *root || c.parent_id.as_ref() == Some(root))
+            {
+                add(format!(
+                    "{}: {}",
+                    entry.author.as_deref().unwrap_or("-"),
+                    entry.text
+                ));
+            }
+            "Comment thread"
+        } else {
+            for note in self.doc.notes() {
+                if let DocHit::Note { kind, id } = hit {
+                    if (*kind, *id) != (note.kind, note.id) {
+                        continue;
+                    }
+                }
+                add(format!(
+                    "{:?} {}  {}",
+                    note.kind, note.display_mark, note.text
+                ));
+            }
+            "Notes"
+        };
+        render_section_header(buf, Rect { height: 1, ..pane }, title, true, fs);
+        if lines.is_empty() {
+            lines.push("No notes or comments".into());
+        }
+        self.inspector_scroll = self
+            .inspector_scroll
+            .min(lines.len().saturating_sub(usize::from(height - 1)));
+        for (row, line) in (pane.y + 1..pane.bottom()).zip(lines.iter().skip(self.inspector_scroll))
+        {
+            buf.set_stringn(pane.x + 1, row, line, usize::from(pane.width - 2), fs.body);
+        }
+        body
+    }
+
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
+        if self.last_area != area {
+            self.reset_dividers();
+            self.last_area = area;
+        }
+        self.drawer_hit = Rect::ZERO;
+        self.inspector_hit = Rect::ZERO;
         self.bar_open_hit = None;
         self.drawer_hits.clear();
         if area.height < 3 || area.width < 10 {
@@ -1180,10 +1675,15 @@ impl App {
         fill_surface(frame.buffer_mut(), area, self.styles.canvas_style());
         self.draw_bar(frame.buffer_mut(), bar, &fs);
 
+        let body = self.draw_inspector(frame.buffer_mut(), body, &fs);
         let canvas = match self.drawer {
             Some(drawer) => {
                 let [side, canvas] = Layout::horizontal([
-                    Constraint::Length(DRAWER_WIDTH.min(body.width / 2)),
+                    Constraint::Length(
+                        self.drawer_width
+                            .unwrap_or_else(|| DRAWER_WIDTH.min(body.width / 2))
+                            .min(body.width.saturating_sub(4)),
+                    ),
                     Constraint::Min(1),
                 ])
                 .areas(body);
@@ -1209,6 +1709,9 @@ impl App {
                 ..HelpModalConfig::default()
             };
             render_help_modal(frame.buffer_mut(), area, &KEYMAP, &cfg, &self.styles);
+        }
+        if let Some(menu) = &self.menu {
+            render_context_menu(frame.buffer_mut(), area, &menu.state, &self.styles);
         }
     }
 
@@ -1266,7 +1769,15 @@ impl App {
     fn draw_drawer(&mut self, buf: &mut Buffer, area: Rect, drawer: Drawer, fs: &FrameStyles) {
         fill_surface(buf, area, fs.sidebar);
         let divider_x = area.right().saturating_sub(1);
-        paint_vertical_divider(buf, divider_x, area.y, area.height, false, fs);
+        self.drawer_hit = divider_hit_rect(divider_x, area.y, area.height, 0);
+        paint_vertical_divider(
+            buf,
+            divider_x,
+            area.y,
+            area.height,
+            self.divider.active_id() == Some(Divider::Drawer),
+            fs,
+        );
         let inner = Rect {
             width: area.width.saturating_sub(1),
             ..area
@@ -1476,7 +1987,12 @@ impl App {
             footer.right(),
             footer.y,
             footer.right().saturating_sub(x + 1),
-            if self.drawer == Some(Drawer::Files) {
+            if self.inspector.is_some() {
+                &[
+                    &[("↑ ↓", "scroll"), ("Esc", "close inspector")],
+                    &[("Esc", "close")],
+                ]
+            } else if self.drawer == Some(Drawer::Files) {
                 &[
                     &[
                         ("Tab", "mode"),
@@ -1501,9 +2017,22 @@ impl App {
             } else if self.drawer == Some(Drawer::Revisions) {
                 &[&[("a/x", "accept/reject"), ("A/X", "all")], HINTS_SHORT]
             } else if self.can_switch_canvas {
-                &[HINTS_FULL_CANVAS, HINTS_SHORT_CANVAS]
+                &[
+                    HINTS_FULL_CANVAS,
+                    &[
+                        ("F6", "canvas"),
+                        ("Shift+I", "inspect"),
+                        ("?", "help"),
+                        ("q", "quit"),
+                    ],
+                    HINTS_SHORT_CANVAS,
+                ]
             } else {
-                &[HINTS_FULL, HINTS_SHORT]
+                &[
+                    HINTS_FULL,
+                    &[("Shift+I", "inspect"), ("?", "help"), ("q", "quit")],
+                    HINTS_SHORT,
+                ]
             },
             fs.keycap,
             fs.muted,
@@ -1533,6 +2062,7 @@ fn run_text(app: &mut App) -> Result<()> {
             Event::Key(key) => app.handle_key(key),
             Event::Mouse(mouse) => app.handle_mouse(mouse),
             Event::Paste(text) => app.paste(&text),
+            Event::Resize(..) => app.reset_dividers(),
             _ => {}
         }
     }
@@ -1646,6 +2176,7 @@ pub fn run_interactive(
                 .map_or_else(|| UNTITLED.to_string(), file_name);
             let styles = SemanticStyles::new(theme.clone());
             let mut app = App::from_doc(name, doc, styles, can_canvas, dirty);
+            app.desktop_enabled = true;
             app.set_index(index.clone());
             app.author.clone_from(&author);
             app.hangul_mode = hangul_mode;
@@ -1666,4 +2197,290 @@ pub fn run_interactive(
 
 pub fn run(path: &Path) -> Result<()> {
     run_interactive(Some(path), false, ops::default_author(), false)
+}
+
+#[cfg(test)]
+mod shell_ux {
+    use super::*;
+    use bitefoundry_docx::NoteKind;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn app() -> App {
+        let mut app = App::from_doc(
+            "test".into(),
+            DocxDocument::create_blank().unwrap(),
+            SemanticStyles::new(editorial_dark()),
+            true,
+            false,
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        app.paste("first paragraph");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app
+    }
+
+    fn draw(app: &mut App, width: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn at(app: &App, hit: DocHit, button: MouseButton) -> MouseEvent {
+        let (x, y) = (1..23)
+            .flat_map(|y| (0..app.last_area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| app.state.hit_test(x, y) == Some(&hit))
+            .unwrap();
+        mouse(MouseEventKind::Down(button), x, y)
+    }
+
+    fn item(app: &App, label: &str) -> MouseEvent {
+        let menu = &app.menu.as_ref().unwrap().state;
+        let (r, _) = menu
+            .item_hit_rects(app.last_area)
+            .into_iter()
+            .find(|(_, i)| menu.items[*i].label == label)
+            .unwrap();
+        mouse(MouseEventKind::Down(MouseButton::Left), r.x, r.y)
+    }
+
+    #[test]
+    fn text_print_uses_the_draft_and_cleans_up_on_open_reload_and_exit() {
+        let mut app = app();
+        assert!(!app.desktop_enabled);
+        let print = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        app.handle_key(print);
+        let pdf = app.print_files[0].to_path_buf();
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
+        assert!(app.dirty);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.docx");
+        std::fs::write(&path, app.doc.source_bytes()).unwrap();
+        app.open_file(&path);
+        assert!(!pdf.exists());
+        app.handle_key(print);
+        let pdf = app.print_files[0].to_path_buf();
+        app.desktop_enabled = true;
+        app.handle_key(KeyEvent::from(KeyCode::F(10)));
+        assert!(app.desktop_enabled && !pdf.exists());
+        app.open_file(&path);
+        assert!(app.desktop_enabled);
+        app.desktop_enabled = false;
+        app.handle_key(print);
+        let pdf = app.print_files[0].to_path_buf();
+        drop(app);
+        assert!(!pdf.exists());
+    }
+
+    #[test]
+    fn no_print_handler_offers_the_original_pdf_and_handoff_uses_platform_lifetime() {
+        let mut app = app();
+        let mut path = PathBuf::new();
+        let status = print_draft(
+            Some(|p| Err(desktop::DesktopError::NoPrintAssociation(p.to_owned()))),
+            &mut app.print_files,
+            &mut app.menu,
+            |p| {
+                path = p.to_owned();
+                Ok(())
+            },
+        );
+        assert!(path.exists() && status.contains("No print handler"));
+        draw(&mut app, 100);
+        app.handle_mouse(item(&app, OPEN_APP));
+        assert!(app.status.unwrap().contains(path.to_str().unwrap()));
+        let mut handed_off = PathBuf::new();
+        print_draft(Some(|_| Ok(())), &mut app.print_files, &mut app.menu, |p| {
+            handed_off = p.to_owned();
+            Ok(())
+        });
+        assert_eq!(handed_off.exists(), cfg!(windows));
+        drop(app.print_files);
+        assert!(!handed_off.exists() && !path.exists());
+    }
+
+    #[test]
+    fn failed_export_drops_the_temp_path_immediately() {
+        let mut file = PathBuf::new();
+        let mut files = Vec::new();
+        let status = print_draft::<DocHit>(None, &mut files, &mut None, |path| {
+            assert!(path.exists());
+            assert!(path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("docx-print-"));
+            file = path.to_owned();
+            bail!("export error")
+        });
+        assert!(status.contains("export error") && files.is_empty() && !file.exists());
+    }
+
+    #[test]
+    fn text_menu_freezes_paragraph_and_blocks_disabled_actions_and_input() {
+        let mut app = app();
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')));
+        assert!(matches!(
+            app.prompt.as_ref().unwrap().kind,
+            PromptKind::Insert
+        ));
+        app.paste("second");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.set_cursor(1);
+        draw(&mut app, 100);
+        let right = at(
+            &app,
+            DocHit::BlockPath("/body/p[1]".into()),
+            MouseButton::Right,
+        );
+        app.handle_mouse(right);
+        assert_eq!(app.cursor_path(), Some("/body/p[2]"));
+        assert!(draw(&mut app, 100).contains(OPEN_APP));
+        app.handle_mouse(item(&app, OPEN_APP));
+        let scroll = app.state.scroll;
+        app.handle_key(KeyEvent::from(KeyCode::F(6)));
+        app.paste("ignored");
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 2));
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 0, 3));
+        assert_eq!(app.state.scroll, scroll);
+        assert!(!app.switch_to_canvas);
+        app.handle_mouse(item(&app, "Edit"));
+        assert_eq!(app.prompt_text().as_deref(), Some("first paragraph"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.set_read_only("read only");
+        app.handle_mouse(right);
+        for label in ["Edit", "Insert after", "Delete paragraph"] {
+            app.handle_mouse(item(&app, label));
+            assert!(app.menu.is_some() && app.prompt.is_none());
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.menu.is_none() && !app.quit);
+        app.handle_mouse(right);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
+        assert!(app.menu.is_none() && app.drawer.is_none());
+        app.handle_mouse(right);
+        app.handle_mouse(item(&app, "Inspect"));
+        assert!(app.inspector.is_some());
+    }
+
+    #[test]
+    fn text_link_and_revision_actions_wait_for_the_menu_choice() {
+        let mut app = app();
+        let url = "https://example.org/";
+        app.apply(DocEdit::InsertParagraphAfter {
+            after_path: Some("/body/p[1]".into()),
+            runs: vec![StyledRunInput {
+                text: "link".into(),
+                hyperlink: Some(url.into()),
+                ..Default::default()
+            }],
+            heading_level: None,
+            align: None,
+            style_id: None,
+            list: None,
+        })
+        .unwrap();
+        draw(&mut app, 100);
+        app.status = None;
+        app.handle_mouse(at(&app, DocHit::Hyperlink(url.into()), MouseButton::Right));
+        assert!(app.status.is_none());
+        app.handle_mouse(item(&app, "Follow link"));
+        assert!(app.status.as_deref().unwrap().contains(url));
+        app.track_all_changes = true;
+        app.set_cursor(0);
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        app.paste(" change");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        draw(&mut app, 100);
+        let id = app.doc.revisions()[0].id.clone();
+        let right = at(&app, DocHit::Revision(id.clone()), MouseButton::Right);
+        app.handle_mouse(right);
+        assert_eq!(app.drawer, None);
+        app.handle_mouse(item(&app, "Accept"));
+        assert!(app.doc.revisions().iter().all(|r| r.id != id));
+    }
+
+    #[test]
+    fn divider_drag_and_inspector_focus_follow_size_and_escape() {
+        let mut app = app();
+        app.toggle(Drawer::Outline);
+        draw(&mut app, 100);
+        let x = app.drawer_hit.x;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, 5));
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x + 7, 5));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x + 7, 5));
+        draw(&mut app, 100);
+        assert_eq!(app.drawer_hit.x, x + 7);
+        app.handle_key(KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT));
+        draw(&mut app, 100);
+        let y = app.inspector_hit.y;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 10, y));
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 10, y - 3));
+        draw(&mut app, 100);
+        assert_eq!(app.inspector_hit.y, y - 3);
+        draw(&mut app, 90);
+        assert!(!app.divider.is_dragging());
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.inspector.is_none() && app.inspector_hit.is_empty() && !app.quit);
+        app.handle_key(KeyEvent::from(KeyCode::Char('I')));
+        assert!(app.inspector.is_some());
+        app.handle_key(KeyEvent::from(KeyCode::Char('I')));
+        assert!(app.inspector.is_none());
+    }
+
+    #[test]
+    fn note_click_and_comment_menu_inspect_the_picked_thread() {
+        let mut app = app();
+        app.apply(DocEdit::AddNote {
+            kind: NoteKind::Footnote,
+            path: "/body/p[1]".into(),
+            at_char: Some(2),
+            text: "Note text".into(),
+        })
+        .unwrap();
+        draw(&mut app, 110);
+        let note = DocHit::Note {
+            kind: NoteKind::Footnote,
+            id: app.doc.notes()[0].id,
+        };
+        app.handle_mouse(at(&app, note.clone(), MouseButton::Left));
+        assert_eq!(app.inspector, Some(note));
+        assert!(draw(&mut app, 110).contains("Note text"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.apply(DocEdit::AddComment {
+            start_path: "/body/p[1]".into(),
+            start_char: None,
+            end_path: None,
+            end_char: None,
+            text: "Question".into(),
+        })
+        .unwrap();
+        let id = app.doc.comments()[0].id.clone();
+        app.apply(DocEdit::ReplyComment {
+            parent_id: id,
+            text: "Answer".into(),
+        })
+        .unwrap();
+        app.toggle(Drawer::Comments);
+        draw(&mut app, 110);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 4, 3));
+        assert_eq!(app.selected, 0);
+        app.handle_mouse(item(&app, "Inspect"));
+        let text = draw(&mut app, 110);
+        assert!(text.matches("Question").count() >= 2 && text.matches("Answer").count() >= 2);
+    }
 }

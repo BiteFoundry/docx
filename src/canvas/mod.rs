@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tui::{self, ShellMenu, OPEN_APP, PRINT};
 use anyhow::Result;
 use bitefoundry_docx::{
     BorderSpec, CellVAlign, CommentItem, DocEdit, DocStats, DocxDocument, EditOptions, EditOutcome,
@@ -26,19 +27,24 @@ use bitefoundry_docx::{
 };
 use bitefoundry_media::{
     compute_dirty_sixel_strip, emit_kitty_dirty_bands, emit_sixel_strip, encode_iterm2_rgba,
-    flush_kitty_cleanup_if_used, kitty_cleanup_sequence, ActivePixelGraphic, PixelLayerTracker,
-    TerminalGraphicsCaps, TerminalImageProtocol,
+    encode_kitty_band_rgba, encode_sixel_rgba, flush_kitty_cleanup_if_used, kitty_cleanup_sequence,
+    ActivePixelGraphic, PixelLayerTracker, TerminalGraphicsCaps, TerminalImageProtocol,
+    KITTY_BAND_ID_BASE,
 };
 use bitefoundry_runtime::{sanitize_terminal_inline, watch::FileStamp};
+use bitefoundry_theme::{editorial_dark, SemanticStyles};
 use bitefoundry_tui_chrome::{
-    edit_line, is_actionable_key, printable_text_char, HangulComposer, SyncGuard, TerminalGuard,
-    TerminalOptions,
+    edit_line, is_actionable_key, printable_text_char, render_context_menu, ContextMenuItem,
+    ContextMenuOutcome, HangulComposer, SyncGuard, TerminalGuard, TerminalOptions,
+};
+use bitefoundry_tui_mouse::{
+    render_horizontal_scrollbar, HorizontalScrollbarGeom, ScrollbarDrag, ScrollbarStyle,
 };
 use cosmic_text::{Action, Edit, FontSystem, Motion, Selection, SwashCache};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Rect;
+use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 use unicode_width::UnicodeWidthStr;
 
 use crate::index::DocIndex;
@@ -172,7 +178,7 @@ const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 /// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
 const ZOOM_STOPS: [u16; 6] = [75, 90, 100, 125, 150, 200];
 
-const KEYMAP: [&str; 63] = [
+const KEYMAP: [&str; 65] = [
     "Ctrl+O        open / search files",
     "Ctrl+Shift+P  command palette (F9)",
     "Ctrl+S        save",
@@ -230,6 +236,8 @@ const KEYMAP: [&str; 63] = [
     "Space / Enter (control) toggle, pick, edit",
     "Alt+N / S-N   footnote / notes panel",
     "Ctrl+P        export PDF",
+    "Alt+Shift+P   print draft",
+    "Right-click   context menu",
     "F2 / S-Space  Hangul 2-beolsik",
     "F6            text viewer",
     "F10           reload from disk",
@@ -283,6 +291,11 @@ pub enum Prompt {
     Hyperlink(String),
     /// Text of a new comment on what was selected when the prompt opened.
     Comment(String),
+    /// Edit the selected comment or reply by its own ID.
+    EditComment {
+        id: String,
+        text: String,
+    },
     /// Text of a reply in the thread of comment `parent_id`.
     CommentReply {
         parent_id: String,
@@ -333,6 +346,7 @@ impl Prompt {
             | Self::Image(text)
             | Self::Hyperlink(text)
             | Self::Comment(text)
+            | Self::EditComment { text, .. }
             | Self::CommentReply { text, .. }
             | Self::PageSetup(text)
             | Self::HeaderFooter(text)
@@ -394,6 +408,14 @@ pub enum ExitRequest {
     SwitchToText,
 }
 
+enum CanvasTarget {
+    Text(Focus, usize),
+    Selection,
+    Image(Focus),
+    Sidebar { index: usize, jump: Option<Focus> },
+    File(PathBuf, bool),
+}
+
 struct SidebarItem {
     label: String,
     /// Paragraph the canvas jumps to when the item is clicked.
@@ -409,6 +431,10 @@ struct FrameStats {
 
 /// The canvas editor without a terminal attached: events in, frames out.
 pub struct CanvasApp {
+    desktop_enabled: bool,
+    print_files: Vec<tempfile::TempPath>,
+    menu: Option<ShellMenu<CanvasTarget>>,
+    h_drag: ScrollbarDrag,
     docx: DocxDocument,
     working_doc_bytes: Option<Arc<Vec<u8>>>,
     baseline_arc: Option<Arc<SavedBaseline>>,
@@ -516,6 +542,10 @@ impl CanvasApp {
             _ => (launch.path.as_deref().and_then(FileStamp::capture), false),
         };
         let mut app = Self {
+            desktop_enabled: false,
+            print_files: Vec::new(),
+            menu: None,
+            h_drag: ScrollbarDrag::new(),
             docx,
             working_doc_bytes: None,
             baseline_arc: None,
@@ -841,7 +871,7 @@ impl CanvasApp {
     }
 
     fn modal(&self) -> bool {
-        self.prompt.is_some() || self.picker_open()
+        self.menu.is_some() || self.prompt.is_some() || self.picker_open()
     }
 
     fn picker_open(&self) -> bool {
@@ -1623,12 +1653,16 @@ impl CanvasApp {
     /// `Ctrl+Click`: jumps to the bookmark that the link under the caret names, or shows where
     /// the link goes.
     fn follow_link(&mut self) {
-        let Some(p) = self.doc.para(self.active) else {
+        let Some(p) = self.para() else {
             return;
         };
         let at = p.caret();
         let link = p.style_at(at + 1).hyperlink.or(p.style_at(at).hyperlink);
         let Some(target) = link else { return };
+        if !target.starts_with('#') {
+            self.status = tui::open_url(self.desktop_enabled, &target);
+            return;
+        }
         let named = |idx: &usize| {
             let names = self.doc.para(*idx).map_or(&[][..], |p| &p.bookmarks);
             target
@@ -1855,10 +1889,16 @@ impl CanvasApp {
                 let edit = DocEdit::ResolveComment { id: root, resolved };
                 self.review_edit(edit, format!("Comment {done}"), "Resolve");
             }
-            _ => {
+            "[Edit]" => {
+                let text = picked.text.clone();
+                self.end_composition();
+                self.prompt = Some(Prompt::EditComment { id, text });
+            }
+            "[Del]" => {
                 let edit = DocEdit::DeleteComment { id };
                 self.review_edit(edit, "Comment deleted".to_string(), "Delete");
             }
+            _ => {}
         }
     }
 
@@ -2195,6 +2235,7 @@ impl CanvasApp {
     /// The print view with its pages laid out; `None` in the continuous view.
     fn print_view(&mut self) -> Option<PageView> {
         if self.view_mode != ViewMode::Paginated {
+            self.vt.set_h_scrollbar(false);
             return None;
         }
         let Self {
@@ -2206,12 +2247,41 @@ impl CanvasApp {
         let layout = paginated.get_or_insert_with(|| {
             paginate::paginate(&mut doc.fonts, &doc.blocks, docx, doc.markup)
         });
-        Some(PageView::new(
-            &self.vt,
-            layout,
-            self.zoom_pct,
-            self.scroll_x_px,
+        let view = PageView::new(&self.vt, layout, self.zoom_pct, self.scroll_x_px);
+        self.vt
+            .set_h_scrollbar(self.zoom_pct > 100 && view.max_scroll_x > 0);
+        if self.vt.canvas_rows != view.vt.canvas_rows {
+            self.force_full = true;
+            self.h_drag.cancel();
+            return Some(PageView::new(
+                &self.vt,
+                layout,
+                self.zoom_pct,
+                self.scroll_x_px,
+            ));
+        }
+        Some(view)
+    }
+
+    fn horizontal_bar(&self) -> Option<HorizontalScrollbarGeom> {
+        let (_, view) = self.page_view()?;
+        if self.zoom_pct <= 100 || view.max_scroll_x <= 0 {
+            return None;
+        }
+        let vt = self.vt;
+        let track = Rect::new(vt.canvas_col0, vt.canvas_rows + 1, vt.canvas_cols, 1);
+        let width = vt.px_w as usize;
+        Some(HorizontalScrollbarGeom::new(
+            track,
+            width + view.max_scroll_x as usize,
+            width,
+            self.scroll_x_px as usize,
         ))
+    }
+
+    fn cancel_pan(&mut self) {
+        self.h_drag.cancel();
+        self.force_full = true;
     }
 
     /// The pages as last laid out and how the print view shows them; `None` in the continuous
@@ -2287,6 +2357,7 @@ impl CanvasApp {
 
     /// `Alt+V`: the continuous sheet or the printed pages.
     fn toggle_view(&mut self) {
+        self.cancel_pan();
         self.end_composition();
         self.view_mode = match self.view_mode {
             ViewMode::Continuous => ViewMode::Paginated,
@@ -2302,6 +2373,7 @@ impl CanvasApp {
 
     /// Sets the zoom of the print view; what is at the top of the view stays there.
     fn set_zoom(&mut self, pct: u16) {
+        self.cancel_pan();
         self.vt.scroll_y_px = self.vt.scroll_y_px * i32::from(pct) / i32::from(self.zoom_pct);
         self.zoom_pct = pct;
         self.clamp_scroll();
@@ -2739,10 +2811,34 @@ impl CanvasApp {
                 self.end_composition();
                 self.prompt = Some(Prompt::EditNote { kind, id, text });
             }
-            (_, Some((kind, id, _))) => {
+            ("[Del]", Some((kind, id, _))) => {
                 let edit = DocEdit::DeleteNote { kind, id };
                 self.review_edit(edit, "Note deleted".to_string(), "Delete");
             }
+            _ => {}
+        }
+    }
+
+    fn print(&mut self) {
+        self.end_composition();
+        self.status = tui::print_draft(
+            self.desktop_enabled
+                .then_some(bitefoundry_runtime::desktop::print_pdf),
+            &mut self.print_files,
+            &mut self.menu,
+            |file| {
+                crate::pdf::export_canvas_draft_to_pdf(
+                    &mut self.doc.fonts,
+                    &self.doc.blocks,
+                    &self.docx,
+                    self.path.as_deref(),
+                    file,
+                )
+                .map(|_| ())
+            },
+        );
+        if self.menu.is_some() {
+            self.force_full = true;
         }
     }
 
@@ -2783,6 +2879,7 @@ impl CanvasApp {
     }
 
     fn set_panel(&mut self, panel: Option<Panel>) {
+        self.cancel_pan();
         let was_open = self.panel.is_some();
         self.prompt_composer.flush();
         self.file_picker = (panel == Some(Panel::Files))
@@ -2807,7 +2904,7 @@ impl CanvasApp {
         self.vt = ViewportTransform::new(term, self.caps.cell_px, self.panel.is_some(), scroll);
         self.doc.set_width(self.vt.text_w);
         self.clamp_scroll();
-        self.force_full = true;
+        self.cancel_pan();
     }
 
     pub fn resize(&mut self, term_w: u16, term_h: u16) {
@@ -2907,7 +3004,7 @@ impl CanvasApp {
                         .and_then(|at| self.focus_of_orig_path(at)),
                 });
                 (
-                    format!(" Comments ({})", self.docx.comments().len()),
+                    format!(" Comments ({}) [Edit]", self.docx.comments().len()),
                     bar(COMMENT_BAR).chain(rows).collect(),
                     Some(self.comment_selected + 1),
                 )
@@ -3089,7 +3186,14 @@ impl CanvasApp {
     }
 
     fn sidebar_click(&mut self, row: u16, column: u16) {
-        let (_, items, selected) = self.sidebar();
+        let (title, items, selected) = self.sidebar();
+        if row == 1
+            && self.panel == Some(Panel::Comments)
+            && title.width() <= usize::from(self.vt.sidebar_w)
+            && label_span(&title, "[Edit]").contains(&usize::from(column))
+        {
+            return self.comment_action("[Edit]");
+        }
         let Some(item) = usize::from(row)
             .checked_sub(2)
             .map(|i| i + self.sidebar_offset(items.len(), selected))
@@ -3120,9 +3224,13 @@ impl CanvasApp {
                     Some("[Rej]") => self.review(false, false),
                     Some("[All✓]") => self.review(true, true),
                     Some("[All✗]") => self.review(false, true),
-                    Some(button) if notes => self.note_action(button),
-                    Some(button) => self.comment_action(button),
-                    None => {}
+                    Some(button @ ("[+Fn]" | "[+En]" | "[Edit]" | "[Del]")) if notes => {
+                        self.note_action(button)
+                    }
+                    Some(button @ ("[+Add]" | "[Reply]" | "[Resolve]" | "[Del]")) => {
+                        self.comment_action(button)
+                    }
+                    _ => {}
                 };
             }
             Some(Panel::Notes) => self.note_selected = item - 1,
@@ -3409,6 +3517,13 @@ impl CanvasApp {
                     };
                     self.review_edit(edit, "Comment added".to_string(), "Comment");
                 }
+            }
+            (Some(Prompt::EditComment { id, text }), KeyCode::Enter) => {
+                self.review_edit(
+                    DocEdit::EditComment { id, text },
+                    "Comment updated".into(),
+                    "Edit",
+                );
             }
             (Some(Prompt::CommentReply { parent_id, text }), KeyCode::Enter) => {
                 if !text.trim().is_empty() {
@@ -3964,6 +4079,7 @@ impl CanvasApp {
             view_state: Some(view),
         };
         let mut app = Self::new(docx, launch, (self.vt.term_w, self.vt.term_h));
+        app.desktop_enabled = self.desktop_enabled;
         app.index = self.index.take();
         std::mem::swap(&mut app.clipboard, &mut self.clipboard);
         // The tracker knows which Kitty images are up; the first frame clears and resends them.
@@ -4005,6 +4121,9 @@ impl CanvasApp {
     /// or picker, else all of it into the text. A content control that has the keyboard takes
     /// none of it.
     pub fn paste(&mut self, text: &str) {
+        if self.menu.is_some() {
+            return;
+        }
         let line = text.split(['\r', '\n']).next().unwrap_or_default();
         if let Some(prompt) = &mut self.prompt {
             self.prompt_composer.flush();
@@ -4033,6 +4152,10 @@ impl CanvasApp {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if let Some(menu) = &mut self.menu {
+            let outcome = menu.state.handle_key(key);
+            return self.menu_result(outcome);
+        }
         if !is_actionable_key(key) {
             return;
         }
@@ -4139,6 +4262,11 @@ impl CanvasApp {
             KeyCode::Char('2') if alt => self.begin_watermark(),
             KeyCode::Char('q' | 'Q') if alt => self.begin_equation(),
             KeyCode::Char('4') if alt => self.next_sdt(1),
+            KeyCode::Char('p' | 'P')
+                if key.modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT =>
+            {
+                self.print()
+            }
             KeyCode::Char('p' | 'P') if alt => self.toggle_page_break(),
             KeyCode::Char('w' | 'W') if alt => self.toggle_panel(Panel::Stats),
             KeyCode::Char('b' | 'B') if alt => {
@@ -4173,6 +4301,7 @@ impl CanvasApp {
             KeyCode::F(9) => self.toggle_palette(),
             KeyCode::F(10) => self.reload_from_disk(),
             KeyCode::F(6) => {
+                self.cancel_pan();
                 self.end_composition();
                 self.format_painter = None;
                 self.exit = Some(ExitRequest::SwitchToText);
@@ -4386,7 +4515,260 @@ impl CanvasApp {
         }
     }
 
+    fn menu_area(&self) -> Rect {
+        Rect::new(0, 0, self.vt.term_w, self.vt.term_h)
+    }
+
+    fn canvas_target(&mut self, mouse: MouseEvent) -> Option<CanvasTarget> {
+        let (x, y) = self.cell_point(mouse.column, mouse.row)?;
+        let (focus, offset) = if let Some((layout, _)) = self.page_view() {
+            let hit = layout.hit_test_body(x, y, &self.doc.blocks)?;
+            (hit.focus, layout.hit_to_caret_offset(hit, &self.doc.blocks))
+        } else {
+            let block = self.doc.block_at_y(y)?;
+            let focus = self.doc.focus_at(block, x, y);
+            if matches!(focus, Focus::Image { .. }) {
+                return Some(CanvasTarget::Image(focus));
+            }
+            // Use the editor's tracked-markup mapping without moving the real selection.
+            let p = self.doc.para_at(focus)?;
+            let (editor, active) = (p.editor.clone(), self.doc.active);
+            let (x, y) = (x - p.x_left, y - p.y_top);
+            self.doc.act(focus, Action::Click { x, y });
+            self.doc.active = active;
+            let p = self.doc.para_at_mut(focus)?;
+            let offset = p.caret();
+            p.editor = editor;
+            (focus, Some(offset))
+        };
+        if matches!(focus, Focus::Image { .. }) {
+            return Some(CanvasTarget::Image(focus));
+        }
+        let offset = offset?;
+        let selected = self
+            .selected_slices()
+            .into_iter()
+            .any(|(at, start, end)| at == focus && (start..=end).contains(&offset));
+        Some(if selected {
+            CanvasTarget::Selection
+        } else {
+            CanvasTarget::Text(focus, offset)
+        })
+    }
+
+    fn sidebar_target(&self, row: u16) -> Option<CanvasTarget> {
+        let (_, items, selected) = self.sidebar();
+        let index = usize::from(row.checked_sub(2)?) + self.sidebar_offset(items.len(), selected);
+        let item = items.get(index)?;
+        if let Some(picker) = &self.file_picker {
+            let entries = picker.matches();
+            let entry = entries.get(index)?;
+            return Some(CanvasTarget::File(entry.path.clone(), entry.is_dir));
+        }
+        let index = match self.panel {
+            Some(Panel::Comments | Panel::Notes | Panel::Revisions) => index.checked_sub(1)?,
+            _ => index,
+        };
+        Some(CanvasTarget::Sidebar {
+            index,
+            jump: item.target,
+        })
+    }
+
+    fn context_menu(&mut self, mouse: MouseEvent, sidebar: bool) {
+        let target = if sidebar {
+            self.sidebar_target(mouse.row)
+        } else {
+            self.canvas_target(mouse)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let writable = !matches!(
+            self.lock(),
+            Some((ProtectionKind::ReadOnly | ProtectionKind::Forms, ..))
+        );
+        let write = |label| ContextMenuItem::new(label, None).with_enabled(writable);
+        let (title, items) = match target {
+            CanvasTarget::File(..) => ("File", vec![ContextMenuItem::new("Open", None)]),
+            CanvasTarget::Sidebar { jump, .. } => {
+                let mut items =
+                    vec![ContextMenuItem::new("Go to", None).with_enabled(jump.is_some())];
+                match self.panel {
+                    Some(Panel::Comments) => items.extend([
+                        write("Reply"),
+                        write("Edit comment"),
+                        write("Resolve / reopen"),
+                        write("Delete comment"),
+                    ]),
+                    Some(Panel::Revisions) => items.extend([write("Accept"), write("Reject")]),
+                    Some(Panel::Notes) => items.extend([write("Edit note"), write("Delete note")]),
+                    Some(Panel::Fonts(_) | Panel::Styles(_) | Panel::Palette(_)) => {
+                        items.push(ContextMenuItem::new("Choose", None))
+                    }
+                    _ => {}
+                }
+                ("Sidebar", items)
+            }
+            CanvasTarget::Image(_) => (
+                "Image",
+                vec![write("Enlarge"), write("Shrink"), write("Delete image")],
+            ),
+            CanvasTarget::Selection | CanvasTarget::Text(..) => {
+                let selected = matches!(target, CanvasTarget::Selection);
+                let focus = match target {
+                    CanvasTarget::Text(at, _) => at,
+                    _ => self.focus(),
+                };
+                let mut items = vec![
+                    ContextMenuItem::new("Copy", Some("Ctrl+C")).with_enabled(selected),
+                    ContextMenuItem::new("Cut", Some("Ctrl+X")).with_enabled(selected && writable),
+                    write("Paste"),
+                    ContextMenuItem::new("Select all", Some("Ctrl+A")),
+                    ContextMenuItem::separator(),
+                    write("Add comment"),
+                ];
+                if matches!(focus, Focus::Cell { .. }) {
+                    items.push(write("Table actions"));
+                    ("Table cell", items)
+                } else {
+                    ("Body text", items)
+                }
+            }
+        };
+        self.dragging = false;
+        self.cancel_pan();
+        self.menu = Some(ShellMenu::new(
+            target,
+            title,
+            mouse,
+            items,
+            self.path.is_some(),
+        ));
+    }
+
+    fn menu_result(&mut self, outcome: ContextMenuOutcome) {
+        if outcome == ContextMenuOutcome::Handled {
+            return;
+        }
+        self.force_full = true;
+        let (ContextMenuOutcome::Selected(i), Some(menu)) = (outcome, self.menu.take()) else {
+            return;
+        };
+        let item = &menu.state.items[i];
+        if !item.enabled {
+            return;
+        }
+        let action = item.label.as_str();
+        match action {
+            PRINT => return self.print(),
+            OPEN_APP => {
+                if let Some(status) = menu.open(
+                    self.desktop_enabled,
+                    self.path.as_deref(),
+                    &self.print_files,
+                ) {
+                    self.status = status;
+                }
+                return;
+            }
+            _ => {}
+        }
+        match menu.target {
+            None => return,
+            Some(CanvasTarget::File(path, is_dir)) => {
+                if is_dir {
+                    if let Some(p) = &mut self.file_picker {
+                        p.enter_dir(path);
+                    }
+                } else {
+                    self.request_open(path);
+                }
+                return;
+            }
+            Some(CanvasTarget::Sidebar { index, jump }) => {
+                match &mut self.panel {
+                    Some(Panel::Comments) => self.comment_selected = index,
+                    Some(Panel::Notes) => self.note_selected = index,
+                    Some(Panel::Revisions) => self.rev_selected = index,
+                    Some(Panel::Fonts(p)) => {
+                        p.selected = index;
+                        return self.pick_font();
+                    }
+                    Some(Panel::Styles(p)) => {
+                        p.selected = index;
+                        return self.pick_style();
+                    }
+                    Some(Panel::Palette(p)) => {
+                        p.selected = index;
+                        return self.pick_command();
+                    }
+                    _ => {}
+                }
+                return match action {
+                    "Go to" => {
+                        if let Some(to) = jump {
+                            self.jump_to_focus(to);
+                        }
+                    }
+                    "Reply" => self.comment_action("[Reply]"),
+                    "Edit comment" => self.comment_action("[Edit]"),
+                    "Resolve / reopen" => self.comment_action("[Resolve]"),
+                    "Delete comment" => self.comment_action("[Del]"),
+                    "Edit note" => self.note_action("[Edit]"),
+                    "Delete note" => self.note_action("[Del]"),
+                    "Accept" => self.review(true, false),
+                    "Reject" => self.review(false, false),
+                    _ => {}
+                };
+            }
+            Some(CanvasTarget::Image(at)) => self.set_focus(at),
+            Some(CanvasTarget::Text(at, offset)) => {
+                self.set_focus(at);
+                if let Some(p) = self.para_mut() {
+                    p.editor.set_selection(Selection::None);
+                    p.set_caret(offset);
+                }
+                self.sync_style();
+            }
+            Some(CanvasTarget::Selection) => {}
+        }
+        self.sdt = None;
+        match action {
+            "Copy" => self.copy(),
+            "Cut" => self.ctrl_key('x', false),
+            "Paste" => self.ctrl_key('v', false),
+            "Select all" => self.ctrl_key('a', false),
+            "Add comment" => self.begin_comment(),
+            "Table actions" => {
+                self.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT))
+            }
+            "Enlarge" => self.resize_selected_image(1.1),
+            "Shrink" => self.resize_selected_image(1.0 / 1.1),
+            "Delete image" => self.delete_forward(),
+            _ => {}
+        }
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if let Some(menu) = &self.menu {
+            return self.menu_result(menu.mouse(self.menu_area(), mouse));
+        }
+        if self.h_drag.is_dragging() {
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some(x) = self.h_drag.update(mouse.column) {
+                        self.scroll_x_px = x as i32;
+                    }
+                    return;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.h_drag.end();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if matches!(self.prompt, Some(Prompt::OpenConfirm(_))) {
             return;
         }
@@ -4405,7 +4787,38 @@ impl CanvasApp {
         let wheel = 3 * self.vt.cell_h as i32;
         let in_rows = mouse.row >= 1 && mouse.row <= self.vt.canvas_rows;
         let in_sidebar = in_rows && mouse.column < self.vt.sidebar_w;
+        if !self.modal() || (in_sidebar && self.prompt.is_none()) {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+                return self.context_menu(mouse, in_sidebar);
+            }
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                if let Some(bar) = self
+                    .horizontal_bar()
+                    .filter(|bar| bar.track.contains((mouse.column, mouse.row).into()))
+                {
+                    self.dragging = false;
+                    if let Some(x) = self
+                        .h_drag
+                        .handle_click(0, bar.as_transposed(), mouse.column)
+                    {
+                        self.scroll_x_px = x as i32;
+                    }
+                    return;
+                }
+            }
+        }
         match mouse.kind {
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                if !in_sidebar && self.view_mode == ViewMode::Paginated =>
+            {
+                let step = self.vt.cell_w as i32 * 3;
+                self.scroll_x_px += if mouse.kind == MouseEventKind::ScrollLeft {
+                    -step
+                } else {
+                    step
+                };
+                self.clamp_scroll();
+            }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = mouse.kind == MouseEventKind::ScrollDown;
                 if in_sidebar {
@@ -4484,7 +4897,10 @@ impl CanvasApp {
                         // A press beside the text paints nothing and keeps the painter armed.
                         self.dragging = false;
                     }
-                    if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+                    if on_text
+                        && self.image.is_none()
+                        && mouse.modifiers.contains(KeyModifiers::CONTROL)
+                    {
                         self.follow_link();
                     }
                 }
@@ -4606,6 +5022,9 @@ impl CanvasApp {
             Some(Prompt::Comment(text)) => {
                 format!(" Comment: {text}_   (Enter add · Esc cancel)")
             }
+            Some(Prompt::EditComment { text, .. }) => {
+                format!(" Edit comment: {text}_   (Enter save · Esc cancel)")
+            }
             Some(Prompt::CommentReply { text, .. }) => {
                 format!(" Reply: {text}_   (Enter add · Esc cancel)")
             }
@@ -4692,6 +5111,7 @@ impl CanvasApp {
     /// Paints the canvas as it is now, in the view and on the paper that are on, and returns
     /// its pixels: `vt.px_w` x `vt.px_h` of RGBA.
     pub fn paint(&mut self) -> &[u8] {
+        let view = self.print_view();
         let vt = self.vt;
         let show_caret = !self.modal();
         let focus = self.focus();
@@ -4705,7 +5125,7 @@ impl CanvasApp {
             .sdt
             .is_some_and(|idx| self.sdt_host(idx).is_none_or(|host| host == focus));
         let caret = show_caret && self.sdt.is_none();
-        match (self.print_view(), &self.paginated) {
+        match (view, &self.paginated) {
             (Some(view), Some(layout)) => render::paint_paginated_canvas(
                 layout,
                 &mut self.doc,
@@ -4740,11 +5160,58 @@ impl CanvasApp {
         &self.cur_rgba
     }
 
+    // Terminal graphics can cover even freshly written cells. While the menu is open,
+    // send only the four disjoint pieces around it. The document cannot change under it.
+    fn emit_around_menu(&mut self, out: &mut impl Write, popup: Rect) -> Result<()> {
+        let vt = self.vt;
+        let canvas = Rect::new(vt.canvas_col0, 1, vt.canvas_cols, vt.canvas_rows);
+        let pieces = outside_popup(canvas, popup);
+        let (cw, ch) = (vt.cell_w as usize, vt.cell_h as usize);
+        for (i, r) in pieces.into_iter().filter(|r| !r.is_empty()).enumerate() {
+            let x = usize::from(r.x - canvas.x) * cw;
+            let y = usize::from(r.y - canvas.y) * ch;
+            let w = usize::from(r.width) * cw;
+            let h = usize::from(r.height) * ch;
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for row in y..y + h {
+                let start = (row * vt.px_w as usize + x) * 4;
+                rgba.extend_from_slice(&self.cur_rgba[start..start + w * 4]);
+            }
+            let (w, h) = (w as u32, h as u32);
+            let payload = match self.caps.protocol {
+                TerminalImageProtocol::Kitty => {
+                    self.tracker.mark_kitty_used();
+                    encode_kitty_band_rgba(
+                        &rgba,
+                        w,
+                        h,
+                        r.width,
+                        r.height,
+                        KITTY_BAND_ID_BASE + i as u32,
+                    )?
+                }
+                TerminalImageProtocol::Sixel => {
+                    let safe_h =
+                        bitefoundry_media::compute_sixel_safe_pixel_height(r.height, ch as u16);
+                    encode_sixel_rgba(&rgba[..safe_h as usize * w as usize * 4], w, safe_h)
+                }
+                _ => encode_iterm2_rgba(&rgba, w, h, r.width, r.height)?,
+            };
+            write!(out, "\x1b[{};{}H{payload}", r.y + 1, r.x + 1)?;
+        }
+        Ok(())
+    }
+
     /// Paints one frame: native toolbar, status bar and sidebar cells, then the changed canvas
     /// pixels, then the hardware cursor at the caret.
     pub fn emit_frame<W: Write>(&mut self, out: &mut W) -> Result<()> {
+        let started = Instant::now();
+        let show_caret = !self.modal();
+        self.paint();
+        self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.0;
         let vt = self.vt;
-        if std::mem::take(&mut self.force_full) {
+        let repaint = std::mem::take(&mut self.force_full);
+        if repaint {
             // Old pixels sit at a stale position or size: drop them and repaint everything.
             if self.tracker.was_kitty_used() {
                 out.write_all(kitty_cleanup_sequence())?;
@@ -4752,11 +5219,7 @@ impl CanvasApp {
             out.write_all(b"\x1b[2J")?;
             self.prev_rgba.clear();
         }
-        let started = Instant::now();
-        let show_caret = !self.modal();
-        self.paint();
         let palette = PaperPalette::of(self.dark_paper);
-        self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.0;
 
         render::write_cells(out, (0, 0), vt.term_w, TOOLBAR, &self.toolbar_text())?;
         let status_row = vt.term_h.saturating_sub(1);
@@ -4779,7 +5242,31 @@ impl CanvasApp {
 
         let started = Instant::now();
         let geom = vt.band_geom();
-        if self.caps.protocol == TerminalImageProtocol::Sixel {
+        if let Some(bar) = self.horizontal_bar() {
+            let mut buf = Buffer::empty(bar.track);
+            render_horizontal_scrollbar(
+                &mut buf,
+                bar,
+                Style::default(),
+                Style::default(),
+                ScrollbarStyle::TrackAndThumb,
+            );
+            write_chrome(out, &buf, bar.track)?;
+        }
+        if let Some(menu) = &self.menu {
+            let area = self.menu_area();
+            let mut buf = Buffer::empty(area);
+            let popup = render_context_menu(
+                &mut buf,
+                area,
+                &menu.state,
+                &SemanticStyles::new(editorial_dark()),
+            );
+            if repaint {
+                self.emit_around_menu(out, popup)?;
+            }
+            write_chrome(out, &buf, popup)?;
+        } else if self.caps.protocol == TerminalImageProtocol::Sixel {
             let strip = compute_dirty_sixel_strip(&self.cur_rgba, &self.prev_rgba, geom)?;
             self.stats.dirty_rows = strip.map_or(0, |s| s.rows);
             if let Some(strip) = strip {
@@ -4838,6 +5325,50 @@ impl CanvasApp {
         flush_kitty_cleanup_if_used(out, self.tracker.was_kitty_used())?;
         out.flush()
     }
+}
+
+fn outside_popup(canvas: Rect, popup: Rect) -> [Rect; 4] {
+    let cut = canvas.intersection(popup);
+    if cut.is_empty() {
+        return [canvas, Rect::ZERO, Rect::ZERO, Rect::ZERO];
+    }
+    [
+        Rect::new(canvas.x, canvas.y, canvas.width, cut.y - canvas.y),
+        Rect::new(canvas.x, cut.y, cut.x - canvas.x, cut.height),
+        Rect::new(cut.right(), cut.y, canvas.right() - cut.right(), cut.height),
+        Rect::new(
+            canvas.x,
+            cut.bottom(),
+            canvas.width,
+            canvas.bottom() - cut.bottom(),
+        ),
+    ]
+}
+
+fn write_chrome(out: &mut impl Write, buf: &Buffer, rect: Rect) -> io::Result<()> {
+    use bitefoundry_media::color_to_rgb;
+    for y in rect.y..rect.bottom() {
+        let mut x = rect.x;
+        while x < rect.right() {
+            let first = &buf[(x, y)];
+            let start = x;
+            let mut text = String::new();
+            while x < rect.right() {
+                let cell = &buf[(x, y)];
+                if (cell.bg, cell.fg) != (first.bg, first.fg) {
+                    break;
+                }
+                text.push_str(cell.symbol());
+                x += 1;
+            }
+            let colors = (
+                color_to_rgb(first.bg, TOOLBAR.0),
+                color_to_rgb(first.fg, TOOLBAR.1),
+            );
+            render::write_cells(out, (start, y), x - start, colors, &text)?;
+        }
+    }
+    Ok(())
 }
 
 /// Terminal columns of the indicator that starts at the last `label` in a toolbar or status
@@ -5004,6 +5535,7 @@ pub fn run_canvas_with_index(
     let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
     let mut app = CanvasApp::new(doc, launch, crossterm::terminal::size()?);
     app.set_index(index);
+    app.desktop_enabled = true;
     app.enable_os_clipboard();
     let mut out = BufWriter::with_capacity(256 * 1024, io::stdout());
     while app.exit.is_none() {
@@ -5035,4 +5567,332 @@ pub fn run_canvas_with_index(
     }
     app.leave(&mut out)?;
     Ok(app.into_exit())
+}
+
+#[cfg(test)]
+mod shell_ux {
+    use super::*;
+    use MouseButton::{Left, Right};
+    use MouseEventKind::{Down, Drag, Up};
+    use TerminalImageProtocol::{ITerm2, Kitty, Sixel};
+
+    fn app() -> CanvasApp {
+        CanvasApp::new(
+            DocxDocument::create_blank().unwrap(),
+            CanvasLaunch {
+                path: None,
+                author: "tester".into(),
+                caps: TerminalGraphicsCaps {
+                    protocol: Kitty,
+                    cell_px: (8, 16),
+                    cell_px_exact: true,
+                },
+                pending_edits: vec![],
+                hangul_mode: false,
+                dirty: false,
+                view_state: None,
+            },
+            (80, 28),
+        )
+    }
+
+    fn mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn choose(app: &mut CanvasApp, label: &str) {
+        let menu = &app.menu.as_ref().unwrap().state;
+        let (r, _) = menu
+            .item_hit_rects(app.menu_area())
+            .into_iter()
+            .find(|(_, i)| menu.items[*i].label == label)
+            .unwrap();
+        app.handle_mouse(mouse(Down(Left), (r.x, r.y)));
+    }
+
+    fn frame(app: &mut CanvasApp) -> String {
+        let mut bytes = vec![];
+        app.emit_frame(&mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn print_chord_and_document_replacement_keep_desktop_opt_in() {
+        let mut a = app();
+        assert!(!a.desktop_enabled);
+        a.paste("unsaved draft");
+        a.set_hyperlink("https://example.org/");
+        a.follow_link();
+        assert_eq!(a.status, "Link: https://example.org/");
+        a.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(matches!(a.prompt, Some(Prompt::ExportPdf(_))));
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
+        for ch in ['P', 'p'] {
+            let before = a.para().unwrap().page_break_before;
+            a.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT));
+            assert_ne!(a.para().unwrap().page_break_before, before);
+        }
+        assert!(a.print_files.is_empty());
+        a.handle_mouse(mouse(Down(Right), a.caret_cell().unwrap()));
+        choose(&mut a, OPEN_APP);
+        assert!(a.menu.is_some());
+        choose(&mut a, PRINT);
+        assert_eq!(a.print_files.len(), 1);
+        let pdf = a.print_files[0].to_path_buf();
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
+        assert!(a.dirty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.docx");
+        a.save(path.clone());
+        a.handle_mouse(mouse(Down(Right), a.caret_cell().unwrap()));
+        choose(&mut a, OPEN_APP);
+        assert!(a.status.contains("saved.docx"));
+        a.desktop_enabled = true;
+        a.open_file(path.clone());
+        assert!(a.desktop_enabled && !pdf.exists());
+        a.desktop_enabled = false;
+        for ch in ['p', 'P'] {
+            a.handle_key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+            ));
+        }
+        assert_eq!(a.print_files.len(), 2);
+        let files: Vec<_> = a.print_files.iter().map(|p| p.to_path_buf()).collect();
+        a.desktop_enabled = true;
+        a.handle_key(KeyEvent::from(KeyCode::F(10)));
+        assert!(a.desktop_enabled && files.iter().all(|p| !p.exists()));
+        a.desktop_enabled = false;
+        a.print();
+        let last = a.print_files[0].to_path_buf();
+        drop(a);
+        assert!(!last.exists());
+    }
+
+    #[test]
+    fn paginated_margin_does_not_launch_the_link_under_the_old_caret() {
+        let mut a = app();
+        a.paste("link");
+        a.set_hyperlink("https://example.org/");
+        a.toggle_view();
+        a.status.clear();
+        let mut click = mouse(Down(Left), (0, 1));
+        click.modifiers = KeyModifiers::CONTROL;
+        a.handle_mouse(click);
+        assert!(a.status.is_empty());
+    }
+
+    #[test]
+    fn popup_preserves_selection_consumes_input_and_repaints_every_protocol() {
+        for (protocol, signature) in [
+            (Kitty, "\x1b_Gf=100"),
+            (Sixel, "\x1bP"),
+            (ITerm2, "\x1b]1337;"),
+        ] {
+            let mut a = app();
+            a.caps.protocol = protocol;
+            a.paste("select these words");
+            a.ctrl_key('a', false);
+            let ranges = a.selected_slices();
+            let p = a.para().unwrap();
+            let point = a.vt.doc_to_cell(p.x_left + 20, p.y_top + 8).unwrap();
+            assert!(frame(&mut a).contains(signature));
+            let mut right = mouse(Down(Right), point);
+            right.modifiers = KeyModifiers::CONTROL;
+            a.handle_mouse(right);
+            assert!(a.force_full && !a.dragging && a.last_click.is_none());
+            assert_eq!(a.selected_slices(), ranges);
+            let popup = a.menu.as_ref().unwrap().state.popup_rect(a.menu_area());
+            let canvas = Rect::new(0, 1, 80, 26);
+            let pieces = outside_popup(canvas, popup);
+            assert!(pieces.iter().all(|r| r.intersection(popup).is_empty()));
+            assert_eq!(
+                pieces.iter().map(|r| r.area()).sum::<u32>() + popup.intersection(canvas).area(),
+                canvas.area()
+            );
+            let open = frame(&mut a);
+            assert!(open.contains("Copy") && open.contains(OPEN_APP) && open.contains("\x1b[2J"));
+            assert_eq!(
+                open.matches(signature).count(),
+                pieces.iter().filter(|r| !r.is_empty()).count()
+            );
+            if protocol == Kitty {
+                assert!(open.as_bytes().starts_with(kitty_cleanup_sequence()));
+            }
+            a.handle_event(Event::Paste("ignored".into()));
+            a.handle_key(KeyEvent::from(KeyCode::F(6)));
+            a.handle_mouse(mouse(Drag(Left), (0, 15)));
+            a.handle_mouse(mouse(MouseEventKind::ScrollDown, (0, 10)));
+            assert_eq!(a.selected_slices(), ranges);
+            assert!(a.exit.is_none() && a.menu.is_some());
+            assert!(!frame(&mut a).contains(signature));
+            a.resize(45, 16);
+            assert!(a.force_full);
+            assert!(frame(&mut a).contains("Copy"));
+            a.handle_key(KeyEvent::from(KeyCode::Esc));
+            assert!(a.force_full && a.menu.is_none());
+            let restored = frame(&mut a);
+            assert!(
+                restored.contains(signature)
+                    && restored.contains("\x1b[2J")
+                    && !restored.contains(OPEN_APP)
+            );
+            a.handle_mouse(right);
+            a.handle_mouse(mouse(Down(Left), (0, 0)));
+            assert!(a.menu.is_none() && a.force_full && a.panel.is_none());
+            a.handle_mouse(right);
+            choose(&mut a, "Copy");
+            assert!(a.status.starts_with("Copied"));
+        }
+    }
+
+    #[test]
+    fn right_click_freezes_table_and_image_without_selecting_them() {
+        let mut a = app();
+        a.apply_semantic_edit(DocEdit::InsertTable {
+            after_path: Some("/body/p[1]".into()),
+            rows: 2,
+            cols: 2,
+        })
+        .unwrap();
+        let table = a.doc.table(1).unwrap();
+        let (x, w) = table.cell_span(1, 1);
+        let y = table.y_top + table.row_ys[1] + table.row_hs[1] / 2;
+        let point = a.vt.doc_to_cell(x + w / 2, y).unwrap();
+        let before = a.focus();
+        a.handle_mouse(mouse(Down(Right), point));
+        assert_eq!(a.focus(), before);
+        choose(&mut a, "Table actions");
+        assert!(matches!(a.focus(), Focus::Cell { row: 1, col: 1, .. }));
+        assert_eq!(a.prompt, Some(Prompt::TableAction));
+        let mut a = app();
+        a.apply_semantic_edit(DocEdit::InsertImage {
+            after_path: Some("/body/p[1]".into()),
+            image_bytes: bitefoundry_media::encode_png_rgba_fast(&[255; 16], 2, 2).unwrap(),
+            extension: "png".into(),
+            width_emu: Some(600000),
+            height_emu: Some(400000),
+            alt_name: None,
+        })
+        .unwrap();
+        let p = a.doc.para(1).unwrap();
+        let (x, y, w, h) = p.images[0].rect;
+        let point =
+            a.vt.doc_to_cell(p.x_left + x + w / 2, p.y_top + y + h / 2)
+                .unwrap();
+        a.handle_mouse(mouse(Down(Right), point));
+        assert!(a.image.is_none());
+        assert!(matches!(
+            a.menu.as_ref().unwrap().target,
+            Some(CanvasTarget::Image(_))
+        ));
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(a.doc.para(1).unwrap().images.len(), 1);
+    }
+
+    #[test]
+    fn sidebar_menu_edits_the_reply_and_unknown_buttons_never_delete() {
+        let mut a = app();
+        a.paste("thread");
+        a.apply_semantic_edit(DocEdit::AddComment {
+            start_path: "/body/p[1]".into(),
+            start_char: None,
+            end_path: None,
+            end_char: None,
+            text: "question".into(),
+        })
+        .unwrap();
+        let root = a.docx.comments()[0].id.clone();
+        a.apply_semantic_edit(DocEdit::ReplyComment {
+            parent_id: root,
+            text: "response".into(),
+        })
+        .unwrap();
+        let reply = a.threads()[1].id.clone();
+        a.set_panel(Some(Panel::Comments));
+        a.comment_selected = 0;
+        a.handle_mouse(mouse(Down(Right), (2, 4)));
+        a.handle_mouse(mouse(MouseEventKind::ScrollDown, (2, 4)));
+        assert_eq!(a.comment_selected, 0);
+        choose(&mut a, "Edit comment");
+        assert!(matches!(&a.prompt,Some(Prompt::EditComment{id,..}) if *id==reply));
+        a.paste(" updated");
+        a.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(a.threads()[1].text, "response updated");
+        let title = a.sidebar().0;
+        a.sidebar_click(1, label_span(&title, "[Edit]").start as u16);
+        assert!(matches!(&a.prompt,Some(Prompt::EditComment{id,..}) if *id==reply));
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
+        a.comment_action("[unknown]");
+        assert_eq!(a.docx.comments().len(), 2);
+        a.apply_semantic_edit(DocEdit::AddNote {
+            kind: NoteKind::Footnote,
+            path: "/body/p[1]".into(),
+            at_char: Some(2),
+            text: "kept".into(),
+        })
+        .unwrap();
+        a.note_action("[unknown]");
+        assert_eq!(a.docx.notes().len(), 1);
+    }
+
+    fn grab(a: &mut CanvasApp) {
+        let bar = a.horizontal_bar().unwrap();
+        a.handle_mouse(mouse(Down(Left), (bar.thumb_left, bar.track.y)));
+        assert!(a.h_drag.is_dragging());
+    }
+
+    #[test]
+    fn paginated_bar_reserves_one_row_and_cancels_on_geometry_or_shell_changes() {
+        let mut a = app();
+        let full = a.vt;
+        assert!(a.horizontal_bar().is_none());
+        a.toggle_view();
+        assert!(a.page_view().unwrap().1.max_scroll_x > 0);
+        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (26, 416));
+        assert!(a.horizontal_bar().is_none());
+        a.set_zoom(150);
+        let bar = a.horizontal_bar().unwrap();
+        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (25, 400));
+        assert_eq!(a.page_view().unwrap().1.vt, a.vt);
+        assert_eq!(a.paint().len(), 640 * 400 * 4);
+        assert!(frame(&mut a).contains('━'));
+        assert!(a.vt.cell_to_canvas(0, bar.track.y).is_none());
+        a.handle_mouse(mouse(Down(Left), (79, bar.track.y)));
+        let moved = a.scroll_x_px;
+        assert!(moved > 0 && !a.dragging);
+        a.handle_mouse(mouse(MouseEventKind::ScrollLeft, (0, 1)));
+        assert!(a.scroll_x_px < moved);
+        a.handle_mouse(mouse(MouseEventKind::ScrollRight, (0, 1)));
+        assert_eq!(a.scroll_x_px, moved);
+        grab(&mut a);
+        a.handle_mouse(mouse(Drag(Left), (0, bar.track.y)));
+        a.handle_mouse(mouse(Up(Left), (0, bar.track.y)));
+        assert_eq!(a.scroll_x_px, 0);
+        assert!(!a.h_drag.is_dragging());
+        grab(&mut a);
+        a.set_zoom(125);
+        assert!(!a.h_drag.is_dragging() && a.force_full);
+        grab(&mut a);
+        a.resize(200, 28);
+        assert!(!a.h_drag.is_dragging() && a.horizontal_bar().is_none());
+        assert_eq!(a.vt.px_h, full.px_h);
+        a.resize(80, 28);
+        grab(&mut a);
+        a.set_panel(Some(Panel::Notes));
+        assert!(!a.h_drag.is_dragging());
+        grab(&mut a);
+        a.toggle_view();
+        assert!(a.horizontal_bar().is_none() && !a.h_drag.is_dragging());
+        assert_eq!(a.vt.px_h, full.px_h);
+        a.toggle_view();
+        grab(&mut a);
+        a.handle_key(KeyEvent::from(KeyCode::F(6)));
+        assert!(!a.h_drag.is_dragging() && a.force_full);
+    }
 }
