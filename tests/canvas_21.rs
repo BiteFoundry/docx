@@ -281,6 +281,7 @@ fn highlight_vert_align_indent_and_line_spacing_lay_out_paint_diff_and_undo() {
     let subscript = paint(&mut app);
     assert!(plain != superscript && superscript != subscript && plain != subscript);
     // v0.2.2: `Ctrl+Shift+<` / `>` resize as in Word; `Ctrl+=` / `Ctrl+Shift+=` are sub / super.
+    app.legacy_ctrl_equals_subscript = true;
     press(&mut app, KeyCode::Char('='), CTRL);
     assert_eq!(first(&app).vert_align, None);
     press(&mut app, KeyCode::Char('='), CTRL | SHIFT);

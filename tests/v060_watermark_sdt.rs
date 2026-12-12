@@ -705,7 +705,7 @@ async fn a_watermark_is_set_replaced_and_cleared_the_same_over_cli_mcp_and_http(
 #[test]
 fn alt_2_sets_and_clears_the_watermark_with_undo_and_paints_it_on_the_sheet() {
     let mut app = open_form("");
-    press(&mut app, KeyCode::Char('v'), ALT);
+    assert!(app.page_view().is_some());
     let plain = app.paint().to_vec();
     let place = (app.focus(), app.caret());
 

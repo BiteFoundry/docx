@@ -46,7 +46,10 @@ fn launch_with(
         pending_edits: edits,
         hangul_mode: false,
         dirty,
-        view_state: None,
+        view_state: Some(docx_cli::canvas::CanvasViewState {
+            view_mode: docx_cli::canvas::ViewMode::Continuous,
+            ..Default::default()
+        }),
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -411,8 +414,8 @@ fn all_markup_draws_cell_revisions_and_the_review_panels_jump_into_the_cell() {
         assert_eq!(app.focus(), Focus::Paragraph(0));
         press(&mut app, KeyCode::Char(key), ALT);
         assert_eq!(app.panel, Some(panel));
-        // Row 2 holds the buttons; the first comment or revision is below it.
-        click(&mut app, 5, 3);
+        // Row 3 holds the buttons; the first comment or revision is below it.
+        click(&mut app, 9, 4);
         assert_eq!(app.focus(), target);
         press(&mut app, KeyCode::Char(key), ALT);
         assert_eq!(app.panel, None);

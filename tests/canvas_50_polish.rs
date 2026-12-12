@@ -42,7 +42,10 @@ fn launch(doc: DocxDocument, view_state: Option<CanvasViewState>) -> CanvasApp {
         pending_edits: Vec::new(),
         hangul_mode: false,
         dirty: false,
-        view_state,
+        view_state: view_state.or(Some(docx_cli::canvas::CanvasViewState {
+            view_mode: docx_cli::canvas::ViewMode::Continuous,
+            ..Default::default()
+        })),
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -295,7 +298,7 @@ fn alt_d_paints_dark_paper_in_both_views_and_keeps_the_colours_of_the_document()
     // The whole canvas is sent once, and an idle frame after it sends nothing.
     let repainted = frame(&mut app);
     assert!(
-        repainted.contains("\x1b[2;1H\x1bP"),
+        repainted.contains("\x1b[4;5H\x1bP"),
         "the canvas is repainted from its top"
     );
     assert!(
@@ -383,7 +386,7 @@ fn f8_marks_spaces_tabs_breaks_and_paragraph_ends_without_moving_the_text() {
     assert!(app.show_invisibles);
     assert_eq!(app.status, "Invisibles: on");
     assert!(
-        frame(&mut app).contains("\x1b[2;1H\x1bP"),
+        frame(&mut app).contains("\x1b[4;5H\x1bP"),
         "the canvas is repainted"
     );
     assert!(
@@ -781,8 +784,8 @@ fn page_cells(app: &mut CanvasApp) -> Vec<((u16, u16), (i32, i32))> {
     let (layout, view) = app.page_view().expect("the pages are laid out");
     let bottom = layout.pages[0].height_px;
     let mut cells = Vec::new();
-    for row in 1..=app.vt.canvas_rows {
-        for column in 0..app.vt.term_w {
+    for row in app.layout.doc.y..app.layout.doc.bottom() {
+        for column in app.layout.doc.x..app.layout.doc.right() {
             let (px, py) = app.vt.cell_to_canvas(column, row).unwrap();
             let (x, y) = view.to_doc(px, py);
             if (0..layout.max_page_w_px).contains(&x) && (0..bottom).contains(&y) {
@@ -798,6 +801,7 @@ fn a_click_on_a_header_of_the_print_view_edits_the_header_of_that_section() {
     let mut app = launch(two_sections(), None);
     assert_eq!(headers(app.docx()), ["Chapter one", "Chapter two"]);
     press(&mut app, KeyCode::Char('v'), ALT);
+    click(&mut app, (109, 30));
     let cells = page_cells(&mut app);
     let (layout, _) = app.page_view().unwrap();
     assert_eq!(layout.pages.len(), 2);
@@ -832,9 +836,15 @@ fn a_click_on_a_header_of_the_print_view_edits_the_header_of_that_section() {
     for outside in [Some(above), margin.copied()].into_iter().flatten() {
         click(&mut app, outside);
         assert_eq!(app.prompt, None, "click at {outside:?}");
-        assert_eq!((app.focus(), app.caret()), caret, "click at {outside:?}");
+        assert_eq!(
+            (app.focus(), app.caret()),
+            (Focus::Paragraph(0), 0),
+            "click at {outside:?}"
+        );
     }
 
+    click(&mut app, in_body);
+    assert_eq!((app.focus(), app.caret()), caret);
     // The header opens its prompt; the body keeps its caret and no drag starts.
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), on_header);
     assert_eq!(

@@ -480,6 +480,7 @@ fn paragraph_shading_run_shading_and_highlight_are_three_fills() {
     let above = vt.doc_to_canvas(p.x_left + 1, body_para(&doc, 0).y_top + 1);
     for dark_paper in [false, true] {
         let look = CanvasLook {
+            editing_story: None,
             dark_paper,
             show_invisibles: false,
         };

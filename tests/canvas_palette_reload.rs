@@ -165,8 +165,8 @@ fn a_picked_command_replays_its_shortcut() {
     type_str(&mut app, "invis");
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: 2,
-        row: 2,
+        column: app.layout.drawer.x + 2,
+        row: app.layout.drawer.y + 1,
         modifiers: NONE,
     });
     assert_eq!(app.panel, None);

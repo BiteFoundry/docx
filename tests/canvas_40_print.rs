@@ -38,7 +38,10 @@ fn launch(
         pending_edits: Vec::new(),
         hangul_mode: false,
         dirty: false,
-        view_state,
+        view_state: view_state.or(Some(docx_cli::canvas::CanvasViewState {
+            view_mode: docx_cli::canvas::ViewMode::Continuous,
+            ..Default::default()
+        })),
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -154,7 +157,7 @@ fn click(app: &mut CanvasApp, column: u16, row: u16) {
 /// Clicks `button` of the action bar on the second row of the notes panel.
 fn click_button(app: &mut CanvasApp, button: &str) {
     let before = &NOTE_BAR[..NOTE_BAR.find(button).unwrap()];
-    click(app, before.chars().count() as u16 + 1, 2);
+    click(app, before.chars().count() as u16 + 5, 3);
 }
 
 fn frame(app: &mut CanvasApp) -> String {
@@ -213,7 +216,7 @@ fn export_to(app: &mut CanvasApp, path: &Path) {
 #[test]
 fn the_print_view_its_zoom_and_its_scroll_survive_a_switch_to_the_text_view() {
     let mut app = launch(two_pages(), None, None);
-    assert_eq!((app.view_mode, app.zoom_pct), (ViewMode::Continuous, 100));
+    assert_eq!((app.view_mode, app.zoom_pct()), (ViewMode::Continuous, 100));
 
     press(&mut app, KeyCode::Char('v'), ALT);
     assert_eq!(app.view_mode, ViewMode::Paginated);
@@ -225,8 +228,9 @@ fn the_print_view_its_zoom_and_its_scroll_survive_a_switch_to_the_text_view() {
     );
 
     press(&mut app, KeyCode::Char('='), ALT);
+    press(&mut app, KeyCode::Char('='), ALT);
     press(&mut app, KeyCode::Char('+'), ALT | SHIFT);
-    assert_eq!(app.zoom_pct, 150);
+    assert_eq!(app.zoom_pct(), 150);
     // At 150 % the page is wider than the canvas, so it pans; and the view follows the caret to
     // page two.
     press(&mut app, KeyCode::End, CTRL);
@@ -258,7 +262,7 @@ fn the_print_view_its_zoom_and_its_scroll_survive_a_switch_to_the_text_view() {
         panic!("F6 switches to the text view");
     };
     let app = launch(doc, path, Some(view_state));
-    assert_eq!((app.view_mode, app.zoom_pct), (ViewMode::Paginated, 150));
+    assert_eq!((app.view_mode, app.zoom_pct()), (ViewMode::Paginated, 150));
     let after = (
         app.focus(),
         app.caret(),
@@ -278,21 +282,21 @@ fn press_toggle_back(mut app: CanvasApp) {
 }
 
 #[test]
-fn zoom_stops_at_its_ends_and_resets_and_ctrl_equals_is_still_subscript() {
+fn zoom_stops_at_its_ends_and_resets_and_legacy_ctrl_equals_is_subscript() {
     let mut app = launch(two_pages(), None, None);
     press(&mut app, KeyCode::Char('v'), ALT);
     let mut seen = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..6 {
         press(&mut app, KeyCode::Char('-'), ALT);
-        seen.push(app.zoom_pct);
+        seen.push(app.zoom_pct());
     }
-    assert_eq!(seen, [90, 75, 75, 75]);
+    assert_eq!(seen, [90, 75, 67, 50, 50, 50]);
     seen.clear();
-    for _ in 0..7 {
+    for _ in 0..11 {
         press(&mut app, KeyCode::Char('='), ALT);
-        seen.push(app.zoom_pct);
+        seen.push(app.zoom_pct());
     }
-    assert_eq!(seen, [90, 100, 125, 150, 200, 200, 200]);
+    assert_eq!(seen, [67, 75, 90, 100, 110, 125, 150, 175, 200, 200, 200]);
 
     // The page is wider than the canvas: it pans, but no further than its right edge.
     for _ in 0..200 {
@@ -304,18 +308,19 @@ fn zoom_stops_at_its_ends_and_resets_and_ctrl_equals_is_still_subscript() {
     assert_eq!(app.scroll_x_px, 794 * 2 + 32 - app.vt.px_w as i32 - 40);
 
     press(&mut app, KeyCode::Char('0'), ALT);
-    assert_eq!((app.zoom_pct, app.scroll_x_px), (100, 0));
+    assert_eq!((app.zoom_pct(), app.scroll_x_px), (100, 0));
     // A page that fits is centred and does not pan.
     press(&mut app, KeyCode::Right, ALT);
     assert_eq!(app.scroll_x_px, 0);
 
+    app.legacy_ctrl_equals_subscript = true;
     press(&mut app, KeyCode::Char('='), CTRL);
     assert_eq!(app.style.vert_align, Some(VertAlign::Subscript));
-    assert_eq!(app.zoom_pct, 100);
+    assert_eq!(app.zoom_pct(), 100);
 }
 
 #[test]
-fn the_pages_paint_and_a_click_outside_the_body_text_moves_nothing() {
+fn page_clicks_distinguish_blank_paper_from_desk() {
     let mut app = launch(two_pages(), None, None);
     let continuous = frame(&mut app);
     press(&mut app, KeyCode::Char('v'), ALT);
@@ -334,33 +339,41 @@ fn the_pages_paint_and_a_click_outside_the_body_text_moves_nothing() {
         "an unchanged view sends no pixels"
     );
 
-    // The sheet is 794 px wide, centred in the 1100 px canvas, 16 px down: its body text starts
-    // 96 px in, at column 25, and after an empty paragraph the second one is on row 8.
-    click(&mut app, 30, 8);
+    click(&mut app, 109, 30);
+    assert_eq!(app.vt.scroll_y_px, 0);
+    // The sheet is 794 px wide, centred in the 1050 px canvas, 16 px down: its body text starts
+    // 96 px in, at column 26, and after an empty paragraph the second one is on row 10.
+    click(&mut app, 31, 10);
     let second = (app.focus(), app.caret());
     assert_eq!(second.0, Focus::Paragraph(1));
     assert!(second.1 > 0, "the click put the caret in the text");
-    click(&mut app, 30, 9);
+    click(&mut app, 31, 11);
     let third = (app.focus(), app.caret());
     assert_eq!(third.0, Focus::Paragraph(2));
 
     // The gap above the page, the desk beside it, the header and the left margin.
-    for (column, row) in [(50, 1), (2, 9), (40, 3), (18, 8)] {
+    for (column, row) in [(50, 3), (6, 11)] {
         click(&mut app, column, row);
         assert_eq!((app.focus(), app.caret()), third, "click at {column},{row}");
     }
 
+    let unchanged = texts(&app);
+    click(&mut app, 40, 5);
+    assert_eq!((app.focus(), app.caret()), (Focus::Paragraph(0), 0));
+    click(&mut app, 18, 10);
+    assert_eq!((app.focus(), app.caret()), (Focus::Paragraph(1), 0));
+    assert_eq!(texts(&app), unchanged);
     // A drag from the second paragraph into the third selects across them.
-    click(&mut app, 34, 9);
+    click(&mut app, 35, 11);
     assert_eq!(app.focus(), Focus::Paragraph(2));
     let end_offset = app.caret();
     let before = texts(&app);
     assert!(second.1 > 0 && second.1 < before[1].len());
     assert!(end_offset > 0 && end_offset < before[2].len());
     let expected = format!("{}x{}", &before[1][..second.1], &before[2][end_offset..]);
-    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 30, 8);
-    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 34, 9);
-    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 34, 9);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 31, 10);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 35, 11);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 35, 11);
     press(&mut app, KeyCode::Char('x'), NONE);
     let joined = texts(&app);
     assert_eq!(joined.len(), 3, "{joined:?}");
@@ -475,7 +488,7 @@ fn page_setup_headers_and_notes_are_set_undone_redone_and_saved() {
     assert!(frame(&mut app).contains("[en1] At the end"));
 
     // The second row of the list is the endnote: edit it, then delete it.
-    click(&mut app, 3, 4);
+    click(&mut app, 7, 5);
     click_button(&mut app, "[Edit]");
     assert!(matches!(&app.prompt, Some(Prompt::EditNote { text, .. }) if text == "At the end"));
     type_str(&mut app, ", again");
@@ -485,7 +498,7 @@ fn page_setup_headers_and_notes_are_set_undone_redone_and_saved() {
         note_texts(app.docx())[1],
         (NoteKind::Endnote, "At the end, again")
     );
-    click(&mut app, 3, 4);
+    click(&mut app, 7, 5);
     click_button(&mut app, "[Del]");
     assert_eq!(note_texts(app.docx()), [(NoteKind::Footnote, "한")]);
     press(&mut app, KeyCode::Char('z'), CTRL);

@@ -33,7 +33,10 @@ fn launch(doc: DocxDocument, path: Option<PathBuf>, pending_edits: Vec<DocEdit>)
         pending_edits,
         hangul_mode: false,
         dirty: false,
-        view_state: None,
+        view_state: Some(docx_cli::canvas::CanvasViewState {
+            view_mode: docx_cli::canvas::ViewMode::Continuous,
+            ..Default::default()
+        }),
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -812,7 +815,7 @@ fn a_bookmark_link_jumps_to_its_paragraph_and_the_outline_lists_bookmarks() {
     let mut frame = Vec::new();
     app.emit_frame(&mut frame).unwrap();
     assert!(String::from_utf8_lossy(&frame).contains("#bm_client"));
-    click_cell(&mut app, 3, 2 + headings as u16);
+    click_cell(&mut app, 7, 3 + headings as u16);
     assert_eq!(app.active, 0);
 
     app.save(path.clone());

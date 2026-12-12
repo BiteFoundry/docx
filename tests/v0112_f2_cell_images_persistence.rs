@@ -242,7 +242,10 @@ fn on_disk(dir: &Path, package: &[u8]) -> (CanvasApp, PathBuf) {
         pending_edits: Vec::new(),
         hangul_mode: false,
         dirty: false,
-        view_state: None,
+        view_state: Some(docx_cli::canvas::CanvasViewState {
+            view_mode: docx_cli::canvas::ViewMode::Continuous,
+            ..Default::default()
+        }),
     };
     let app = CanvasApp::new(DocxDocument::open(&path).unwrap(), launch, (110, 32));
     (app, path)
@@ -274,7 +277,7 @@ fn click_cell(app: &mut CanvasApp, row: usize, col: usize, para: usize) {
         para,
     };
     let p = app.doc.para_at(at).unwrap();
-    let (x, y) = (p.x_left + 3, p.y_top);
+    let (x, y) = (p.x_left, p.y_top);
     // A terminal cell is 20 px tall: the one that shows the top of a paragraph may start in
     // the paragraph above it, and then the cell below is clicked.
     for dy in [3, 19] {

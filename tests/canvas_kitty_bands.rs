@@ -150,21 +150,21 @@ fn the_app_sends_changed_bands_and_deletes_them_on_resize_and_on_leaving() {
         String::from_utf8_lossy(&out).into_owned()
     };
     let first = frame(&mut app);
-    assert_eq!(first.matches(HEAD).count(), 11);
+    assert_eq!(first.matches(HEAD).count(), 10);
     assert!(!first.contains(DELETE_ALL), "nothing to delete yet");
     assert!(!frame(&mut app).contains("\x1b_G"), "an idle frame");
 
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     let typed = frame(&mut app).matches(HEAD).count();
-    assert!((1..11).contains(&typed), "typing sent {typed} bands");
+    assert!((1..10).contains(&typed), "typing sent {typed} bands");
 
     // A resize moves every band: the old images are deleted, then all of them are sent again.
     app.resize(100, 43);
     let resized = frame(&mut app);
     let deleted = resized.find(DELETE_ALL).expect("the bands are deleted");
     assert!(deleted < resized.find(HEAD).unwrap());
-    assert_eq!(resized.matches(HEAD).count(), 11);
-    assert!(resized.contains("i=4310,c=100,r=1,C=1,"));
+    assert_eq!(resized.matches(HEAD).count(), 10);
+    assert!(resized.contains("i=4309,c=95,r=2,C=1,"));
 
     let mut bye = Vec::new();
     app.leave(&mut bye).unwrap();

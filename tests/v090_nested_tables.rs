@@ -362,7 +362,10 @@ fn launch(dir: &Path, bytes: &[u8]) -> CanvasApp {
         pending_edits: Vec::new(),
         hangul_mode: false,
         dirty: false,
-        view_state: None,
+        view_state: Some(docx_cli::canvas::CanvasViewState {
+            view_mode: docx_cli::canvas::ViewMode::Continuous,
+            ..Default::default()
+        }),
     };
     CanvasApp::new(DocxDocument::open(&path).unwrap(), launch, (110, 32))
 }
@@ -512,7 +515,7 @@ fn a_nested_table_survives_undo_of_typing_and_of_a_deleted_row_and_a_save() {
         para: 0,
     };
     let p = app.doc.para_at(at).unwrap();
-    let (column, row) = app.vt.doc_to_cell(p.x_left + 3, p.y_top + 3).unwrap();
+    let (column, row) = app.vt.doc_to_cell(p.x_left, p.y_top + 3).unwrap();
     for kind in [
         MouseEventKind::Down(MouseButton::Left),
         MouseEventKind::Up(MouseButton::Left),

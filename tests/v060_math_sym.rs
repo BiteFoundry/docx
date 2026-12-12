@@ -706,7 +706,7 @@ fn the_equations_of_a_paragraph_are_on_its_page_below_its_text() {
 #[test]
 fn alt_q_adds_inline_and_display_equations_with_undo_and_saves_them() {
     let mut app = open_memo("");
-    press(&mut app, KeyCode::Char('v'), ALT);
+    assert!(app.page_view().is_some());
     let plain = app.paint().to_vec();
     assert_eq!(equations(app.docx()), [(true, r"\frac{a}{b}")]);
 

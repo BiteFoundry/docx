@@ -84,7 +84,7 @@ fn run_docx(args: &[&str]) -> std::process::Output {
 fn hangul_composition_before_space_in_korean_sentence_never_panics() {
     for paginated in [false, true] {
         let mut app = sixel_app(doc_with_text("가나 공급자 테스트"), (100, 30));
-        if paginated {
+        if !paginated {
             press(&mut app, KeyCode::Char('v'), ALT);
             app.paint();
         }
@@ -138,7 +138,7 @@ fn help_sidebar_scrolls_and_narrow_80x24_shows_status_prompt_and_paint_badge() {
     press(&mut app, KeyCode::PageDown, ALT);
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
-        column: 2,
+        column: app.layout.drawer.x + 2,
         row: 5,
         modifiers: NONE,
     });

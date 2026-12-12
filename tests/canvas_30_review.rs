@@ -19,7 +19,7 @@ const ALT: KeyModifiers = KeyModifiers::ALT;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 
 const REVISION_BAR: &str = " [Acc] [Rej] [All✓] [All✗]";
-const COMMENT_BAR: &str = " [+Add] [Reply] [Resolve] [Del]";
+const COMMENT_BAR: &str = " [+Add][Reply][Resolve][Del]";
 const BLUE: [u8; 4] = [0x1D, 0x4E, 0xD8, 0xFF];
 const CRIMSON: [u8; 4] = [0xB9, 0x1C, 0x1C, 0xFF];
 
@@ -40,7 +40,10 @@ fn launch_with(
         pending_edits: edits,
         hangul_mode: false,
         dirty,
-        view_state: None,
+        view_state: Some(docx_cli::canvas::CanvasViewState {
+            view_mode: docx_cli::canvas::ViewMode::Continuous,
+            ..Default::default()
+        }),
     };
     CanvasApp::new(doc, launch, (110, 32))
 }
@@ -129,6 +132,8 @@ fn type_str(app: &mut CanvasApp, text: &str) {
 }
 
 fn click(app: &mut CanvasApp, column: u16, row: u16) {
+    let column = app.layout.drawer.x + column;
+    let row = app.layout.drawer.y + row - 1;
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column,
