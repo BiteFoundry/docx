@@ -692,3 +692,64 @@ fn the_card_is_painted_in_the_png_and_its_text_is_in_the_pdf() {
         "{plain_chars}"
     );
 }
+
+#[test]
+fn canvas_updates_the_second_chart_in_a_paragraph_then_deletes_the_first() {
+    use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol};
+    use crossterm::event::{KeyCode, KeyEvent};
+    use docx_cli::canvas::{CanvasApp, CanvasLaunch};
+
+    let body = (chart_para("figure", 1) + &chart_para("", 2)).replace("</w:p><w:p>", "");
+    let bytes = document(&body, &[sales(), sales()]);
+    let doc = DocxDocument::from_bytes(bytes, Default::default()).unwrap();
+    let mut app = CanvasApp::new(
+        doc,
+        CanvasLaunch {
+            path: None,
+            author: "editor".into(),
+            caps: TerminalGraphicsCaps {
+                protocol: TerminalImageProtocol::Sixel,
+                cell_px: (10, 20),
+                cell_px_exact: true,
+            },
+            pending_edits: vec![],
+            hangul_mode: false,
+            dirty: false,
+            view_state: None,
+        },
+        (120, 35),
+    );
+    let command = |app: &mut CanvasApp, name: &str| {
+        app.handle_key(KeyEvent::from(KeyCode::F(9)));
+        app.paste(name);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+    };
+    command(&mut app, "Update Chart");
+    app.handle_key(KeyEvent::from(KeyCode::Down));
+    assert!(
+        app.status_text().contains("/body/p[1]/chart[2]"),
+        "{}",
+        app.status_text()
+    );
+    assert!(app.status_text().contains("Quarterly Sales"));
+    app.paste(r#"{"title":"Updated","categories":["A","B","C","D"]}"#);
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(
+        app.docx().charts()[1].title.as_deref(),
+        Some("Updated"),
+        "{}",
+        app.status
+    );
+    assert_eq!(app.docx().charts()[1].categories[0], "A");
+    assert_eq!(
+        app.docx().charts()[0].title.as_deref(),
+        Some("Quarterly Sales")
+    );
+    command(&mut app, "Delete Chart");
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert_eq!(app.docx().charts().len(), 2);
+    command(&mut app, "Delete Chart");
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(app.docx().charts().len(), 1, "{}", app.status);
+    assert_eq!(app.docx().charts()[0].title.as_deref(), Some("Updated"));
+}

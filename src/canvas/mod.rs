@@ -1,5 +1,7 @@
 //! WYSIWYG Sixel / Kitty / iTerm2 pixel canvas document editor (Milestone 2A + 2B).
 
+mod authoring;
+pub use authoring::AuthorPrompt;
 pub mod clipboard;
 pub mod image;
 pub mod layout;
@@ -272,6 +274,7 @@ pub enum Panel {
 /// One-line prompt shown in the status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prompt {
+    Author(Box<AuthorPrompt>),
     SaveAs(String),
     Find(String),
     /// Find and replace; `editing_replace` says which of the two fields the keys go to.
@@ -340,6 +343,7 @@ impl Prompt {
     /// The line of text that typing and pasting change; `None` for a one-key menu.
     fn field(&mut self) -> Option<&mut String> {
         match self {
+            Self::Author(prompt) => Some(&mut prompt.text),
             Self::SaveAs(text)
             | Self::Find(text)
             | Self::Table(text)
@@ -631,6 +635,9 @@ impl CanvasApp {
                 app.jump_to_focus(target);
             }
         }
+        if let Some(error) = &app.doc.table_format_error {
+            app.status = format!("Table formatting unavailable: {error}");
+        }
         app.sync_style();
         app.track_all_changes =
             matches!(app.lock(), Some((ProtectionKind::TrackedChanges, ..))) || track_carried;
@@ -907,6 +914,11 @@ impl CanvasApp {
         if !(typing && self.typing) {
             self.undo.record(self.snapshot());
         }
+        if self.doc.markup == MarkupView::Original {
+            self.doc.set_markup(MarkupView::Simple);
+            self.paginated = None;
+            self.status = "Markup: Simple (switched for editing)".into();
+        }
         self.typing = typing;
         self.image = None;
         self.touch_text();
@@ -916,22 +928,45 @@ impl CanvasApp {
     /// accept/reject, table style/merge/split, ...) into a validated in-memory `DocxDocument`
     /// transaction. On failure nothing changes; on success it records one undoable epoch step.
     pub fn apply_semantic_edit(&mut self, edit: DocEdit) -> Result<EditOutcome, String> {
-        self.end_composition();
-        let keep_image = matches!(edit, DocEdit::ResizeImage { .. });
-        let prev_image = if keep_image { self.image } else { None };
-        let mut edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
-        edits.push(edit);
-        let opts = EditOptions {
+        self.apply_with_options(edit, self.edit_options())
+    }
+
+    fn edit_options(&self) -> EditOptions {
+        EditOptions {
             author: self.author.clone(),
             timestamp_utc: None,
             strip_signatures: true,
             force_unprotect: false,
             track_all_changes: self.track_all_changes,
-        };
+        }
+    }
+
+    fn apply_with_options(
+        &mut self,
+        edit: DocEdit,
+        opts: EditOptions,
+    ) -> Result<EditOutcome, String> {
+        self.end_composition();
+        let keep_image = matches!(
+            edit,
+            DocEdit::ResizeImage { .. } | DocEdit::ReplaceImage { .. }
+        );
+        let prev_image = if keep_image { self.image } else { None };
+        let mut edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
+        edits.push(edit);
         let (new_bytes, outcome) = self
             .docx
             .apply_edits_bytes(&edits, &opts)
             .map_err(|err| err.to_string())?;
+        self.commit_draft(new_bytes, prev_image)?;
+        Ok(outcome)
+    }
+
+    fn commit_draft(
+        &mut self,
+        new_bytes: Vec<u8>,
+        prev_image: Option<usize>,
+    ) -> Result<(), String> {
         let new_docx = DocxDocument::from_bytes(new_bytes.clone(), OpcConfig::default())
             .map_err(|err| err.to_string())?;
 
@@ -955,8 +990,17 @@ impl CanvasApp {
         };
         self.undo.record(before);
 
-        let caret = self.caret();
-        let (baseline, _) = self.doc.rebase(&new_docx);
+        let scalar = self.at_char(self.focus(), self.caret());
+        let physical = self.track_all_changes.then(|| self.live_path(self.focus()));
+        let (baseline, kept) = self.doc.rebase(&new_docx);
+        if !kept {
+            if let Some(at) = physical
+                .as_deref()
+                .and_then(|path| self.focus_of_orig_path(path))
+            {
+                self.place(at);
+            }
+        }
         self.baseline = baseline;
         self.baseline_arc = Some(Arc::new(self.baseline.clone()));
         self.docx = new_docx;
@@ -969,10 +1013,16 @@ impl CanvasApp {
         self.clamp_focus();
         self.clamp_review();
         if let Some(p) = self.para_mut() {
+            // A refreshed field may replace ASCII cache text with multibyte text.
+            let text = p.text();
+            let caret = text
+                .char_indices()
+                .nth(scalar)
+                .map_or(text.len(), |(i, _)| i);
             p.set_caret(caret);
         }
         self.after_move();
-        Ok(outcome)
+        Ok(())
     }
 
     /// Keeps the picked revision and comment inside their lists.
@@ -1743,20 +1793,6 @@ impl CanvasApp {
         self.paginated = None;
         self.status = format!("Markup: {name}");
         self.scroll_to_caret();
-    }
-
-    /// Path that the paragraph at `at` has in the file once the pending edits are in it.
-    fn live_path(&self, at: Focus) -> String {
-        let is_table = |idx: &usize| self.doc.table(*idx).is_some();
-        let table = is_table(&at.block());
-        let n = (0..=at.block()).filter(|i| is_table(i) == table).count();
-        match at {
-            Focus::Cell { row, col, para, .. } => {
-                let (row, col, para) = (row + 1, col + 1, para + 1);
-                format!("/body/tbl[{n}]/tr[{row}]/tc[{col}]/p[{para}]")
-            }
-            _ => format!("/body/p[{n}]"),
-        }
     }
 
     /// The paragraph, in the body or in a table cell, that is at `path` in the open file.
@@ -2728,6 +2764,7 @@ impl CanvasApp {
             page_numbers,
         };
         let action = match rest {
+            "rich" => return self.rich_header(kind, slot),
             "clear" => HeaderFooterAction::Clear,
             "inherit" => HeaderFooterAction::Inherit,
             "page" => set("", Some(PageNumberStyle::PlainCenter)),
@@ -2811,6 +2848,7 @@ impl CanvasApp {
                 self.end_composition();
                 self.prompt = Some(Prompt::EditNote { kind, id, text });
             }
+            ("[Rich]", Some((kind, id, _))) => self.rich_note(kind, id),
             ("[Del]", Some((kind, id, _))) => {
                 let edit = DocEdit::DeleteNote { kind, id };
                 self.review_edit(edit, "Note deleted".to_string(), "Delete");
@@ -3067,7 +3105,7 @@ impl CanvasApp {
                         .and_then(|at| self.focus_of_orig_path(at)),
                 });
                 (
-                    format!(" Notes ({})", notes.len()),
+                    format!(" Notes ({}) [Rich]", notes.len()),
                     bar(NOTE_BAR).chain(rows).collect(),
                     Some(self.note_selected + 1),
                 )
@@ -3187,6 +3225,12 @@ impl CanvasApp {
 
     fn sidebar_click(&mut self, row: u16, column: u16) {
         let (title, items, selected) = self.sidebar();
+        if row == 1
+            && self.panel == Some(Panel::Notes)
+            && label_span(&title, "[Rich]").contains(&usize::from(column))
+        {
+            return self.note_action("[Rich]");
+        }
         if row == 1
             && self.panel == Some(Panel::Comments)
             && title.width() <= usize::from(self.vt.sidebar_w)
@@ -3315,12 +3359,15 @@ impl CanvasApp {
             return;
         }
         self.doc.active = self.focus();
-        let picker = StylePicker::new(self.docx.styles(), self.doc.active_style_id());
+        let picker = StylePicker::new(
+            self.docx.styles(),
+            self.docx.char_styles(),
+            self.doc.active_style_id(),
+        );
         self.toggle_panel(Panel::Styles(picker));
     }
 
-    /// Gives the paragraph in focus the picked style. Its runs stay as they are, so the save
-    /// writes the style alone.
+    /// Apply a paragraph style or restyle the chosen character range.
     fn pick_style(&mut self) {
         let Some(Panel::Styles(picker)) = &self.panel else {
             return;
@@ -3331,7 +3378,11 @@ impl CanvasApp {
             return;
         };
         self.status = format!("Style: {}", entry.name);
-        self.edit_active(|doc| doc.set_active_style_id(entry.id, entry.heading_level));
+        if entry.character {
+            self.character_style((!entry.id.is_empty()).then_some(entry.id));
+        } else {
+            self.edit_active(|doc| doc.set_active_style_id(entry.id, entry.heading_level));
+        }
     }
 
     /// `Ctrl+Shift+P` or `F9`: every command of the canvas, to search by name.
@@ -3339,7 +3390,7 @@ impl CanvasApp {
         self.toggle_panel(Panel::Palette(PalettePicker::default()));
     }
 
-    /// Closes the palette, then presses the shortcut of the picked command.
+    /// Closes the palette before dispatching, so a command may open its own prompt.
     fn pick_command(&mut self) {
         let Some(Panel::Palette(picker)) = &self.panel else {
             return;
@@ -3347,7 +3398,12 @@ impl CanvasApp {
         let chosen = filter_commands(&picker.query).get(picker.selected).copied();
         self.set_panel(None);
         if let Some(entry) = chosen {
-            self.handle_key(KeyEvent::new(entry.key.0, entry.key.1));
+            match entry.dispatch {
+                picker::PaletteDispatch::Key(code, modifiers) => {
+                    self.handle_key(KeyEvent::new(code, modifiers))
+                }
+                picker::PaletteDispatch::Action(action) => self.start_authoring(action),
+            }
         }
     }
 
@@ -3531,6 +3587,11 @@ impl CanvasApp {
                     let edit = DocEdit::ReplyComment { parent_id, text };
                     self.review_edit(edit, "Reply added".to_string(), "Reply");
                 }
+            }
+            (Some(Prompt::Author(p)), KeyCode::Enter) => self.submit_authoring(*p),
+            (Some(Prompt::Author(mut p)), KeyCode::Up | KeyCode::Down) => {
+                p.step(key.code == KeyCode::Down);
+                self.prompt = Some(Prompt::Author(p));
             }
             (Some(Prompt::PageSetup(spec)), KeyCode::Enter) => self.set_page_setup(&spec),
             (Some(Prompt::HeaderFooter(spec)), KeyCode::Enter) => self.set_header_footer(&spec),
@@ -3807,8 +3868,8 @@ impl CanvasApp {
         let height = u128::from(width_emu) * u128::from(img.height_emu);
         let height_emu = (height / u128::from(img.width_emu.max(1))).max(1) as u64;
         let edit = DocEdit::ResizeImage {
-            path: self.live_path(Focus::Paragraph(block)),
-            drawing_index: img.drawing_index,
+            path: self.live_path(self.focus()),
+            drawing_index: self.live_drawing(block, image_idx),
             width_emu,
             height_emu,
         };
@@ -3820,16 +3881,25 @@ impl CanvasApp {
         };
     }
 
-    /// Reads the image file at `path` and inserts it in a paragraph of its own after the
-    /// active block, selected.
-    fn insert_image(&mut self, path: &str) {
-        let path = Path::new(path.trim().trim_matches('"'));
+    fn read_image(raw: &str) -> Result<(PathBuf, Vec<u8>, Option<String>)> {
+        let path = crate::ops::PathScope::default().resolve(raw.trim().trim_matches('"'))?;
         let name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        let bytes = std::fs::read(&path)?;
+        Ok((path, bytes, name))
+    }
+
+    /// Insert a picture in a paragraph of its own after the active block.
+    fn insert_image(&mut self, path: &str) {
+        let (path, bytes, name) = match Self::read_image(path) {
+            Ok(image) => image,
+            Err(err) => {
+                self.status = format!("Image not inserted: {err}");
+                return;
+            }
+        };
         let before = self.snapshot();
         let at = (self.active + 1).min(self.doc.blocks.len());
-        let inserted = std::fs::read(path)
-            .map_err(|err| err.to_string())
-            .and_then(|bytes| self.doc.insert_image(at, bytes, name, None));
+        let inserted = self.doc.insert_image(at, bytes, name, None);
         match inserted {
             Ok(()) => {
                 self.undo.record(before);
@@ -3946,13 +4016,7 @@ impl CanvasApp {
     pub fn save(&mut self, dst: PathBuf) {
         self.end_composition();
         let edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
-        let opts = EditOptions {
-            author: self.author.clone(),
-            timestamp_utc: None,
-            strip_signatures: true,
-            force_unprotect: false,
-            track_all_changes: self.track_all_changes,
-        };
+        let opts = self.edit_options();
         let saved = self
             .docx
             .apply_edits_save(&dst, &edits, &opts)
@@ -4084,7 +4148,9 @@ impl CanvasApp {
         std::mem::swap(&mut app.clipboard, &mut self.clipboard);
         // The tracker knows which Kitty images are up; the first frame clears and resends them.
         std::mem::swap(&mut app.tracker, &mut self.tracker);
-        app.status = status;
+        if app.doc.table_format_error.is_none() {
+            app.status = status;
+        }
         *self = app;
     }
 
@@ -4480,7 +4546,15 @@ impl CanvasApp {
             }),
             ('b', _) => self.toggle_style(|run| run.bold, |run, on| run.bold = on),
             ('i', _) => self.toggle_style(|run| run.italic, |run, on| run.italic = on),
-            ('u', _) => self.toggle_style(|run| run.underline, |run, on| run.underline = on),
+            ('u', _) => self.toggle_style(
+                |run| run.underline,
+                |run, on| {
+                    run.underline = on;
+                    if run.underline_style.is_some() {
+                        run.underline_style = Some(if on { "single" } else { "none" }.into());
+                    }
+                },
+            ),
             ('x', true) => self.toggle_style(|run| run.strike, |run, on| run.strike = on),
             ('c', true) => self.cycle_color(),
             ('c', false) => self.copy(),
@@ -5028,11 +5102,12 @@ impl CanvasApp {
             Some(Prompt::CommentReply { text, .. }) => {
                 format!(" Reply: {text}_   (Enter add · Esc cancel)")
             }
+            Some(Prompt::Author(p)) => p.label(),
             Some(Prompt::PageSetup(spec)) => {
                 format!(" Page setup (a4 landscape 20mm): {spec}_   (Enter set · Esc cancel)")
             }
             Some(Prompt::HeaderFooter(spec)) => format!(
-                " HF: {spec}_  (header|footer [first|even] text|page|page-of-total|clear|inherit \
+                " HF: {spec}_  (header|footer [first|even] text|rich|page|page-of-total|clear|inherit \
                  · Enter set · Esc)"
             ),
             Some(Prompt::Footnote(text)) => {

@@ -324,9 +324,10 @@ pub const BUILT_IN_STYLES: [&str; 10] = [
     "Subtitle", "Quote",
 ];
 
-/// One paragraph style the style picker offers.
+/// One paragraph or character style the style picker offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyleEntry {
+    pub character: bool,
     pub id: String,
     pub name: String,
     pub heading_level: Option<u8>,
@@ -335,10 +336,11 @@ pub struct StyleEntry {
 impl StyleEntry {
     /// The name of the style, with its id when that is another word.
     pub fn label(&self) -> String {
-        if self.name == self.id {
-            self.name.clone()
+        let kind = if self.character { "C" } else { "P" };
+        if self.name == self.id || self.id.is_empty() {
+            format!("[{kind}] {}", self.name)
         } else {
-            format!("{} ({})", self.name, self.id)
+            format!("[{kind}] {} ({})", self.name, self.id)
         }
     }
 }
@@ -355,11 +357,12 @@ pub struct StylePicker {
 impl StylePicker {
     /// The styles of the document under their own names, then the built-in ones it lacks, with
     /// `current` (or else the default style) highlighted.
-    pub fn new(styles: &[StyleSummary], current: Option<&str>) -> Self {
+    pub fn new(styles: &[StyleSummary], chars: &[StyleSummary], current: Option<&str>) -> Self {
         let key = |s: &str| s.to_ascii_lowercase().replace(' ', "");
         let mut entries: Vec<StyleEntry> = styles
             .iter()
             .map(|s| StyleEntry {
+                character: false,
                 id: s.id.clone(),
                 name: s.name.clone(),
                 heading_level: s.heading_level,
@@ -370,12 +373,25 @@ impl StylePicker {
             let known = |e: &StyleEntry| key(&e.id) == key(id) || key(&e.name) == key(id);
             if !entries.iter().any(known) {
                 entries.push(StyleEntry {
+                    character: false,
                     id: id.to_string(),
                     name: id.to_string(),
                     heading_level: id.strip_prefix("Heading").and_then(|n| n.parse().ok()),
                 });
             }
         }
+        entries.extend(chars.iter().map(|s| StyleEntry {
+            character: true,
+            id: s.id.clone(),
+            name: s.name.clone(),
+            heading_level: None,
+        }));
+        entries.push(StyleEntry {
+            character: true,
+            id: String::new(),
+            name: "Clear character style".into(),
+            heading_level: None,
+        });
         let default = styles.iter().find(|s| s.is_default).map(|s| s.id.as_str());
         let current = current.or(default);
         let selected = current.and_then(|id| entries.iter().position(|e| e.id == id));
@@ -396,14 +412,65 @@ impl StylePicker {
     }
 }
 
-/// One command of the palette. Picking it replays `key`, so it does what its shortcut does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteAction {
+    DoubleStrike,
+    UnderlineStyle,
+    ClearHighlight,
+    LetterSpacing,
+    EastAsianFont,
+    UpsertStyle,
+    Defaults,
+    List,
+    Restart,
+    Table,
+    Row,
+    Cell,
+    Properties,
+    Protection,
+    TrackFile,
+    InsertSection,
+    DeleteSection,
+    Decorations,
+    AddBookmark,
+    DeleteBookmark,
+    Field,
+    Refresh,
+    InlineImage,
+    ReplaceImage,
+    InsertTextbox,
+    EditTextbox,
+    DeleteTextbox,
+    DeleteEquation,
+    UpdateChart,
+    DeleteChart,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteDispatch {
+    Key(KeyCode, KeyModifiers),
+    Action(PaletteAction),
+}
+
+const fn action(
+    title: &'static str,
+    keywords: &'static str,
+    action: PaletteAction,
+) -> PaletteEntry {
+    PaletteEntry {
+        title,
+        keywords,
+        shortcut: "",
+        dispatch: PaletteDispatch::Action(action),
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaletteEntry {
     pub title: &'static str,
     /// Further words to find it by, English and Korean.
     pub keywords: &'static str,
     pub shortcut: &'static str,
-    pub key: (KeyCode, KeyModifiers),
+    pub dispatch: PaletteDispatch,
 }
 
 const fn cmd(
@@ -417,7 +484,7 @@ const fn cmd(
         title,
         keywords,
         shortcut,
-        key: (code, modifiers),
+        dispatch: PaletteDispatch::Key(code, modifiers),
     }
 }
 
@@ -428,7 +495,7 @@ const CS: KeyModifiers = C.union(KeyModifiers::SHIFT);
 const AS: KeyModifiers = A.union(KeyModifiers::SHIFT);
 
 #[rustfmt::skip]
-pub const COMMANDS: [PaletteEntry; 54] = [
+pub const COMMANDS: [PaletteEntry; 84] = [
     cmd("Save", "저장 write", "Ctrl+S", KeyCode::Char('s'), C),
     cmd("Save As", "다른이름으로저장 다른 이름 copy", "Ctrl+Shift+S", KeyCode::Char('s'), CS),
     cmd("Open File", "열기 파일 검색 open browse search", "Ctrl+O", KeyCode::Char('o'), C),
@@ -483,6 +550,36 @@ pub const COMMANDS: [PaletteEntry; 54] = [
     cmd("Hangul 2-beolsik", "한글 두벌식 korean ime", "F2", KeyCode::F(2), N),
     cmd("Text Viewer", "텍스트 뷰어", "F6", KeyCode::F(6), N),
     cmd("Help", "도움말 단축키 keys", "F1", KeyCode::F(1), N),
+    action("Double Strikethrough", "이중 취소선", PaletteAction::DoubleStrike),
+    action("Underline Style", "밑줄 종류", PaletteAction::UnderlineStyle),
+    action("Clear Highlight", "형광펜 지우기", PaletteAction::ClearHighlight),
+    action("Letter Spacing", "자간 글자 간격", PaletteAction::LetterSpacing),
+    action("East Asian Font", "동아시아 글꼴 한글", PaletteAction::EastAsianFont),
+    action("Upsert Style", "스타일 추가 수정", PaletteAction::UpsertStyle),
+    action("Set Document Defaults", "문서 기본값", PaletteAction::Defaults),
+    action("List Picker", "목록 종류 번호", PaletteAction::List),
+    action("Restart List Numbering", "번호 다시 시작", PaletteAction::Restart),
+    action("Table Properties", "표 속성", PaletteAction::Table),
+    action("Row Height", "행 높이", PaletteAction::Row),
+    action("Cell Margins / NoWrap", "셀 여백 줄 바꿈", PaletteAction::Cell),
+    action("Document Properties", "문서 속성 제목 작성자", PaletteAction::Properties),
+    action("Set / Clear Protection", "문서 보호 해제", PaletteAction::Protection),
+    action("Toggle File Track Revisions", "파일 변경 추적 trackRevisions", PaletteAction::TrackFile),
+    action("Insert Section Break", "구역 나누기", PaletteAction::InsertSection),
+    action("Delete Section Break", "구역 삭제", PaletteAction::DeleteSection),
+    action("Page Decorations", "페이지 장식 배경 테두리 줄 번호", PaletteAction::Decorations),
+    action("Add Bookmark", "책갈피 추가", PaletteAction::AddBookmark),
+    action("Delete Bookmark", "책갈피 삭제", PaletteAction::DeleteBookmark),
+    action("Insert Field", "필드 삽입", PaletteAction::Field),
+    action("Refresh Fields", "필드 새로고침 업데이트", PaletteAction::Refresh),
+    action("Insert Inline Image", "인라인 그림 삽입", PaletteAction::InlineImage),
+    action("Replace Selected Image", "선택 그림 교체", PaletteAction::ReplaceImage),
+    action("Insert Textbox", "글상자 삽입 텍스트 상자", PaletteAction::InsertTextbox),
+    action("Edit Textbox", "글상자 편집 텍스트 상자", PaletteAction::EditTextbox),
+    action("Delete Textbox", "글상자 삭제 텍스트 상자", PaletteAction::DeleteTextbox),
+    action("Delete Equation", "산식 삭제 방정식", PaletteAction::DeleteEquation),
+    action("Update Chart", "차트 수정", PaletteAction::UpdateChart),
+    action("Delete Chart", "차트 삭제", PaletteAction::DeleteChart),
 ];
 
 /// Commands whose title, keywords and shortcut together contain every word of `query`,
