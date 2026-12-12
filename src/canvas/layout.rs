@@ -6,16 +6,15 @@ use std::sync::{Mutex, PoisonError};
 
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
-    BodyBlock, BorderSpec, CellBorders, CellVAlign, DocEdit, DocStats, DocTarget, DocxDocument,
-    InlineSegment, ListKind, ListMarker, ListSpec, ParagraphAlign, ParagraphBorders, ParagraphData,
-    ParagraphIndent, ParagraphSpacing, PropChange, StyledRunInput, TabAlign, TabLeader, TabStop,
-    TableCellData, TableCellResolvedStyle, TableData, TableRowData, TableWidth, VertAlign,
-    WatermarkSpec,
+    BodyBlock, BorderSpec, CellBorders, CellFormat, CellVAlign, DocEdit, DocStats, DocTarget,
+    DocxDocument, DocxError, InlineSegment, ListKind, ListMarker, ListSpec, ParagraphAlign,
+    ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, RevisionKind,
+    RowHeight, StyledRunInput, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle,
+    TableData, TableFormat, TableRowData, TableWidth, VertAlign, WatermarkSpec,
 };
 use cosmic_text::{
     Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family,
-    FontSystem, LineEnding, Metrics, Selection, Shaping, Style, TextDecoration, UnderlineStyle,
-    Weight,
+    FontSystem, LineEnding, Metrics, Selection, Shaping, Style, Weight,
 };
 
 use super::image::{CachedImagePayload, ImageItem, IMAGE_GAP};
@@ -137,6 +136,121 @@ pub enum MarkupView {
     /// The pre-edit text and tracked table rows, without any mark.
     Original,
 }
+impl MarkupView {
+    pub(crate) fn bars(self) -> bool {
+        matches!(self, Self::Simple | Self::All)
+    }
+}
+
+const META_DOUBLE_STRIKE: usize = 1 << 8;
+// Bits 13..37 contain the RGB shading. The next bit is single strike,
+// followed by four bits for the underline pattern (including IME preedit).
+const META_STRIKE: usize = 1 << 37;
+const UNDERLINE: usize = 1 << 38;
+const PREEDIT: usize = 8 * UNDERLINE;
+
+fn underline(run: &StyledRunInput) -> usize {
+    UNDERLINE
+        * match run.underline_style.as_deref() {
+            Some("none") => 0,
+            Some("double") => 2,
+            Some("dotted") => 3,
+            Some("dash") => 4,
+            Some("wave") => 5,
+            Some("thick") => 6,
+            Some("words") => 7,
+            Some(_) => 1,
+            None => usize::from(run.underline || run.hyperlink.is_some()),
+        }
+}
+
+/// Generate identical stroke geometry for raster and vector painters. Keep the
+/// phase of a patterned line across all glyphs with the same decoration.
+pub(crate) fn decorations(
+    run: &cosmic_text::LayoutRun<'_>,
+    ink: Color,
+    mut draw: impl FnMut(i32, i32, u32, u32, Color),
+) {
+    let mut rest = run.glyphs;
+    while let Some(first) = rest.first() {
+        let meta = first.metadata;
+        let style = meta / UNDERLINE;
+        if style == 0 && meta & (META_STRIKE | META_DOUBLE_STRIKE) == 0 {
+            rest = &rest[1..];
+            continue;
+        }
+        let space = |g: &cosmic_text::LayoutGlyph| {
+            style == 7
+                && run
+                    .text
+                    .get(g.start..g.end)
+                    .is_some_and(|s| s.trim().is_empty())
+        };
+        let n = rest
+            .iter()
+            .take_while(|g| {
+                g.metadata == meta
+                    && g.color_opt == first.color_opt
+                    && g.font_size == first.font_size
+                    && space(g) == space(first)
+            })
+            .count();
+        let span = &rest[..n];
+        rest = &rest[n..];
+        let x = first.x.round() as i32;
+        let end = span.last().map_or(x, |g| (g.x + g.w).round() as i32);
+        if end <= x {
+            continue;
+        }
+        let color = first.color_opt.unwrap_or(ink);
+        let size = first.font_size;
+        let thickness = (size / 16.).round().max(1.) as i32;
+        let dy = match meta & 3 {
+            1 => -0.22,
+            2 => 0.16,
+            _ => 0.,
+        };
+        let base = (run.line_y + dy * run.line_height).round() as i32;
+        let mut line = |y, style, color| {
+            let (length, step) = match style {
+                3 => (thickness, 3 * thickness),
+                4 => (4 * thickness, 6 * thickness),
+                5 => (1, 1),
+                _ => (end - x, end - x),
+            };
+            for at in (x..end).step_by(step as usize) {
+                let wave = if style == 5 {
+                    [0, 1, 2, 1, 0, -1, -2, -1][((at - x) / thickness % 8) as usize]
+                } else {
+                    0
+                };
+                let h = if style == 6 { 2 * thickness } else { thickness };
+                draw(at, y + wave, length.min(end - at) as u32, h as u32, color);
+                if style == 2 {
+                    draw(at, y + 2 * thickness, length as u32, h as u32, color);
+                }
+            }
+        };
+        if style != 0 && !space(first) {
+            line(
+                base + 2 * thickness,
+                style,
+                if meta & PREEDIT != 0 {
+                    PREEDIT_COLOR
+                } else {
+                    color
+                },
+            );
+        }
+        let mid = base - (size * 0.3).round() as i32;
+        if meta & META_DOUBLE_STRIKE != 0 {
+            line(mid - thickness, 2, color);
+        } else if meta & META_STRIKE != 0 {
+            line(mid, 1, color);
+        }
+    }
+}
+
 /// Glyph tag bit of bold text, which the painter thickens when the font has no bold face.
 pub const META_BOLD: usize = 1 << 9;
 /// Glyph tag bit of a tab. A tab is shaped as a space whose advance is the way to its tab stop,
@@ -224,18 +338,29 @@ pub fn shown_text(runs: &[StyledRunInput]) -> String {
 /// replace the letters of `caps` and `smallCaps`, the small ones at four fifths of the size. With
 /// `tabs`, each tab becomes a space that takes its advance (as letter spacing, in em) and its
 /// leader from there; without, a tab stays a tab.
+fn east_asian(ch: char) -> bool {
+    matches!(ch as u32, 0x1100..=0x11ff | 0x2e80..=0xa4cf | 0xa960..=0xa97f |
+        0xac00..=0xd7ff | 0xf900..=0xfaff | 0xfe10..=0xfe4f | 0xff01..=0xffef |
+        0x1b000..=0x1b2ff | 0x20000..=0x323af)
+}
+
 fn push_spans<'a>(
     spans: &mut Vec<(String, Attrs<'a>)>,
     text: &str,
     run: &StyledRunInput,
     attrs: &Attrs<'a>,
+    ea: Option<Family<'a>>,
     mut tabs: Option<&mut dyn Iterator<Item = (f32, TabLeader)>>,
 ) {
     let small = |ch: char| run.small_caps && ch.is_lowercase() && capital(ch) != ch;
     let mut last = None;
     for ch in text.chars() {
         let tab = ch == '\t' && tabs.is_some();
-        let class = (tab, small(ch));
+        let class = if unicode_normalization::char::is_combining_mark(ch) {
+            last.unwrap_or((false, false, false))
+        } else {
+            (tab, small(ch), ea.is_some() && east_asian(ch))
+        };
         if tab || last != Some(class) {
             let mut attrs = attrs.clone();
             if let Some(tabs) = tabs.as_mut().filter(|_| tab) {
@@ -245,6 +370,14 @@ fn push_spans<'a>(
             } else if let Some(metrics) = attrs.metrics_opt.filter(|_| class.1) {
                 let metrics = Metrics::from(metrics);
                 attrs = attrs.metrics(Metrics::new(metrics.font_size * 0.8, metrics.line_height));
+            }
+            if let Some(family) = ea.filter(|_| class.2) {
+                attrs = attrs.family(family);
+            }
+            if let (false, Some(twips), Some(metrics)) =
+                (tab, run.letter_spacing_twips, attrs.metrics_opt)
+            {
+                attrs = attrs.letter_spacing(twips as f32 / 15. / Metrics::from(metrics).font_size);
             }
             spans.push((String::new(), attrs));
         }
@@ -674,15 +807,13 @@ fn run_attrs<'a>(run: &'a StyledRunInput, cx: ParaCx<'a>) -> Attrs<'a> {
     if let Some(color) = color {
         attrs = attrs.color(color);
     }
-    attrs.text_decoration = TextDecoration {
-        underline: if run.underline || run.hyperlink.is_some() {
-            UnderlineStyle::Single
-        } else {
-            UnderlineStyle::None
-        },
-        strikethrough: run.strike,
-        ..TextDecoration::new()
-    };
+    attrs.metadata |= underline(run);
+    if run.double_strike == Some(true) {
+        attrs.metadata |= META_DOUBLE_STRIKE;
+    }
+    if run.strike {
+        attrs.metadata |= META_STRIKE;
+    }
     attrs
 }
 
@@ -826,10 +957,14 @@ type CellStyle = (
 /// paragraph, table, row or cell.
 #[derive(Default)]
 struct SavedProps {
+    formats: HashMap<BlockId, std::sync::Arc<TableFormat>>,
+    heights: HashMap<BlockId, (Option<RowHeight>, bool)>,
+    cell_formats: HashMap<BlockId, CellFormat>,
     /// List, page break and bookmark names of each paragraph, in the body or in a cell.
     paras: HashMap<BlockId, (Option<ListMarker>, bool, Vec<String>, ParaFlow)>,
     /// Segments of each paragraph that has tracked changes.
     revisions: HashMap<BlockId, Vec<InlineSegment>>,
+    anchors: HashMap<BlockId, Vec<InlineAnchor>>,
     cells: HashMap<BlockId, CellStyle>,
     /// The tables nested in each cell that has any, and where they are among its paragraphs.
     /// A cell rebuilt by an undo step draws them again from here.
@@ -840,26 +975,55 @@ struct SavedProps {
     tables: HashMap<BlockId, (Option<CellBorders>, Option<TableWidth>)>,
 }
 
-/// A paragraph laid out with its tracked deletions in it, for [`MarkupView::All`]. It is only
-/// drawn: `text` never reaches the runs that are edited and saved.
+/// Display buffer for All and Original. The editable runs keep their own UTF-8 offsets.
 pub struct MarkupLayout {
     pub buffer: Buffer,
     text: String,
-    /// Start and length in `text` of each deletion, in order.
-    deleted: Vec<(usize, usize)>,
+    /// Replacements and one-sided changes between the editing and display buffers.
+    pub(super) offsets: OffsetMap,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct OffsetMap {
+    // (editable start, displayed start, editable bytes, displayed bytes)
+    changes: Vec<(usize, usize, usize, usize)>,
+    pub(super) breaks: Vec<usize>,
+    feeds: Vec<usize>,
+}
+
+impl OffsetMap {
+    pub(crate) fn shown(&self, at: usize) -> usize {
+        self.translate(at + self.feeds.partition_point(|&x| x <= at), false)
+    }
+    pub(crate) fn edited(&self, at: usize) -> usize {
+        let n = self.translate(at, true);
+        n - self.breaks.partition_point(|&x| x <= at)
+    }
+
+    fn translate(&self, at: usize, reverse: bool) -> usize {
+        let (mut from, mut to) = (0, 0);
+        for &(a, b, n, m) in &self.changes {
+            let (a, b, n, m) = if reverse { (b, a, m, n) } else { (a, b, n, m) };
+            if at < a {
+                break;
+            }
+            if at < a + n {
+                return b;
+            }
+            (from, to) = (a + n, b + m);
+        }
+        to + (at - from)
+    }
+
+    pub(super) fn page_break(&mut self, at: usize) {
+        self.feeds.push(at);
+        self.breaks.push(self.shown(at));
+    }
 }
 
 impl MarkupLayout {
-    /// Where offset `at` of the editable text is in `text`.
-    fn shown_offset(&self, at: usize) -> usize {
-        let pass = |at, &(start, len): &(usize, usize)| if start <= at { at + len } else { at };
-        self.deleted.iter().fold(at, pass)
-    }
-
-    /// The offset in the editable text of offset `shown` of `text`; inside a deletion, its start.
-    fn edited_offset(&self, shown: usize) -> usize {
-        let hidden = |&(start, len): &(usize, usize)| shown.saturating_sub(start).min(len);
-        shown - self.deleted.iter().map(hidden).sum::<usize>()
+    pub(super) fn cursor(&self, at: usize) -> Cursor {
+        cursor_at(&self.text, self.offsets.shown(at))
     }
 }
 
@@ -949,8 +1113,7 @@ pub struct ParaBlock {
     pub has_revisions: bool,
     /// What the file holds for a paragraph with tracked changes, deleted text included.
     pub revision_segments: Vec<InlineSegment>,
-    /// The tracked changes laid out for display, while [`MarkupView::All`] is on and `runs` is
-    /// still what the file holds.
+    /// Projection of the unedited revision segments in All or Original view.
     pub(super) markup: Option<MarkupLayout>,
     pub comment_ids: Vec<String>,
     pub list: Option<CanvasList>,
@@ -1006,7 +1169,7 @@ pub type PxRect = (i32, i32, i32, i32);
 pub const BOX_PAD: i32 = 4;
 
 /// Width in pixels and colour of a border line; `None` for a border that draws nothing.
-fn border_px(spec: &BorderSpec) -> Option<(i32, Option<[u8; 4]>)> {
+pub(super) fn border_px(spec: &BorderSpec) -> Option<(i32, Option<[u8; 4]>)> {
     if matches!(spec.style.as_str(), "none" | "nil") {
         return None;
     }
@@ -1157,80 +1320,92 @@ impl ParaBlock {
         }
     }
 
-    /// The tracked-change layout when it is what is drawn; a selection is drawn by the editor.
+    /// The projected layout, including during selection.
     pub(super) fn shown_markup(&self) -> Option<&MarkupLayout> {
-        self.markup.as_ref().filter(|_| self.selection().is_none())
+        self.markup.as_ref()
     }
 
-    /// Lays the tracked changes out for [`MarkupView::All`], making room for the deleted text.
-    pub(super) fn project(&mut self, fonts: &mut FontSystem) {
+    pub(super) fn project(&mut self, fonts: &mut FontSystem, mode: MarkupView) {
         let segments = &self.revision_segments;
-        if segments.is_empty() || self.runs != runs_from_segments(segments) {
+        if !matches!(mode, MarkupView::All | MarkupView::Original)
+            || segments.is_empty()
+            || self.runs != runs_from_segments(segments)
+        {
             return;
         }
-        // Each run with `Some(true)` for a deletion and `Some(false)` for an insertion.
-        let mut shown: Vec<(StyledRunInput, Option<bool>)> = Vec::new();
+        let hex = |c: Color| format!("{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
+        let original = mode == MarkupView::Original;
+        let mut offsets = OffsetMap::default();
+        let (mut edit, mut display) = (0, 0);
+        let mut runs = Vec::new();
+        let mut changing = false;
         for seg in segments {
-            let (text, deleted) = match seg {
-                InlineSegment::Inserted { text, .. } => (text, false),
-                InlineSegment::Deleted { text, .. } => (text, true),
+            let (n, m, part) = match seg {
+                InlineSegment::Inserted { text, .. } if original => (text.len(), 0, None),
+                InlineSegment::Deleted { text, .. } => (
+                    0,
+                    text.len(),
+                    Some(StyledRunInput {
+                        text: text.clone(),
+                        strike: !original,
+                        color: (!original).then(|| hex(DELETED_COLOR)),
+                        ..Default::default()
+                    }),
+                ),
                 other => {
-                    let runs = runs_from_segments(std::slice::from_ref(other));
-                    shown.extend(runs.into_iter().map(|run| (run, None)));
+                    let mut part = runs_from_segments(std::slice::from_ref(other));
+                    if let Some(run) = part.first_mut() {
+                        if matches!(other, InlineSegment::Inserted { .. }) {
+                            run.color = Some(hex(INSERTED_COLOR));
+                            run.underline = true;
+                        }
+                        edit += run.text.len();
+                        display += run.text.len();
+                        runs.extend(part);
+                    }
+                    changing = false;
                     continue;
                 }
             };
-            let run = StyledRunInput {
-                text: text.clone(),
-                ..StyledRunInput::default()
-            };
-            shown.push((run, Some(deleted)));
-        }
-        let cx = ParaCx {
-            heading: self.heading_level,
-            spacing: self.spacing.as_ref(),
-            cell: self.cell_style.as_ref(),
-            look: self.look,
-            fonts: InstalledFonts::of(fonts),
-        };
-        let base = self.runs.first().unwrap_or(&self.empty_style);
-        let (mut text, mut deleted) = (String::new(), Vec::new());
-        let mut spans = Vec::with_capacity(shown.len());
-        for (run, mark) in &shown {
-            let mut attrs = run_attrs(run, cx);
-            match mark {
-                Some(true) => {
-                    attrs = attrs.color(DELETED_COLOR);
-                    attrs.text_decoration.strikethrough = true;
-                    deleted.push((text.len(), run.text.len()));
-                }
-                Some(false) => {
-                    attrs = attrs.color(INSERTED_COLOR);
-                    attrs.text_decoration.underline = UnderlineStyle::Single;
-                }
-                None => {}
+            if !changing {
+                offsets.changes.push((edit, display, 0, 0));
             }
-            text.push_str(&run.text);
-            push_spans(&mut spans, &run.text, run, &attrs, None);
+            if let Some(change) = offsets.changes.last_mut() {
+                change.2 += n;
+                change.3 += m;
+            }
+            changing = true;
+            edit += n;
+            display += m;
+            runs.extend(part);
         }
-        let mut buffer = Buffer::new(fonts, run_metrics(base, cx));
-        buffer.set_size(self.editor.with_buffer(Buffer::size).0, None);
-        let base = run_attrs(base, cx);
-        let align = cosmic_align(self.align);
-        let spans = spans
-            .iter()
-            .map(|(text, attrs)| (text.as_str(), attrs.clone()));
-        buffer.set_rich_text(spans, &base, Shaping::Advanced, Some(align));
-        buffer.shape_until_scroll(fonts, false);
-        let extra = (buffer_height(&buffer) - self.text_height()).max(0);
+        let text = runs_text(&runs);
+        let width = self.editor.with_buffer(|b| b.size().0);
+        let mut shown = Self::new(
+            fonts,
+            self.id,
+            runs,
+            self.align,
+            self.heading_level,
+            width.unwrap_or_default(),
+        );
+        shown.spacing.clone_from(&self.spacing);
+        shown.cell_style.clone_from(&self.cell_style);
+        shown.set_props(&self.props());
+        shown.tab_px = self.tab_px;
+        shown.rebuild(fonts);
+        shown.editor.with_buffer_mut(|b| b.set_size(width, None));
+        shown.editor.shape_as_needed(fonts, false);
+        shown.settle_tabs(fonts, 0., false);
+        let extra = shown.text_height() - self.text_height();
         self.height += extra;
         for image in &mut self.images {
             image.rect.1 += extra;
         }
         self.markup = Some(MarkupLayout {
-            buffer,
+            buffer: shown.editor.with_buffer(Clone::clone),
             text,
-            deleted,
+            offsets,
         });
     }
 
@@ -1238,7 +1413,7 @@ impl ParaBlock {
     fn editor_point(&self, x: i32, y: i32) -> (i32, i32) {
         let hit = self.shown_markup().and_then(|markup| {
             let cursor = markup.buffer.hit(x as f32, y as f32)?;
-            Some(markup.edited_offset(offset_of(&markup.text, cursor)))
+            Some(markup.offsets.edited(offset_of(&markup.text, cursor)))
         });
         let Some(at) = hit else { return (x, y) };
         let cursor = cursor_at(&self.text(), at);
@@ -1340,13 +1515,32 @@ impl ParaBlock {
     /// The font written for the character before `offset`, else the one of the cell's table
     /// style: what a list marker, at offset 0, or a note mark at `offset` is set in.
     pub fn font_at(&self, offset: usize) -> Option<&str> {
-        let mut end = 0;
-        let holds = |run: &&StyledRunInput| {
-            end += run.text.len();
-            offset <= end
-        };
-        let run = self.runs.iter().find(holds).or(self.runs.last());
-        let font = run.unwrap_or(&self.empty_style).font.as_deref();
+        let mut at = offset;
+        let run = self
+            .runs
+            .iter()
+            .find(|run| {
+                if at < run.text.len() {
+                    return true;
+                }
+                at -= run.text.len();
+                false
+            })
+            .unwrap_or_else(|| {
+                let last = self.runs.last().unwrap_or(&self.empty_style);
+                at = last.text.len();
+                last
+            });
+        let ch = run
+            .text
+            .get(at..)
+            .and_then(|s| s.chars().next())
+            .or_else(|| run.text.chars().next_back());
+        let font = run
+            .east_asia_font
+            .as_deref()
+            .filter(|_| ch.is_some_and(east_asian))
+            .or(run.font.as_deref());
         font.or(self.cell_style.as_ref().and_then(|c| c.font.as_deref()))
     }
 
@@ -1363,8 +1557,7 @@ impl ParaBlock {
     /// Caret rectangle inside the paragraph as `(x, y, height)`.
     pub fn caret_rect(&self) -> (i32, i32, i32) {
         if let Some(markup) = self.shown_markup() {
-            let at = markup.shown_offset(self.caret());
-            return cursor_rect(&markup.buffer, cursor_at(&markup.text, at));
+            return cursor_rect(&markup.buffer, markup.cursor(self.caret()));
         }
         let cursor = self.editor.cursor();
         self.editor
@@ -1402,7 +1595,7 @@ impl ParaBlock {
 
     /// Puts every tab of the text on its tab stop, `origin` pixels right of the text margin.
     /// The tabs are shaped again with what the last shaping measured until they stay put.
-    fn settle_tabs(&mut self, fonts: &mut FontSystem, origin: f32, hanging: bool) {
+    pub(super) fn settle_tabs(&mut self, fonts: &mut FontSystem, origin: f32, hanging: bool) {
         if !self.runs.iter().any(|run| run.text.contains('\t')) {
             self.tab_fit.clear();
             return;
@@ -1467,18 +1660,20 @@ impl ParaBlock {
             let cut_a = cut(pre_start);
             let cut_b = cut(pre_end).max(cut_a);
             let mut composing = attrs.clone();
-            composing.text_decoration = TextDecoration {
-                underline: UnderlineStyle::Single,
-                underline_color_opt: Some(PREEDIT_COLOR),
-                ..TextDecoration::new()
-            };
+            if run.underline_style.is_none() && underline(run) == 0 {
+                composing.metadata |= PREEDIT;
+            }
+            let ea = run
+                .east_asia_font
+                .as_deref()
+                .map(|name| fonts.family(Some(name)));
             let parts = [
                 (&run.text[..cut_a], &attrs),
                 (&run.text[cut_a..cut_b], &composing),
                 (&run.text[cut_b..], &attrs),
             ];
             for (text, attrs) in parts {
-                push_spans(&mut spans, text, run, attrs, Some(&mut tabs));
+                push_spans(&mut spans, text, run, attrs, ea, Some(&mut tabs));
             }
             start = end;
         }
@@ -2399,12 +2594,23 @@ pub struct CanvasDoc {
     pub active: Focus,
     next_id: u64,
     saved: SavedProps,
+    formats: HashMap<String, std::sync::Arc<TableFormat>>,
+    /// The interactive constructor retains load errors for its caller. Export
+    /// entry points use try_from_docx to return them before writing any files.
+    pub table_format_error: Option<DocxError>,
     /// The media parts of the images by part path, each with the `media_epoch` it was last
     /// read at.
     media: HashMap<String, (u64, Option<CachedImagePayload>)>,
     /// Counts the packages the canvas has read from: a part path says which picture it holds
     /// only within one of them.
     media_epoch: u64,
+}
+
+fn row_revision(docx: &DocxDocument, path: &str, r: usize, kind: RevisionKind) -> bool {
+    let row = format!("{path}/tr[{}]", r + 1);
+    docx.revisions()
+        .iter()
+        .any(|rev| rev.kind == kind && rev.path == row)
 }
 
 impl CanvasDoc {
@@ -2421,6 +2627,8 @@ impl CanvasDoc {
             active: Focus::Paragraph(0),
             next_id: 1,
             saved: SavedProps::default(),
+            formats: HashMap::new(),
+            table_format_error: None,
             media: HashMap::new(),
             media_epoch: 0,
         };
@@ -2430,11 +2638,46 @@ impl CanvasDoc {
 
     /// Replaces the blocks with the content of `docx`. Each block takes its ids, and those of
     /// its images, from the block of `old` at the same position.
+    pub fn try_from_docx(
+        fonts: FontSystem,
+        docx: &DocxDocument,
+        width: f32,
+    ) -> Result<(Self, SavedBaseline), DocxError> {
+        let (mut doc, baseline) = Self::from_docx(fonts, docx, width);
+        if let Some(error) = doc.table_format_error.take() {
+            return Err(error);
+        }
+        Ok((doc, baseline))
+    }
+
+    fn read_formats(&mut self, docx: &DocxDocument) {
+        fn visit(
+            docx: &DocxDocument,
+            blocks: &[BodyBlock],
+            formats: &mut HashMap<String, std::sync::Arc<TableFormat>>,
+        ) -> Result<(), DocxError> {
+            for block in blocks {
+                let BodyBlock::Table(t) = block else { continue };
+                formats.insert(
+                    t.path.clone(),
+                    std::sync::Arc::new(docx.table_format(&t.path)?),
+                );
+                for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                    visit(docx, &cell.blocks, formats)?;
+                }
+            }
+            Ok(())
+        }
+        self.formats.clear();
+        self.table_format_error = visit(docx, docx.blocks(), &mut self.formats).err();
+    }
+
     fn load(&mut self, docx: &DocxDocument, old: Vec<CanvasBlock>) -> SavedBaseline {
         let mut baseline = SavedBaseline::default();
         self.media_epoch += 1;
         self.default_tab_stop_twips = docx.default_tab_stop_twips();
         self.page_text_px = first_text_px(docx);
+        self.read_formats(docx);
         self.blocks.clear();
         for (i, body) in docx.blocks().iter().enumerate() {
             let id = match old.get(i) {
@@ -2494,7 +2737,7 @@ impl CanvasDoc {
                 }
             }
         }
-        self.sync_saved(docx, &baseline);
+        self.save_props(docx, &baseline);
         self.layout();
         baseline
     }
@@ -2599,6 +2842,11 @@ impl CanvasDoc {
     /// Reads from `docx` what `baseline`, the ids of its blocks, has no field for. Called
     /// whenever the file the canvas compares with changes.
     pub fn sync_saved(&mut self, docx: &DocxDocument, baseline: &SavedBaseline) {
+        self.read_formats(docx);
+        self.save_props(docx, baseline);
+    }
+
+    fn save_props(&mut self, docx: &DocxDocument, baseline: &SavedBaseline) {
         self.media_epoch += 1;
         let mut saved = SavedProps::default();
         let para = |saved: &mut SavedProps, id: BlockId, p: &ParagraphData| {
@@ -2609,6 +2857,10 @@ impl CanvasDoc {
                 flow_of(p),
             );
             saved.paras.insert(id, props);
+            let anchors = inline_anchors(&p.segments);
+            if !anchors.is_empty() {
+                saved.anchors.insert(id, anchors);
+            }
             if p.has_revisions {
                 saved.revisions.insert(id, p.segments.clone());
             }
@@ -2618,11 +2870,31 @@ impl CanvasDoc {
                 (BodyBlock::Paragraph(p), _) => para(&mut saved, block.id, p),
                 (BodyBlock::Table(t), Some(ids)) => {
                     saved.tables.insert(block.id, (t.borders.clone(), t.width));
-                    for (row_ids, row) in ids.rows.iter().zip(&t.rows) {
-                        let row_props =
-                            (row.grid_before, row.tbl_header, row.cant_split, row.deleted);
+                    let format = self.formats.get(&t.path).cloned().unwrap_or_default();
+                    saved.formats.insert(block.id, format.clone());
+                    for (r, (row_ids, row)) in ids.rows.iter().zip(&t.rows).enumerate() {
+                        let fmt = format.rows.get(r);
+                        saved.heights.insert(
+                            row_ids.id,
+                            (
+                                fmt.and_then(|f| f.height),
+                                row_revision(docx, &t.path, r, RevisionKind::TableRowInsert),
+                            ),
+                        );
+                        let row_props = (
+                            row.grid_before,
+                            row.tbl_header,
+                            row.cant_split,
+                            row.deleted
+                                || row_revision(docx, &t.path, r, RevisionKind::TableRowDelete),
+                        );
                         saved.rows.insert(row_ids.id, row_props);
-                        for (cell_ids, cell) in row_ids.cells.iter().zip(&row.cells) {
+                        for (c, (cell_ids, cell)) in
+                            row_ids.cells.iter().zip(&row.cells).enumerate()
+                        {
+                            if let Some(v) = fmt.and_then(|f| f.cells.get(c)) {
+                                saved.cell_formats.insert(cell_ids.id, v.clone());
+                            }
                             let resolved = cell.resolved_style.as_deref().cloned();
                             let (shading, borders) = (cell.shading.clone(), cell.borders.clone());
                             let style = (shading, cell.v_align, borders, resolved);
@@ -2666,6 +2938,7 @@ impl CanvasDoc {
             let spans = row.cells.iter().map(|c| usize::from(c.grid_span.max(1)));
             usize::from(row.grid_before) + spans.sum::<usize>()
         };
+        let format = self.formats.get(&data.path).cloned().unwrap_or_default();
         let widest = data.rows.iter().map(span).max().unwrap_or(0);
         let cols = widest.max(data.grid_cols_dxa.len());
         let mut col_ids = Vec::with_capacity(cols);
@@ -2741,6 +3014,12 @@ impl CanvasDoc {
                 let (nested, order) = cell_nested(cell);
                 cells.push(TableCellBlock {
                     id: cell_id,
+                    format: format
+                        .rows
+                        .get(r)
+                        .and_then(|f| f.cells.get(c))
+                        .cloned()
+                        .unwrap_or_default(),
                     grid_span: cell.grid_span,
                     v_merge: cell.v_merge,
                     shading: cell.shading.clone(),
@@ -2761,7 +3040,10 @@ impl CanvasDoc {
                 grid_before: row.grid_before,
                 tbl_header: row.tbl_header,
                 cant_split: row.cant_split,
-                deleted: row.deleted,
+                deleted: row.deleted
+                    || row_revision(docx, &data.path, r, RevisionKind::TableRowDelete),
+                inserted: row_revision(docx, &data.path, r, RevisionKind::TableRowInsert),
+                height: format.rows.get(r).and_then(|f| f.height),
                 cells,
             });
         }
@@ -2774,6 +3056,7 @@ impl CanvasDoc {
         };
         let table = TableBlock {
             id,
+            format,
             orig_path: Some(data.path.clone()),
             grid_cols_dxa: data.grid_cols_dxa.clone(),
             width: data.width,
@@ -2873,9 +3156,7 @@ impl CanvasDoc {
                     let after = px(spacing.and_then(|s| s.after_twips));
                     p.markup = None;
                     p.layout(&mut self.fonts, 0, y + before, text_w as i32);
-                    if self.markup == MarkupView::All {
-                        p.project(&mut self.fonts);
-                    }
+                    p.project(&mut self.fonts, self.markup);
                     y += before + after;
                 }
                 CanvasBlock::Table(t) => {
@@ -2997,6 +3278,9 @@ impl CanvasDoc {
                 CanvasBlock::Paragraph(_) => out.push(Focus::Paragraph(block)),
                 CanvasBlock::Table(t) => {
                     for (row, r) in t.rows.iter().enumerate() {
+                        if !r.visible(self.markup) {
+                            continue;
+                        }
                         for (col, cell) in r.cells.iter().enumerate() {
                             let at = |para| Focus::Cell {
                                 block,
@@ -3145,6 +3429,9 @@ impl CanvasDoc {
     /// renumbers no list and moves no box, so the paragraph alone is laid out again and the
     /// blocks below it move by what its height changed.
     fn edit_text(&mut self, at: Focus, edit: impl FnOnce(&mut ParaBlock) -> usize) {
+        if self.markup == MarkupView::Original {
+            self.set_markup(MarkupView::Simple);
+        }
         let Focus::Paragraph(idx) = at else {
             return self.edit_para(at, edit);
         };
@@ -3159,9 +3446,7 @@ impl CanvasDoc {
         p.set_caret(caret);
         p.markup = None;
         p.layout(fonts, 0, y_top, self.text_w as i32);
-        if self.markup == MarkupView::All {
-            p.project(fonts);
-        }
+        p.project(fonts, self.markup);
         let grown = p.height - old_h;
         self.height += grown;
         for block in below.iter_mut().filter(|_| grown != 0) {
@@ -3281,6 +3566,9 @@ impl CanvasDoc {
     /// it, in the body or in the same table cell.
     pub fn split(&mut self, at: impl Into<Focus>, offset: usize) {
         let at = at.into();
+        if self.markup == MarkupView::Original {
+            self.markup = MarkupView::Simple;
+        }
         let id = self.fresh_id();
         let text_w = self.text_w;
         let Some(p) = para_in(&mut self.blocks, at) else {
@@ -3521,6 +3809,12 @@ impl CanvasDoc {
         block.orig_path = Some(path.to_string());
         block.has_revisions = revised;
         block.comment_ids = comments.to_vec();
+        block.inline_anchors = self
+            .saved
+            .anchors
+            .get(&block.id)
+            .cloned()
+            .unwrap_or_default();
         let segments = self.saved.revisions.get(&block.id).cloned();
         block.revision_segments = segments.unwrap_or_default();
         if let Some((list, _, bookmarks, flow)) = self.saved.paras.get(&block.id) {
@@ -3591,6 +3885,12 @@ impl CanvasDoc {
                             let (nested, order) =
                                 self.saved.nested.get(&cell.id).cloned().unwrap_or_default();
                             row_cells.push(TableCellBlock {
+                                format: self
+                                    .saved
+                                    .cell_formats
+                                    .get(&cell.id)
+                                    .cloned()
+                                    .unwrap_or_default(),
                                 id: cell.id,
                                 grid_span: cell.grid_span,
                                 v_merge: cell.v_merge,
@@ -3606,7 +3906,11 @@ impl CanvasDoc {
                         let row_props = self.saved.rows.get(&row.id).copied();
                         let (grid_before, tbl_header, cant_split, deleted) =
                             row_props.unwrap_or_default();
+                        let (height, inserted) =
+                            self.saved.heights.get(&row.id).copied().unwrap_or_default();
                         restored.push(TableRowBlock {
+                            height,
+                            inserted,
                             id: row.id,
                             grid_before,
                             tbl_header,
@@ -3617,6 +3921,7 @@ impl CanvasDoc {
                     }
                     let (borders, width) = self.saved.tables.get(id).cloned().unwrap_or_default();
                     self.blocks.push(CanvasBlock::Table(TableBlock {
+                        format: self.saved.formats.get(id).cloned().unwrap_or_default(),
                         id: *id,
                         orig_path: saved.map(|b| b.path.clone()),
                         grid_cols_dxa: grid_cols_dxa.clone(),
@@ -3900,5 +4205,112 @@ impl CanvasDoc {
             }
         }
         self.layout();
+    }
+}
+
+#[cfg(test)]
+mod rendering_tests {
+    use super::*;
+
+    #[test]
+    fn underline_priority_and_double_strike_have_one_source_of_strokes() {
+        let mut fonts = FontSystem::new();
+        let mut sample = |style: Option<&str>, link: bool, underline: bool, double: bool| {
+            let run = StyledRunInput {
+                text: "한".into(),
+                underline,
+                underline_style: style.map(str::to_owned),
+                hyperlink: link.then(|| "#mark".into()),
+                double_strike: Some(double),
+                strike: double,
+                ..Default::default()
+            };
+            let mut p = ParaBlock::new(
+                &mut fonts,
+                BlockId(1),
+                vec![run],
+                ParagraphAlign::Left,
+                None,
+                300.,
+            );
+            p.preedit = Some((0, 3));
+            p.rebuild(&mut fonts);
+            let mut strokes = Vec::new();
+            p.editor.with_buffer(|b| {
+                for r in b.layout_runs() {
+                    assert!(r.decorations.is_empty());
+                    decorations(&r, INK, |_, y, _, _, c| strokes.push((y, c)));
+                }
+            });
+            strokes
+        };
+        assert!(sample(Some("none"), true, true, false).is_empty());
+        assert_eq!(sample(None, false, false, false)[0].1, PREEDIT_COLOR);
+        assert_eq!(sample(None, true, false, false).len(), 1);
+        assert_eq!(sample(None, false, true, false)[0].1, INK);
+        let custom = sample(Some("double"), true, true, false);
+        assert_eq!(custom.len(), 2);
+        assert!(custom[0].0 < custom[1].0);
+        let strike = sample(Some("none"), false, false, true);
+        assert_eq!(strike.len(), 2);
+        assert!(strike[0].0 < strike[1].0 && strike[1].0 < custom[0].0);
+        assert_eq!(
+            sample(Some("dashLongHeavy"), false, false, false),
+            sample(Some("single"), false, false, false)
+        );
+    }
+
+    #[test]
+    fn combining_marks_and_variation_selectors_keep_the_base_family() {
+        let run = StyledRunInput::default();
+        let mut spans = Vec::new();
+        push_spans(
+            &mut spans,
+            "a\u{301}漢\u{fe0f}\u{e0100}b",
+            &run,
+            &Attrs::new(),
+            Some(Family::Name("EA")),
+            None,
+        );
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[1].0, "漢\u{fe0f}\u{e0100}");
+        assert_eq!(spans[1].1.family, Family::Name("EA"));
+    }
+
+    #[test]
+    fn hidden_insert_and_restored_delete_with_equal_total_length_change_middle_offsets() {
+        let mut fonts = FontSystem::new();
+        let mut p = ParaBlock::new(
+            &mut fonts,
+            BlockId(1),
+            Vec::new(),
+            ParagraphAlign::Left,
+            None,
+            400.,
+        );
+        p.revision_segments = vec![
+            InlineSegment::Inserted {
+                id: "1".into(),
+                author: None,
+                date: None,
+                text: "나".into(),
+            },
+            InlineSegment::Tab,
+            InlineSegment::LineBreak,
+            InlineSegment::Deleted {
+                id: "2".into(),
+                author: None,
+                date: None,
+                text: "가".into(),
+            },
+        ];
+        p.runs = runs_from_segments(&p.revision_segments);
+        p.rebuild(&mut fonts);
+        p.project(&mut fonts, MarkupView::Original);
+        let m = p.shown_markup().unwrap();
+        assert_eq!(m.text, "\t\n가");
+        assert_eq!(m.offsets.shown(4), 1);
+        assert_eq!(m.offsets.edited(1), 4);
+        assert_eq!(m.offsets.edited(5), 5);
     }
 }

@@ -21,7 +21,7 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
-/// Decodes PNG, JPEG, BMP or WebP bytes; also returns the file extension of the format found.
+/// Decodes PNG, JPEG, GIF (first frame), BMP or WebP bytes; also returns the file extension of the format found.
 pub fn decode(bytes: &[u8]) -> Result<(Arc<DecodedImage>, &'static str), String> {
     let format = image::guess_format(bytes).map_err(|err| err.to_string())?;
     let rgba = image::load_from_memory_with_format(bytes, format)
