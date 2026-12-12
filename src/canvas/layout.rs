@@ -134,6 +134,8 @@ pub enum MarkupView {
     All,
     /// The text as if every change was accepted, without any mark.
     NoMarkup,
+    /// The pre-edit text and tracked table rows, without any mark.
+    Original,
 }
 /// Glyph tag bit of bold text, which the painter thickens when the font has no bold face.
 pub const META_BOLD: usize = 1 << 9;

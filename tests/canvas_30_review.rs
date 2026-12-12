@@ -464,6 +464,12 @@ fn markup_view_cycles_and_all_markup_draws_tracked_changes_without_editing_them(
     press(&mut app, KeyCode::Char('m'), ALT);
     assert_eq!(
         (app.doc.markup, app.status.as_str()),
+        (MarkupView::Original, "Markup: Original")
+    );
+
+    press(&mut app, KeyCode::Char('m'), ALT);
+    assert_eq!(
+        (app.doc.markup, app.status.as_str()),
         (MarkupView::Simple, "Markup: Simple")
     );
 }
