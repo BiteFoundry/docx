@@ -3,6 +3,7 @@ use super::{
     chrome_contract::RulerUnit,
     popover::{paint, row, take},
 };
+use super::{Cmd, MarkupView};
 use bitefoundry_docx::{
     types::{
         ChartSeriesInput, ChartSummary, CoreProperties, FloatingWrap, PageVerticalAlign,
@@ -212,6 +213,11 @@ impl Paper {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
+    Story,
+    Literal(&'static str),
+    Indents,
+    DeleteObject,
+    Output(Cmd),
     DocumentProperties,
     Protection,
     SignedSave,
@@ -261,6 +267,16 @@ pub enum Destination {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum DialogResult {
+    Story {
+        section: usize,
+        footer: bool,
+        slot: usize,
+        text: String,
+    },
+    Literal(String),
+    Indents(bitefoundry_docx::ParagraphIndent),
+    DeleteObject,
+    Output(crate::ops::DraftOutput),
     Properties(std::collections::BTreeMap<&'static str, PropChange<String>>),
     Protection {
         kind: Option<ProtectionKind>,
@@ -282,6 +298,9 @@ pub enum DialogResult {
         col_sep: bool,
         v_align: PageVerticalAlign,
         line_numbers: bool,
+        line_interval: u16,
+        page_num_fmt: PropChange<String>,
+        page_num_start: PropChange<u32>,
         borders: PropChange<String>,
         page_bg: PropChange<String>,
         different_first: bool,
@@ -674,6 +693,45 @@ impl DialogKind {
             cur_col: 0,
         };
         match self {
+            Story => (
+                "Header / Footer",
+                vec![
+                    section(),
+                    select("Story", &["Header", "Footer"]),
+                    select("Slot", &["Default", "First", "Even"]),
+                    multi("Text"),
+                ],
+            ),
+            Literal(title) => (title, vec![text("Text")]),
+            Indents => (
+                "Paragraph indents",
+                vec![
+                    mm("Left", 0.),
+                    mm("Right", 0.),
+                    mm("First line", 0.),
+                    mm("Hanging", 0.),
+                ],
+            ),
+            DeleteObject => ("Delete object?", vec![text("Target")]),
+            Output(cmd) => {
+                let mut fields = vec![];
+                if matches!(
+                    cmd,
+                    Cmd::ImportMarkdown | Cmd::NewFromTemplate | Cmd::Merge | Cmd::Fill
+                ) {
+                    fields.push(text("Input file"));
+                }
+                if !matches!(cmd, Cmd::Print | Cmd::PrintPreview) {
+                    fields.push(text("Output"));
+                }
+                if matches!(cmd, Cmd::ExportPdf | Cmd::Print | Cmd::PrintPreview) {
+                    fields.extend([
+                        text("Pages"),
+                        select("Markup", &["None", "Simple", "All", "Original"]),
+                    ]);
+                }
+                (super::ribbon::command_meta(cmd, false).label, fields)
+            }
             DocumentProperties => (
                 "Document properties",
                 PROPERTIES
@@ -731,6 +789,20 @@ impl DialogKind {
                     check("Column separator", false),
                     select("Vertical alignment", &["Top", "Center", "Both", "Bottom"]),
                     check("Line numbers", false),
+                    integer("Count by", 1),
+                    select(
+                        "Page number format",
+                        &[
+                            "Keep",
+                            "decimal",
+                            "upperRoman",
+                            "lowerRoman",
+                            "upperLetter",
+                            "lowerLetter",
+                        ],
+                    )
+                    .clearable(),
+                    integer("Start page", 0).clearable(),
                     color("Borders").clearable(),
                     color("Page background").clearable(),
                     check("Different first page", false),
@@ -857,7 +929,18 @@ impl DialogKind {
                 vec![
                     select(
                         "Field",
-                        &["DATE", "REF", "PAGE", "NUMPAGES", "SECTIONPAGES", "Custom"],
+                        &[
+                            "DATE",
+                            "REF",
+                            "PAGE",
+                            "NUMPAGES",
+                            "SECTIONPAGES",
+                            "Custom",
+                            "TITLE",
+                            "AUTHOR",
+                            "SUBJECT",
+                            "KEYWORDS",
+                        ],
                     ),
                     text("Bookmark"),
                     text("Instruction"),
@@ -1153,6 +1236,56 @@ impl FormDialog {
             }
         }
         Ok(match self.kind {
+            Story => R::Story {
+                section: section(),
+                footer: idx("Story") == 1,
+                slot: idx("Slot"),
+                text: v("Text"),
+            },
+            Literal(_) => R::Literal(required("Text")?),
+            Indents => {
+                if num("First line") > 0. && num("Hanging") > 0. {
+                    return Err((
+                        "Hanging",
+                        "Use either a first line or hanging indent".into(),
+                    ));
+                }
+                let v = |s| (num(s) / MM_PER_TWIP).round() as u32;
+                R::Indents(bitefoundry_docx::ParagraphIndent {
+                    left_twips: Some(v("Left") as i32),
+                    right_twips: Some(v("Right") as i32),
+                    first_line_twips: Some(v("First line")),
+                    hanging_twips: Some(v("Hanging")),
+                })
+            }
+            DeleteObject => R::DeleteObject,
+            Output(command) => {
+                let has = |name| self.fields.iter().any(|f| f.label == name);
+                R::Output(crate::ops::DraftOutput {
+                    command,
+                    output: if has("Output") {
+                        required("Output")?
+                    } else {
+                        String::new()
+                    },
+                    input: has("Input file")
+                        .then(|| required("Input file"))
+                        .transpose()?,
+                    pages: has("Pages")
+                        .then(|| v("Pages"))
+                        .filter(|s| !s.trim().is_empty()),
+                    markup: if has("Markup") {
+                        [
+                            MarkupView::NoMarkup,
+                            MarkupView::Simple,
+                            MarkupView::All,
+                            MarkupView::Original,
+                        ][idx("Markup")]
+                    } else {
+                        MarkupView::NoMarkup
+                    },
+                })
+            }
             DocumentProperties => R::Properties(
                 PROPERTIES
                     .into_iter()
@@ -1199,6 +1332,19 @@ impl FormDialog {
                         PageVerticalAlign::Bottom,
                     ][idx("Vertical alignment")],
                     line_numbers: yes("Line numbers"),
+                    line_interval: num("Count by") as u16,
+                    page_num_fmt: match f("Page number format").choice_change(&[
+                        "decimal",
+                        "upperRoman",
+                        "lowerRoman",
+                        "upperLetter",
+                        "lowerLetter",
+                    ]) {
+                        PropChange::Keep => PropChange::Keep,
+                        PropChange::Clear => PropChange::Clear,
+                        PropChange::Set(v) => PropChange::Set(v.into()),
+                    },
+                    page_num_start: f("Start page").change(num("Start page") as u32),
                     borders: f("Borders").color(),
                     page_bg: f("Page background").color(),
                     different_first: yes("Different first page"),

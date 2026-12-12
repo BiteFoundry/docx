@@ -1,7 +1,8 @@
 //! WYSIWYG Sixel / Kitty / iTerm2 pixel canvas document editor (Milestone 2A + 2B).
 
 mod authoring;
-pub use authoring::AuthorPrompt;
+type StoryTarget = (usize, HeaderFooterKind, HeaderFooterSlot);
+pub use authoring::RunPicker;
 pub mod chrome_contract;
 pub mod clipboard;
 pub mod dialog;
@@ -310,7 +311,7 @@ pub enum Panel {
 /// One-line prompt shown in the status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prompt {
-    Author(Box<AuthorPrompt>),
+    Run(Box<RunPicker>),
     SaveAs(String),
     Quit,
     /// Size of the table to insert, as `rows x cols`.
@@ -336,7 +337,6 @@ pub enum Prompt {
     /// Paper, orientation and margins, such as `a4 landscape 20mm`.
     PageSetup(String),
     /// `header <text>`, `footer page`, `header first <text>`, `footer clear`, ...
-    HeaderFooter(String),
     /// Text of a new footnote or endnote at the caret.
     Footnote(String),
     Endnote(String),
@@ -372,7 +372,7 @@ impl Prompt {
     /// The line of text that typing and pasting change; `None` for a one-key menu.
     fn field(&mut self) -> Option<&mut String> {
         match self {
-            Self::Author(prompt) => Some(&mut prompt.text),
+            Self::Run(prompt) => Some(&mut prompt.text),
             Self::SaveAs(text)
             | Self::Table(text)
             | Self::Image(text)
@@ -381,7 +381,6 @@ impl Prompt {
             | Self::EditComment { text, .. }
             | Self::CommentReply { text, .. }
             | Self::PageSetup(text)
-            | Self::HeaderFooter(text)
             | Self::Footnote(text)
             | Self::Endnote(text)
             | Self::EditNote { text, .. }
@@ -414,6 +413,7 @@ enum Change {
     Comment,
     /// Accepting and rejecting revisions.
     Review,
+    Control,
 }
 
 /// What `Alt+B` changes: borders, shading and tab stops, as `CanvasDoc::set_active_para_box`
@@ -517,7 +517,18 @@ pub struct CanvasApp {
     pub format_painter: Option<FormatSample>,
     /// Section of the header or footer that was clicked to open the header and footer prompt;
     /// `None` for `Alt+E`, which sets those of the last section.
-    story_section: Option<usize>,
+    pub editing_story: Option<StoryTarget>,
+    story_highlight: Option<StoryTarget>,
+    story_return: Option<(ViewMode, i32, i32, Focus, usize)>,
+    story_run: usize,
+    story_byte: usize,
+    story_typing: bool,
+    snippet: Option<RichClip>,
+    hide_resolved: bool,
+    revision_filter: Option<String>,
+    reading: bool,
+    object: Option<layout::RenderedObjectHit>,
+    lock_aspect: bool,
     /// The pages of the print view; `None` until it is next shown after a change.
     paginated: Option<PageLayout>,
     /// Whether the draft differs from the file, and its live counts, as of the last change;
@@ -568,7 +579,6 @@ pub struct CanvasApp {
     pub popover: Option<Popover>,
     pub form_dialog: Option<FormDialog>,
     dialog_command: Cmd,
-    author_input: Option<picker::PaletteAction>,
     mini_bar: SelectionMiniBar,
     show_mini_bar: bool,
     mini_rect: Rect,
@@ -583,7 +593,13 @@ pub struct CanvasApp {
     paint_count: u64,
     chrome: Buffer,
 
+    direct: Option<(DirectDrag, [f64; 2])>,
+    pointer_event: Option<MouseEvent>,
+    table_hover: Option<Affordance>,
+    cells: Option<CellRange>,
+    gridlines: bool,
     dragging: bool,
+    strip_drag: bool,
     pub exit: Option<ExitRequest>,
 }
 
@@ -647,7 +663,18 @@ impl CanvasApp {
             dark_paper: false,
             show_invisibles: false,
             format_painter: None,
-            story_section: None,
+            editing_story: None,
+            story_highlight: None,
+            story_return: None,
+            story_run: 0,
+            story_byte: 0,
+            story_typing: false,
+            snippet: None,
+            hide_resolved: false,
+            revision_filter: None,
+            reading: false,
+            object: None,
+            lock_aspect: true,
             paginated: None,
             dirty_cache: Cell::new(None),
             stats_cache: Cell::new(None),
@@ -688,7 +715,6 @@ impl CanvasApp {
             popover: None,
             form_dialog: None,
             dialog_command: Cmd::Properties,
-            author_input: None,
             mini_bar: SelectionMiniBar::default(),
             show_mini_bar: true,
             mini_rect: Rect::ZERO,
@@ -704,7 +730,13 @@ impl CanvasApp {
             chrome: Buffer::empty(Rect::ZERO),
 
             layout,
+            direct: None,
+            pointer_event: None,
+            table_hover: None,
+            cells: None,
+            gridlines: false,
             dragging: false,
+            strip_drag: false,
             exit: None,
         };
         let mut track_carried = false;
@@ -786,27 +818,53 @@ impl CanvasApp {
     /// Whether the protection of the document refuses `change`. Every action asks before it
     /// touches the draft; when refused the status says why and nothing changes.
     fn locked(&mut self, change: Change) -> bool {
-        let Some((kind, _, name)) = self.lock() else {
-            return false;
-        };
-        let untracked = matches!(change, Change::Style | Change::Structure | Change::Review);
-        let (refused, what) = match kind {
-            ProtectionKind::ReadOnly | ProtectionKind::Forms => (true, "editing"),
-            ProtectionKind::Comments => (change != Change::Comment, "editing"),
-            ProtectionKind::TrackedChanges => (untracked, "untracked changes"),
-            ProtectionKind::None => (
-                matches!(change, Change::Format | Change::Style),
-                "formatting",
-            ),
-        };
-        if refused {
-            self.status = format!("Protected document ({name}): {what} blocked");
+        if let Some(reason) = self.refusal(change) {
+            self.status = reason;
+            true
+        } else {
+            false
         }
-        refused
     }
-
-    /// Runs `change` on the paragraph that has the focus as one undo step. `false`, and no undo
-    /// step, when it changed nothing.
+    fn refusal(&self, change: Change) -> Option<String> {
+        if self.reading {
+            return Some("Exit Read Mode to edit".into());
+        }
+        let (kind, _, name) = self.lock()?;
+        let path = String::new();
+        let probe = match change {
+            Change::Text => DocEdit::DeleteParagraph { path },
+            Change::Format => DocEdit::SetParagraphStyle {
+                path,
+                style_id: String::new(),
+            },
+            Change::Style => DocEdit::SetDocDefaults {
+                font: None,
+                east_asia_font: None,
+                font_size_half_pt: None,
+                color: None,
+                align: None,
+                spacing: None,
+            },
+            Change::Structure | Change::Review => DocEdit::AcceptAllRevisions,
+            Change::Comment => DocEdit::DeleteComment { id: path },
+            Change::Control => DocEdit::SetSdtValue {
+                selector: path,
+                value: SdtValue::Text(String::new()),
+            },
+        };
+        let refused = bitefoundry_docx::protection::check_edits_allowed(
+            self.docx.protection(),
+            &[probe],
+            &self.edit_options(),
+        )
+        .is_err();
+        let what = match kind {
+            ProtectionKind::TrackedChanges => "untracked changes",
+            ProtectionKind::None => "formatting",
+            _ => "editing",
+        };
+        refused.then(|| format!("Protected document ({name}): {what} blocked"))
+    }
     fn edit_active(&mut self, change: impl FnOnce(&mut CanvasDoc) -> bool) -> bool {
         self.end_composition();
         let before = self.snapshot();
@@ -966,6 +1024,7 @@ impl CanvasApp {
     }
 
     fn place(&mut self, to: Focus) {
+        self.object = None;
         self.active = to.block();
         self.cell = match to {
             Focus::Cell { row, col, para, .. } => (row, col, para),
@@ -1033,6 +1092,9 @@ impl CanvasApp {
     }
 
     fn caret_logical(&self) -> Option<([f64; 2], f64)> {
+        if self.editing_story.is_some() {
+            return self.story_caret();
+        }
         if self.view_mode == ViewMode::Paginated {
             let layout = self.paginated.as_ref()?;
             let caret = layout.caret_in_pages(self.focus(), self.caret(), &self.doc.blocks)?;
@@ -1104,7 +1166,7 @@ impl CanvasApp {
     /// accept/reject, table style/merge/split, ...) into a validated in-memory `DocxDocument`
     /// transaction. On failure nothing changes; on success it records one undoable epoch step.
     pub fn apply_semantic_edit(&mut self, edit: DocEdit) -> Result<EditOutcome, String> {
-        self.apply_with_options(edit, self.edit_options())
+        self.apply_edits_with_options(&[edit], self.edit_options())
     }
 
     fn edit_options(&self) -> EditOptions {
@@ -1117,19 +1179,32 @@ impl CanvasApp {
         }
     }
 
-    fn apply_with_options(
+    pub fn apply_edits_with_options(
         &mut self,
-        edit: DocEdit,
+        batch: &[DocEdit],
         opts: EditOptions,
     ) -> Result<EditOutcome, String> {
         self.end_composition();
-        let keep_image = matches!(
-            edit,
-            DocEdit::ResizeImage { .. } | DocEdit::ReplaceImage { .. }
-        );
-        let prev_image = if keep_image { self.image } else { None };
+        self.story_typing &= matches!(batch, [DocEdit::EditHeaderFooter { .. }]);
+        if self.reading {
+            return Err("Exit Read Mode to edit".into());
+        }
+        let prev_image = self.image.filter(|_| {
+            matches!(
+                batch,
+                [DocEdit::ResizeImage { .. } | DocEdit::ReplaceImage { .. }]
+            )
+        });
         let mut edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
-        edits.push(edit);
+        edits.extend_from_slice(batch);
+        if !opts.force_unprotect {
+            bitefoundry_docx::protection::check_edits_allowed(
+                self.docx.protection(),
+                &edits,
+                &opts,
+            )
+            .map_err(|e| e.to_string())?;
+        }
         let (new_bytes, outcome) = self
             .docx
             .apply_edits_bytes(&edits, &opts)
@@ -1164,7 +1239,9 @@ impl CanvasApp {
             working_epoch: self.working_epoch,
             baseline: Some(before_baseline),
         };
-        self.undo.record(before);
+        if !self.story_typing {
+            self.undo.record(before);
+        }
 
         let scalar = self.at_char(self.focus(), self.caret());
         let physical = self.track_all_changes.then(|| self.live_path(self.focus()));
@@ -1179,6 +1256,9 @@ impl CanvasApp {
         }
         self.baseline = baseline;
         self.baseline_arc = Some(Arc::new(self.baseline.clone()));
+        self.cells = None;
+        self.table_hover = None;
+        self.object = None;
         self.docx = new_docx;
         self.working_doc_bytes = Some(Arc::new(new_bytes));
         self.working_epoch += 1;
@@ -1204,13 +1284,17 @@ impl CanvasApp {
     /// Keeps the picked revision and comment inside their lists.
     fn clamp_review(&mut self) {
         let last = |len: usize| len.saturating_sub(1);
-        self.rev_selected = self.rev_selected.min(last(self.docx.revisions().len()));
+        self.rev_selected = self.rev_selected.min(last(self.revisions().len()));
         self.note_selected = self.note_selected.min(last(self.docx.notes().len()));
         self.sdt = self.sdt.filter(|idx| *idx < self.docx.sdts().len());
         self.comment_selected = self.comment_selected.min(last(self.docx.comments().len()));
     }
 
     fn restore(&mut self, snapshot: &UndoSnapshot) {
+        self.cells = None;
+        self.object = None;
+        self.table_hover = None;
+        self.story_typing = false;
         self.doc_anchor = None;
         self.touch();
         if snapshot.working_epoch != self.working_epoch {
@@ -1269,6 +1353,9 @@ impl CanvasApp {
     /// The selected text as `(paragraph, start, end)` in document order; empty without a
     /// selection.
     fn selected_slices(&self) -> Vec<(Focus, usize, usize)> {
+        if self.cells.is_some() {
+            return self.selected_cell_text();
+        }
         let Some((lo, hi)) = self.multi_range() else {
             let one = self.para().and_then(ParaBlock::selection);
             return one.map(|(s, e)| (self.focus(), s, e)).into_iter().collect();
@@ -1286,7 +1373,9 @@ impl CanvasApp {
     }
 
     fn has_selection(&self) -> bool {
-        self.multi_range().is_some() || self.para().and_then(ParaBlock::selection).is_some()
+        self.cells.is_some()
+            || self.multi_range().is_some()
+            || self.para().and_then(ParaBlock::selection).is_some()
     }
 
     /// Where the selection of the active paragraph started; the caret when nothing is selected.
@@ -1327,6 +1416,7 @@ impl CanvasApp {
 
     /// Drops a selection that spans paragraphs.
     fn clear_multi(&mut self) {
+        self.cells = None;
         if self.doc_anchor.take().is_some() {
             for idx in 0..self.doc.blocks.len() {
                 if let Some(p) = self.doc.para_mut(idx) {
@@ -1380,6 +1470,14 @@ impl CanvasApp {
     /// Deletes the selected text. Across paragraphs the paragraphs in between go, and the first
     /// and the last join when both are plain; one with tracked changes only loses its text.
     fn delete_selection(&mut self) {
+        if self.cells.is_some() {
+            let ranges = self.selected_cell_text();
+            self.cells = None;
+            for (focus, start, end) in ranges {
+                self.doc.delete(focus, start, end);
+            }
+            return;
+        }
         let (range, one) = (
             self.multi_range(),
             self.para().and_then(ParaBlock::selection),
@@ -1451,6 +1549,9 @@ impl CanvasApp {
     }
 
     fn paste_document(&mut self, text: &str) {
+        if text.contains('\t') && self.paste_grid(&RichClip::from_plain(text)) {
+            return;
+        }
         if self.locked(Change::Text) {
             return;
         }
@@ -1476,6 +1577,18 @@ impl CanvasApp {
         let Some(clip) = self.clipboard.paste(plain) else {
             return;
         };
+        self.paste_clip(clip, plain);
+    }
+    fn paste_clip(&mut self, clip: RichClip, plain: bool) {
+        if self.locked(Change::Text) {
+            return;
+        }
+        if self.editing_story.is_some() {
+            return self.story_type(&clip.to_plain(), false);
+        }
+        if self.paste_grid(&clip) {
+            return;
+        }
         if plain {
             return self.paste(&clip.to_plain());
         }
@@ -1587,6 +1700,9 @@ impl CanvasApp {
             return;
         }
         self.end_composition();
+        if self.editing_story.is_some() {
+            return self.update_story_run(change);
+        }
         change(&mut self.style);
         let slices = self.selected_slices();
         if slices.is_empty() {
@@ -1635,6 +1751,16 @@ impl CanvasApp {
 
     /// Aligns every paragraph the selection touches, or else the active paragraph or cell.
     fn set_align(&mut self, align: ParagraphAlign) {
+        if self.editing_story.is_some() {
+            let mut edit = authoring::set_runs(self.story_position().0, self.active_run().1);
+            if let DocEdit::SetParagraph { align: a, .. } = &mut edit {
+                *a = Some(align);
+            }
+            if let Err(e) = self.story_apply(vec![edit]) {
+                self.status = e;
+            }
+            return;
+        }
         if self.locked(Change::Format) {
             return;
         }
@@ -2021,7 +2147,7 @@ impl CanvasApp {
             }
             return;
         }
-        let revisions = self.docx.revisions();
+        let revisions = self.revisions();
         let here = match self.para().and_then(|p| p.orig_path.clone()) {
             Some(path) => path,
             None => self.live_path(self.focus()),
@@ -2048,6 +2174,20 @@ impl CanvasApp {
     /// The comments in thread order: each top-level comment, then its replies.
     fn threads(&self) -> Vec<&CommentItem> {
         thread_order(self.docx.comments())
+            .into_iter()
+            .filter(|c| !self.hide_resolved || !c.resolved)
+            .collect()
+    }
+    fn revisions(&self) -> Vec<&bitefoundry_docx::RevisionItem> {
+        self.docx
+            .revisions()
+            .iter()
+            .filter(|r| {
+                self.revision_filter
+                    .as_ref()
+                    .is_none_or(|name| r.author.as_ref() == Some(name))
+            })
+            .collect()
     }
 
     /// `Alt+Shift+C` or `[+Add]`: asks for the text of a comment on the selection, or else on
@@ -2382,6 +2522,18 @@ impl CanvasApp {
             return;
         }
         // A drag out of a body paragraph carries the selection into the paragraph under it.
+        if !press && self.doc.table(self.active).is_some() {
+            let to = self.doc.focus_at(self.active, x, y);
+            if let Some(p) = self.doc.para_at(to) {
+                let end = p
+                    .editor
+                    .with_buffer(|b| layout::glyph_at(b, x - p.x_left, y - p.y_top))
+                    .unwrap_or_else(|| p.text().len());
+                if self.cell_drag(to, end) {
+                    return;
+                }
+            }
+        }
         let over = self.doc.block_at_y(y).filter(|&idx| {
             let body = self.doc.para(self.active).is_some() && self.doc.para(idx).is_some();
             !press && body && (idx != self.active || self.doc_anchor.is_some())
@@ -2529,6 +2681,9 @@ impl CanvasApp {
     }
 
     fn cancel_pan(&mut self) {
+        self.direct = None;
+        self.pointer_event = None;
+        self.table_hover = None;
         self.scroll_drag.cancel();
         self.dragging = false;
         self.clicks.reset();
@@ -2568,28 +2723,15 @@ impl CanvasApp {
 
     /// A nearest-slice result alone never authorizes a link or word hit.
     fn glyph_at(&self, x: i32, y: i32) -> Option<usize> {
-        let glyph = |buffer: &cosmic_text::Buffer, x: i32, y: i32| {
-            let (x, y) = (x as f32, y as f32);
-            let run = buffer
-                .layout_runs()
-                .find(|run| (run.line_top..run.line_top + run.line_height).contains(&y))?;
-            let g = run.glyphs.iter().find(|g| (g.x..g.x + g.w).contains(&x))?;
-            Some(
-                buffer.lines[..run.line_i]
-                    .iter()
-                    .map(|l| l.text().len() + 1)
-                    .sum::<usize>()
-                    + g.start,
-            )
-        };
+        use layout::glyph_at as glyph;
         if let Some((layout, _)) = self.page_view() {
             let hit = layout.hit_test_body(x, y, &self.doc.blocks)?;
             let page = &layout.pages[hit.page_index];
-            if !page.slices.iter().any(|s| {
-                (s.y_px..s.y_px + s.h_px).contains(&(y - page.sheet_y_px))
-                    && (s.x_px..s.x_px + s.w_px)
-                        .contains(&(x - (layout.max_page_w_px - page.width_px) / 2))
-            }) {
+            if !page
+                .slices
+                .iter()
+                .any(|s| (s.y_px..s.y_px + s.h_px).contains(&(y - page.sheet_y_px)))
+            {
                 return None;
             }
             let (buffer, offsets) = match hit.focus {
@@ -2679,7 +2821,8 @@ impl CanvasApp {
         } else if below {
             slice.x_px + slice.w_px - 1
         } else {
-            cx.clamp(slice.x_px, slice.x_px + (slice.w_px - 1).max(0))
+            // The first line can hang outside the nominal paragraph rectangle.
+            cx
         };
         let Some(mut hit) = layout.hit_test_body(left + sx, page.sheet_y_px + cy, &self.doc.blocks)
         else {
@@ -2690,6 +2833,9 @@ impl CanvasApp {
             hit.image_idx = None;
         }
         let offset = layout.hit_to_caret_offset(hit, &self.doc.blocks);
+        if !press && self.cell_drag(hit.focus, offset.unwrap_or_default()) {
+            return;
+        }
         if press {
             self.set_focus(hit.focus);
         }
@@ -2966,8 +3112,7 @@ impl CanvasApp {
     /// Whether the protection of the document refuses a new value for a content control. A
     /// document protected for forms lets that through, and nothing else.
     fn sdt_locked(&mut self) -> bool {
-        let forms = matches!(self.lock(), Some((ProtectionKind::Forms, ..)));
-        !forms && self.locked(Change::Structure)
+        self.locked(Change::Control)
     }
 
     /// What the status bar says of content control `idx`.
@@ -3123,77 +3268,6 @@ impl CanvasApp {
 
     /// `Alt+E`: `header` or `footer` (a header when neither), then `first` or `even` for that
     /// slot, then the text, or `page`, `page-of-total`, `clear` or `inherit`.
-    fn set_header_footer(&mut self, spec: &str) {
-        let mut rest = spec.trim();
-        let mut take = |word: &str| {
-            let first = rest.split_whitespace().next();
-            let found = first.is_some_and(|w| w.eq_ignore_ascii_case(word));
-            if found {
-                rest = rest[word.len()..].trim_start();
-            }
-            found
-        };
-        let footer = take("footer");
-        let (kind, name) = if footer {
-            (HeaderFooterKind::Footer, "Footer")
-        } else {
-            take("header");
-            (HeaderFooterKind::Header, "Header")
-        };
-        let slot = if take("first") {
-            HeaderFooterSlot::First
-        } else if take("even") {
-            HeaderFooterSlot::Even
-        } else {
-            HeaderFooterSlot::Default
-        };
-        let set = |text: &str, page_numbers| HeaderFooterAction::Set {
-            text_runs: vec![StyledRunInput {
-                text: text.to_string(),
-                ..StyledRunInput::default()
-            }],
-            align: None,
-            page_numbers,
-        };
-        let action = match rest {
-            "rich" => return self.rich_header(kind, slot),
-            "clear" => HeaderFooterAction::Clear,
-            "inherit" => HeaderFooterAction::Inherit,
-            "page" => set("", Some(PageNumberStyle::PlainCenter)),
-            "page-of-total" => set("", Some(PageNumberStyle::PageOfTotal)),
-            text => set(text, None),
-        };
-        let edit = DocEdit::SetHeaderFooter {
-            section_index: self.story_section.take(),
-            kind,
-            slot,
-            action,
-        };
-        self.review_edit(edit, format!("{name} updated"), name);
-    }
-
-    /// A click on a header or footer of the print view: opens the header and footer prompt for
-    /// that story of section `section`, with its kind and slot filled in.
-    fn begin_story(&mut self, section: usize, kind: HeaderFooterKind, slot: HeaderFooterSlot) {
-        if self.locked(Change::Structure) {
-            return;
-        }
-        self.end_composition();
-        let kind = match kind {
-            HeaderFooterKind::Header => "header",
-            HeaderFooterKind::Footer => "footer",
-        };
-        let slot = match slot {
-            HeaderFooterSlot::First => " first",
-            HeaderFooterSlot::Even => " even",
-            HeaderFooterSlot::Default => "",
-        };
-        self.story_section = Some(section);
-        self.prompt = Some(Prompt::HeaderFooter(format!("{kind}{slot} ")));
-    }
-
-    /// `Alt+N`, `[+Fn]` or `[+En]`: asks for the text of a note at the caret. The file counts
-    /// the place in characters.
     fn begin_note(&mut self, kind: NoteKind) {
         if self.locked(Change::Structure) {
             return;
@@ -3464,7 +3538,7 @@ impl CanvasApp {
                 )
             }
             Some(Panel::Revisions) => {
-                let revisions = self.docx.revisions();
+                let revisions = self.revisions();
                 let rows = revisions.iter().map(|r| {
                     let sign = match r.kind {
                         RevisionKind::Insert | RevisionKind::ParagraphMarkInsert => "+",
@@ -3651,7 +3725,7 @@ impl CanvasApp {
             }
             Some(Panel::Palette(picker)) => {
                 picker.selected = item;
-                return self.pick_command(false);
+                return self.pick_command();
             }
             Some(Panel::Notes) => self.note_selected = item,
             Some(Panel::Comments) => self.comment_selected = item,
@@ -3777,17 +3851,13 @@ impl CanvasApp {
     }
 
     /// Closes the palette before dispatching, so a command may open its own prompt.
-    fn pick_command(&mut self, text_input: bool) {
+    fn pick_command(&mut self) {
         let Some(Panel::Palette(picker)) = &self.panel else {
             return;
         };
         let chosen = palette_matches(&picker.query).get(picker.selected).copied();
         self.set_panel(None);
         if let Some(entry) = chosen {
-            // Shift+Enter keeps the existing text authoring syntax available.
-            if let (true, picker::PaletteDispatch::Action(a)) = (text_input, entry.dispatch) {
-                self.author_input = Some(a);
-            }
             self.dispatch_command(entry.ribbon_command());
         }
     }
@@ -3848,9 +3918,7 @@ impl CanvasApp {
             _ if close => self.set_panel(None),
             KeyCode::Enter => match self.panel {
                 Some(Panel::Styles(_)) => self.pick_style(),
-                Some(Panel::Palette(_)) => {
-                    self.pick_command(key.modifiers.contains(KeyModifiers::SHIFT))
-                }
+                Some(Panel::Palette(_)) => self.pick_command(),
                 _ => self.pick_font(),
             },
             KeyCode::Up => *selected = selected.saturating_sub(1),
@@ -3919,7 +3987,9 @@ impl CanvasApp {
             (Some(Prompt::OverwriteExternal), KeyCode::Char('o' | 'O')) => {
                 if let Some(path) = self.path.clone() {
                     self.save(path);
-                    self.quit_if_saved();
+                    if self.form_dialog.is_none() {
+                        self.quit_if_saved();
+                    }
                 }
             }
             (Some(Prompt::OverwriteExternal), KeyCode::F(10)) => {
@@ -3969,13 +4039,12 @@ impl CanvasApp {
                     self.review_edit(edit, "Reply added".to_string(), "Reply");
                 }
             }
-            (Some(Prompt::Author(p)), KeyCode::Enter) => self.submit_authoring(*p),
-            (Some(Prompt::Author(mut p)), KeyCode::Up | KeyCode::Down) => {
+            (Some(Prompt::Run(p)), KeyCode::Enter) => self.submit_run(*p),
+            (Some(Prompt::Run(mut p)), KeyCode::Up | KeyCode::Down) => {
                 p.step(key.code == KeyCode::Down);
-                self.prompt = Some(Prompt::Author(p));
+                self.prompt = Some(Prompt::Run(p));
             }
             (Some(Prompt::PageSetup(spec)), KeyCode::Enter) => self.set_page_setup(&spec),
-            (Some(Prompt::HeaderFooter(spec)), KeyCode::Enter) => self.set_header_footer(&spec),
             (Some(Prompt::Footnote(text)), KeyCode::Enter) => {
                 self.add_note(NoteKind::Footnote, &text);
             }
@@ -4034,6 +4103,17 @@ impl CanvasApp {
             self.status = format!("Table size \"{size}\" is not rows x cols, such as 2x3");
             return;
         };
+        if self.editing_story.is_some() {
+            let edit = DocEdit::InsertTable {
+                after_path: Some(self.story_position().0),
+                rows,
+                cols,
+            };
+            if let Err(e) = self.story_apply(vec![edit]) {
+                self.status = e;
+            }
+            return;
+        }
         self.begin_edit(false);
         let at = (self.active + 1).min(self.doc.blocks.len());
         self.doc.insert_table(at, rows, cols);
@@ -4058,9 +4138,11 @@ impl CanvasApp {
         let merged = self.doc.table(block).is_some_and(|t| t.has_merged_cells);
         match key {
             'c' | 'x' if merged => {
-                self.status =
-                    "This table has merged cells: its columns cannot be added or deleted".into();
-                return;
+                return self.table_command(if key == 'c' {
+                    Cmd::ColumnRight
+                } else {
+                    Cmd::DeleteColumn
+                })
             }
             'n' => {
                 self.prompt = Some(Prompt::Table(String::new()));
@@ -4206,14 +4288,52 @@ impl CanvasApp {
                 (edit, "Cell split".to_string())
             }
         };
-        self.status = match self.apply_semantic_edit(edit) {
-            Ok(_) => done,
-            Err(err) => format!("Table not changed: {err}"),
-        };
+        self.status =
+            match self.apply_edits_with_options(&self.expand_cells(edit), self.edit_options()) {
+                Ok(_) => done,
+                Err(err) => format!("Table not changed: {err}"),
+            };
     }
 
     /// `Ctrl+Right` / `Ctrl+Left` on a selected image: scales it by `factor` in the file itself,
     /// keeping its proportions, as one undo step. The image stays selected.
+    fn select_object(&mut self, o: layout::RenderedObjectHit) {
+        let block = o.block_idx;
+        if let Some(d) = o.drawing_index {
+            if let Some(image_idx) = self
+                .doc
+                .para(block)
+                .and_then(|p| p.images.iter().position(|i| i.drawing_index == d))
+            {
+                self.set_focus(Focus::Image { block, image_idx });
+                self.object = Some(o);
+            } else if let Some(f) = self.focus_of_orig_path(&o.orig_para_path) {
+                self.set_focus(f);
+            }
+        } else {
+            self.set_focus(
+                self.focus_of_orig_path(&o.orig_para_path)
+                    .unwrap_or(Focus::Paragraph(block)),
+            );
+            self.status = o.engine_target.clone();
+            self.object = Some(o);
+        }
+        self.ribbon
+            .sync_focus_context(self.ribbon_snapshot().focus_context, true);
+        self.sync_ribbon();
+    }
+    fn resize_image(&mut self, (width_emu, height_emu): (u64, u64)) {
+        if let Focus::Image { block, image_idx } = self.focus() {
+            let edit = DocEdit::ResizeImage {
+                path: self.live_path(self.focus()),
+                drawing_index: self.live_drawing(block, image_idx),
+                width_emu,
+                height_emu,
+            };
+            self.review_edit(edit, "Image resized".into(), "Image");
+        }
+    }
+
     fn resize_selected_image(&mut self, factor: f64) {
         if self.locked(Change::Structure) {
             return;
@@ -4415,6 +4535,29 @@ impl CanvasApp {
     /// Writes the document to `dst`, then continues from the saved file. A failed save changes
     /// nothing: the edits and the previous baseline stay.
     pub fn save(&mut self, dst: PathBuf) {
+        let dst = match crate::ops::PathScope::default().resolve(&dst.to_string_lossy()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = e.to_string();
+                return;
+            }
+        };
+        if self.originally_signed
+            && self
+                .path
+                .as_deref()
+                .is_some_and(|p| crate::ops::same_file(p, &dst))
+        {
+            if !self.dirty() {
+                self.status = "Signed original unchanged".into();
+                return;
+            }
+            self.open_dialog(DialogKind::SignedSave);
+            return;
+        }
+        self.write_document(dst);
+    }
+    fn write_document(&mut self, dst: PathBuf) {
         self.end_composition();
         let edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         let opts = self.edit_options();
@@ -4483,7 +4626,9 @@ impl CanvasApp {
             self.prompt = Some(Prompt::OverwriteExternal);
         } else {
             self.save(path);
-            self.quit_if_saved();
+            if self.form_dialog.is_none() {
+                self.quit_if_saved();
+            }
         }
     }
 
@@ -4563,23 +4708,28 @@ impl CanvasApp {
 
     /// Copies the selected text with its formatting, one clipboard paragraph per paragraph.
     fn copy(&mut self) {
+        if self.editing_story.is_some() {
+            self.osc52 = self.clipboard.copy(RichClip::from_plain(&self.style.text));
+            return;
+        }
+        let clip = self.selection_clip();
+        if !clip.is_empty() {
+            self.status = format!("Copied {} characters", clip.to_plain().chars().count());
+            self.osc52 = self.clipboard.copy(clip);
+        }
+    }
+    fn selection_clip(&self) -> RichClip {
+        if self.cells.is_some() {
+            return self.cell_clip();
+        }
         let slices = self.selected_slices();
         let runs = |&(at, start, end): &(Focus, usize, usize)| {
             Some(self.doc.para_at(at)?.runs_in(start, end))
         };
-        let clip = RichClip {
+        RichClip {
             paras: slices.iter().filter_map(runs).collect(),
-        };
-        if !slices.is_empty() {
-            let plain_len = clip.to_plain().chars().count();
-            self.status = format!("Copied {plain_len} characters");
-            // The terminal's clipboard is written only when the OS clipboard was not.
-            self.osc52 = self.clipboard.copy(clip);
         }
     }
-
-    // ---- events -------------------------------------------------------------------------------
-
     pub fn handle_event(&mut self, event: Event) {
         match event {
             Event::FocusLost => {
@@ -4646,6 +4796,9 @@ impl CanvasApp {
             query.push_str(line);
             *selected = 0;
         } else if self.sdt.is_none() {
+            if self.editing_story.is_some() {
+                return self.story_type(text, false);
+            }
             self.paste_document(text);
         }
     }
@@ -4671,7 +4824,12 @@ impl CanvasApp {
     fn dispatch_key(&mut self, key: KeyEvent) {
         self.pixel_dirty = true;
         self.clicks.reset();
+        if printable_text_char(key).is_none() {
+            self.story_typing = false;
+        }
         if key.code == KeyCode::Esc {
+            self.direct = None;
+            self.pointer_event = None;
             self.dragging = false;
             self.scroll_drag.cancel();
             self.divider.cancel();
@@ -4752,6 +4910,9 @@ impl CanvasApp {
             return self.picker_key(key);
         }
         // A content control that has the keyboard takes Space and Enter before the text does.
+        if self.editing_story.is_some() && self.story_key(key) {
+            return;
+        }
         if let Some(idx) = self.sdt {
             if self.sdt_key(idx, key) {
                 return;
@@ -4811,8 +4972,7 @@ impl CanvasApp {
                     return;
                 }
                 self.end_composition();
-                self.story_section = None;
-                self.prompt = Some(Prompt::HeaderFooter(String::new()));
+                self.dispatch_command(Cmd::SwitchStory);
             }
             KeyCode::Char('d' | 'D') if alt => {
                 self.dark_paper = !self.dark_paper;
@@ -5066,6 +5226,10 @@ impl CanvasApp {
                 }
                 self.end_composition();
                 self.copy();
+                if self.editing_story.is_some() {
+                    self.story_byte = usize::MAX;
+                    return self.story_type("", false);
+                }
                 self.begin_edit(false);
                 self.delete_selection();
             }
@@ -5159,11 +5323,15 @@ impl CanvasApp {
         let Some(target) = target else {
             return;
         };
-        let writable = !matches!(
-            self.lock(),
-            Some((ProtectionKind::ReadOnly | ProtectionKind::Forms, ..))
-        );
-        let write = |label| ContextMenuItem::new(label, None).with_enabled(writable);
+        let write = |label| {
+            let change = match label {
+                "Reply" | "Edit comment" | "Resolve / reopen" | "Delete comment"
+                | "Add comment" => Change::Comment,
+                "Paste" | "Cut" => Change::Text,
+                _ => Change::Structure,
+            };
+            ContextMenuItem::new(label, None).with_enabled(self.refusal(change).is_none())
+        };
         let (title, items) = match target {
             CanvasTarget::File(..) => ("File", vec![ContextMenuItem::new("Open", None)]),
             CanvasTarget::Sidebar { jump, .. } => {
@@ -5197,7 +5365,8 @@ impl CanvasApp {
                 };
                 let mut items = vec![
                     ContextMenuItem::new("Copy", Some("Ctrl+C")).with_enabled(selected),
-                    ContextMenuItem::new("Cut", Some("Ctrl+X")).with_enabled(selected && writable),
+                    ContextMenuItem::new("Cut", Some("Ctrl+X"))
+                        .with_enabled(selected && self.refusal(Change::Text).is_none()),
                     write("Paste"),
                     ContextMenuItem::new("Select all", Some("Ctrl+A")),
                     ContextMenuItem::separator(),
@@ -5236,7 +5405,7 @@ impl CanvasApp {
         }
         let action = item.label.as_str();
         match action {
-            PRINT => return self.dispatch_command(Cmd::Print),
+            PRINT => return self.print(),
             OPEN_APP => {
                 if let Some(status) = menu.open(
                     self.desktop_enabled,
@@ -5276,7 +5445,7 @@ impl CanvasApp {
                     }
                     Some(Panel::Palette(p)) => {
                         p.selected = index;
-                        return self.pick_command(false);
+                        return self.pick_command();
                     }
                     _ => {}
                 }
@@ -5357,15 +5526,12 @@ impl CanvasApp {
     }
 
     pub fn dispatch_command(&mut self, cmd: Cmd) {
+        self.story_typing = false;
         use dialog::DialogKind as D;
-        use picker::PaletteAction as A;
         use popover::{ColorTarget, FontTarget, PopoverKind as P, QuickMenu as Q};
         use Cmd::*;
         self.pixel_dirty = true;
         self.end_composition();
-        if let Some(action) = self.author_input.take() {
-            return self.start_authoring(action);
-        }
         let snap = self.ribbon_snapshot();
         if let Some(reason) = snap.disabled_reason(cmd) {
             if !(matches!(cmd, DrawerClose | DrawerWidth) && self.panel.is_some()) {
@@ -5428,17 +5594,13 @@ impl CanvasApp {
             }
             Save => self.ctrl_key('s', false),
             // Copy/export of live draft bytes needs the next ops integration.
-            SaveAs | SaveCopy => self.ctrl_key('s', true),
-            ExportMarkdown | ExportRtf | Merge | Sanitize | Fill => {
-                self.status = format!(
-                    "{} is unavailable in this editor",
-                    ribbon::command_meta(cmd, false).label
-                );
+            SaveAs => self.ctrl_key('s', true),
+            SaveCopy | ExportMarkdown | ExportRtf | Merge | Sanitize | Fill | ImportMarkdown
+            | NewFromTemplate | ExportPdf | Print | PrintPreview => {
+                self.open_dialog(D::Output(cmd))
             }
             Quit | Close => self.ctrl_key('q', false),
-            ExportPdf => self.ctrl_key('p', false),
             Reload => self.reload_from_disk(),
-            Print => self.print(),
             TextViewer => self.dispatch_key(KeyEvent::from(KeyCode::F(6))),
             Help => self.toggle_panel(Panel::Help),
             Undo => self.undo(),
@@ -5447,6 +5609,7 @@ impl CanvasApp {
             PasteText | PasteMatchDestination => self.paste_clipboard(true),
             Cut => self.ctrl_key('x', false),
             Copy => self.copy(),
+            SelectAll if self.editing_story.is_some() => self.story_byte = usize::MAX,
             SelectAll => self.ctrl_key('a', false),
             FormatPainter => self.toggle_format_painter(),
             FontPicker | EastAsianFont => self.open_pop(P::Font {
@@ -5477,7 +5640,10 @@ impl CanvasApp {
             Italic => self.ctrl_key('i', false),
             Underline => self.ctrl_key('u', false),
             Strikethrough => self.ctrl_key('x', true),
-            DoubleStrike => self.start_authoring(A::DoubleStrike),
+            DoubleStrike => self.toggle_style(
+                |r| r.double_strike == Some(true),
+                |r, v| r.double_strike = Some(v),
+            ),
             Subscript => self.toggle_vert_align(VertAlign::Subscript),
             Superscript => self.toggle_vert_align(VertAlign::Superscript),
             UnderlineStyle => self.open_pop(P::UnderlineStyle {
@@ -5499,7 +5665,7 @@ impl CanvasApp {
                 current: snap.highlight,
                 selected: 0,
             }),
-            ClearHighlight => self.start_authoring(A::ClearHighlight),
+            ClearHighlight => self.apply_style(|r| r.highlight = Some("none".into())),
             AllCaps => self.toggle_style(|r| r.caps, |r, on| r.caps = on),
             SmallCaps => self.toggle_style(|r| r.small_caps, |r, on| r.small_caps = on),
             ClearFormatting => self.ctrl_key(' ', false),
@@ -5554,7 +5720,11 @@ impl CanvasApp {
             PageBreak => self.toggle_page_break(),
             InsertTable => self.open_pop(P::table()),
             RemoveLink => self.set_hyperlink(""),
-            RefreshFields | UpdateToc => self.start_authoring(A::Refresh),
+            RefreshFields | UpdateToc => {
+                if let Err(e) = self.refresh_fields() {
+                    self.status = format!("Refresh failed: {e}")
+                }
+            }
             InsertToc => {
                 if self.locked(Change::Structure) {
                     return;
@@ -5570,18 +5740,34 @@ impl CanvasApp {
                     "Contents",
                 );
             }
-            HeaderFooter | Header | Footer => self.open_pop(Q::HeaderFooterSlot.menu()),
+            HeaderFooter | Header | Footer | SwitchStory | PreviousSection | NextSection
+            | DefaultSlot | FirstSlot | EvenSlot | DifferentFirst | DifferentEven
+            | LinkPrevious | UnlinkPrevious | RemoveStory | PageCount | StoryDate
+            | StoryProperty | StoryImage | StoryTable | StoryPosition | CloseStory => {
+                self.story_command(cmd)
+            }
             PageNumber => self.open_pop(Q::PageNumber.menu()),
             Notes => self.toggle_panel(Panel::Notes),
             EditNote => self.note_action("[Edit]"),
             DeleteNote => self.note_action("[Del]"),
+            SetSdtValue if self.sdt.is_some() => self.activate_sdt(self.sdt.unwrap(), true),
             SetSdtValue | NextControl => self.next_sdt(1),
             Margins => self.open_pop(Q::Margins.menu()),
             PaperSize => self.open_pop(Q::Paper.menu()),
             Orientation => self.open_pop(Q::Orientation.menu()),
             Columns => self.open_pop(Q::Columns.menu()),
             InsertSection => self.open_pop(Q::Breaks.menu()),
-            DeleteSection => self.start_authoring(A::DeleteSection),
+            DeleteSection => {
+                self.review_edit(
+                    DocEdit::DeleteSectionBreak {
+                        section_index: self
+                            .section()
+                            .min(self.docx.sections().len().saturating_sub(2)),
+                    },
+                    "Section break deleted".into(),
+                    "Section",
+                );
+            }
             Comments => self.toggle_panel(Panel::Comments),
             ReplyComment => self.comment_action("[Reply]"),
             EditComment => self.comment_action("[Edit]"),
@@ -5606,7 +5792,15 @@ impl CanvasApp {
                 });
             }
             TrackChanges => self.toggle_track_changes(),
-            TrackFile => self.start_authoring(A::TrackFile),
+            TrackFile => {
+                self.review_edit(
+                    DocEdit::SetTrackRevisions {
+                        enabled: !self.docx.track_revisions(),
+                    },
+                    "File tracking updated".into(),
+                    "Tracking",
+                );
+            }
             Revisions => self.toggle_panel(Panel::Revisions),
             Accept | AcceptNext | AcceptAll | Reject | RejectNext | RejectAll => self.review(
                 matches!(cmd, Accept | AcceptNext | AcceptAll),
@@ -5625,7 +5819,7 @@ impl CanvasApp {
             Stats | Inspect => self.toggle_panel(Panel::Stats),
             Protection => self.open_pop(Q::Protection.menu()),
             ToggleView => self.toggle_view(),
-            ViewPaginated | ViewContinuous | PrintPreview => {
+            ViewPaginated | ViewContinuous => {
                 if snap.paginated == (cmd == ViewContinuous) {
                     self.toggle_view();
                 }
@@ -5696,7 +5890,7 @@ impl CanvasApp {
                         .min(self.docx.bookmarks().len().saturating_sub(1));
                 }
             }
-            DeleteBookmark => self.start_authoring(A::DeleteBookmark),
+            DeleteBookmark => self.set_panel(Some(Panel::Bookmarks)),
             DrawerWidth => {
                 self.drawer_width = Some(rail::default_drawer_width(self.vt.term_w));
                 self.resize(self.vt.term_w, self.vt.term_h);
@@ -5707,77 +5901,180 @@ impl CanvasApp {
                 self.vt.scroll_y_px = 0;
                 self.clamp_scroll();
             }
-            RowBelow | DeleteRow | ColumnRight | DeleteColumn | MergeCells | SplitCells
-            | CellAlign | CellFill => {
-                if !self.locked(Change::Structure) {
-                    self.table_action(match cmd {
-                        RowBelow => 'r',
-                        DeleteRow => 'd',
-                        ColumnRight => 'c',
-                        DeleteColumn => 'x',
-                        MergeCells => 'm',
-                        SplitCells => 'p',
-                        CellAlign => 'v',
-                        _ => 'h',
-                    });
-                }
+            Gridlines => {
+                self.gridlines = !self.gridlines;
             }
-            RowAbove | ColumnLeft if snap.in_table && !self.locked(Change::Structure) => {
-                self.begin_edit(false);
-                if cmd == RowAbove {
-                    self.doc.table_add_row(self.active, self.cell.0);
-                } else {
-                    self.doc.table_add_col(self.active, self.cell.1);
-                }
-                self.after_move();
-            }
+            SelectCell | SelectRow | SelectColumn | SelectTable | RowAbove | RowBelow
+            | ColumnLeft | ColumnRight | DeleteTable | DeleteRow | DeleteColumn | MergeCells
+            | SplitCells | CellAlign | CellFill | DistributeColumns | DistributeRows
+            | FixedWidth | AutoFitContents | AutoFitWindow | TableStyle | FirstRow | LastRow
+            | FirstColumn | LastColumn | BandedRows | BandedColumns | BorderEraser | SortTable
+            | TableToText => self.table_command(cmd),
             DeleteImage => {
                 if !self.locked(Change::Structure) {
                     self.delete_selected_image();
                 }
             }
-            ReplaceImage => self.start_authoring(A::ReplaceImage),
-            DeleteEquation => self.start_authoring(A::DeleteEquation),
-            DeleteTextbox => self.start_authoring(A::DeleteTextbox),
-            DeleteChart => self.start_authoring(A::DeleteChart),
-            EditTextbox => self.start_authoring(A::EditTextbox),
-            _ => {
-                let kind = match cmd {
-                    Properties => D::DocumentProperties,
-                    Unprotect | RestrictEditing => D::Protection,
-                    Preferences => D::Preferences,
-                    LetterSpacing => D::LetterSpacing,
-                    RestartList => D::RestartList,
-                    NewStyle | UpsertStyle => D::StyleEditor,
-                    Defaults => D::DocDefaults,
-                    PageJump | GoTo | PageList => D::GoTo,
-                    InsertImage | InlineImage => D::InsertImage,
-                    ImageSize => D::ResizeImage,
-                    InsertTextbox => D::Textbox,
-                    InsertChart | UpdateChart | ChartTitle | ChartSource => D::ChartData,
-                    InsertEquation | EditEquation => D::Equation,
-                    Hyperlink => D::Hyperlink,
-                    AddBookmark => D::Bookmark,
-                    InsertField | DateTime | CrossReference => D::InsertField,
-                    Footnote | Endnote => D::Note,
-                    InsertSdt => D::ContentControl,
-                    AddComment => D::Comment,
-                    PageSetup | PageDecorations | LineNumbers | VerticalAlign | PageBorders
-                    | PageNumberFormat => D::PageSetup,
-                    Watermark => D::Watermark,
-                    TableProperties | ColumnWidth => D::TableProps,
-                    RowHeight | RepeatHeader | AllowRowSplit => D::RowProps,
-                    CellMargins | CellNoWrap | CellDirection | CellBorders => D::CellProps,
-                    _ => {
-                        self.status = format!(
-                            "{} is unavailable in this editor",
-                            ribbon::command_meta(cmd, false).label
-                        );
-                        return;
-                    }
-                };
-                self.open_dialog(kind);
+            SelectObject => {
+                let items = self
+                    .doc
+                    .rendered_objects()
+                    .into_iter()
+                    .filter(|o| o.block_idx == self.active)
+                    .collect::<Vec<_>>();
+                let next = self
+                    .object
+                    .as_ref()
+                    .and_then(|o| {
+                        items.iter().position(|i| {
+                            i.engine_target == o.engine_target
+                                && i.drawing_index == o.drawing_index
+                                && i.kind == o.kind
+                        })
+                    })
+                    .map_or(0, |i| (i + 1) % items.len());
+                if let Some(o) = items.get(next) {
+                    self.select_object(o.clone());
+                }
             }
+            LockAspect => {
+                self.lock_aspect = !self.lock_aspect;
+                self.status = format!("Lock aspect: {}", on_off(self.lock_aspect));
+            }
+            ResetImageSize => {
+                if let Some(p) = self
+                    .doc
+                    .para(self.active)
+                    .and_then(|p| p.images.get(self.image?))
+                    .and_then(|i| i.pixels.as_ref())
+                {
+                    self.resize_image((
+                        p.width as u64 * image::EMU_PER_PX,
+                        p.height as u64 * image::EMU_PER_PX,
+                    ));
+                }
+            }
+            DeleteObject if self.image.is_some() => self.dispatch_command(DeleteImage),
+            DeleteObject | DeleteChart | DeleteTextbox | DeleteEquation => {
+                self.open_dialog(D::DeleteObject)
+            }
+            ReplaceImage => self.open_dialog(D::InsertImage),
+            EditTextbox => self.open_dialog(D::Textbox),
+            Properties => self.open_dialog(D::DocumentProperties),
+            Unprotect | RestrictEditing => self.open_dialog(D::Protection),
+            Preferences => self.open_dialog(D::Preferences),
+            LetterSpacing => self.open_dialog(D::LetterSpacing),
+            RestartList => self.open_dialog(D::RestartList),
+            NewStyle | UpsertStyle => self.open_dialog(D::StyleEditor),
+            Defaults => self.open_dialog(D::DocDefaults),
+            PageJump | GoTo | PageList => self.open_dialog(D::GoTo),
+            InsertImage | InlineImage => self.open_dialog(D::InsertImage),
+            ImageSize => self.open_dialog(D::ResizeImage),
+            InsertTextbox => self.open_dialog(D::Textbox),
+            UpdateChart | ChartTitle | ChartSource => self.open_dialog(D::ChartData),
+            InsertEquation | EditEquation => self.open_dialog(D::Equation),
+            Hyperlink => self.open_dialog(D::Hyperlink),
+            AddBookmark => self.open_dialog(D::Bookmark),
+            InsertField | DateTime | CrossReference => self.open_dialog(D::InsertField),
+            Footnote | Endnote => self.open_dialog(D::Note),
+            InsertSdt => self.open_dialog(D::ContentControl),
+            AddComment => self.open_dialog(D::Comment),
+            PageSetup | PageDecorations | LineNumbers | VerticalAlign | PageBorders
+            | PageNumberFormat => self.open_dialog(D::PageSetup),
+            Watermark => self.open_dialog(D::Watermark),
+            TableProperties | ColumnWidth => self.open_dialog(D::TableProps),
+            RowHeight | RepeatHeader | AllowRowSplit => self.open_dialog(D::RowProps),
+            CellMargins | CellNoWrap | CellDirection | CellBorders | BorderPen => {
+                self.open_dialog(D::CellProps)
+            }
+
+            Symbol => self.open_dialog(D::Literal("Insert symbol")),
+            Caption => self.open_dialog(D::Literal("Caption")),
+            CoverPage => self.open_dialog(D::Literal("Cover title")),
+            PasteImage => {
+                if !self.locked(Change::Structure) {
+                    if let Some(path) = self.clipboard.image_file() {
+                        self.insert_image(&path.to_string_lossy());
+                    } else {
+                        self.status = "Copy an image file first".into();
+                    }
+                }
+            }
+            ScrollVertical => {
+                self.vt.scroll_y_px += self.vt.cell_h as i32 * 3;
+                self.clamp_scroll();
+            }
+            ScrollHorizontal => {
+                self.scroll_x_px += self.vt.cell_w as i32 * 3;
+                self.clamp_scroll();
+            }
+            ReturnToReference => {
+                self.set_panel(Some(Panel::Notes));
+                self.sidebar_click(self.note_selected);
+            }
+            FirstLine if !self.locked(Change::Format) => self.format_active(|p| {
+                let i = p.indent.get_or_insert_default();
+                i.hanging_twips = None;
+                i.first_line_twips = Some(if i.first_line_twips.unwrap_or(0) > 0 {
+                    0
+                } else {
+                    360
+                });
+            }),
+            FirstLine => {}
+            Indents => self.open_dialog(D::Indents),
+            DocumentDesign => self.dispatch_command(StylePicker),
+            ParagraphFlow => self.paragraph_props(None, None, true),
+            FocusMode => {
+                self.set_panel(None);
+                self.ribbon.set_pinned(!self.ribbon.pinned);
+            }
+            ReadMode => {
+                self.reading = !self.reading;
+                self.status = format!("Read mode {}", on_off(self.reading));
+            }
+            ShowResolved => {
+                self.hide_resolved = !self.hide_resolved;
+                self.comment_selected = 0;
+                self.set_panel(Some(Panel::Comments));
+            }
+            FilterRevisions => {
+                let authors = self
+                    .docx
+                    .revisions()
+                    .iter()
+                    .filter_map(|r| r.author.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
+                self.revision_filter = authors
+                    .into_iter()
+                    .find(|s| self.revision_filter.as_ref().is_none_or(|prev| s > prev));
+                self.rev_selected = 0;
+                self.set_panel(Some(Panel::Revisions));
+                self.status = self
+                    .revision_filter
+                    .clone()
+                    .unwrap_or_else(|| "All authors".into());
+            }
+            SaveSnippet => self.snippet = Some(self.selection_clip()),
+            InsertSnippet => {
+                if let Some(clip) = self.snippet.clone() {
+                    self.paste_clip(clip, false);
+                }
+            }
+            ChangeCase | TextToTable | Sort => self.transform_selection(cmd),
+            BlankPage if !self.locked(Change::Structure) => {
+                self.begin_edit(false);
+                self.split_at_caret();
+                self.doc
+                    .format_para(self.active, |p| p.page_break_before = true);
+                self.split_at_caret();
+                self.doc
+                    .format_para(self.active, |p| p.page_break_before = true);
+                self.after_move();
+            }
+            BlankPage | InsertChart | Compare | Combine | ObjectPosition | WrapText
+            | BringForward | SendBackward | AlignObjects | GroupObjects | CollapseHeading
+            | MoveHeading => {}
         }
         if !matches!(cmd, SelectTab(_) | PinToggle | CollapseToggle | KeyTips) {
             self.ribbon.close_transient();
@@ -5817,6 +6114,19 @@ impl CanvasApp {
         }
         match choice {
             Command(cmd) => self.dispatch_command(cmd),
+            Font { family: None, .. } => {
+                let defaults = self.docx.doc_defaults();
+                let font = defaults
+                    .east_asia_font
+                    .clone()
+                    .or_else(|| defaults.font.clone());
+                self.apply_style(|r| {
+                    r.east_asia_font = None;
+                    if font.is_some() {
+                        r.font.clone_from(&font);
+                    }
+                });
+            }
             Font { target, family } => self.apply_style(|r| {
                 if target != FontTarget::EastAsia {
                     r.font.clone_from(&family);
@@ -5942,11 +6252,15 @@ impl CanvasApp {
                     });
                 }
             }
-            PageNumber(style) => self.set_header_footer(if style == PageNumberStyle::PageOfTotal {
-                "footer page-of-total"
-            } else {
-                "footer page"
-            }),
+            PageNumber(style) => {
+                if self.editing_story.is_none() {
+                    self.story_command(Cmd::Footer);
+                }
+                self.story_field("PAGE");
+                if style == PageNumberStyle::PageOfTotal {
+                    self.story_field("NUMPAGES");
+                }
+            }
             Slot(slot) => self.begin_story(
                 self.docx.sections().len().saturating_sub(1),
                 if self.dialog_command == Cmd::Footer {
@@ -5979,7 +6293,7 @@ impl CanvasApp {
     fn open_dialog(&mut self, kind: DialogKind) {
         use DialogKind::*;
         let change = match kind {
-            GoTo | Preferences | Protection | SignedSave => None,
+            Output(_) | GoTo | Preferences | Protection | SignedSave => None,
             Comment => Some(Change::Comment),
             StyleEditor | DocDefaults => Some(Change::Style),
             LetterSpacing | Hyperlink => Some(Change::Format),
@@ -5990,8 +6304,52 @@ impl CanvasApp {
         }
         let mut d = FormDialog::new(kind);
         let cmd = self.dialog_command;
-        let path = self.live_path(self.focus());
+        if let Some(o) = &self.object {
+            self.status =
+                o.engine_target
+                    .replacen(&o.orig_para_path, &self.live_path(self.focus()), 1);
+        }
+        let path = self
+            .para()
+            .and_then(|p| p.orig_path.as_deref())
+            .unwrap_or_default();
+        let chosen = |anchor: &str, target: &str| {
+            self.object
+                .as_ref()
+                .map_or(anchor == path, |o| o.engine_target == target)
+        };
         match kind {
+            DeleteObject | Textbox if cmd != Cmd::InsertTextbox => {
+                let entry = self
+                    .docx
+                    .textboxes()
+                    .iter()
+                    .find(|b| chosen(&b.anchor_path, &b.target));
+                let target = self
+                    .object
+                    .as_ref()
+                    .map(|o| o.engine_target.as_str())
+                    .or_else(|| match cmd {
+                        Cmd::DeleteChart => self
+                            .docx
+                            .charts()
+                            .iter()
+                            .find(|c| c.para_path == path)
+                            .map(|c| c.target.as_str()),
+                        Cmd::DeleteEquation => self
+                            .docx
+                            .equations()
+                            .iter()
+                            .find(|e| e.para_path == path)
+                            .map(|e| e.target.as_str()),
+                        _ => entry.map(|b| b.target.as_str()),
+                    });
+                if kind == DeleteObject {
+                    d.preset("Target", target.unwrap_or_default());
+                } else if let Some(b) = entry {
+                    d.preset("Text", &b.paragraphs.join("\n"));
+                }
+            }
             DocumentProperties => d = FormDialog::properties(&self.docx.core_properties()),
             Protection if cmd == Cmd::Unprotect => select_field(&mut d, "Restriction", 4),
             Preferences => {
@@ -6019,49 +6377,14 @@ impl CanvasApp {
                         dialog::FieldKind::Checkbox(mark.semitransparent);
                 }
             }
-            PageSetup => {
-                let now = self.docx.page_setup();
-                let m = &now.margins;
-                d.preset("Section", &self.docx.sections().len().max(1).to_string());
-                for (label, v) in [
-                    ("Top", m.top_twips.max(0) as u32),
-                    ("Right", m.right_twips),
-                    ("Bottom", m.bottom_twips.max(0) as u32),
-                    ("Left", m.left_twips),
-                    ("Header", m.header_twips),
-                    ("Footer", m.footer_twips),
-                    ("Gutter", m.gutter_twips),
-                    ("Gap", now.columns.space_twips),
-                ] {
-                    d.preset(label, &format!("{:.2}", v as f64 * 25.4 / 1440.));
-                }
-                d.preset("Columns", &now.columns.num.max(1).to_string());
-                let paper = dialog::Paper::ALL
-                    .iter()
-                    .position(|p| {
-                        twips(p.mm().0).abs_diff(now.width_twips.min(now.height_twips)) <= 1
-                            && twips(p.mm().1).abs_diff(now.width_twips.max(now.height_twips)) <= 1
-                    })
-                    .unwrap_or_default();
-                select_field(&mut d, "Paper", paper);
-                select_field(&mut d, "Orientation", now.landscape as usize);
-                select_field(
-                    &mut d,
-                    "Vertical alignment",
-                    now.vertical_align
-                        .unwrap_or(bitefoundry_docx::PageVerticalAlign::Top)
-                        as usize,
-                );
-                for (label, b) in [
-                    ("Column separator", now.columns.sep),
-                    ("Line numbers", now.line_numbering.is_some()),
-                    ("Different first page", now.different_first_page),
-                ] {
-                    d.field_mut(label).kind = dialog::FieldKind::Checkbox(b);
-                }
-            }
+            PageSetup => preset_page(&mut d, &self.docx, self.section()),
             ChartData => {
-                if let Some(chart) = self.docx.charts().iter().find(|c| c.para_path == path) {
+                if let Some(chart) = self
+                    .docx
+                    .charts()
+                    .iter()
+                    .find(|c| chosen(&c.para_path, &c.target))
+                {
                     d = FormDialog::chart(chart);
                 } else {
                     self.status = "Select a paragraph containing a chart to edit its data".into();
@@ -6069,7 +6392,12 @@ impl CanvasApp {
                 }
             }
             Equation if cmd == Cmd::EditEquation => {
-                if let Some(e) = self.docx.equations().iter().find(|e| e.para_path == path) {
+                if let Some(e) = self
+                    .docx
+                    .equations()
+                    .iter()
+                    .find(|e| chosen(&e.para_path, &e.target))
+                {
                     d.preset("LaTeX", &e.latex);
                 }
             }
@@ -6082,6 +6410,7 @@ impl CanvasApp {
                     d.preset("Width", &format!("{:.2}", img.width_emu as f64 / 36000.));
                     d.preset("Height", &format!("{:.2}", img.height_emu as f64 / 36000.));
                     d.preset("Alt text", img.name.as_deref().unwrap_or_default());
+                    d.field_mut("Lock aspect").kind = dialog::FieldKind::Checkbox(self.lock_aspect);
                 }
             }
             Comment => {
@@ -6096,6 +6425,18 @@ impl CanvasApp {
                     d.preset("Target", target);
                 }
             }
+            Indents => {
+                if let Some(i) = self.para().and_then(|p| p.indent.as_ref()) {
+                    for (name, v) in [
+                        ("Left", i.left_twips.unwrap_or_default()),
+                        ("Right", i.right_twips.unwrap_or_default()),
+                        ("First line", i.first_line_twips.unwrap_or_default() as i32),
+                        ("Hanging", i.hanging_twips.unwrap_or_default() as i32),
+                    ] {
+                        d.preset(name, &format!("{:.2}", v as f64 * 25.4 / 1440.));
+                    }
+                }
+            }
             InsertField | GoTo => {
                 d.bookmarks(
                     self.docx
@@ -6104,7 +6445,9 @@ impl CanvasApp {
                         .map(|b| b.name.clone())
                         .collect(),
                 );
-                if cmd == Cmd::CrossReference {
+                if cmd == Cmd::StoryProperty {
+                    select_field(&mut d, "Field", 6);
+                } else if cmd == Cmd::CrossReference {
                     select_field(&mut d, "Field", 1);
                 }
             }
@@ -6117,7 +6460,7 @@ impl CanvasApp {
     fn dialog_result(&mut self, out: DialogOutcome) {
         match out {
             DialogOutcome::Pending => return,
-            DialogOutcome::Cancelled => {}
+            DialogOutcome::Cancelled => self.quit_after_save = false,
             DialogOutcome::Submitted(result) => {
                 if let Err(e) = self.apply_form(*result) {
                     self.status = e.clone();
@@ -6132,16 +6475,19 @@ impl CanvasApp {
     }
 
     fn apply_form(&mut self, result: DialogResult) -> Result<(), String> {
-        use bitefoundry_docx::{
-            DocumentProtection, LineNumbering, PageBorders, ParagraphSpacing, RowHeight,
-            SectionColumns, StyleParaProps, TableWidth,
-        };
+        use bitefoundry_docx::{ParagraphSpacing, RowHeight, StyleParaProps, TableWidth};
         use DialogResult::*;
         use PropChange::{Clear, Keep, Set};
         let mut opts = self.edit_options();
         let focus = self.focus();
-        let path = self.live_path(focus);
-        let at_char = Some(self.at_char(focus, self.caret()));
+        let (path, at_char) = if self.editing_story.is_some() {
+            self.story_position()
+        } else {
+            (
+                self.live_path(focus),
+                Some(self.at_char(focus, self.caret())),
+            )
+        };
         let table = || {
             path.split_once("/tr[")
                 .map(|(p, _)| p.to_string())
@@ -6155,129 +6501,157 @@ impl CanvasApp {
                 ..Default::default()
             })
         };
+        let original = self
+            .para()
+            .and_then(|p| p.orig_path.as_deref())
+            .unwrap_or_default();
+        let chosen = |anchor: &str, target: &str| {
+            self.object
+                .as_ref()
+                .map_or(anchor == original, |o| o.engine_target == target)
+        };
+        let live = |target: &str| target.replacen(original, &path, 1);
+        let mut batch = Vec::new();
         let edit = match result {
-            Properties(changes) => {
-                let mut p = self.docx.core_properties();
-                for (key, change) in changes {
-                    let field = match key {
-                        "title" => &mut p.title,
-                        "creator" => &mut p.creator,
-                        "subject" => &mut p.subject,
-                        "keywords" => &mut p.keywords,
-                        "description" => &mut p.description,
-                        "last_modified_by" => &mut p.last_modified_by,
-                        "category" => &mut p.category,
-                        "content_status" => &mut p.content_status,
-                        "created" => &mut p.created,
-                        "modified" => &mut p.modified,
-                        "revision" => &mut p.revision,
-                        _ => continue,
-                    };
-                    match change {
-                        Keep => {}
-                        Set(v) => *field = Some(v),
-                        Clear => *field = None,
+            Indents(i) => {
+                self.paragraph_props(Some(i), None, false);
+                return Ok(());
+            }
+            Literal(text) if self.dialog_command == Cmd::CoverPage => {
+                if self.locked(Change::Structure) {
+                    return Err(self.status.clone());
+                }
+                self.begin_edit(false);
+                self.set_focus(Focus::Paragraph(0));
+                let p = self.para_mut().unwrap();
+                p.editor.set_selection(Selection::None);
+                p.set_caret(0);
+                self.doc.insert(
+                    self.focus(),
+                    0,
+                    &text,
+                    &StyledRunInput {
+                        bold: true,
+                        font_size_half_pt: Some(56),
+                        ..Default::default()
+                    },
+                );
+                self.split_at_caret();
+                self.doc.format_para(1, |p| p.page_break_before = true);
+                self.after_move();
+                return Ok(());
+            }
+            Literal(text) if self.dialog_command == Cmd::Symbol => {
+                if self.editing_story.is_some() {
+                    self.story_type(&text, false);
+                } else {
+                    self.paste_document(&text);
+                }
+                return Ok(());
+            }
+            Literal(text) => DocEdit::InsertParagraphAfter {
+                after_path: Some(path.split("/tr[").next().unwrap().into()),
+                runs: vec![StyledRunInput {
+                    text,
+                    ..Default::default()
+                }],
+                heading_level: None,
+                align: None,
+                style_id: None,
+                list: None,
+            },
+            DeleteObject => match self.dialog_command {
+                Cmd::DeleteChart | Cmd::DeleteObject
+                    if self.ribbon_snapshot().focus_context == FocusContext::Chart =>
+                {
+                    DocEdit::DeleteChart {
+                        target: live(
+                            &self
+                                .docx
+                                .charts()
+                                .iter()
+                                .find(|c| chosen(&c.para_path, &c.target))
+                                .ok_or("Select chart")?
+                                .target,
+                        ),
                     }
                 }
-                DocEdit::SetCoreProperties(p)
+                Cmd::DeleteEquation | Cmd::DeleteObject
+                    if self.ribbon_snapshot().focus_context == FocusContext::Equation =>
+                {
+                    DocEdit::DeleteEquation {
+                        target: live(
+                            &self
+                                .docx
+                                .equations()
+                                .iter()
+                                .find(|c| chosen(&c.para_path, &c.target))
+                                .ok_or("Select equation")?
+                                .target,
+                        ),
+                    }
+                }
+                _ => DocEdit::DeleteTextbox {
+                    target: live(
+                        &self
+                            .docx
+                            .textboxes()
+                            .iter()
+                            .find(|c| chosen(&c.anchor_path, &c.target))
+                            .ok_or("Select text box")?
+                            .target,
+                    ),
+                },
+            },
+            Textbox { text, .. } if self.dialog_command == Cmd::EditTextbox => {
+                DocEdit::SetTextboxText {
+                    target: live(
+                        &self
+                            .docx
+                            .textboxes()
+                            .iter()
+                            .find(|c| chosen(&c.anchor_path, &c.target))
+                            .ok_or("Select text box")?
+                            .target,
+                    ),
+                    paragraphs: text.lines().map(String::from).collect(),
+                }
             }
-            Protection {
-                kind,
-                force_unprotect,
-            } => {
-                if self.docx.protection().is_some() && !force_unprotect {
-                    return Err("Confirm replacement of existing protection".into());
-                }
-                opts.force_unprotect = force_unprotect;
-                DocEdit::SetDocumentProtection {
-                    protection: kind.map(|kind| DocumentProtection {
-                        kind,
-                        enforced: true,
-                        formatting: false,
-                    }),
-                }
+            result @ (Story { .. } | Properties(_) | Protection { .. } | PageSetup { .. }) => {
+                let batch = document_edits(&self.docx, result, &mut opts)?;
+                self.apply_edits_with_options(&batch, opts)?;
+                self.status = "Applied".into();
+                return Ok(());
             }
-            SignedSave(_) => return Err("Choose Save As to save a copy".into()),
-            PageSetup {
-                scope_all,
-                section_index,
-                paper,
-                landscape,
-                margins_mm,
-                gutter_mm,
-                hdr_mm,
-                ftr_mm,
-                columns,
-                gap_mm,
-                col_sep,
-                v_align,
-                line_numbers,
-                borders,
-                page_bg,
-                different_first,
-            } => {
-                let (w, h) = paper.mm();
-                let (w, h) = if landscape { (h, w) } else { (w, h) };
-                let [top, right, bottom, left] = margins_mm.map(twips);
-                let sections = if scope_all {
-                    0..self.docx.sections().len().max(1)
-                } else {
-                    section_index..section_index + 1
-                };
-                for i in sections {
-                    let section_index = Some(i);
-                    self.apply_semantic_edit(DocEdit::SetPageSetup {
-                        section_index,
-                        width_twips: Some(twips(w)),
-                        height_twips: Some(twips(h)),
-                        landscape: Some(landscape),
-                        margin_top_twips: Some(top as i32),
-                        margin_right_twips: Some(right),
-                        margin_bottom_twips: Some(bottom as i32),
-                        margin_left_twips: Some(left),
-                        margin_header_twips: Some(twips(hdr_mm)),
-                        margin_footer_twips: Some(twips(ftr_mm)),
-                        margin_gutter_twips: Some(twips(gutter_mm)),
-                        different_first_page: Some(different_first),
-                        page_num_start: Keep,
-                        page_num_fmt: Keep,
-                    })?;
-                    self.apply_semantic_edit(DocEdit::SetSectionColumns {
-                        section_index,
-                        columns: SectionColumns {
-                            num: columns,
-                            equal_width: true,
-                            space_twips: twips(gap_mm),
-                            sep: col_sep,
-                            cols: vec![],
-                        },
-                    })?;
-                    let page_borders = map_change(borders.clone(), |color| {
-                        let side = Some(border(color));
-                        PageBorders {
-                            top: side.clone(),
-                            right: side.clone(),
-                            bottom: side.clone(),
-                            left: side,
-                            ..Default::default()
-                        }
-                    });
-                    self.apply_semantic_edit(DocEdit::SetPageDecorations {
-                        section_index,
-                        page_borders,
-                        page_background: page_bg.clone(),
-                        vertical_align: Set(v_align),
-                        line_numbering: if line_numbers {
-                            Set(LineNumbering {
-                                count_by: Some(1),
-                                ..Default::default()
-                            })
-                        } else {
-                            Clear
-                        },
-                    })?;
+            SignedSave(choice) => {
+                let path = self.path.clone().ok_or("Choose Save As")?;
+                match choice {
+                    dialog::SignedSaveChoice::OverwriteOriginal => {
+                        self.write_document(path);
+                        self.quit_if_saved();
+                    }
+                    dialog::SignedSaveChoice::SaveUnsignedCopy => {
+                        self.status = crate::ops::save_unsigned(
+                            &self.live_doc().map_err(|e| e.to_string())?,
+                            &path,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        self.quit_after_save = false;
+                    }
+                    dialog::SignedSaveChoice::Cancel => self.quit_after_save = false,
                 }
-                self.status = "Page setup updated".into();
+                return Ok(());
+            }
+            Output(request) => {
+                let doc = self.live_doc().map_err(|e| e.to_string())?;
+                self.status = tui::output_draft(
+                    request,
+                    &doc,
+                    self.path.as_deref(),
+                    self.desktop_enabled,
+                    &mut self.print_files,
+                    &mut self.menu,
+                )?;
                 return Ok(());
             }
             TableProps {
@@ -6290,15 +6664,29 @@ impl CanvasApp {
                 margins_mm,
             } => {
                 let table_path = table()?;
-                if !width_mm.is_keep() {
-                    self.apply_semantic_edit(DocEdit::SetTableLayout {
+                if self.dialog_command == Cmd::ColumnWidth {
+                    let Set(mm) = width_mm else {
+                        return Err("Enter a column width".into());
+                    };
+                    let mut widths = self.widths(self.active);
+                    for (r, c) in self.cells() {
+                        let f = self.doc.table(self.active).unwrap().footprint(r, c);
+                        widths[f.col_start] = twips(mm);
+                    }
+                    batch.push(DocEdit::SetTableLayout {
+                        table_path: table_path.clone(),
+                        width: Some(TableWidth::Dxa(widths.iter().sum())),
+                        col_widths_dxa: Some(widths),
+                    });
+                } else if !width_mm.is_keep() {
+                    batch.push(DocEdit::SetTableLayout {
                         table_path: table_path.clone(),
                         width: match width_mm {
                             Set(mm) => Some(TableWidth::Dxa(twips(mm))),
                             _ => None,
                         },
                         col_widths_dxa: None,
-                    })?;
+                    });
                 }
                 DocEdit::SetTableProps {
                     table_path,
@@ -6430,7 +6818,7 @@ impl CanvasApp {
                     .docx
                     .charts()
                     .iter()
-                    .find(|c| c.para_path == path)
+                    .find(|c| chosen(&c.para_path, &c.target))
                     .ok_or("Select a chart")?;
                 let bytes = if replace_workbook {
                     Some(
@@ -6445,7 +6833,7 @@ impl CanvasApp {
                     None
                 };
                 DocEdit::UpdateChart {
-                    target: chart.target.clone(),
+                    target: live(&chart.target),
                     title: Some(title),
                     categories: Some(categories),
                     series: Some(series),
@@ -6460,14 +6848,15 @@ impl CanvasApp {
                 }
             }
             Equation { latex, .. } => DocEdit::SetEquation {
-                target: self
-                    .docx
-                    .equations()
-                    .iter()
-                    .find(|e| e.para_path == path)
-                    .ok_or("Select an equation")?
-                    .target
-                    .clone(),
+                target: live(
+                    &self
+                        .docx
+                        .equations()
+                        .iter()
+                        .find(|e| chosen(&e.para_path, &e.target))
+                        .ok_or("Select equation")?
+                        .target,
+                ),
                 latex,
             },
             Hyperlink {
@@ -6548,7 +6937,21 @@ impl CanvasApp {
                     height_mm
                 };
                 let alt_name = if alt.is_empty() { name } else { Some(alt) };
-                if self.dialog_command == Cmd::InsertImage {
+                if self.dialog_command == Cmd::ReplaceImage {
+                    let Focus::Image { block, image_idx } = focus else {
+                        return Err("Select image".into());
+                    };
+                    self.apply_semantic_edit(DocEdit::ReplaceImage {
+                        path,
+                        drawing_index: self.live_drawing(block, image_idx),
+                        image_bytes,
+                        extension: ext.into(),
+                        alt_name,
+                    })?;
+                    self.status = "Image replaced".into();
+                    return Ok(());
+                }
+                if self.dialog_command == Cmd::InsertImage && self.editing_story.is_none() {
                     return self.add_picture(
                         image_bytes,
                         alt_name,
@@ -6635,7 +7038,7 @@ impl CanvasApp {
             LetterSpacing(v) => {
                 self.apply_style(|r| match v {
                     Set(n) => r.letter_spacing_twips = Some(n),
-                    Clear => r.letter_spacing_twips = None,
+                    Clear => r.letter_spacing_twips = Some(0),
                     Keep => {}
                 });
                 return Ok(());
@@ -6690,7 +7093,12 @@ impl CanvasApp {
                 return Ok(());
             }
         };
-        self.apply_with_options(edit, opts)?;
+        if self.editing_story.is_some() {
+            return self.story_apply(vec![edit]);
+        }
+        batch.extend(self.expand_cells(edit));
+        self.apply_edits_with_options(&batch, opts)?;
+        self.object = None;
         self.status = match self.dialog_command {
             Cmd::Footnote => "Footnote added",
             Cmd::Endnote => "Endnote added",
@@ -6750,7 +7158,25 @@ impl CanvasApp {
         use MouseButton::{Left, Right};
         use MouseEventKind::*;
         let pos = (mouse.column, mouse.row).into();
+        if self.direct.is_some() && matches!(mouse.kind, Drag(Left) | Up(Left)) {
+            self.pixel_dirty = true;
+            self.pointer_event = Some(mouse);
+            if mouse.kind == Up(Left) {
+                self.finish_direct(mouse);
+            }
+            return;
+        }
         if mouse.kind == Moved {
+            let hover = if self.layout.doc.contains(pos) && !self.modal() {
+                self.cell_point(mouse.column, mouse.row)
+                    .and_then(|(x, y)| self.table_hit(x, y))
+            } else {
+                None
+            };
+            if hover != self.table_hover {
+                self.table_hover = hover;
+                self.pixel_dirty = true;
+            }
             if self
                 .hover
                 .set_pos_changed_target(Some((mouse.column, mouse.row)), &self.hits)
@@ -6910,6 +7336,29 @@ impl CanvasApp {
                                 mouse.column,
                             );
                         }
+                        RulerTrack => {
+                            if self.editing_story.is_some() {
+                                return;
+                            }
+                            let x = self.pointer(mouse)[0];
+                            let r = self.ruler_snapshot(self.ribbon_snapshot().page_cur - 1);
+                            let v = self.projection();
+                            if let Some((_, Some(marker))) = self
+                                .ruler_hits
+                                .as_ref()
+                                .and_then(|h| h.hit(mouse.column, mouse.row))
+                            {
+                                self.capture(
+                                    DirectDrag::Ruler(r.drag(marker, x, &v, false)),
+                                    mouse,
+                                );
+                            } else if let ruler::RulerCommit::Tabs(t) =
+                                r.add_tab(&v, x, mouse.modifiers.contains(KeyModifiers::ALT))
+                            {
+                                self.set_tabs(t);
+                            }
+                            return;
+                        }
                         RulerUnitToggle => return self.dispatch_command(Cmd::RulerUnit),
                         RulerTabAlign => {
                             self.active_tab_align = match self.active_tab_align {
@@ -6949,6 +7398,9 @@ impl CanvasApp {
         }
         if !self.modal() || (in_sidebar && self.prompt.is_none()) {
             if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+                if self.editing_story.is_some() {
+                    return;
+                }
                 return self.context_menu(mouse, in_sidebar);
             }
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -7029,10 +7481,28 @@ impl CanvasApp {
                 if let Some((x, y)) = self.cell_point(mouse.column, mouse.row) {
                     // A header or footer of the print view is edited in its prompt; the caret
                     // and the selection of the body stay as they are.
+                    if self.editing_story.is_none() && self.start_direct(x, y, mouse) {
+                        return;
+                    }
                     let pages = self.page_view().map(|(layout, _)| layout);
-                    let story = pages.and_then(|layout| layout.hit_test_header_footer(x, y));
-                    if let Some((section, kind, slot)) = story {
-                        return self.begin_story(section, kind, slot);
+                    if let Some(b) = pages
+                        .filter(|_| !mouse.modifiers.contains(KeyModifiers::CONTROL))
+                        .and_then(|layout| layout.header_footer_band_at(x, y))
+                    {
+                        let target = (b.section_index, b.kind, b.slot);
+                        if self.story_highlight == Some(target) || self.editing_story.is_some() {
+                            let pos = self.story_hit(x, y, target);
+                            self.begin_story(b.section_index, b.kind, b.slot);
+                            if let Some((run, at)) = pos {
+                                self.story_run = run;
+                                self.story_byte = at;
+                                self.story_status();
+                            }
+                        } else {
+                            self.story_highlight = Some(target);
+                            self.status = "Click again to edit".into();
+                        }
+                        return;
                     }
                     let paper = match pages {
                         Some(layout) => layout.pages.get(layout.page_at_y(y)).is_some_and(|page| {
@@ -7049,6 +7519,27 @@ impl CanvasApp {
                         self.clicks.reset();
                         return;
                     }
+                    self.story_highlight = None;
+                    if self.editing_story.is_some() {
+                        return self.close_story();
+                    }
+                    self.object = None;
+                    let object = match self.page_view().map(|v| v.0) {
+                        Some(p) => {
+                            p.hit_test_object(x, y, mouse.modifiers.contains(KeyModifiers::ALT))
+                        }
+                        None => self.doc.hit_test_object(
+                            x,
+                            y,
+                            mouse.modifiers.contains(KeyModifiers::ALT),
+                        ),
+                    };
+                    if let Some(o) = object {
+                        if self.format_painter.take().is_some() {
+                            self.status = "Format painter off".into();
+                        }
+                        return self.select_object(o);
+                    }
                     let glyph = self.glyph_at(x, y);
                     let on_text = glyph.is_some();
                     let click = if mouse.modifiers.contains(KeyModifiers::CONTROL) {
@@ -7058,8 +7549,23 @@ impl CanvasApp {
                         self.clicks.record(pos)
                     };
                     self.dragging = true;
+                    self.strip_drag = false;
                     self.sdt = None;
                     self.point_at(x, y, true);
+                    if let Focus::Cell {
+                        block, row, col, ..
+                    } = self.focus()
+                    {
+                        let foot = self.doc.table(block).unwrap().footprint(row, col);
+                        if self.grids().iter().any(|g| {
+                            g.block_idx == block
+                                && g.edges
+                                    .get(foot.col_start)
+                                    .is_some_and(|l| (0..table::CELL_PAD_X).contains(&(x - l)))
+                        }) {
+                            self.strip_drag = true;
+                        }
+                    }
                     self.select_click(click, glyph);
                     self.ribbon
                         .sync_focus_context(self.ribbon_snapshot().focus_context, true);
@@ -7085,12 +7591,11 @@ impl CanvasApp {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
-                if let Some((x, y)) = self.cell_point(mouse.column, mouse.row) {
-                    self.clicks.reset();
-                    self.point_at(x, y, false);
-                }
+                self.pointer_event = Some(mouse);
+                self.drag_text(mouse);
             }
             MouseEventKind::Up(MouseButton::Left) if std::mem::take(&mut self.dragging) => {
+                self.pointer_event = None;
                 self.paint_format();
                 self.show_selection();
             }
@@ -7103,7 +7608,7 @@ impl CanvasApp {
     pub fn status_text(&self) -> String {
         if self.prompt.is_none() {
             if matches!(self.panel, Some(Panel::Palette(_))) {
-                return "Enter · Run    Shift+Enter · Text authoring    Esc · Close".into();
+                return "Enter · Run    Esc · Close".into();
             }
             if let Some(picker) = &self.file_picker {
                 return picker
@@ -7139,14 +7644,10 @@ impl CanvasApp {
             Some(Prompt::CommentReply { text, .. }) => {
                 format!(" Reply: {text}_   (Enter add · Esc cancel)")
             }
-            Some(Prompt::Author(p)) => p.label(),
+            Some(Prompt::Run(p)) => p.label(),
             Some(Prompt::PageSetup(spec)) => {
                 format!(" Page setup (a4 landscape 20mm): {spec}_   (Enter set · Esc cancel)")
             }
-            Some(Prompt::HeaderFooter(spec)) => format!(
-                " HF: {spec}_  (header|footer [first|even] text|rich|page|page-of-total|clear|inherit \
-                 · Enter set · Esc)"
-            ),
             Some(Prompt::Footnote(text)) => {
                 format!(" Footnote: {text}_   (Enter add · Esc cancel)")
             }
@@ -7177,7 +7678,9 @@ impl CanvasApp {
             Some(Prompt::OverwriteExternal) => {
                 " File changed on disk — o overwrite, F10 reload, Esc cancel".into()
             }
-            None if self.external_change => format!("File changed on disk — F10 reload │ {}", self.status),
+            None if self.external_change => {
+                format!("File changed on disk — F10 reload │ {}", self.status)
+            }
             None => self.status.clone(),
         };
         match sanitize_terminal_inline(&line) {
@@ -7205,7 +7708,7 @@ impl CanvasApp {
         let show_caret = !self.modal() && self.find_bar.is_none();
         let focus = self.focus();
         let look = CanvasLook {
-            editing_story: None,
+            editing_story: self.editing_story.or(self.story_highlight),
             dark_paper: self.dark_paper,
             show_invisibles: self.show_invisibles,
         };
@@ -7214,7 +7717,7 @@ impl CanvasApp {
         let control = self
             .sdt
             .is_some_and(|idx| self.sdt_host(idx).is_none_or(|host| host == focus));
-        let caret = show_caret && self.sdt.is_none();
+        let caret = show_caret && self.sdt.is_none() && self.editing_story.is_none();
         match (view, &self.paginated) {
             (Some(view), Some(layout)) => render::paint_paginated_canvas(
                 layout,
@@ -7247,6 +7750,7 @@ impl CanvasApp {
                 }
             }
         }
+        self.direct_overlay();
         &self.cur_rgba
     }
 
@@ -7327,7 +7831,16 @@ impl CanvasApp {
         });
         let in_table = matches!(self.focus(), Focus::Cell { .. });
         let here = self.para().and_then(|p| p.orig_path.as_deref());
-        let focus_context = if self.image.is_some() {
+        let focus_context = if self.editing_story.is_some() {
+            FocusContext::HeaderFooter
+        } else if let Some(o) = &self.object {
+            match o.kind {
+                layout::ObjectKind::Chart => FocusContext::Chart,
+                layout::ObjectKind::Textbox => FocusContext::Textbox,
+                layout::ObjectKind::Equation => FocusContext::Equation,
+                _ => FocusContext::Picture,
+            }
+        } else if self.image.is_some() {
             FocusContext::Picture
         } else if in_table {
             FocusContext::Table
@@ -7378,6 +7891,146 @@ impl CanvasApp {
             }
         };
         let mut disabled_commands = vec![];
+        use Cmd::*;
+        for &(change, commands) in &[
+            (Change::Text, &[Cut, Paste, PasteText, ChangeCase][..]),
+            (
+                Change::Format,
+                &[
+                    Bold,
+                    Italic,
+                    Underline,
+                    Strikethrough,
+                    AlignLeft,
+                    AlignCenter,
+                    AlignRight,
+                    Justify,
+                ],
+            ),
+            (
+                Change::Structure,
+                &[
+                    InsertTable,
+                    InsertImage,
+                    DeleteImage,
+                    PageSetup,
+                    DeleteColumn,
+                    MergeCells,
+                ],
+            ),
+            (
+                Change::Comment,
+                &[AddComment, ReplyComment, EditComment, ResolveComment],
+            ),
+            (Change::Control, &[SetSdtValue]),
+            (Change::Text, &[RowAbove, RowBelow, DeleteRow, DeleteTable]),
+        ] {
+            if let Some(reason) = self.refusal(change) {
+                disabled_commands.extend(commands.iter().map(|&cmd| (cmd, reason.clone())));
+            }
+        }
+        if self.editing_story.is_some() {
+            for &cmd in ribbon::CATALOG {
+                if !matches!(
+                    cmd,
+                    HeaderFooter
+                        | Header
+                        | Footer
+                        | SwitchStory
+                        | PreviousSection
+                        | NextSection
+                        | DefaultSlot
+                        | FirstSlot
+                        | EvenSlot
+                        | DifferentFirst
+                        | DifferentEven
+                        | LinkPrevious
+                        | UnlinkPrevious
+                        | RemoveStory
+                        | PageCount
+                        | PageNumber
+                        | PageNumberFormat
+                        | StoryDate
+                        | StoryProperty
+                        | StoryImage
+                        | StoryTable
+                        | StoryPosition
+                        | CloseStory
+                        | PageSetup
+                        | InsertField
+                        | InsertTable
+                        | InlineImage
+                        | InsertImage
+                        | DateTime
+                        | Bold
+                        | Italic
+                        | Underline
+                        | DoubleStrike
+                        | UnderlineStyle
+                        | Strikethrough
+                        | Subscript
+                        | Superscript
+                        | FontPicker
+                        | FontSize
+                        | EastAsianFont
+                        | GrowFont
+                        | ShrinkFont
+                        | TextColor
+                        | Highlight
+                        | ClearHighlight
+                        | TextShading
+                        | AllCaps
+                        | SmallCaps
+                        | ClearFormatting
+                        | Undo
+                        | Redo
+                        | Save
+                        | SaveAs
+                        | SaveCopy
+                        | FileMenu
+                        | PinToggle
+                        | CollapseToggle
+                        | KeyTips
+                        | Overflow
+                        | ZoomIn
+                        | ZoomOut
+                        | HangulToggle
+                        | Paste
+                        | PasteText
+                        | PasteMatchDestination
+                        | Copy
+                        | Cut
+                        | SelectAll
+                        | AlignLeft
+                        | AlignRight
+                        | AlignCenter
+                        | Justify
+                        | Symbol
+                ) {
+                    disabled_commands.push((cmd, "Close the header or footer first".into()));
+                }
+            }
+        }
+        for &cmd in ribbon::CATALOG {
+            let why = match cmd {
+                ObjectPosition | WrapText | BringForward | SendBackward | AlignObjects
+                | GroupObjects => "Existing object anchors cannot be changed",
+                InsertChart => "Only existing chart data can be edited",
+                Compare | Combine => "Revision comparison requires a second document",
+                CollapseHeading | MoveHeading => "Outline supports navigation only",
+                PasteImage if self.reading => "Exit Read Mode to edit",
+                CoverPage if self.doc.para(0).is_none() => {
+                    "Start the document with a paragraph first"
+                }
+                BlankPage if self.doc.para(self.active).is_none() => {
+                    "Select a body paragraph first"
+                }
+                InsertSnippet if self.snippet.is_none() => "Save a snippet first",
+                _ => continue,
+            };
+            disabled_commands.push((cmd, why.into()));
+        }
+
         if self.image.is_none() {
             for cmd in [Cmd::ImageSize, Cmd::DeleteImage, Cmd::ReplaceImage] {
                 disabled_commands.push((cmd, "Select a picture".into()));
@@ -7440,7 +8093,19 @@ impl CanvasApp {
             active_rail,
             legacy_ctrl_equals_subscript: self.legacy_ctrl_equals_subscript,
             status_notice: if self.external_change
-                || self.status.ends_with("is unavailable in this editor")
+                || self.editing_story.is_some()
+                || [
+                    "Signed",
+                    "Saved",
+                    "Protected",
+                    "Read mode",
+                    "Exported",
+                    "Table not",
+                    "Close the header",
+                ]
+                .iter()
+                .any(|s| self.status.starts_with(s))
+                || self.status.contains("failed")
                 || self
                     .status
                     .starts_with("Select a paragraph containing a chart")
@@ -7643,43 +8308,10 @@ impl CanvasApp {
             cuts.push(pop.render(ctx.buf, area, styles, ctx.hits));
         }
         if let Some(t) = &mut self.theme_picker {
-            let w = area.width.min(44);
-            let h = area.height.min(20);
-            let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+            let r = draw_theme(t, area, ctx.buf, styles, |row, i| {
+                ctx.hits.push(row, ChromeHit::PopoverItem(i))
+            });
             self.theme_rect = r;
-            let inner = frame::draw_elevated_card(ctx.buf, r, "Theme", None, styles);
-            let mut rows = inner.rows();
-            if let Some(row) = rows.next() {
-                ctx.buf.set_stringn(
-                    row.x,
-                    row.y,
-                    format!("/ {}", sanitize_terminal_inline(&t.query)),
-                    row.width as usize,
-                    styles.pill,
-                );
-            }
-            t.scroll = bitefoundry_tui_chrome::selection_offset(
-                t.selected,
-                t.filtered.len(),
-                inner.height.saturating_sub(1) as usize,
-                t.scroll,
-            );
-            for (row, (i, &index)) in rows.zip(t.filtered.iter().enumerate().skip(t.scroll)) {
-                let style = if i == t.selected {
-                    styles.selected
-                } else {
-                    styles.body
-                };
-                frame::fill_surface(ctx.buf, row, style);
-                ctx.buf.set_stringn(
-                    row.x,
-                    row.y,
-                    &t.entries[index].label,
-                    row.width as usize,
-                    style,
-                );
-                ctx.hits.push(row, ChromeHit::PopoverItem(i));
-            }
             cuts.push(r);
         }
         if let Some(d) = &mut self.form_dialog {
@@ -7826,6 +8458,274 @@ impl CanvasApp {
     pub fn leave<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
         flush_kitty_cleanup_if_used(out, self.tracker.was_kitty_used())?;
         out.flush()
+    }
+}
+
+pub(crate) fn document_edits(
+    doc: &DocxDocument,
+    result: DialogResult,
+    opts: &mut EditOptions,
+) -> Result<Vec<DocEdit>, String> {
+    use bitefoundry_docx::{DocumentProtection, LineNumbering, PageBorders, SectionColumns};
+    use DialogResult::*;
+    use PropChange::{Clear, Keep, Set};
+    let mut batch = vec![];
+    let edit = match result {
+        Story {
+            section,
+            footer,
+            slot,
+            text,
+        } => {
+            let kind = if footer {
+                HeaderFooterKind::Footer
+            } else {
+                HeaderFooterKind::Header
+            };
+            let slot = [
+                HeaderFooterSlot::Default,
+                HeaderFooterSlot::First,
+                HeaderFooterSlot::Even,
+            ][slot];
+            let path = if footer { "/ftr/p[1]" } else { "/hdr/p[1]" };
+            DocEdit::EditHeaderFooter {
+                section_index: Some(section),
+                kind,
+                slot,
+                edits: vec![authoring::set_runs(
+                    path.into(),
+                    vec![StyledRunInput {
+                        text,
+                        ..Default::default()
+                    }],
+                )],
+            }
+        }
+        Properties(changes) => {
+            let mut p = doc.core_properties();
+            for (key, change) in changes {
+                let field = match key {
+                    "title" => &mut p.title,
+                    "creator" => &mut p.creator,
+                    "subject" => &mut p.subject,
+                    "keywords" => &mut p.keywords,
+                    "description" => &mut p.description,
+                    "last_modified_by" => &mut p.last_modified_by,
+                    "category" => &mut p.category,
+                    "content_status" => &mut p.content_status,
+                    "created" => &mut p.created,
+                    "modified" => &mut p.modified,
+                    "revision" => &mut p.revision,
+                    _ => continue,
+                };
+                match change {
+                    Keep => {}
+                    Set(v) => *field = Some(v),
+                    Clear => *field = None,
+                }
+            }
+            DocEdit::SetCoreProperties(p)
+        }
+        Protection {
+            kind,
+            force_unprotect,
+        } => {
+            if doc.protection().is_some() && !force_unprotect {
+                return Err("Confirm replacement of existing protection (force_unprotect)".into());
+            }
+            opts.force_unprotect = force_unprotect;
+            DocEdit::SetDocumentProtection {
+                protection: kind.map(|kind| DocumentProtection {
+                    kind,
+                    enforced: true,
+                    formatting: false,
+                }),
+            }
+        }
+
+        PageSetup {
+            scope_all,
+            section_index,
+            paper,
+            landscape,
+            margins_mm,
+            gutter_mm,
+            hdr_mm,
+            ftr_mm,
+            columns,
+            gap_mm,
+            col_sep,
+            v_align,
+            line_numbers,
+            line_interval,
+            page_num_fmt,
+            page_num_start,
+            borders,
+            page_bg,
+            different_first,
+        } => {
+            let (w, h) = paper.mm();
+            let (w, h) = if landscape { (h, w) } else { (w, h) };
+            let [top, right, bottom, left] = margins_mm.map(twips);
+            let sections = if scope_all {
+                0..doc.sections().len().max(1)
+            } else {
+                section_index..section_index + 1
+            };
+            for i in sections {
+                let section_index = Some(i);
+                batch.push(DocEdit::SetPageSetup {
+                    section_index,
+                    width_twips: Some(twips(w)),
+                    height_twips: Some(twips(h)),
+                    landscape: Some(landscape),
+                    margin_top_twips: Some(top as i32),
+                    margin_right_twips: Some(right),
+                    margin_bottom_twips: Some(bottom as i32),
+                    margin_left_twips: Some(left),
+                    margin_header_twips: Some(twips(hdr_mm)),
+                    margin_footer_twips: Some(twips(ftr_mm)),
+                    margin_gutter_twips: Some(twips(gutter_mm)),
+                    different_first_page: Some(different_first),
+                    page_num_start: page_num_start.clone(),
+                    page_num_fmt: page_num_fmt.clone(),
+                });
+                batch.push(DocEdit::SetSectionColumns {
+                    section_index,
+                    columns: SectionColumns {
+                        num: columns,
+                        equal_width: true,
+                        space_twips: twips(gap_mm),
+                        sep: col_sep,
+                        cols: vec![],
+                    },
+                });
+                let page_borders = map_change(borders.clone(), |color| {
+                    let side = Some(border(color));
+                    PageBorders {
+                        top: side.clone(),
+                        right: side.clone(),
+                        bottom: side.clone(),
+                        left: side,
+                        ..Default::default()
+                    }
+                });
+                batch.push(DocEdit::SetPageDecorations {
+                    section_index,
+                    page_borders,
+                    page_background: page_bg.clone(),
+                    vertical_align: Set(v_align),
+                    line_numbering: if line_numbers {
+                        Set(LineNumbering {
+                            count_by: Some(line_interval),
+                            ..Default::default()
+                        })
+                    } else {
+                        Clear
+                    },
+                });
+            }
+
+            return Ok(batch);
+        }
+        _ => return Err("Choose document settings".into()),
+    };
+    Ok(vec![edit])
+}
+
+pub(crate) fn draw_theme(
+    t: &mut ThemePickerState,
+    area: Rect,
+    buf: &mut Buffer,
+    styles: &bitefoundry_tui_chrome::FrameStyles,
+    mut hit: impl FnMut(Rect, usize),
+) -> Rect {
+    let w = area.width.min(44);
+    let h = area.height.min(20);
+    let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+
+    let inner = frame::draw_elevated_card(buf, r, "Theme", None, styles);
+    let mut rows = inner.rows();
+    if let Some(row) = rows.next() {
+        buf.set_stringn(
+            row.x,
+            row.y,
+            format!("/ {}", sanitize_terminal_inline(&t.query)),
+            row.width as usize,
+            styles.pill,
+        );
+    }
+    t.scroll = bitefoundry_tui_chrome::selection_offset(
+        t.selected,
+        t.filtered.len(),
+        inner.height.saturating_sub(1) as usize,
+        t.scroll,
+    );
+    for (row, (i, &index)) in rows.zip(t.filtered.iter().enumerate().skip(t.scroll)) {
+        let style = if i == t.selected {
+            styles.selected
+        } else {
+            styles.body
+        };
+        frame::fill_surface(buf, row, style);
+        buf.set_stringn(
+            row.x,
+            row.y,
+            &t.entries[index].label,
+            row.width as usize,
+            style,
+        );
+        hit(row, i);
+    }
+    r
+}
+pub(crate) fn preset_page(d: &mut FormDialog, doc: &DocxDocument, section: usize) {
+    let now = doc
+        .sections()
+        .get(section)
+        .unwrap_or_else(|| doc.page_setup());
+    if let Some(n) = now.line_numbering.as_ref().and_then(|l| l.count_by) {
+        d.preset("Count by", &n.to_string());
+    }
+    if let Some(n) = now.page_num_start {
+        d.preset("Start page", &n.to_string());
+    }
+    let m = &now.margins;
+    d.preset("Section", &(section + 1).to_string());
+    for (label, v) in [
+        ("Top", m.top_twips.max(0) as u32),
+        ("Right", m.right_twips),
+        ("Bottom", m.bottom_twips.max(0) as u32),
+        ("Left", m.left_twips),
+        ("Header", m.header_twips),
+        ("Footer", m.footer_twips),
+        ("Gutter", m.gutter_twips),
+        ("Gap", now.columns.space_twips),
+    ] {
+        d.preset(label, &format!("{:.2}", v as f64 * 25.4 / 1440.));
+    }
+    d.preset("Columns", &now.columns.num.max(1).to_string());
+    let paper = dialog::Paper::ALL
+        .iter()
+        .position(|p| {
+            twips(p.mm().0).abs_diff(now.width_twips.min(now.height_twips)) <= 1
+                && twips(p.mm().1).abs_diff(now.width_twips.max(now.height_twips)) <= 1
+        })
+        .unwrap_or_default();
+    select_field(d, "Paper", paper);
+    select_field(d, "Orientation", now.landscape as usize);
+    select_field(
+        d,
+        "Vertical alignment",
+        now.vertical_align
+            .unwrap_or(bitefoundry_docx::PageVerticalAlign::Top) as usize,
+    );
+    for (label, b) in [
+        ("Column separator", now.columns.sep),
+        ("Line numbers", now.line_numbering.is_some()),
+        ("Different first page", now.different_first_page),
+    ] {
+        d.field_mut(label).kind = dialog::FieldKind::Checkbox(b);
     }
 }
 
@@ -8121,11 +9021,17 @@ pub fn run_canvas_with_index(
             if app.poll_file_scan() {
                 break true;
             }
-            let timeout = Duration::from_millis(if app.file_scan_active() { 100 } else { 1000 });
+            let timeout = Duration::from_millis(if app.pointer_event.is_some() {
+                33
+            } else if app.file_scan_active() {
+                100
+            } else {
+                1000
+            });
             if event::poll(timeout)? {
                 break false;
             }
-            if app.disk_changed() {
+            if app.edge_tick() || app.disk_changed() {
                 break true;
             }
         };
@@ -8535,5 +9441,838 @@ mod shell_ux {
         grab(&mut a);
         a.handle_key(KeyEvent::from(KeyCode::F(6)));
         assert!(!a.scroll_drag.is_dragging() && a.force_full);
+    }
+}
+
+use table::TableAffordance as Affordance;
+#[derive(Clone)]
+enum DirectDrag {
+    Ruler(ruler::RulerDragState),
+    Picture(render::ImageResizeAnchor, render::ResizeHandle),
+    Column(usize, usize, Vec<u32>),
+}
+
+pub fn edge_speed(at: u16, start: u16, end: u16) -> i32 {
+    let dist = |a, b| (i32::from(a) - i32::from(b) + 2).clamp(0, 3);
+    dist(at, end.saturating_sub(1)) - dist(start, at)
+}
+
+impl CanvasApp {
+    fn pointer(&self, m: MouseEvent) -> [f64; 2] {
+        [
+            (m.column as f64 - self.layout.doc.x as f64 + 0.5) * self.vt.cell_w as f64,
+            (m.row as f64 - self.layout.doc.y as f64 + 0.5) * self.vt.cell_h as f64,
+        ]
+    }
+    fn object_view(&self) -> CanvasProjection {
+        if self.view_mode == ViewMode::Paginated {
+            self.projection()
+        } else {
+            self.vt.text_projection()
+        }
+    }
+    fn image_anchor(&self) -> Option<render::ImageResizeAnchor> {
+        let img = self.doc.para(self.active)?.images.get(self.image?)?;
+        let find = |o: &&layout::RenderedObjectHit| {
+            o.block_idx == self.active && o.drawing_index == Some(img.drawing_index)
+        };
+        let rect = if let Some((l, _)) = self.page_view() {
+            l.pages
+                .iter()
+                .flat_map(|p| &p.objects)
+                .find(find)?
+                .rect_doc_px
+        } else {
+            self.doc.rendered_objects().iter().find(find)?.rect_doc_px
+        };
+        Some(render::ImageResizeAnchor::new(img, rect))
+    }
+    fn grids(&self) -> Vec<table::TableGeometry> {
+        if let Some((l, _)) = self.page_view() {
+            return l.table_geometries(&self.doc.blocks);
+        }
+        self.doc
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, _)| Some(self.doc.table(i)?.geometry(i)))
+            .collect()
+    }
+    fn table_hit(&self, x: i32, y: i32) -> Option<Affordance> {
+        self.grids().iter().find_map(|g| {
+            g.hit(
+                x,
+                y,
+                (self.vt.cell_w as f64 * 0.55 / self.projection().scale).ceil() as i32,
+            )
+        })
+    }
+    fn capture(&mut self, drag: DirectDrag, m: MouseEvent) {
+        self.direct = Some((drag, self.pointer(m)));
+        self.pointer_event = Some(m);
+    }
+    fn start_direct(&mut self, x: i32, y: i32, m: MouseEvent) -> bool {
+        let view = self.object_view();
+        if let Some(anchor) = self.image_anchor() {
+            let (x, y, w, h) = anchor.orig_rect_doc_px;
+            let [l, t] = view.screen([x as f64, y as f64]);
+            if let Some(handle) = render::image_handle_hit(
+                (l, t, w as f64 * view.scale, h as f64 * view.scale),
+                self.pointer(m),
+                (self.vt.cell_w.into(), self.vt.cell_h.into()),
+            ) {
+                self.capture(DirectDrag::Picture(anchor, handle), m);
+                return true;
+            }
+        }
+        use Affordance::*;
+        let Some(hit) = self.table_hit(x, y) else {
+            return false;
+        };
+        let (block, row, col, cmd) = match hit {
+            ColBorder {
+                block_idx: b,
+                grid_col: g,
+                ..
+            } => {
+                let widths = self.widths(b);
+                self.capture(DirectDrag::Column(b, g, widths), m);
+                return true;
+            }
+            AddCol {
+                block_idx: b,
+                insert_before_col,
+                ..
+            } => {
+                let table_path = self.table_path(b);
+                self.review_edit(
+                    DocEdit::TableAddCol {
+                        table_path,
+                        at_col: insert_before_col,
+                    },
+                    "Column added".into(),
+                    "Column",
+                );
+                return true;
+            }
+            AddRow {
+                block_idx: b,
+                after_row,
+            } => {
+                let table_path = self.table_path(b);
+                let at_row = Some(after_row.map_or(1, |r| r + 2))
+                    .filter(|i| *i <= self.doc.table(b).unwrap().rows.len());
+                self.review_edit(
+                    DocEdit::TableAddRow {
+                        table_path,
+                        at_row,
+                        cells: vec![],
+                    },
+                    "Row added".into(),
+                    "Row",
+                );
+                return true;
+            }
+            SelectTable { block_idx: b } => (b, 0, 0, Cmd::SelectTable),
+            SelectRow {
+                block_idx: b,
+                orig_row: r,
+            } => (b, r, 0, Cmd::SelectRow),
+            SelectCol {
+                block_idx: b,
+                grid_col: g,
+            } => (
+                b,
+                0,
+                self.doc
+                    .table(b)
+                    .unwrap()
+                    .footprints
+                    .iter()
+                    .find(|f| f.col_start <= g && g < f.col_start + f.col_span)
+                    .map_or(0, |f| f.physical_col),
+                Cmd::SelectColumn,
+            ),
+            _ => return false,
+        };
+        self.set_focus(Focus::Cell {
+            block,
+            row,
+            col,
+            para: 0,
+        });
+        self.dispatch_command(cmd);
+        true
+    }
+    fn widths(&self, b: usize) -> Vec<u32> {
+        let t = self.doc.table(b).unwrap();
+        if t.grid_cols_dxa.len() == t.col_ws.len() {
+            t.grid_cols_dxa.clone()
+        } else {
+            t.col_ws.iter().map(|&w| w.max(1) as u32 * 15).collect()
+        }
+    }
+    fn table_path(&self, b: usize) -> String {
+        let p = self.live_path(Focus::Cell {
+            block: b,
+            row: 0,
+            col: 0,
+            para: 0,
+        });
+        p.split("/tr[").next().unwrap().into()
+    }
+    fn finish_direct(&mut self, m: MouseEvent) {
+        use ruler::RulerCommit::*;
+        let (drag, start) = self.direct.take().unwrap();
+        let end = self.pointer(m);
+        let view = self.projection();
+        let delta = [end[0] - start[0], end[1] - start[1]];
+        self.pointer_event = None;
+        if start == end {
+            return;
+        }
+        match drag {
+            DirectDrag::Ruler(r) => {
+                let (_, edit) = r.preview(
+                    &view,
+                    end[0],
+                    m.modifiers.contains(KeyModifiers::ALT),
+                    m.row != self.layout.ruler.y,
+                );
+                match edit {
+                    Margins {
+                        left_twips,
+                        right_twips,
+                    } => {
+                        let edit = DocEdit::SetPageSetup {
+                            section_index: Some(self.section()),
+                            width_twips: None,
+                            height_twips: None,
+                            landscape: None,
+                            margin_top_twips: None,
+                            margin_bottom_twips: None,
+                            margin_right_twips: Some(right_twips),
+                            margin_left_twips: Some(left_twips),
+                            margin_gutter_twips: None,
+                            margin_header_twips: None,
+                            margin_footer_twips: None,
+                            different_first_page: None,
+                            page_num_fmt: PropChange::Keep,
+                            page_num_start: PropChange::Keep,
+                        };
+                        self.review_edit(edit, "Margins changed".into(), "Page");
+                    }
+                    Indent(i) => self.paragraph_props(Some(i), None, false),
+                    Tabs(t) => self.set_tabs(t),
+                    OpenPageSetup => self.dispatch_command(Cmd::PageSetup),
+                }
+            }
+            DirectDrag::Picture(a, h) => self.resize_image(render::compute_resized_emu(
+                &a,
+                h,
+                delta,
+                view.scale,
+                self.lock_aspect && !m.modifiers.contains(KeyModifiers::SHIFT),
+            )),
+            DirectDrag::Column(b, g, w) => {
+                self.column_widths(b, table::resized_columns(&w, g, delta[0] / view.scale))
+            }
+        }
+    }
+    fn set_tabs(&mut self, tabs: Vec<TabStop>) {
+        self.paragraph_props(None, Some(tabs), false);
+    }
+    fn paragraph_props(
+        &mut self,
+        indent: Option<bitefoundry_docx::ParagraphIndent>,
+        tabs: Option<Vec<TabStop>>,
+        flow: bool,
+    ) {
+        let edit = DocEdit::SetParagraphProps {
+            path: self.live_path(self.focus()),
+            align: None,
+            spacing: None,
+            indent,
+            page_break_before: None,
+            keep_next: flow.then(|| !self.para().is_some_and(|p| p.flow.keep_next)),
+            keep_lines: None,
+            widow_control: None,
+            tabs: tabs.map_or(PropChange::Keep, PropChange::Set),
+            borders: PropChange::Keep,
+            shading: PropChange::Keep,
+        };
+        self.review_edit(edit, "Paragraph updated".into(), "Paragraph");
+    }
+    fn column_widths(&mut self, b: usize, widths: Vec<u32>) {
+        self.review_edit(
+            DocEdit::SetTableLayout {
+                table_path: self.table_path(b),
+                width: Some(bitefoundry_docx::TableWidth::Dxa(widths.iter().sum())),
+                col_widths_dxa: Some(widths),
+            },
+            "Column widths changed".into(),
+            "Table",
+        );
+    }
+    fn direct_overlay(&mut self) {
+        let view = self.object_view();
+        let ruler_view = self.projection();
+        let grids = if self.gridlines || self.table_hover.is_some() || self.cells.is_some() {
+            self.grids()
+        } else {
+            vec![]
+        };
+        let pointer = self.pointer_event.map(|m| (m, self.pointer(m)));
+        let selected = self
+            .cells
+            .and_then(|_| self.doc.table(self.active))
+            .map(|t| {
+                self.cells()
+                    .into_iter()
+                    .map(|(r, c)| t.footprint(r, c))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let story = self
+            .editing_story
+            .filter(|_| !self.modal())
+            .and_then(|_| self.caret_logical());
+        let mut overlay = render::DirectOverlay {
+            rgba: &mut self.cur_rgba,
+            fonts: &mut self.doc.fonts,
+            swash: &mut self.swash,
+            view,
+        };
+        if let Some((pt, h)) = story {
+            overlay.story_caret(pt, h);
+        }
+        for grid in grids {
+            use Affordance::*;
+            let hover = self.table_hover.filter(|v| match v {
+                AddCol { block_idx, .. }
+                | AddRow { block_idx, .. }
+                | ColBorder { block_idx, .. }
+                | RowBorder { block_idx, .. }
+                | SelectTable { block_idx }
+                | SelectRow { block_idx, .. }
+                | SelectCol { block_idx, .. } => *block_idx == grid.block_idx,
+            });
+            overlay.table(&grid, hover, self.gridlines);
+            if grid.block_idx == self.active {
+                for f in &selected {
+                    for &(row, top, bottom) in &grid.rows {
+                        if (f.row_start..f.row_start + f.row_span).contains(&row) {
+                            overlay.selection(
+                                grid.edges[f.col_start],
+                                top,
+                                grid.edges[f.col_start + f.col_span],
+                                bottom,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some((drag, start)), Some((m, [x, y]))) = (&self.direct, pointer) {
+            match drag {
+                DirectDrag::Ruler(r) => overlay.guide(
+                    true,
+                    r.preview(
+                        &ruler_view,
+                        x,
+                        m.modifiers.contains(KeyModifiers::ALT),
+                        false,
+                    )
+                    .0,
+                ),
+                DirectDrag::Column(..) => overlay.guide(true, x),
+                DirectDrag::Picture(a, h) => {
+                    let size = render::compute_resized_emu(
+                        a,
+                        *h,
+                        [x - start[0], y - start[1]],
+                        view.scale,
+                        self.lock_aspect && !m.modifiers.contains(KeyModifiers::SHIFT),
+                    );
+                    overlay.image(a.preview_rect(*h, size), Some(size));
+                }
+            }
+        }
+    }
+    pub fn edge_tick(&mut self) -> bool {
+        let Some(m) = self
+            .pointer_event
+            .filter(|_| self.dragging || self.direct.is_some())
+        else {
+            return false;
+        };
+        let d = self.layout.doc;
+        let old = (self.scroll_x_px, self.vt.scroll_y_px);
+        self.scroll_x_px += edge_speed(m.column, d.x, d.right()) * self.vt.cell_w as i32;
+        if !matches!(self.direct, Some((DirectDrag::Ruler(_), _))) {
+            self.vt.scroll_y_px += edge_speed(m.row, d.y, d.bottom()) * self.vt.cell_h as i32;
+        }
+        self.clamp_scroll();
+        if old == (self.scroll_x_px, self.vt.scroll_y_px) {
+            return false;
+        }
+        if self.dragging {
+            self.drag_text(m);
+        }
+        self.pixel_dirty = true;
+        true
+    }
+    fn drag_text(&mut self, m: MouseEvent) {
+        if std::mem::take(&mut self.strip_drag) {
+            self.table_command(Cmd::SelectCell);
+        }
+        let d = self.layout.doc;
+        let col = m.column.clamp(d.x, d.right() - 1);
+        let row = m.row.clamp(d.y, d.bottom() - 1);
+        if let Some((x, y)) = self.cell_point(col, row) {
+            self.clicks.reset();
+            self.point_at(x, y, false);
+        }
+    }
+}
+
+type CellPos = (usize, usize);
+#[derive(Clone, Copy)]
+struct CellRange {
+    first_para: usize,
+    last_para: usize,
+    from: CellPos,
+    to: CellPos,
+    rect: bool,
+    start: usize,
+    end: usize,
+}
+
+impl CanvasApp {
+    fn cells(&self) -> Vec<CellPos> {
+        let Some(t) = self.doc.table(self.active) else {
+            return vec![];
+        };
+        let Some(sel) = self.cells else {
+            return vec![(self.cell.0, self.cell.1)];
+        };
+        if sel.rect {
+            return t.selection_masters(sel.from, sel.to);
+        }
+        let range = sel.from.min(sel.to)..=sel.from.max(sel.to);
+        t.footprints
+            .iter()
+            .map(|f| (f.physical_row, f.physical_col))
+            .filter(|p| range.contains(p))
+            .collect()
+    }
+    fn selected_cell_text(&self) -> Vec<(Focus, usize, usize)> {
+        let Some(table) = self.doc.table(self.active) else {
+            return vec![];
+        };
+        let mut ranges = vec![];
+        for (row, col) in self.cells() {
+            for (para, p) in table.rows[row].cells[col].paras.iter().enumerate() {
+                let at = Focus::Cell {
+                    block: self.active,
+                    row,
+                    col,
+                    para,
+                };
+                let (mut a, mut b) = (0, p.text().len());
+                if let Some(s) = self.cells.filter(|s| !s.rect) {
+                    let lo = (s.from, s.first_para, s.start);
+                    let hi = (s.to, s.last_para, s.end);
+                    let (lo, hi) = (lo.min(hi), lo.max(hi));
+                    let key = ((row, col), para);
+                    if key < (lo.0, lo.1) || key > (hi.0, hi.1) {
+                        continue;
+                    }
+                    if key == (lo.0, lo.1) {
+                        a = lo.2;
+                    }
+                    if key == (hi.0, hi.1) {
+                        b = hi.2;
+                    }
+                }
+                ranges.push((at, a, b));
+            }
+        }
+        ranges
+    }
+    fn cell_clip(&self) -> RichClip {
+        let mut clip = RichClip::default();
+        let mut prev = None;
+        for (at, a, b) in self.selected_cell_text() {
+            let Focus::Cell { row, col, .. } = at else {
+                continue;
+            };
+            if prev.is_none_or(|(r, _)| r != row) {
+                clip.paras.push(vec![]);
+            }
+            let line = clip.paras.last_mut().unwrap();
+            if !line.is_empty() || prev.is_some_and(|(r, _)| r == row) {
+                line.push(StyledRunInput {
+                    text: if prev == Some((row, col)) { "\n" } else { "\t" }.into(),
+                    ..Default::default()
+                });
+            }
+            prev = Some((row, col));
+            line.extend(self.doc.para_at(at).unwrap().runs_in(a, b));
+        }
+        clip
+    }
+    fn paste_grid(&mut self, clip: &RichClip) -> bool {
+        let Focus::Cell {
+            block, row, col, ..
+        } = self.focus()
+        else {
+            return false;
+        };
+        if !clip.is_grid() {
+            return false;
+        }
+        let mut edits = vec![];
+        for (r, line) in clip.grid().into_iter().enumerate() {
+            for (c, runs) in line.into_iter().enumerate() {
+                let pos = Focus::Cell {
+                    block,
+                    row: row + r,
+                    col: col + c,
+                    para: 0,
+                };
+                if self.doc.para_at(pos).is_none() {
+                    self.status = "Paste needs more cells".into();
+                    return true;
+                }
+                edits.push(authoring::set_runs(self.live_path(pos), runs));
+            }
+        }
+        self.table_batch(edits);
+        true
+    }
+    fn cell_drag(&mut self, focus: Focus, end: usize) -> bool {
+        let Focus::Cell {
+            block, row, col, ..
+        } = focus
+        else {
+            return false;
+        };
+        if block != self.active
+            || ((row, col) == (self.cell.0, self.cell.1) && self.cells.is_none())
+        {
+            return false;
+        }
+        let sel = self.cells.get_or_insert(CellRange {
+            from: (self.cell.0, self.cell.1),
+            to: (row, col),
+            rect: false,
+            first_para: self.cell.2,
+            last_para: 0,
+            start: self.anchor_here().1,
+            end,
+        });
+        sel.to = (row, col);
+        sel.end = end;
+        if let Focus::Cell { para, .. } = focus {
+            sel.last_para = para;
+        }
+        self.status = format!("{} cells selected", self.cells().len());
+        true
+    }
+    fn table_batch(&mut self, edits: Vec<DocEdit>) {
+        self.status = match self.apply_edits_with_options(&edits, self.edit_options()) {
+            Ok(_) => "Table updated".into(),
+            Err(e) => format!("Table not changed: {e}"),
+        };
+    }
+    fn expand_cells(&self, edit: DocEdit) -> Vec<DocEdit> {
+        if !matches!(edit, DocEdit::TableStyleCell { .. }) || !self.cells.is_some_and(|s| s.rect) {
+            return vec![edit];
+        }
+        self.cells()
+            .into_iter()
+            .map(|(row, col)| {
+                let mut edit = edit.clone();
+                if let DocEdit::TableStyleCell { cell_path, .. } = &mut edit {
+                    let path = self.live_path(Focus::Cell {
+                        block: self.active,
+                        row,
+                        col,
+                        para: 0,
+                    });
+                    *cell_path = path.rsplit_once("/p[").unwrap().0.into();
+                }
+                edit
+            })
+            .collect()
+    }
+    fn table_command(&mut self, cmd: Cmd) {
+        use Cmd::*;
+        let Focus::Cell {
+            block: b,
+            row: r,
+            col: c,
+            ..
+        } = self.focus()
+        else {
+            self.status = "Select a table cell".into();
+            return;
+        };
+        let t = self.doc.table(b).unwrap();
+        let f = t.footprint(r, c);
+        let n = t.col_ws.len();
+        let rows = t.rows.len();
+        let table_path = self.table_path(b);
+        let selected = if self.cells.is_some_and(|s| s.rect) {
+            self.cells()
+        } else {
+            vec![(r, c)]
+        };
+        let feet = selected
+            .iter()
+            .map(|&(r, c)| t.footprint(r, c))
+            .collect::<Vec<_>>();
+        let left = feet
+            .iter()
+            .map(|f| f.col_start)
+            .min()
+            .unwrap_or(f.col_start);
+        let right = feet
+            .iter()
+            .map(|f| f.col_start + f.col_span)
+            .max()
+            .unwrap_or(left + 1);
+        let start = feet.iter().map(|f| f.row_start).min().unwrap_or(r);
+        let end = feet
+            .iter()
+            .map(|f| f.row_start + f.row_span)
+            .max()
+            .unwrap_or(r + 1);
+        let edit = match cmd {
+            SelectCell | SelectRow | SelectColumn | SelectTable => {
+                let all_rows = matches!(cmd, SelectTable | SelectColumn);
+                let all_cols = matches!(cmd, SelectTable | SelectRow);
+                let corner = |last: bool| {
+                    let row = if all_rows {
+                        if last {
+                            rows - 1
+                        } else {
+                            0
+                        }
+                    } else {
+                        r
+                    };
+                    let col = if all_cols {
+                        if last {
+                            t.rows[row].cells.len() - 1
+                        } else {
+                            0
+                        }
+                    } else {
+                        t.footprints
+                            .iter()
+                            .find(|p| {
+                                p.row_start == row
+                                    && p.col_start <= f.col_start
+                                    && p.col_start + p.col_span > f.col_start
+                            })
+                            .map_or(0, |p| p.physical_col)
+                    };
+                    t.master(row, col)
+                };
+                self.cells = Some(CellRange {
+                    from: corner(false),
+                    to: corner(true),
+                    rect: true,
+                    first_para: 0,
+                    last_para: 0,
+                    start: 0,
+                    end: 0,
+                });
+                self.status = format!("{} cells selected", self.cells().len());
+                return;
+            }
+            RowAbove | RowBelow => DocEdit::TableAddRow {
+                table_path,
+                at_row: if cmd == RowAbove {
+                    Some(start + 1)
+                } else {
+                    (end < rows).then_some(end + 1)
+                },
+                cells: vec![],
+            },
+            ColumnLeft | ColumnRight => {
+                let boundary = if cmd == ColumnLeft { left } else { right };
+                DocEdit::TableAddCol {
+                    table_path,
+                    at_col: (boundary < n).then_some(boundary + 1),
+                }
+            }
+            DeleteColumn if right - left < n || (self.cells.is_none() && n > 1) => {
+                let right = if self.cells.is_none() {
+                    left + 1
+                } else {
+                    right
+                };
+                return self.table_batch(
+                    (left..right)
+                        .rev()
+                        .map(|g| DocEdit::TableDeleteCol {
+                            table_path: table_path.clone(),
+                            col: g + 1,
+                        })
+                        .collect(),
+                );
+            }
+            DeleteRow if end - start < rows => {
+                return self.table_batch(
+                    (start..end)
+                        .rev()
+                        .map(|g| DocEdit::TableDeleteRow {
+                            table_path: table_path.clone(),
+                            row: g + 1,
+                        })
+                        .collect(),
+                )
+            }
+            DeleteTable | DeleteColumn | DeleteRow => DocEdit::DeleteTable { path: table_path },
+            MergeCells if selected.len() > 1 => DocEdit::TableMergeCells {
+                table_path,
+                start_row: start + 1,
+                start_col: left + 1,
+                end_row: end,
+                end_col: right,
+            },
+            MergeCells | SplitCells | CellAlign | CellFill => {
+                return self.cell_action(
+                    match cmd {
+                        MergeCells => 'm',
+                        SplitCells => 'p',
+                        CellAlign => 'v',
+                        _ => 'h',
+                    },
+                    b,
+                    r,
+                    c,
+                )
+            }
+            DistributeColumns => {
+                return self
+                    .column_widths(b, vec![self.widths(b).iter().sum::<u32>() / n as u32; n])
+            }
+            DistributeRows => {
+                let h = t.row_hs.iter().sum::<i32>() as f64 / rows as f64;
+                return self.table_batch(
+                    (1..=rows)
+                        .map(|row| DocEdit::SetTableRowProps {
+                            table_path: table_path.clone(),
+                            row,
+                            height: Some(PropChange::Set(table::resized_row(h, 0.))),
+                            cant_split: None,
+                            tbl_header: None,
+                        })
+                        .collect(),
+                );
+            }
+            AutoFitWindow => DocEdit::SetTableLayout {
+                table_path,
+                width: Some(bitefoundry_docx::TableWidth::Pct(5000)),
+                col_widths_dxa: None,
+            },
+            BorderEraser => DocEdit::TableStyleCell {
+                cell_path: format!("{table_path}/tr[{}]/tc[{}]", r + 1, c + 1),
+                borders: Some(Default::default()),
+                shading: PropChange::Keep,
+                v_align: PropChange::Keep,
+                margins: None,
+                text_direction: None,
+                no_wrap: None,
+            },
+            SortTable | TableToText => {
+                if t.has_merged_cells
+                    || t.rows.iter().any(|r| {
+                        r.cells.len() != n
+                            || r.cells.iter().any(|cell| {
+                                cell.paras.len() != 1
+                                    || !cell.nested_tables.is_empty()
+                                    || cell.paras.iter().any(|p| {
+                                        !p.images.is_empty()
+                                            || p.has_revisions
+                                            || !p.bookmarks.is_empty()
+                                            || !p.comment_ids.is_empty()
+                                    })
+                            })
+                    })
+                {
+                    self.status = "Table not changed: select a simple text table".into();
+                    return;
+                }
+                let mut lines = t
+                    .rows
+                    .iter()
+                    .map(|r| r.cells.iter().map(|c| &c.paras[0]).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                if cmd == SortTable {
+                    lines.sort_by_cached_key(|a| a[c].text());
+                    let mut edits = vec![];
+                    for (row, cells) in lines.into_iter().enumerate() {
+                        for (col, p) in cells.into_iter().enumerate() {
+                            let pos = Focus::Cell {
+                                block: b,
+                                row,
+                                col,
+                                para: 0,
+                            };
+                            edits.push(authoring::set_runs(self.live_path(pos), p.runs.clone()));
+                        }
+                    }
+                    return self.table_batch(edits);
+                }
+                let mut edits: Vec<_> = lines
+                    .into_iter()
+                    .rev()
+                    .map(|row| DocEdit::InsertParagraphAfter {
+                        after_path: Some(table_path.clone()),
+                        runs: vec![StyledRunInput {
+                            text: row.iter().map(|p| p.text()).collect::<Vec<_>>().join("\t"),
+                            ..Default::default()
+                        }],
+                        heading_level: None,
+                        align: None,
+                        style_id: None,
+                        list: None,
+                    })
+                    .collect();
+                edits.push(DocEdit::DeleteTable { path: table_path });
+                return self.table_batch(edits);
+            }
+            _ => {
+                let mut look = t.format.look.unwrap_or_default();
+                match cmd {
+                    FirstRow => look.first_row ^= true,
+                    LastRow => look.last_row ^= true,
+                    FirstColumn => look.first_column ^= true,
+                    LastColumn => look.last_column ^= true,
+                    BandedRows => look.no_h_band ^= true,
+                    BandedColumns => look.no_v_band ^= true,
+                    _ => {}
+                }
+                DocEdit::SetTableProps {
+                    table_path,
+                    tbl_style: (cmd == TableStyle).then(|| PropChange::Set("TableGrid".into())),
+                    tbl_look: Some(look),
+                    borders: None,
+                    shading: None,
+                    align: None,
+                    indent_dxa: None,
+                    cell_margins: None,
+                    layout_fixed: matches!(cmd, FixedWidth | AutoFitContents)
+                        .then_some(cmd == FixedWidth),
+                }
+            }
+        };
+        let edits = self.expand_cells(edit);
+        self.table_batch(edits);
     }
 }

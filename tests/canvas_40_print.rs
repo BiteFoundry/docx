@@ -370,7 +370,8 @@ fn page_clicks_distinguish_blank_paper_from_desk() {
 
     let unchanged = texts(&app);
     click(&mut app, 40, 5);
-    assert_eq!((app.focus(), app.caret()), (Focus::Paragraph(0), 0));
+    assert_eq!((app.focus(), app.caret()), third);
+    assert_eq!(app.editing_story, None);
     click(&mut app, 18, 10);
     assert_eq!((app.focus(), app.caret()), (Focus::Paragraph(1), 0));
     assert_eq!(texts(&app), unchanged);
@@ -435,10 +436,10 @@ fn page_setup_headers_and_notes_are_set_undone_redone_and_saved() {
     press(&mut app, KeyCode::F(2), NONE);
     press(&mut app, KeyCode::Char('e'), ALT);
     type_str(&mut app, "gksrmf");
-    assert_eq!(app.prompt, Some(Prompt::HeaderFooter("한글".to_string())));
-    press(&mut app, KeyCode::Enter, NONE);
+    assert!(app.status_text().contains("한글"));
+    press(&mut app, KeyCode::Esc, NONE);
     press(&mut app, KeyCode::F(2), NONE);
-    assert_eq!(app.status, "Header updated");
+    use docx_cli::canvas::chrome_contract::RibbonCommand::*;
     assert_eq!(
         header(&app, HeaderFooterSlot::Default).as_deref(),
         Some("한글")
@@ -451,23 +452,22 @@ fn page_setup_headers_and_notes_are_set_undone_redone_and_saved() {
         Some("한글")
     );
 
-    for (spec, done) in [
-        ("header first Cover", "Header updated"),
-        ("footer page-of-total", "Footer updated"),
-    ] {
-        press(&mut app, KeyCode::Char('e'), ALT);
-        type_str(&mut app, spec);
-        press(&mut app, KeyCode::Enter, NONE);
-        assert_eq!(app.status, done);
-    }
+    app.dispatch_command(Header);
+    app.dispatch_command(FirstSlot);
+    app.paste("Cover");
+    app.dispatch_command(Footer);
+    app.dispatch_command(DefaultSlot);
+    app.dispatch_command(PageCount);
+    app.dispatch_command(CloseStory);
     assert_eq!(
         header(&app, HeaderFooterSlot::First).as_deref(),
         Some("Cover")
     );
     assert!(footer(&app).is_some());
     press(&mut app, KeyCode::Char('e'), ALT);
-    type_str(&mut app, "header first clear");
-    press(&mut app, KeyCode::Enter, NONE);
+    app.dispatch_command(FirstSlot);
+    app.dispatch_command(RemoveStory);
+    app.dispatch_command(CloseStory);
     assert_eq!(header(&app, HeaderFooterSlot::First), None);
     assert_eq!(
         header(&app, HeaderFooterSlot::Default).as_deref(),

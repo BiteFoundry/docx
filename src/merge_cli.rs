@@ -210,6 +210,23 @@ pub fn run_merge(
     out_dir: &Path,
     params: &MergeParams,
 ) -> Result<MergeBatchResult> {
+    merge_draft(
+        &ops::open(template)?,
+        template,
+        data,
+        records,
+        out_dir,
+        params,
+    )
+}
+pub(crate) fn merge_draft(
+    doc: &DocxDocument,
+    template: &Path,
+    data: Option<&Path>,
+    records: &[Record],
+    out_dir: &Path,
+    params: &MergeParams,
+) -> Result<MergeBatchResult> {
     if records.is_empty() {
         bail!("no records to merge");
     }
@@ -218,7 +235,7 @@ pub fn run_merge(
         bail!("markup goes with pdf");
     }
     let markup = ops::markup_view(params.markup.as_deref())?;
-    let doc = ops::open(template)?;
+
     let opts = MergeOptions {
         strict_missing: params.strict_missing,
         eval_date_utc: params.eval_date_utc.clone(),

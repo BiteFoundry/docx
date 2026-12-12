@@ -31,6 +31,31 @@ impl RichClip {
         Self { paras }
     }
 
+    pub fn is_grid(&self) -> bool {
+        self.paras.iter().flatten().any(|r| r.text.contains('\t'))
+    }
+    pub fn grid(&self) -> Vec<Vec<Vec<StyledRunInput>>> {
+        self.paras
+            .iter()
+            .map(|line| {
+                let mut cells = vec![vec![]];
+                for run in line {
+                    for (i, text) in run.text.split('\t').enumerate() {
+                        if i > 0 {
+                            cells.push(vec![]);
+                        }
+                        if !text.is_empty() {
+                            cells.last_mut().unwrap().push(StyledRunInput {
+                                text: text.into(),
+                                ..run.clone()
+                            });
+                        }
+                    }
+                }
+                cells
+            })
+            .collect()
+    }
     pub fn to_plain(&self) -> String {
         self.paras
             .iter()
@@ -89,6 +114,15 @@ impl RichClipboard {
 
     /// Reads native HTML (unless `plain_only`), then native plain text, falling back to the
     /// in-process styled clip when native clipboard access is unavailable.
+    pub(super) fn image_file(&mut self) -> Option<std::path::PathBuf> {
+        self.native
+            .as_mut()?
+            .get()
+            .file_list()
+            .ok()?
+            .into_iter()
+            .next()
+    }
     pub fn paste(&mut self, plain_only: bool) -> Option<RichClip> {
         if let Some(cb) = &mut self.native {
             if !plain_only {
@@ -198,6 +232,30 @@ fn open_tags(run: &StyledRunInput, out: &mut String) -> String {
 
 /// Serializes paragraphs of styled runs to UTF-8 HTML.
 pub fn runs_to_html(paras: &[Vec<StyledRunInput>]) -> String {
+    if !paras.is_empty()
+        && paras
+            .iter()
+            .all(|p| p.iter().any(|r| r.text.contains('\t')))
+    {
+        let mut html = String::from("<table>");
+        for row in (RichClip {
+            paras: paras.to_vec(),
+        })
+        .grid()
+        {
+            html.push_str("<tr>");
+            for cell in row {
+                html.push_str("<td>");
+                if !cell.is_empty() {
+                    html.push_str(&runs_to_html(&[cell]));
+                }
+                html.push_str("</td>");
+            }
+            html.push_str("</tr>");
+        }
+        html.push_str("</table>");
+        return html;
+    }
     let edge = |ch: Option<&char>| matches!(ch, None | Some(' ' | '\n' | '\t'));
     let mut out = String::new();
     for runs in paras {

@@ -156,10 +156,7 @@ fn cmd(app: &mut CanvasApp, name: &str) {
     app.status.clear();
     key(app, KeyCode::F(9));
     app.paste(name);
-    app.handle_key(KeyEvent::new(
-        KeyCode::Enter,
-        crossterm::event::KeyModifiers::SHIFT,
-    ));
+    key(app, KeyCode::Enter);
     assert!(app.panel.is_none(), "{name}: {}", app.status);
 }
 
@@ -170,9 +167,12 @@ fn submit(app: &mut CanvasApp, input: &str) {
     assert!(!app.status.contains("failed"), "{input}: {}", app.status);
 }
 
-fn edit(app: &mut CanvasApp, name: &str, input: &str) {
-    cmd(app, name);
-    submit(app, input);
+#[path = "support/forms.rs"]
+mod forms;
+use docx_cli::canvas::chrome_contract::RibbonCommand as Cmd;
+fn form(app: &mut CanvasApp, cmd: Cmd, fields: &[(&str, &str)]) {
+    app.dispatch_command(cmd);
+    forms::submit_form(app, fields);
 }
 
 fn cli_json(root: &Path, args: &[&str]) -> Value {
@@ -218,12 +218,27 @@ async fn v0130_canvas_to_exports_and_all_surfaces_roundtrip() {
     );
 
     // 1. Typography + F7 character style on paragraph 1.
-    edit(&mut app, "Upsert Style", "Accent; Accent; character; bold");
+    form(
+        &mut app,
+        Cmd::UpsertStyle,
+        &[
+            ("ID", "Accent"),
+            ("Kind", "Character"),
+            ("Bold", "Yes"),
+            ("Name", "Accent"),
+        ],
+    );
     app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
     cmd(&mut app, "Double Strikethrough");
     cmd(&mut app, "Underline Style");
-    edit(&mut app, "Letter Spacing", "40");
-    edit(&mut app, "East Asian Font", "Malgun Gothic");
+    key(&mut app, KeyCode::Enter);
+    form(&mut app, Cmd::LetterSpacing, &[("Spacing", "40")]);
+    app.dispatch_command(Cmd::EastAsianFont);
+    app.paste("Malgun Gothic");
+    app.handle_key(KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
     key(&mut app, KeyCode::F(7));
     app.paste("Accent");
     key(&mut app, KeyCode::Enter);
@@ -232,10 +247,14 @@ async fn v0130_canvas_to_exports_and_all_surfaces_roundtrip() {
     key(&mut app, KeyCode::Home);
     app.active = 0;
     app.doc.para_mut(0).unwrap().select(0, "Alpha 한글".len());
-    edit(&mut app, "Add Bookmark", "Summary");
+    form(&mut app, Cmd::AddBookmark, &[("Name", "Summary")]);
     app.active = 1;
     key(&mut app, KeyCode::End);
-    edit(&mut app, "Insert Field", "REF Summary; stale");
+    form(
+        &mut app,
+        Cmd::InsertField,
+        &[("Field", "REF"), ("Cached text", "stale")],
+    );
     app.active = 0;
     app.doc.para_mut(0).unwrap().set_caret(5);
     key(&mut app, KeyCode::Char('!'));
@@ -243,41 +262,73 @@ async fn v0130_canvas_to_exports_and_all_surfaces_roundtrip() {
 
     // 3. GIF inline image on p[1].
     app.doc.para_mut(0).unwrap().set_caret(0);
-    edit(&mut app, "Insert Inline Image", gif_path.to_str().unwrap());
+    form(
+        &mut app,
+        Cmd::InlineImage,
+        &[("Path", gif_path.to_str().unwrap())],
+    );
 
     // 4. Table + TableFormat + RowHeight + CellMargins/NoWrap.
     app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
     submit(&mut app, "2x2");
-    edit(
+    form(
         &mut app,
-        "Table Properties",
-        "align=center; indent=120; look=first_row; margins=80; shading=EEF2FF",
+        Cmd::TableProperties,
+        &[
+            ("Alignment", "Center"),
+            ("Indent", "2.12"),
+            ("Top", "1.41"),
+            ("Right", "1.41"),
+            ("Bottom", "1.41"),
+            ("Left", "1.41"),
+            ("Shading", "EEF2FF"),
+        ],
     );
-    edit(&mut app, "Row Height", "exact 360");
-    edit(&mut app, "Cell Margins", "margins=0,20,30,40; nowrap=true");
+    app.dispatch_command(Cmd::FirstRow);
+    form(
+        &mut app,
+        Cmd::RowHeight,
+        &[("Height", "6.35"), ("Rule", "Exact")],
+    );
+    form(
+        &mut app,
+        Cmd::CellMargins,
+        &[
+            ("Top", "0"),
+            ("Right", "0.35"),
+            ("Bottom", "0.53"),
+            ("Left", "0.71"),
+            ("No wrap", "Yes"),
+        ],
+    );
 
     // 5. Page decorations (background, border, vertical align, line numbering).
-    edit(
+    form(
         &mut app,
-        "Page Decorations",
-        "background=#F8FAFC; border=1D4ED8; align=center; lines=1; section=1",
+        Cmd::PageDecorations,
+        &[
+            ("Page background", "F8FAFC"),
+            ("Borders", "1D4ED8"),
+            ("Vertical alignment", "Center"),
+            ("Line numbers", "true"),
+        ],
     );
 
     // 6. Rich EditHeaderFooter (preserves bold + sibling run).
     app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT));
-    submit(&mut app, "header rich");
-    submit(&mut app, "Final");
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    app.paste("Final");
+    key(&mut app, KeyCode::Esc);
 
     // 7. UpdateChart + Document Properties + File <w:trackRevisions/>.
-    edit(
+    let path = app.docx().charts()[0].para_path.clone();
+    app.active=app.doc.blocks.iter().position(|b|matches!(b,docx_cli::canvas::layout::CanvasBlock::Paragraph(p) if p.orig_path.as_deref()==Some(&path))).unwrap();
+    app.dispatch_command(Cmd::UpdateChart);
+    chart(&mut app, "Q4 Actuals", &["Oct", "Nov", "Dec"]);
+    form(
         &mut app,
-        "Update Chart",
-        r#"{"title":"Q4 Actuals","categories":["Oct","Nov","Dec"]}"#,
-    );
-    edit(
-        &mut app,
-        "Document Properties",
-        "title=v0.13.0 Launch; author=BiteFoundry",
+        Cmd::Properties,
+        &[("Title", "v0.13.0 Launch"), ("Author", "BiteFoundry")],
     );
     cmd(&mut app, "File Track");
 
@@ -407,3 +458,5 @@ async fn v0130_canvas_to_exports_and_all_surfaces_roundtrip() {
         360
     );
 }
+
+include!("support/chart.rs");

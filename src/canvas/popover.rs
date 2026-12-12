@@ -877,6 +877,21 @@ impl Popover {
             return Pending;
         }
         use KeyCode::*;
+        if let Font { query, target, .. } = &self.kind {
+            if key.code == Delete && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return self.activate(Action::Clear);
+            }
+            if key.code == Enter
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !query.trim().is_empty()
+                && self.kind.tiles().is_empty()
+            {
+                return Selected(Pick::Font {
+                    target: *target,
+                    family: Some(query.trim().into()),
+                });
+            }
+        }
         let i = self.selected();
         let lanes = self.kind.columns();
         match key.code {
