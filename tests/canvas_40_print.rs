@@ -20,8 +20,6 @@ const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 
-const NOTE_BAR: &str = " [+Fn] [+En] [Edit] [Del]";
-
 fn launch(
     doc: DocxDocument,
     path: Option<PathBuf>,
@@ -154,10 +152,17 @@ fn click(app: &mut CanvasApp, column: u16, row: u16) {
     mouse(app, MouseEventKind::Up(MouseButton::Left), column, row);
 }
 
-/// Clicks `button` of the action bar on the second row of the notes panel.
 fn click_button(app: &mut CanvasApp, button: &str) {
-    let before = &NOTE_BAR[..NOTE_BAR.find(button).unwrap()];
-    click(app, before.chars().count() as u16 + 5, 3);
+    app.chrome();
+    let r = app
+        .hits
+        .find_rect(|h| {
+            *h == docx_cli::canvas::chrome_contract::ChromeHit::DrawerAction(
+                button.trim_matches(['[', ']']).into(),
+            )
+        })
+        .unwrap();
+    click(app, r.x, r.y);
 }
 
 fn frame(app: &mut CanvasApp) -> String {
@@ -222,7 +227,10 @@ fn the_print_view_its_zoom_and_its_scroll_survive_a_switch_to_the_text_view() {
     assert_eq!(app.view_mode, ViewMode::Paginated);
     assert_eq!(app.status, "View: Paginated (2 pages)");
     assert!(
-        app.status_text().contains("P1/2 · 100%"),
+        {
+            let s = app.ribbon_snapshot();
+            (s.page_cur, s.page_total, s.zoom_pct) == (1, 2, 100)
+        },
         "{}",
         app.status_text()
     );
@@ -239,7 +247,10 @@ fn the_print_view_its_zoom_and_its_scroll_survive_a_switch_to_the_text_view() {
     assert!(app.scroll_x_px > 0 && app.vt.scroll_y_px > 0);
     assert!(app.caret_cell().is_some(), "the caret is in view");
     assert!(
-        app.status_text().contains("/2 · 150%"),
+        {
+            let s = app.ribbon_snapshot();
+            (s.page_total, s.zoom_pct) == (2, 150)
+        },
         "{}",
         app.status_text()
     );
@@ -481,14 +492,19 @@ fn page_setup_headers_and_notes_are_set_undone_redone_and_saved() {
     assert_eq!(app.panel, Some(Panel::Notes));
     assert!(frame(&mut app).contains("[fn1] 한"));
     click_button(&mut app, "[+En]");
-    type_str(&mut app, "At the end");
-    press(&mut app, KeyCode::Enter, NONE);
+    app.paste("At the end");
+    press(&mut app, KeyCode::Enter, CTRL);
     assert_eq!(app.status, "Endnote added");
     assert_eq!(app.docx().notes().len(), 2);
     assert!(frame(&mut app).contains("[en1] At the end"));
 
     // The second row of the list is the endnote: edit it, then delete it.
-    click(&mut app, 7, 5);
+    app.chrome();
+    let r = app
+        .hits
+        .find_rect(|h| *h == docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(1))
+        .unwrap();
+    click(&mut app, r.x, r.y);
     click_button(&mut app, "[Edit]");
     assert!(matches!(&app.prompt, Some(Prompt::EditNote { text, .. }) if text == "At the end"));
     type_str(&mut app, ", again");
@@ -498,7 +514,12 @@ fn page_setup_headers_and_notes_are_set_undone_redone_and_saved() {
         note_texts(app.docx())[1],
         (NoteKind::Endnote, "At the end, again")
     );
-    click(&mut app, 7, 5);
+    app.chrome();
+    let r = app
+        .hits
+        .find_rect(|h| *h == docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(1))
+        .unwrap();
+    click(&mut app, r.x, r.y);
     click_button(&mut app, "[Del]");
     assert_eq!(note_texts(app.docx()), [(NoteKind::Footnote, "한")]);
     press(&mut app, KeyCode::Char('z'), CTRL);

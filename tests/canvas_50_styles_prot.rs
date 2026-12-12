@@ -255,7 +255,12 @@ fn f7_lists_the_styles_of_the_document_first_and_picks_the_current_one() {
     assert_eq!(app.panel, None);
     assert!(!app.dirty());
     assert_eq!(text(&app, Focus::Paragraph(0)), "Chapter one");
-    assert!(app.toolbar_text().contains("F6:Text") && !app.toolbar_text().contains("LOCK"));
+    assert!(
+        app.ribbon_snapshot()
+            .tooltip(docx_cli::canvas::chrome_contract::RibbonCommand::TextViewer)
+            .contains("F6")
+            && app.ribbon_snapshot().lock_badge.is_none()
+    );
 }
 
 #[test]
@@ -452,7 +457,13 @@ fn assert_blocked(app: &CanvasApp, kind: &str, before: &[String]) {
 fn a_read_only_document_refuses_every_edit_up_front_and_still_exports() {
     let mut app = launch(protected("readOnly"));
     let (before, style) = (all_text(&app), app.style.clone());
-    assert!(app.toolbar_text().contains("LOCK:RO │ F6:Text"));
+    assert!(
+        app.ribbon_snapshot().lock_badge.as_deref() == Some("LOCK:RO")
+            && app
+                .ribbon_snapshot()
+                .tooltip(docx_cli::canvas::chrome_contract::RibbonCommand::TextViewer)
+                .contains("F6")
+    );
     let keys = [
         (KeyCode::Char('x'), NONE),
         (KeyCode::Backspace, NONE),
@@ -514,7 +525,7 @@ fn a_read_only_document_refuses_every_edit_up_front_and_still_exports() {
 fn a_forms_document_refuses_typing() {
     let mut app = launch(protected("forms"));
     let before = all_text(&app);
-    assert!(app.toolbar_text().contains("LOCK:FORM"));
+    assert!(app.ribbon_snapshot().lock_badge.as_deref() == Some("LOCK:FORM"));
     type_str(&mut app, "x");
     assert_blocked(&app, "forms", &before);
     press(&mut app, KeyCode::Char('C'), ALT | SHIFT);
@@ -525,7 +536,7 @@ fn a_forms_document_refuses_typing() {
 fn a_comments_document_takes_comments_and_nothing_else() {
     let mut app = launch(protected("comments"));
     let before = all_text(&app);
-    assert!(app.toolbar_text().contains("LOCK:CMT"));
+    assert!(app.ribbon_snapshot().lock_badge.as_deref() == Some("LOCK:CMT"));
     for (code, mods) in [
         (KeyCode::Char('x'), NONE),
         (KeyCode::F(7), NONE),
@@ -556,7 +567,7 @@ fn a_comments_document_takes_comments_and_nothing_else() {
         part(&saved, "word/settings.xml").contains(r#"<w:documentProtection w:edit="comments""#)
     );
     assert_eq!(saved.comments()[0].text, "check the price");
-    assert!(app.toolbar_text().contains("LOCK:CMT"));
+    assert!(app.ribbon_snapshot().lock_badge.as_deref() == Some("LOCK:CMT"));
 
     // The comments panel still resolves and deletes.
     press(&mut app, KeyCode::Char('c'), ALT);
@@ -567,7 +578,10 @@ fn a_comments_document_takes_comments_and_nothing_else() {
 fn a_tracked_changes_document_tracks_typing_and_refuses_what_cannot_be_tracked() {
     let mut app = launch(protected("trackedChanges"));
     assert!(app.track_all_changes);
-    assert!(app.toolbar_text().contains("TRK ON") && app.toolbar_text().contains("LOCK:TRK"));
+    assert!(
+        app.ribbon_snapshot().track_session
+            && app.ribbon_snapshot().lock_badge.as_deref() == Some("LOCK:TRK")
+    );
     press(&mut app, KeyCode::Char('E'), CTRL | SHIFT);
     assert!(app.track_all_changes);
     assert_eq!(
@@ -626,7 +640,7 @@ fn a_formatting_lock_refuses_formatting_and_lets_plain_text_through() {
         r#"<w:documentProtection w:edit="none" w:formatting="1" w:enforcement="1"/>"#,
     ));
     let before = all_text(&app);
-    assert!(app.toolbar_text().contains("LOCK:FMT"));
+    assert!(app.ribbon_snapshot().lock_badge.as_deref() == Some("LOCK:FMT"));
     press(&mut app, KeyCode::Down, NONE);
     let style = app.style.clone();
     for (code, mods) in [
@@ -682,7 +696,7 @@ fn an_unenforced_protection_locks_nothing() {
     let mut app = launch(doc(
         r#"<w:documentProtection w:edit="readOnly" w:enforcement="0"/>"#,
     ));
-    assert!(!app.toolbar_text().contains("LOCK"));
+    assert!(app.ribbon_snapshot().lock_badge.is_none());
     type_str(&mut app, "x");
     assert_eq!(text(&app, Focus::Paragraph(0)), "xChapter one");
     assert!(app.dirty() && !app.track_all_changes);

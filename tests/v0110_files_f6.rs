@@ -1,3 +1,4 @@
+use docx_cli::canvas::chrome_contract::{ChromeHit, RibbonCommand as Cmd};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -137,27 +138,34 @@ fn canvas_open_entry_points_share_the_picker_and_keep_paste_and_formatting_modal
     let mut app = canvas(ops::open(&a).unwrap(), &a, None);
     app.handle_key(ctrl('o'));
     assert_eq!(app.panel, Some(Panel::Files));
-    let toolbar = app.toolbar_text();
-    let open = toolbar[..toolbar.rfind("Open").unwrap()].width() as u16;
+    app.chrome();
+    let open = app
+        .hits
+        .find_rect(|h| *h == ChromeHit::Qat(Cmd::OpenFile))
+        .unwrap()
+        .x;
+    let title = app.hits.find_rect(|h| *h == ChromeHit::Title).unwrap().x;
     app.handle_mouse(click(open, 0));
     assert_eq!(app.panel, None);
     app.handle_mouse(click(open, 0));
     assert_eq!(app.panel, Some(Panel::Files));
-    app.handle_mouse(click(2, 0));
+    app.handle_mouse(click(title, 0));
     assert_eq!(app.panel, None);
-    app.handle_mouse(click(2, 0));
+    app.handle_mouse(click(title, 0));
     assert_eq!(app.panel, Some(Panel::Files));
     app.handle_key(key(KeyCode::Esc));
     app.handle_key(key(KeyCode::F(9)));
     app.handle_event(Event::Paste("Open File".into()));
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.panel, Some(Panel::Files));
-    let bold = toolbar[..toolbar.find("····").unwrap()].width() as u16;
-    app.handle_mouse(click(bold, 0));
-    app.handle_mouse(click(
-        toolbar[..toolbar.find("F2 ").unwrap()].width() as u16,
-        0,
-    ));
+    app.chrome();
+    for hit in [
+        ChromeHit::Button(Cmd::Bold),
+        ChromeHit::Status(docx_cli::canvas::chrome_contract::StatusControl::HangulToggle),
+    ] {
+        let r = app.hits.find_rect(|h| *h == hit).unwrap();
+        app.handle_mouse(click(r.x, r.y));
+    }
     assert!(!app.hangul_mode && !app.style.bold);
     app.handle_event(Event::Paste("b\u{202e}\r\nunwanted".into()));
     let mut output = Vec::new();
@@ -170,8 +178,11 @@ fn canvas_open_entry_points_share_the_picker_and_keep_paste_and_formatting_modal
     assert!(!app.dirty());
     app.handle_mouse(click(app.layout.drawer.x + 2, app.layout.drawer.y + 1));
     assert_eq!(app.path.as_deref(), Some(b.as_path()));
-    assert!(app.status_text().contains("beta.docm") && app.toolbar_text().contains("beta.docm"));
-    assert!(!app.status.contains('\u{202e}') && !app.toolbar_text().contains('\u{202e}'));
+    assert!(
+        app.status_text().contains("beta.docm")
+            && app.ribbon_snapshot().title.contains("beta.docm")
+    );
+    assert!(!app.status.contains('\u{202e}') && !app.ribbon_snapshot().title.contains('\u{202e}'));
 }
 
 #[test]

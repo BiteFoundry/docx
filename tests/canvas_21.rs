@@ -5,10 +5,11 @@ use bitefoundry_docx::{DocEdit, DocxDocument, VertAlign};
 use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol};
 use cosmic_text::SwashCache;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use docx_cli::canvas::chrome_contract::{ChromeHit, StatusControl};
 use docx_cli::canvas::layout::diff_to_edits;
 use docx_cli::canvas::picker::FontPicker;
 use docx_cli::canvas::render::paint_canvas;
-use docx_cli::canvas::{label_span, CanvasApp, CanvasLaunch, Focus, Panel, Prompt};
+use docx_cli::canvas::{CanvasApp, CanvasLaunch, Focus, Panel};
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
@@ -107,9 +108,9 @@ fn hangul_toggles_everywhere_and_composes_in_prompts_and_the_font_picker() {
     press(&mut app, KeyCode::Char(' '), SHIFT);
     assert!(app.hangul_mode);
     type_str(&mut app, "gksrmf");
-    assert_eq!(app.prompt, Some(Prompt::Find("한글".to_string())));
+    assert_eq!(app.find_bar.as_ref().unwrap().query, "한글");
     press(&mut app, KeyCode::Backspace, NONE);
-    assert_eq!(app.prompt, Some(Prompt::Find("한그".to_string())));
+    assert_eq!(app.find_bar.as_ref().unwrap().query, "한그");
     press(&mut app, KeyCode::Esc, NONE);
 
     press(&mut app, KeyCode::Char('h'), CTRL);
@@ -119,13 +120,14 @@ fn hangul_toggles_everywhere_and_composes_in_prompts_and_the_font_picker() {
     press(&mut app, KeyCode::Tab, NONE);
     press(&mut app, KeyCode::Char(' '), SHIFT);
     type_str(&mut app, "rmf");
-    let replace = Prompt::Replace {
-        find: "gks".to_string(),
-        replace: "글".to_string(),
-        editing_replace: true,
-    };
-    assert_eq!(app.prompt, Some(replace));
-    assert!(app.status_text().contains("Replace: [gks] -> [글_]"));
+    let bar = app.find_bar.as_ref().unwrap();
+    assert_eq!(
+        (&*bar.query, &*bar.replacement, bar.in_replace),
+        ("gks", "글", true)
+    );
+    let cells = app.chrome();
+    let text = cells.content.iter().map(|c| c.symbol()).collect::<String>();
+    assert!(text.contains("gks") && text.contains("글"));
     press(&mut app, KeyCode::Esc, NONE);
 
     press(&mut app, KeyCode::F(5), NONE);
@@ -141,11 +143,16 @@ fn hangul_toggles_everywhere_and_composes_in_prompts_and_the_font_picker() {
     assert_eq!(query(&app), "한a");
     press(&mut app, KeyCode::Esc, NONE);
 
-    let span = label_span(&app.toolbar_text(), "F2 ");
-    assert!(app.toolbar_text().contains("F2 EN"));
-    click_cell(&mut app, span.start, 0);
-    assert!(app.hangul_mode && app.toolbar_text().contains("F2 한"));
-    click_cell(&mut app, span.end - 1, 0);
+    let cells = app.chrome();
+    let r = app
+        .hits
+        .find_rect(|h| *h == ChromeHit::Status(StatusControl::HangulToggle))
+        .unwrap();
+    assert_eq!(cells[(r.x + 1, r.y)].symbol(), "E");
+    click_cell(&mut app, r.x as usize, r.y);
+    assert!(app.hangul_mode);
+    assert_eq!(app.chrome()[(r.x + 1, r.y)].symbol(), "한");
+    click_cell(&mut app, (r.right() - 1) as usize, r.y);
     assert!(!app.hangul_mode);
 
     // A syllable from the OS IME shows the tip once.
@@ -218,7 +225,15 @@ fn stats_count_body_and_cells_live_in_the_status_bar_and_the_panel() {
         (10, 8)
     );
     assert_eq!(stats.hangul_chars, 3);
-    assert!(app.status_text().starts_with(" 10자 · 5단어 │"));
+    let cells = app.chrome();
+    let stats_hit = app
+        .hits
+        .find_rect(|h| *h == ChromeHit::Status(StatusControl::Stats))
+        .unwrap();
+    let text = (stats_hit.x..stats_hit.right())
+        .map(|x| cells[(x, stats_hit.y)].symbol())
+        .collect::<String>();
+    assert!(text.contains("5 words / 10 chars") || text.contains("5w/10c"));
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("stats.docx");
@@ -248,9 +263,14 @@ fn stats_count_body_and_cells_live_in_the_status_bar_and_the_panel() {
     press(&mut app, KeyCode::Esc, NONE);
 
     // The count on the status bar opens the panel; the rest of the bar does not.
-    click_cell(&mut app, 40, 31);
+    app.chrome();
+    let other = app
+        .hits
+        .find_rect(|h| *h == ChromeHit::Status(StatusControl::FitWidth))
+        .unwrap();
+    click_cell(&mut app, other.x as usize, other.y);
     assert_eq!(app.panel, None);
-    click_cell(&mut app, 2, 31);
+    click_cell(&mut app, stats_hit.x as usize, stats_hit.y);
     assert_eq!(app.panel, Some(Panel::Stats));
 }
 
@@ -349,19 +369,27 @@ fn highlight_vert_align_indent_and_line_spacing_lay_out_paint_diff_and_undo() {
 #[test]
 fn ctrl_shift_e_and_the_toolbar_switch_track_changes() {
     let mut app = launch(false);
-    assert!(!app.track_all_changes && !app.toolbar_text().contains("TRK ON"));
+    assert!(!app.track_all_changes && !app.ribbon_snapshot().track_session);
     press(&mut app, KeyCode::Char('E'), CTRL | SHIFT);
     assert!(app.track_all_changes);
     assert_eq!(app.status, "Track Changes: ON");
-    assert!(app.toolbar_text().contains("│ TRK ON │"));
+    assert!(app.ribbon_snapshot().track_session);
 
-    let span = label_span(&app.toolbar_text(), "TRK");
-    click_cell(&mut app, span.start, 0);
+    app.chrome();
+    let span = app
+        .hits
+        .find_rect(|h| *h == ChromeHit::Status(StatusControl::TrackToggle))
+        .unwrap();
+    click_cell(&mut app, span.x as usize, span.y);
     assert!(!app.track_all_changes);
     assert_eq!(app.status, "Track Changes: OFF");
-    let span = label_span(&app.toolbar_text(), "TRK");
-    click_cell(&mut app, span.end + 1, 0);
+    app.chrome();
+    let span = app
+        .hits
+        .find_rect(|h| *h == ChromeHit::Status(StatusControl::TrackToggle))
+        .unwrap();
+    click_cell(&mut app, span.right() as usize, span.y);
     assert!(!app.track_all_changes, "the separator is not the indicator");
-    click_cell(&mut app, span.end - 1, 0);
+    click_cell(&mut app, (span.right() - 1) as usize, span.y);
     assert!(app.track_all_changes);
 }

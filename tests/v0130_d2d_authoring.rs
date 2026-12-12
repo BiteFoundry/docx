@@ -86,7 +86,7 @@ fn command(a: &mut CanvasApp, name: &str) {
     key(a, F(9));
     assert!(matches!(a.panel, Some(Panel::Palette(_))));
     a.paste(name);
-    key(a, Enter);
+    a.handle_key(KeyEvent::new(Enter, Mods::SHIFT));
     assert!(a.panel.is_none(), "{name}");
 }
 fn submit(a: &mut CanvasApp, s: &str) {
@@ -699,7 +699,14 @@ fn notes_panel_rich_edit_preserves_runs_and_siblings() {
     })
     .unwrap();
     a.handle_key(KeyEvent::new(Char('n'), Mods::ALT | Mods::SHIFT));
-    click(&mut a, 16, 2);
+    a.chrome();
+    let r = a
+        .hits
+        .find_rect(|h| {
+            *h == docx_cli::canvas::chrome_contract::ChromeHit::DrawerAction("Rich".into())
+        })
+        .unwrap();
+    click(&mut a, r.x, r.y);
     assert!(a.status_text().contains("old"), "{}", a.status_text());
     submit(&mut a, "new");
     let doc = saved(&mut a);
@@ -711,7 +718,14 @@ fn notes_panel_rich_edit_preserves_runs_and_siblings() {
     };
     assert!(runs_from_paragraph(p)[0].italic);
     assert_eq!(notes[0].anchor_path.as_deref(), Some(P));
-    click(&mut a, 18, 3);
+    a.chrome();
+    let r = a
+        .hits
+        .find_rect(|h| {
+            *h == docx_cli::canvas::chrome_contract::ChromeHit::DrawerAction("Edit".into())
+        })
+        .unwrap();
+    click(&mut a, r.x, r.y);
     assert!(matches!(a.prompt, Some(Prompt::EditNote { .. })));
     submit(&mut a, " plain");
     assert!(a.docx().notes()[0].text.ends_with(" plain"));

@@ -1,0 +1,472 @@
+//! Exercise cell controls and pixel output through the same CanvasApp event loop.
+use bitefoundry_docx::{DocxDocument, TabAlign};
+use bitefoundry_media::{
+    TerminalGraphicsCaps,
+    TerminalImageProtocol::{self, ITerm2, Kitty, Sixel},
+};
+use crossterm::event::{
+    KeyCode::{self, *},
+    KeyEvent, KeyModifiers as Mods,
+    MouseButton::Left as Button,
+    MouseEvent,
+    MouseEventKind::{self, Down as Press, Drag, Moved, Up as Release},
+};
+use docx_cli::canvas::{
+    chrome_contract::{
+        ChromeHit as Hit, RailItem, RibbonCommand as Cmd, RibbonTab as Tab, RulerUnit,
+        StatusControl as Status,
+    },
+    popover::PopoverKind,
+    write_chrome, CanvasApp, CanvasLaunch, Panel,
+};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier as M, Style},
+};
+
+fn app(protocol: TerminalImageProtocol, size: (u16, u16)) -> CanvasApp {
+    CanvasApp::new(
+        DocxDocument::create_blank().unwrap(),
+        CanvasLaunch {
+            path: None,
+            author: "tester".into(),
+            caps: TerminalGraphicsCaps {
+                protocol,
+                cell_px: (8, 16),
+                cell_px_exact: true,
+            },
+            pending_edits: vec![],
+            hangul_mode: false,
+            dirty: false,
+            view_state: None,
+        },
+        size,
+    )
+}
+fn frame(a: &mut CanvasApp) -> String {
+    let mut out = vec![];
+    a.emit_frame(&mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+fn key(a: &mut CanvasApp, k: KeyCode) {
+    a.handle_key(KeyEvent::from(k));
+}
+fn ctrl(a: &mut CanvasApp, c: char) {
+    a.handle_key(KeyEvent::new(Char(c), Mods::CONTROL));
+}
+fn mouse(a: &mut CanvasApp, kind: MouseEventKind, x: u16, y: u16) {
+    a.handle_mouse(MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: Mods::NONE,
+    });
+}
+fn rect(a: &mut CanvasApp, hit: Hit) -> Rect {
+    a.chrome();
+    a.hits
+        .find_rect(|h| *h == hit)
+        .unwrap_or_else(|| panic!("missing {hit:?} for {:?} ({})", a.layout, a.status))
+}
+fn click(a: &mut CanvasApp, hit: Hit) {
+    let r = rect(a, hit);
+    mouse(a, Press(Button), r.x, r.y);
+    mouse(a, Release(Button), r.x, r.y);
+}
+#[test]
+fn responsive_ribbon_rail_status_and_ruler() {
+    for size in [(160, 45), (120, 36), (80, 24), (70, 20), (120, 12)] {
+        let mut a = app(Kitty, size);
+        let buf = a.chrome();
+        assert_eq!(buf.area, Rect::new(0, 0, size.0, size.1));
+        for (r, _) in a.hits.entries() {
+            assert_eq!(*r, r.intersection(buf.area));
+        }
+        click(&mut a, Hit::Tab(Tab::Insert));
+        assert_eq!(a.ribbon.active_tab, Tab::Insert);
+        click(&mut a, Hit::Overflow);
+        assert!(matches!(
+            a.popover.as_ref().unwrap().kind,
+            PopoverKind::Menu { .. }
+        ));
+        key(&mut a, Esc);
+        click(&mut a, Hit::CollapseToggle);
+        assert!(a.layout.ribbon.is_empty());
+        click(&mut a, Hit::PinToggle);
+        assert!(a.ribbon.pinned && !a.layout.ribbon.is_empty());
+        click(&mut a, Hit::FileMenu);
+        assert!(a.popover.is_some());
+        key(&mut a, Esc);
+        if size.1 >= 18 {
+            click(&mut a, Hit::RulerUnitToggle);
+            assert_eq!(a.ruler_unit, RulerUnit::Inch);
+            click(&mut a, Hit::RulerTabAlign);
+            assert_eq!(a.active_tab_align, TabAlign::Center);
+        } else {
+            assert!(a.layout.ruler.is_empty());
+        }
+        click(&mut a, Hit::Status(Status::HangulToggle));
+        assert!(a.hangul_mode);
+        a.paste("one");
+        click(&mut a, Hit::Qat(Cmd::Undo));
+        assert!(!a.dirty() && a.ribbon_snapshot().can_redo);
+        click(&mut a, Hit::Qat(Cmd::Redo));
+        assert!(a.dirty());
+        for item in [
+            RailItem::Files,
+            RailItem::Outline,
+            RailItem::Comments,
+            RailItem::Revisions,
+            RailItem::Notes,
+            RailItem::Bookmarks,
+            RailItem::Stats,
+        ] {
+            click(&mut a, Hit::Rail(item));
+            assert_eq!(a.ribbon_snapshot().active_rail, Some(item));
+        }
+        click(&mut a, Hit::DrawerClose);
+        assert!(a.panel.is_none());
+    }
+}
+
+#[test]
+fn bookmarks_and_drawer_resize_use_live_targets() {
+    let mut a = app(Kitty, (160, 45));
+    a.paste("one\ntwo");
+    click(&mut a, Hit::Rail(RailItem::Bookmarks));
+    let r = rect(&mut a, Hit::DrawerDivider);
+    mouse(&mut a, Press(Button), r.x, r.y);
+    mouse(&mut a, Drag(Button), r.x + 8, r.y);
+    mouse(&mut a, Release(Button), r.x + 8, r.y);
+    assert_eq!(a.layout.drawer.width, 40);
+    click(&mut a, Hit::DrawerDivider);
+    click(&mut a, Hit::DrawerDivider);
+    assert_eq!(a.layout.drawer.width, 32);
+    click(&mut a, Hit::DrawerAction("+Add".into()));
+    a.paste("Second");
+    key(&mut a, Enter);
+    assert_eq!(a.docx().bookmarks()[0].name, "Second");
+    for click_row in [false, true] {
+        a.handle_key(KeyEvent::new(Home, Mods::CONTROL));
+        assert_eq!(a.active, 0);
+        if click_row {
+            click(&mut a, Hit::DrawerItem(0));
+        } else {
+            key(&mut a, Enter);
+        }
+        assert_eq!(a.active, 1);
+    }
+    click(&mut a, Hit::DrawerAction("Del".into()));
+    assert!(a.docx().bookmarks().is_empty());
+}
+
+#[test]
+fn sgr_and_wide_tail_are_in_the_cell_diff() {
+    let mut old = Buffer::empty(Rect::new(0, 0, 4, 1));
+    let style = Style::new()
+        .bg(Color::Rgb(3, 4, 5))
+        .fg(Color::Rgb(8, 9, 10));
+    old.set_string(0, 0, "한", style);
+    let mut new = old.clone();
+    new[(0, 0)].set_symbol("A").set_style(
+        style.add_modifier(M::BOLD | M::DIM | M::ITALIC | M::UNDERLINED | M::CROSSED_OUT),
+    );
+    let mut out = vec![];
+    write_chrome(&mut out, &new, Some(&old)).unwrap();
+    let s = String::from_utf8(out).unwrap();
+    for n in [1, 2, 3, 4, 9] {
+        assert!(s.contains(&format!("\x1b[{n}m")));
+    }
+    assert!(s.contains("48;2;3;4;5m") && s.contains("38;2;8;9;10m"));
+    assert!(s.contains("A\x1b[0m\x1b[1;2H") && s.ends_with(" \x1b[0m"));
+    let mut out = vec![];
+    write_chrome(&mut out, &old, Some(&new)).unwrap();
+    assert!(String::from_utf8(out).unwrap().ends_with("한\x1b[0m"));
+}
+
+const PROTOCOLS: [(TerminalImageProtocol, &str); 3] = [
+    (Kitty, "\x1b_Gf=100"),
+    (Sixel, "\x1bP"),
+    (ITerm2, "\x1b]1337;File="),
+];
+#[test]
+fn chrome_hover_is_cell_only_and_coalesces() {
+    for (protocol, sig) in PROTOCOLS {
+        let mut a = app(protocol, (160, 45));
+        frame(&mut a);
+        let paints = a.paint_count();
+        for hit in [
+            Hit::Button(Cmd::Bold),
+            Hit::Button(Cmd::Italic),
+            Hit::Qat(Cmd::Undo),
+        ] {
+            let r = rect(&mut a, hit);
+            mouse(&mut a, Moved, r.x, r.y);
+            let out = frame(&mut a);
+            assert!(out.contains("\x1b[0m") && !out.contains(sig));
+            assert_eq!(a.paint_count(), paints);
+            mouse(&mut a, Moved, r.right() - 1, r.y);
+            assert!(frame(&mut a).is_empty());
+            assert_eq!(a.paint_count(), paints);
+        }
+    }
+}
+
+#[test]
+fn overlays_cut_restore_and_consume_clicks_on_every_protocol() {
+    for (protocol, sig) in PROTOCOLS {
+        let mut a = app(protocol, (80, 24));
+        a.paste("anchor");
+        let before = (a.focus(), a.caret());
+        frame(&mut a);
+        for cmd in [
+            Cmd::InsertTable,
+            Cmd::TextColor,
+            Cmd::FontPicker,
+            Cmd::GoTo,
+            Cmd::Watermark,
+            Cmd::PageSetup,
+            Cmd::Theme,
+            Cmd::Find,
+        ] {
+            a.dispatch_command(cmd);
+            let open = frame(&mut a);
+            assert!(open.contains(sig), "{protocol:?} {cmd:?}");
+            if protocol == Kitty {
+                assert!(open.contains("i=14300,") && !open.contains("i=4300,"));
+            }
+            if protocol == Sixel {
+                assert!(open.contains("76X"));
+            }
+            if cmd == Cmd::FontPicker {
+                a.paste("font");
+                assert!(
+                    matches!(&a.popover.as_ref().unwrap().kind,PopoverKind::Font{query,..} if query=="font")
+                );
+                frame(&mut a);
+            }
+            if cmd == Cmd::Find {
+                click(&mut a, Hit::FindControl("more"));
+                assert!(frame(&mut a).contains(sig));
+            }
+            key(&mut a, Esc);
+            let restored = frame(&mut a);
+            assert!(restored.contains(sig), "{protocol:?} {cmd:?}");
+            if protocol == Kitty {
+                assert!(restored.contains("d=I,i=14300") && restored.contains("i=4300,"));
+            }
+            if protocol == ITerm2 {
+                assert_eq!(restored.matches(sig).count(), 1);
+            }
+            assert_eq!((a.focus(), a.caret()), before);
+        }
+        click(&mut a, Hit::Rail(RailItem::Outline));
+        assert!(a.layout.drawer_overlay);
+        frame(&mut a);
+        a.dispatch_command(Cmd::TextColor);
+        assert!(frame(&mut a).contains(sig));
+        mouse(&mut a, Press(Button), 75, 20);
+        assert!(a.popover.is_none());
+        assert_eq!(a.panel, Some(Panel::Outline));
+        assert!(frame(&mut a).contains(sig));
+        mouse(&mut a, Press(Button), 75, 20);
+        assert!(a.panel.is_none());
+        assert_eq!((a.focus(), a.caret()), before);
+        assert!(frame(&mut a).contains(sig));
+    }
+}
+
+#[test]
+fn keytips_and_palette_use_the_same_command_as_clicks() {
+    let mut a = app(Kitty, (160, 45));
+    click(&mut a, Hit::Button(Cmd::Bold));
+    assert!(a.style.bold);
+    key(&mut a, F(12));
+    for c in "H06 ".chars() {
+        key(&mut a, Char(c));
+    }
+    assert!(!a.style.bold);
+    for q in ["굵게", "Bold"] {
+        let was = a.style.bold;
+        key(&mut a, F(9));
+        a.paste(q);
+        key(&mut a, Enter);
+        assert_ne!(a.style.bold, was);
+    }
+    key(&mut a, F(9));
+    a.paste("눈금자");
+    key(&mut a, Enter);
+    assert!(!a.show_ruler);
+    key(&mut a, F(9));
+    a.paste("Theme");
+    key(&mut a, Enter);
+    assert!(frame(&mut a).contains("Theme"));
+    key(&mut a, Esc);
+    key(&mut a, F(9));
+    a.paste("Go To");
+    key(&mut a, Enter);
+    assert!(a.form_dialog.is_some());
+}
+
+#[test]
+fn table_grid_and_context_tabs() {
+    let mut a = app(Kitty, (160, 45));
+    click(&mut a, Hit::Tab(Tab::Insert));
+    click(&mut a, Hit::Button(Cmd::InsertTable));
+    let r = rect(&mut a, Hit::PopoverItem(23));
+    assert_eq!(
+        a.hits
+            .entries()
+            .iter()
+            .filter(|(_, h)| matches!(h, Hit::PopoverItem(_)))
+            .count(),
+        80
+    );
+    mouse(&mut a, Moved, r.x, r.y);
+    assert!(matches!(
+        a.popover.as_ref().unwrap().kind,
+        PopoverKind::TableGrid {
+            hover_cols: 4,
+            hover_rows: 3,
+            ..
+        }
+    ));
+    click(&mut a, Hit::PopoverItem(23));
+    let t = a.doc.table(a.active).unwrap();
+    assert_eq!((t.rows.len(), t.col_ids.len()), (3, 4));
+    click(&mut a, Hit::Tab(Tab::TableLayout));
+    assert_eq!(a.ribbon.active_tab, Tab::TableLayout);
+    let mut a = app(Kitty, (160, 45));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 40, 80, 255]))
+        .save(&path)
+        .unwrap();
+    a.dispatch_command(Cmd::InsertImage);
+    a.paste(path.to_str().unwrap());
+    key(&mut a, Enter);
+    assert_eq!(
+        a.doc.para(a.active).unwrap().images.len(),
+        1,
+        "{}",
+        a.status
+    );
+    assert_eq!(a.image, Some(0));
+    click(&mut a, Hit::Tab(Tab::Picture));
+    assert_eq!(a.ribbon.active_tab, Tab::Picture);
+}
+
+#[test]
+fn find_replace_minibar_and_theme_preview() {
+    for (protocol, sig) in PROTOCOLS {
+        let mut a = app(protocol, (120, 36));
+        a.paste("One one ones");
+        ctrl(&mut a, 'h');
+        a.paste("one");
+        assert_eq!(a.find_bar.as_ref().unwrap().total, 3);
+        click(&mut a, Hit::FindControl("case"));
+        click(&mut a, Hit::FindControl("word"));
+        assert_eq!(a.find_bar.as_ref().unwrap().total, 1);
+        click(&mut a, Hit::FindControl("next"));
+        key(&mut a, Tab);
+        a.paste("two");
+        key(&mut a, Enter);
+        assert_eq!(a.doc.para(0).unwrap().text(), "One two ones");
+        key(&mut a, Esc);
+        frame(&mut a);
+        ctrl(&mut a, 'a');
+        assert!(frame(&mut a).contains(sig));
+        click(&mut a, Hit::MiniBar(Cmd::Bold));
+        assert!(a.doc.para(0).unwrap().runs.iter().all(|r| r.bold));
+        click(&mut a, Hit::MiniBar(Cmd::TextColor));
+        assert!(frame(&mut a).contains(sig));
+        click(&mut a, Hit::PopoverItem(2));
+        assert!(a
+            .doc
+            .para(0)
+            .unwrap()
+            .runs
+            .iter()
+            .all(|r| r.color.as_deref() == Some("4472C4")));
+        key(&mut a, Esc);
+        assert!(frame(&mut a).contains(sig));
+        a.dispatch_command(Cmd::Theme);
+        let old = a.theme_id.clone();
+        key(&mut a, Down);
+        assert_ne!(a.theme_id, old);
+        key(&mut a, Esc);
+        assert_eq!(a.theme_id, old);
+        a.dispatch_command(Cmd::Theme);
+        key(&mut a, Down);
+        key(&mut a, Enter);
+        assert_ne!(a.theme_id, old);
+    }
+}
+
+#[test]
+fn form_submissions_modify_the_document_and_respect_protection() {
+    let mut a = app(Kitty, (120, 36));
+    a.dispatch_command(Cmd::Properties);
+    a.paste("Demo");
+    key(&mut a, Enter);
+    assert_eq!(
+        a.docx().core_properties().title.as_deref(),
+        Some("Demo"),
+        "{}",
+        a.status
+    );
+    a.dispatch_command(Cmd::Watermark);
+    a.paste("Draft");
+    key(&mut a, Enter);
+    assert_eq!(
+        a.docx().watermark().map(|w| w.text.as_str()),
+        Some("Draft"),
+        "{}",
+        a.status
+    );
+    a.dispatch_command(Cmd::PageSetup);
+    a.form_dialog.as_mut().unwrap().preset("Columns", "2");
+    key(&mut a, Enter);
+    assert_eq!(a.docx().page_setup().columns.num, 2, "{}", a.status);
+    a.dispatch_command(Cmd::Protection);
+    click(&mut a, Hit::PopoverItem(0));
+    key(&mut a, Enter);
+    assert!(a.docx().protection().is_some(), "{}", a.status);
+    a.dispatch_command(Cmd::InsertImage);
+    assert!(a.form_dialog.is_none());
+    assert!(a.status.contains("blocked"), "{}", a.status);
+}
+
+#[test]
+fn mixed_selection_reports_and_toggles_all_runs() {
+    use docx_cli::canvas::ribbon::TriState;
+    let mut a = app(Kitty, (120, 36));
+    a.paste("plain");
+    ctrl(&mut a, 'b');
+    key(&mut a, Char('B'));
+    ctrl(&mut a, 'a');
+    assert_eq!(a.ribbon_snapshot().bold, TriState::Mixed);
+    a.dispatch_command(Cmd::Bold);
+    assert_eq!(a.ribbon_snapshot().bold, TriState::On);
+}
+
+#[test]
+fn switching_find_modes_preserves_query_and_replace_all_is_one_undo() {
+    let mut a = app(Kitty, (120, 36));
+    a.paste("One one ONE");
+    ctrl(&mut a, 'f');
+    a.paste("one");
+    assert_eq!(a.find_bar.as_ref().unwrap().total, 3);
+    ctrl(&mut a, 'h');
+    assert!(a.find_bar.as_ref().unwrap().show_replace);
+    key(&mut a, Tab);
+    a.paste("two");
+    a.handle_key(KeyEvent::new(Char('a'), Mods::ALT));
+    assert_eq!(a.doc.para(0).unwrap().text(), "two two two");
+    ctrl(&mut a, 'f');
+    assert!(!a.find_bar.as_ref().unwrap().show_replace);
+    key(&mut a, Esc);
+    ctrl(&mut a, 'z');
+    assert_eq!(a.doc.para(0).unwrap().text(), "One one ONE");
+}

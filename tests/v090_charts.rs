@@ -722,7 +722,10 @@ fn canvas_updates_the_second_chart_in_a_paragraph_then_deletes_the_first() {
     let command = |app: &mut CanvasApp, name: &str| {
         app.handle_key(KeyEvent::from(KeyCode::F(9)));
         app.paste(name);
-        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(KeyEvent::new(
+            KeyCode::Enter,
+            crossterm::event::KeyModifiers::SHIFT,
+        ));
     };
     command(&mut app, "Update Chart");
     app.handle_key(KeyEvent::from(KeyCode::Down));

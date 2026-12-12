@@ -2,6 +2,7 @@
 //! fixes) and C3b (dogfood fixes: non-TTY guard, ST_Border validation, export-pdf alias, MCP
 //! destructive hints & --max-output-chars).
 
+use docx_cli::canvas::chrome_contract::ChromeHit;
 use std::{
     fs,
     process::{Command as Process, Stdio},
@@ -156,9 +157,12 @@ fn help_sidebar_scrolls_and_narrow_80x24_shows_status_prompt_and_paint_badge() {
 
     // Narrow 80x24 status places app.status ahead of perf timings, and PAINT sits near filename.
     press(&mut app, KeyCode::Char('f'), ALT);
-    let toolbar = app.toolbar_text();
-    let paint_pos = toolbar.find("PAINT").expect("PAINT badge missing");
-    assert!(paint_pos < 40, "PAINT badge must appear early: {toolbar}");
+    let buf = app.chrome();
+    let title = app.hits.find_rect(|h| *h == ChromeHit::Title).unwrap();
+    let text = (title.x..title.right())
+        .map(|x| buf[(x, 0)].symbol())
+        .collect::<String>();
+    assert!(text.starts_with("PAINT") && app.ribbon_snapshot().format_painter);
     let status = app.status_text();
     let msg_pos = status
         .find("Format painter")

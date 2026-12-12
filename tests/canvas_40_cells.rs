@@ -415,7 +415,12 @@ fn all_markup_draws_cell_revisions_and_the_review_panels_jump_into_the_cell() {
         press(&mut app, KeyCode::Char(key), ALT);
         assert_eq!(app.panel, Some(panel));
         // Row 3 holds the buttons; the first comment or revision is below it.
-        click(&mut app, 9, 4);
+        app.chrome();
+        let r = app
+            .hits
+            .find_rect(|h| *h == docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(0))
+            .unwrap();
+        click(&mut app, r.x, r.y);
         assert_eq!(app.focus(), target);
         press(&mut app, KeyCode::Char(key), ALT);
         assert_eq!(app.panel, None);
