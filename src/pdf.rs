@@ -31,9 +31,9 @@ use serde::Serialize;
 
 use crate::canvas::image::ImageItem;
 use crate::canvas::layout::{
-    decorations, glyph_highlight, glyph_shading, run_leaders, watermark_buffer, BoxPaint,
-    CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind, InstalledFonts, MarkupView, OffsetMap,
-    ParaBlock, DELETED_COLOR, INK,
+    decorations, glyph_highlight, glyph_shading, line_bytes, line_offset, run_leaders,
+    watermark_buffer, BoxPaint, CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind,
+    InstalledFonts, MarkupView, OffsetMap, ParaBlock, DELETED_COLOR, INK,
 };
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
@@ -493,7 +493,7 @@ impl Painter<'_> {
         let (mut starts, mut len) = (Vec::new(), 0);
         for line in &buffer.lines {
             starts.push(len);
-            len += line.text().len() + 1;
+            len += line_bytes(line);
         }
         let to_shaped = |at: usize| own.map_or(at, |(_, map)| map.shown(at));
         let (mut links, mut at) = (Vec::new(), 0);
@@ -518,6 +518,7 @@ impl Painter<'_> {
             if !lines.contains(&i) {
                 continue;
             }
+            let ox = ox + line_offset(buffer, i) as f32;
             let (top, line_h) = (oy + run.line_top, run.line_height);
             for g in run.glyphs {
                 // The highlight of a run lies over its shading.
@@ -667,7 +668,13 @@ impl Painter<'_> {
                         if let Some(list) = p.list.as_ref().filter(|_| first == 0) {
                             let (marker, metrics) =
                                 ((&*list.marker, p.font_at(0)), para.buffer.metrics());
-                            self.label(surface, marker, metrics, (x - 6.0, y), true)?;
+                            self.label(
+                                surface,
+                                marker,
+                                metrics,
+                                (x + line_offset(&para.buffer, 0) as f32 - 6.0, y),
+                                true,
+                            )?;
                         }
                         let src = (&p.runs[..], &p.inline_anchors[..], Some((p, &para.offsets)));
                         self.text(surface, &para.buffer, src, lines, (x, y))?;
@@ -885,7 +892,13 @@ impl Painter<'_> {
                     if let Some(list) = src.list.as_ref().filter(|_| *is_first) {
                         let (marker, metrics) =
                             ((&*list.marker, src.font_at(0)), para.buffer.metrics());
-                        self.label(surface, marker, metrics, (x - 6.0, y), true)?;
+                        self.label(
+                            surface,
+                            marker,
+                            metrics,
+                            (x + line_offset(&para.buffer, 0) as f32 - 6.0, y),
+                            true,
+                        )?;
                     }
                     let text = (
                         &src.runs[..],
@@ -1067,7 +1080,15 @@ pub fn export_docx_to_pdf_with_markup(
     let (mut doc, _) = CanvasDoc::try_from_docx(FontSystem::new(), docx, 600.0)?;
     let paths = (source_path, output_path);
     let cache = &mut PdfFontCache::default();
-    export_draft(&mut doc.fonts, &doc.blocks, docx, paths, markup, cache)
+    export_draft(
+        &mut doc.fonts,
+        &doc.blocks,
+        docx,
+        paths,
+        markup,
+        None,
+        cache,
+    )
 }
 
 /// Exports the live Canvas draft (including unsaved typing, without mutating `dirty()` or undo
@@ -1081,9 +1102,36 @@ pub fn export_canvas_draft_to_pdf(
     source_path: Option<&Path>,
     output_path: &Path,
 ) -> Result<PdfExportOutcome> {
-    let paths = (source_path, output_path);
-    let cache = &mut PdfFontCache::default();
-    export_draft(fonts, blocks, docx, paths, MarkupView::NoMarkup, cache)
+    export_canvas_draft_to_pdf_with_options(
+        fonts,
+        blocks,
+        docx,
+        source_path,
+        output_path,
+        MarkupView::NoMarkup,
+        None,
+    )
+}
+
+/// Select physical pages after pagination, keeping page fields and section counts intact.
+pub fn export_canvas_draft_to_pdf_with_options(
+    fonts: &mut FontSystem,
+    blocks: &[CanvasBlock],
+    docx: &DocxDocument,
+    source_path: Option<&Path>,
+    output_path: &Path,
+    markup: MarkupView,
+    page_spec: Option<&str>,
+) -> Result<PdfExportOutcome> {
+    export_draft(
+        fonts,
+        blocks,
+        docx,
+        (source_path, output_path),
+        markup,
+        page_spec,
+        &mut PdfFontCache::default(),
+    )
 }
 
 /// Exports one document after another with the fonts loaded once: the system fonts and the faces
@@ -1113,7 +1161,15 @@ impl PdfExporter {
         });
         let (mut canvas, _) = CanvasDoc::try_from_docx(fonts, docx, 602.0)?;
         let (fonts, blocks) = (&mut canvas.fonts, &canvas.blocks);
-        let result = export_draft(fonts, blocks, docx, (None, out), markup, &mut self.cache);
+        let result = export_draft(
+            fonts,
+            blocks,
+            docx,
+            (None, out),
+            markup,
+            None,
+            &mut self.cache,
+        );
         self.fonts = Some(canvas.fonts);
         result
     }
@@ -1125,6 +1181,7 @@ fn export_draft(
     docx: &DocxDocument,
     (source_path, output_path): (Option<&Path>, &Path),
     markup: MarkupView,
+    page_spec: Option<&str>,
     cache: &mut PdfFontCache,
 ) -> Result<PdfExportOutcome> {
     let resolved = canonicalize_existing_ancestor(output_path);
@@ -1134,7 +1191,18 @@ fn export_draft(
             output_path.display()
         );
     }
-    let layout = paginate(fonts, blocks, docx, markup);
+    let mut layout = paginate(fonts, blocks, docx, markup);
+    let pages = crate::render_png::page_selection(page_spec, layout.pages.len())?;
+    layout
+        .pages
+        .retain(|p| pages.binary_search(&(p.page_index + 1)).is_ok());
+    layout.bookmark_targets.retain(|_, (index, _, _)| {
+        let Ok(dest) = pages.binary_search(&(*index + 1)) else {
+            return false;
+        };
+        *index = dest;
+        true
+    });
     let first_endnote = docx.notes().iter().find(|n| n.kind == NoteKind::Endnote);
     let first_endnote = first_endnote.map(|n| n.id);
     let mut painter = Painter {
