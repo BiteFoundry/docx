@@ -253,7 +253,7 @@ impl TableBlock {
     }
 
     /// Moves the table, laid out at the origin, with all it holds by `(dx, dy)`.
-    fn shift(&mut self, dx: i32, dy: i32) {
+    pub(super) fn shift(&mut self, dx: i32, dy: i32) {
         self.y_top += dy;
         for cell in self.rows.iter_mut().flat_map(|row| &mut row.cells) {
             for p in &mut cell.paras {
@@ -274,6 +274,25 @@ impl TableBlock {
         page_text_px: i32,
         y_top: i32,
         markup: MarkupView,
+    ) {
+        self.layout_with_objects(
+            fonts,
+            text_w,
+            page_text_px,
+            y_top,
+            markup,
+            &Default::default(),
+        );
+    }
+
+    pub(super) fn layout_with_objects(
+        &mut self,
+        fonts: &mut FontSystem,
+        text_w: f32,
+        page_text_px: i32,
+        y_top: i32,
+        markup: MarkupView,
+        objects: &std::collections::HashMap<String, Vec<super::layout::WebSource>>,
     ) {
         let share = match self.width {
             Some(TableWidth::Pct(p)) => p.min(5000) as f32 / 5000.0,
@@ -391,10 +410,11 @@ impl TableBlock {
                 para.layout(fonts, x + l, 0, text_w);
                 para.layout_cell_images();
                 para.project(fonts, markup);
+                para.place_objects(fonts, objects);
             }
             // A nested table is as wide as the cell's text; it is moved to its place below.
             for nested in &mut cell.nested_tables {
-                nested.layout(fonts, text_w as f32, text_w, 0, markup);
+                nested.layout_with_objects(fonts, text_w as f32, text_w, 0, markup, objects);
             }
             let need = cell.content_height() + t + b;
             if f.row_span == 1 && !self.rows[f.row_start].exact() {
@@ -486,8 +506,7 @@ impl TableBlock {
                 }
                 p.markup = None;
                 p.editor.with_buffer_mut(|b| b.set_size(None, None));
-                p.editor.shape_as_needed(fonts, false);
-                p.settle_tabs(fonts, 0., false);
+                p.shape_text(fonts, 0, 0);
                 p.project(fonts, markup);
                 let measure = |b: &cosmic_text::Buffer| {
                     b.layout_runs()
@@ -740,5 +759,237 @@ impl CanvasDoc {
             }
         }
         self.layout();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAffordance {
+    /// The column immediately left of the dragged boundary.
+    ColBorder {
+        block_idx: usize,
+        grid_col: usize,
+        x_px: i32,
+    },
+    RowBorder {
+        block_idx: usize,
+        orig_row: usize,
+        y_px: i32,
+    },
+    AddCol {
+        block_idx: usize,
+        boundary: usize,
+        insert_before_col: Option<usize>,
+    },
+    /// None at the start, otherwise the zero-based original row.
+    AddRow {
+        block_idx: usize,
+        after_row: Option<usize>,
+    },
+    SelectCol {
+        block_idx: usize,
+        grid_col: usize,
+    },
+    SelectRow {
+        block_idx: usize,
+        orig_row: usize,
+    },
+    SelectTable {
+        block_idx: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct TableGeometry {
+    pub block_idx: usize,
+    pub table_path: Option<String>,
+    /// All n+1 grid boundaries in document pixels, including inside spans.
+    pub edges: Vec<i32>,
+    /// Original row, visible top and bottom. Repeated headers retain their identity.
+    pub rows: Vec<(usize, i32, i32)>,
+}
+impl TableBlock {
+    pub fn geometry(&self, block_idx: usize) -> TableGeometry {
+        let rows = self
+            .row_ys
+            .iter()
+            .zip(&self.row_hs)
+            .enumerate()
+            .filter(|(_, (_, h))| **h > 0)
+            .map(|(r, (y, h))| (r, self.y_top + y, self.y_top + y + h))
+            .collect();
+        TableGeometry {
+            block_idx,
+            table_path: self.orig_path.clone(),
+            edges: (0..=self.col_ws.len()).map(|g| self.edge(g)).collect(),
+            rows,
+        }
+    }
+
+    /// All physical masters inside the smallest rectangle containing both
+    /// cells and every merge it touches. Expanding one side may touch another.
+    pub fn selection_masters(&self, a: (usize, usize), b: (usize, usize)) -> Vec<(usize, usize)> {
+        let f = self.footprint(a.0, a.1);
+        let g = self.footprint(b.0, b.1);
+        let mut rows =
+            f.row_start.min(g.row_start)..(f.row_start + f.row_span).max(g.row_start + g.row_span);
+        let mut cols =
+            f.col_start.min(g.col_start)..(f.col_start + f.col_span).max(g.col_start + g.col_span);
+        loop {
+            let mut result = Vec::new();
+            let prev = (rows.clone(), cols.clone());
+            for f in &self.footprints {
+                let (bottom, right) = (f.row_start + f.row_span, f.col_start + f.col_span);
+                if f.row_start < rows.end
+                    && bottom > rows.start
+                    && f.col_start < cols.end
+                    && right > cols.start
+                {
+                    rows = rows.start.min(f.row_start)..rows.end.max(bottom);
+                    cols = cols.start.min(f.col_start)..cols.end.max(right);
+                    result.push((f.physical_row, f.physical_col));
+                }
+            }
+            if prev.0 == rows && prev.1 == cols {
+                return result;
+            }
+        }
+    }
+}
+impl super::paginate::PageLayout {
+    pub fn table_geometries(&self, blocks: &[CanvasBlock]) -> Vec<TableGeometry> {
+        let mut out = Vec::new();
+        for page in &self.pages {
+            for s in &page.slices {
+                let super::paginate::PageSliceKind::Table {
+                    block_idx,
+                    repeated_header_rows,
+                    rows,
+                } = &s.kind
+                else {
+                    continue;
+                };
+                let CanvasBlock::Table(src) = &blocks[*block_idx] else {
+                    continue;
+                };
+                let t = &self.tables[block_idx];
+                let x = (self.max_page_w_px - page.width_px) / 2 + s.x_px;
+                let y = page.sheet_y_px + s.y_px;
+                let rows = t
+                    .row_bands(repeated_header_rows, rows)
+                    .into_iter()
+                    .map(|(r, from, to, dy)| (r, y + dy, y + dy + to - from))
+                    .collect();
+                let edges = (0..=t.col_ws.len()).map(|g| x + t.edge(g)).collect();
+                out.push(TableGeometry {
+                    block_idx: *block_idx,
+                    table_path: src.orig_path.clone(),
+                    edges,
+                    rows,
+                });
+            }
+        }
+        out
+    }
+}
+impl TableGeometry {
+    pub fn add_col(&self, boundary: usize) -> Option<TableAffordance> {
+        let n = self.edges.len().checked_sub(1)?;
+        (boundary <= n).then_some(TableAffordance::AddCol {
+            block_idx: self.block_idx,
+            boundary,
+            insert_before_col: (boundary < n).then_some(boundary + 1),
+        })
+    }
+    pub fn delete_col(&self, grid_col: usize) -> Option<bitefoundry_docx::DocEdit> {
+        (grid_col + 1 < self.edges.len()).then_some(bitefoundry_docx::DocEdit::TableDeleteCol {
+            table_path: self.table_path.clone()?,
+            col: grid_col + 1,
+        })
+    }
+
+    /// Strips select rows/columns. The next band outside them holds insert
+    /// chips. The whole intervening strip retains the nearest boundary.
+    pub fn hit(&self, x: i32, y: i32, tolerance: i32) -> Option<TableAffordance> {
+        use TableAffordance::*;
+        let block_idx = self.block_idx;
+        let (left, right) = (*self.edges.first()?, *self.edges.last()?);
+        let (top, bottom) = (self.rows.first()?.1, self.rows.last()?.2);
+        let t = tolerance.max(1);
+        if x < left - t * 4 || x > right + t || y < top - t * 4 || y > bottom + t {
+            return None;
+        }
+        let edge = self
+            .edges
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, a)| x.abs_diff(**a))?;
+        let &(orig_row, _, end) = self.rows.iter().min_by_key(|r| y.abs_diff(r.2))?;
+        if y < top - t * 2 && (x - edge.1).abs() <= t * 2 {
+            return self.add_col(edge.0);
+        }
+        if x < left - t * 2 && (y - top).abs().min((y - end).abs()) <= t * 2 {
+            let after_row = if (y - top).abs() < (y - end).abs() {
+                self.rows[0].0.checked_sub(1)
+            } else {
+                Some(orig_row)
+            };
+            return Some(AddRow {
+                block_idx,
+                after_row,
+            });
+        }
+        if x < left && y < top {
+            return Some(SelectTable { block_idx });
+        }
+        if y < top {
+            let grid_col = self
+                .edges
+                .windows(2)
+                .position(|e| (e[0]..e[1]).contains(&x))?;
+            return Some(SelectCol {
+                block_idx,
+                grid_col,
+            });
+        }
+        if x < left {
+            let orig_row = self.rows.iter().find(|r| (r.1..r.2).contains(&y))?.0;
+            return Some(SelectRow {
+                block_idx,
+                orig_row,
+            });
+        }
+        if edge.0 > 0 && (x - edge.1).abs() <= t {
+            return Some(ColBorder {
+                block_idx,
+                grid_col: edge.0 - 1,
+                x_px: *edge.1,
+            });
+        }
+        ((y - end).abs() <= t).then_some(RowBorder {
+            block_idx,
+            orig_row,
+            y_px: end,
+        })
+    }
+}
+
+/// Change the width to the left of the dragged edge, borrowing from its
+/// neighbour for internal edges. Only the last edge changes the total.
+pub fn resized_columns(widths: &[u32], grid_col: usize, delta_px: f64) -> Vec<u32> {
+    let mut out = widths.to_vec();
+    let before = i64::from(out[grid_col]);
+    let mut delta = (delta_px * 15.).round() as i64;
+    if let Some(next) = out.get_mut(grid_col + 1) {
+        delta = delta.clamp(1 - before, i64::from(*next) - 1);
+        *next = (i64::from(*next) - delta) as u32;
+    }
+    out[grid_col] = (before + delta).max(1) as u32;
+    out
+}
+
+pub fn resized_row(height_px: f64, delta_px: f64) -> RowHeight {
+    RowHeight {
+        val_twips: ((height_px + delta_px) * 15.).round().max(1.) as u32,
+        rule: RowHeightRule::AtLeast,
     }
 }

@@ -18,7 +18,10 @@ use cosmic_text::{
 };
 
 use super::image::{CachedImagePayload, ImageItem, IMAGE_GAP};
-use super::paginate::first_text_px;
+use super::math_layout::{layout_equation, MathBox};
+use super::paginate::{
+    chart_lines, first_text_px, story_para, ResolvedStoryPara, EQUATION_PAD_PX, FLOAT_PAD_PX,
+};
 use super::table::{CellChild, TableBlock, TableCellBlock, TableRowBlock};
 use super::undo::{UndoBlockData, UndoCell, UndoCellPara, UndoPara, UndoRow};
 
@@ -437,8 +440,10 @@ fn fit_tabs(
         .map(|k| now.get(k).copied().unwrap_or((0.0, TabLeader::None)))
         .collect();
     let mut line_starts = vec![0];
-    line_starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
-    for run in buffer.layout_runs() {
+    for line in &buffer.lines {
+        line_starts.push(line_starts.last().unwrap() + line_bytes(line));
+    }
+    for (i_line, run) in buffer.layout_runs().enumerate() {
         let glyphs = run.glyphs;
         let line_x = glyphs.first().map_or(0.0, |g| g.x);
         let line_start = line_starts.get(run.line_i).copied().unwrap_or(text.len());
@@ -456,7 +461,7 @@ fn fit_tabs(
             let width = |glyphs: &[cosmic_text::LayoutGlyph]| glyphs.iter().map(|g| g.w).sum();
             let is_dot = |g: &cosmic_text::LayoutGlyph| run.text.get(g.start..g.end) == Some(".");
             let dot = segment.iter().position(is_dot).unwrap_or(segment.len());
-            let start = grid.origin + tab.x - line_x + shift;
+            let start = grid.origin + line_offset(buffer, i_line) as f32 + tab.x - line_x + shift;
             let (stop, align, leader) = grid.next(start);
             let lead: f32 = match align {
                 TabAlign::Left | TabAlign::Clear => 0.0,
@@ -537,7 +542,14 @@ pub fn run_leaders(run: &cosmic_text::LayoutRun<'_>, line_idx: usize) -> Vec<Lea
 /// The tab leaders of the shaped `buffer`, in line and text order.
 pub fn leader_spans(buffer: &Buffer) -> Vec<LeaderSpan> {
     let runs = buffer.layout_runs().enumerate();
-    runs.flat_map(|(i, run)| run_leaders(&run, i)).collect()
+    runs.flat_map(|(i, run)| run_leaders(&run, i))
+        .map(|mut span| {
+            let delta = line_offset(buffer, span.line_idx) as f32;
+            span.x0_px += delta;
+            span.x1_px += delta;
+            span
+        })
+        .collect()
 }
 
 /// How the box of a paragraph (its shading and borders) meets its neighbours. Two paragraphs
@@ -826,31 +838,157 @@ fn cosmic_align(align: ParagraphAlign) -> Align {
     }
 }
 
-fn cursor_at(text: &str, offset: usize) -> Cursor {
-    let before = &text[..offset];
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    Cursor::new(before.matches('\n').count(), offset - line_start)
+/// A soft split has no line ending. Keep offsets in the original UTF-8 string.
+pub(crate) fn line_bytes(line: &BufferLine) -> usize {
+    line.text().len() + usize::from(line.ending() != LineEnding::None)
 }
 
-fn offset_of(text: &str, cursor: Cursor) -> usize {
-    let line_start: usize = text
-        .split('\n')
-        .take(cursor.line)
-        .map(|line| line.len() + 1)
-        .sum();
-    (line_start + cursor.index).min(text.len())
+pub(crate) fn cursor_at(buffer: &Buffer, mut at: usize) -> Cursor {
+    for (i, line) in buffer.lines.iter().enumerate() {
+        if at < line_bytes(line) || i + 1 == buffer.lines.len() {
+            return Cursor::new(i, at.min(line.text().len()));
+        }
+        at -= line_bytes(line);
+    }
+    Cursor::new(0, 0)
 }
 
-/// Rectangle of `cursor` in `buffer` as `(x, y, height)`.
-fn cursor_rect(buffer: &Buffer, cursor: Cursor) -> (i32, i32, i32) {
+pub(crate) fn offset_of(buffer: &Buffer, cursor: Cursor) -> usize {
     buffer
+        .lines
+        .iter()
+        .take(cursor.line)
+        .map(line_bytes)
+        .sum::<usize>()
+        + cursor.index
+}
+
+/// Signed displacement from L of one visual run. Stored on the shaped buffer so
+/// it survives copies into cells, page slices and export.
+pub fn line_offset(buffer: &Buffer, visual: usize) -> i32 {
+    if visual == 0 {
+        buffer.lines[0].metadata().unwrap_or(0) as i32
+    } else {
+        0
+    }
+}
+
+pub(super) fn hit_point(buffer: &Buffer, x: i32, y: i32) -> (i32, i32) {
+    let first = buffer
         .layout_runs()
-        .filter(|run| run.line_i == cursor.line)
-        .find_map(|run| {
-            run.cursor_position(&cursor)
-                .map(|x| (x as i32, run.line_top as i32, run.line_height as i32))
-        })
-        .unwrap_or((0, 0, buffer.metrics().line_height as i32))
+        .next()
+        .is_some_and(|r| (y as f32) < r.line_top + r.line_height);
+    (x - if first { line_offset(buffer, 0) } else { 0 }, y)
+}
+
+/// Exact displayed glyph byte for link and word hits. Unlike a caret hit,
+/// whitespace outside a run never selects its closest character.
+pub fn glyph_at(buffer: &Buffer, x: i32, y: i32) -> Option<usize> {
+    let (x, y) = hit_point(buffer, x, y);
+    let run = buffer
+        .layout_runs()
+        .find(|r| (r.line_top..r.line_top + r.line_height).contains(&(y as f32)))?;
+    let g = run
+        .glyphs
+        .iter()
+        .find(|g| (g.x..g.x + g.w).contains(&(x as f32)))?;
+    Some(offset_of(buffer, Cursor::new(run.line_i, g.start)))
+}
+
+pub(super) fn cursor_rect(buffer: &Buffer, cursor: Cursor) -> (i32, i32, i32) {
+    let mut end = None;
+    for (i, run) in buffer
+        .layout_runs()
+        .enumerate()
+        .filter(|(_, r)| r.line_i == cursor.line)
+    {
+        if let Some(x) = run.cursor_position(&cursor) {
+            let rect = (
+                x as i32 + line_offset(buffer, i),
+                run.line_top as i32,
+                run.line_height as i32,
+            );
+            if run.glyphs.iter().any(|g| g.start == cursor.index) {
+                return rect;
+            }
+            end = Some(rect);
+        }
+    }
+    end.unwrap_or((0, 0, buffer.metrics().line_height as i32))
+}
+
+/// Shape the complete first hard line at R-F to locate the first cluster of
+/// the next run. split_off carries the rich spans and leaves LineEnding::None.
+/// Only the prefix gets its own cached width. All remaining lines use R-L.
+fn shape_lines(buffer: &mut Buffer, fonts: &mut FontSystem, delta: i32) {
+    buffer.shape_until_scroll(fonts, false);
+    if delta == 0 {
+        return;
+    }
+    let width = buffer.size().0.unwrap() - delta as f32;
+    let size = buffer.metrics().font_size;
+    let wrap = buffer.wrap();
+    let (ellipsize, mono, tab, hinting) = (
+        buffer.ellipsize(),
+        buffer.monospace_width(),
+        buffer.tab_width(),
+        buffer.hinting(),
+    );
+    let shape = |line: &mut BufferLine, fonts: &mut FontSystem, wrap| {
+        line.reset_layout();
+        line.layout(
+            fonts,
+            size,
+            Some(width),
+            wrap,
+            ellipsize,
+            mono,
+            tab,
+            hinting,
+        );
+    };
+    let line = &mut buffer.lines[0];
+    shape(line, fonts, wrap);
+    let cut = line
+        .layout_opt()
+        .and_then(|lines| lines.get(1))
+        .and_then(|next| next.glyphs.iter().map(|g| g.start).min());
+    if let Some(at) = cut.filter(|&at| at > 0 && at < line.text().len()) {
+        // Splitting makes the prefix a final line. Preserve the probe's
+        // justification and the zero advance of discarded wrap spaces.
+        let blank = |text: &str, g: &cosmic_text::LayoutGlyph| {
+            text[g.start..g.end].chars().all(char::is_whitespace)
+        };
+        let advances: HashMap<_, _> = line.layout_opt().unwrap()[0]
+            .glyphs
+            .iter()
+            .filter(|g| blank(line.text(), g))
+            .map(|g| (g.start, g.w))
+            .collect();
+        let tail = line.split_off(at);
+        shape(line, fonts, cosmic_text::Wrap::None);
+        let mut adjusted = None;
+        for g in &line.layout_opt().unwrap()[0].glyphs {
+            if !blank(line.text(), g) {
+                continue;
+            }
+            let change = advances.get(&g.start).copied().unwrap_or_default() - g.w;
+            if change.abs() > 0.001 {
+                let attrs = line.attrs_list().get_span(g.start);
+                let spacing = attrs.letter_spacing_opt.map_or(0., |s| s.0) + change / g.font_size;
+                adjusted
+                    .get_or_insert_with(|| line.attrs_list().clone())
+                    .add_span(g.start..g.end, &attrs.letter_spacing(spacing));
+            }
+        }
+        if let Some(attrs) = adjusted {
+            line.set_attrs_list(attrs);
+            shape(line, fonts, cosmic_text::Wrap::None);
+        }
+        buffer.lines.insert(1, tail);
+        buffer.line_layout(fonts, 1);
+    }
+    buffer.lines[0].set_metadata(delta as usize);
 }
 
 fn buffer_height(buffer: &Buffer) -> i32 {
@@ -1023,7 +1161,7 @@ impl OffsetMap {
 
 impl MarkupLayout {
     pub(super) fn cursor(&self, at: usize) -> Cursor {
-        cursor_at(&self.text, self.offsets.shown(at))
+        cursor_at(&self.buffer, self.offsets.shown(at).min(self.text.len()))
     }
 }
 
@@ -1104,6 +1242,7 @@ fn flow_of(p: &ParagraphData) -> ParaFlow {
 
 /// One editable paragraph: `runs` is the data that gets saved, `editor` is its laid-out cache.
 pub struct ParaBlock {
+    pub(super) web_objects: Vec<WebObject>,
     pub id: BlockId,
     pub orig_path: Option<String>,
     pub heading_level: Option<u8>,
@@ -1151,6 +1290,7 @@ pub struct ParaBlock {
     /// Distance between the automatic tab stops, in pixels.
     pub(super) tab_px: f32,
     /// Letter spacing (in em) and leader of each tab, as last fitted to the tab stops.
+    indent_origin: i32,
     tab_fit: Vec<(f32, TabLeader)>,
 }
 
@@ -1267,6 +1407,7 @@ impl ParaBlock {
         let empty_style = runs.first().map(style_of).unwrap_or_default();
         let mut block = Self {
             id,
+            web_objects: vec![],
             orig_path: None,
             heading_level,
             align,
@@ -1302,6 +1443,7 @@ impl ParaBlock {
             look: StyleLook::Fresh,
             join: BoxJoin::default(),
             tab_px: 48.0,
+            indent_origin: 0,
             tab_fit: Vec::new(),
         };
         block.rebuild(fonts);
@@ -1395,8 +1537,8 @@ impl ParaBlock {
         shown.tab_px = self.tab_px;
         shown.rebuild(fonts);
         shown.editor.with_buffer_mut(|b| b.set_size(width, None));
-        shown.editor.shape_as_needed(fonts, false);
-        shown.settle_tabs(fonts, 0., false);
+        let delta = self.editor.with_buffer(|b| line_offset(b, 0));
+        shown.shape_text(fonts, self.indent_origin, delta);
         let extra = shown.text_height() - self.text_height();
         self.height += extra;
         for image in &mut self.images {
@@ -1411,14 +1553,18 @@ impl ParaBlock {
 
     /// The point of the editor's own layout that shows the text drawn at `(x, y)`.
     fn editor_point(&self, x: i32, y: i32) -> (i32, i32) {
-        let hit = self.shown_markup().and_then(|markup| {
-            let cursor = markup.buffer.hit(x as f32, y as f32)?;
-            Some(markup.offsets.edited(offset_of(&markup.text, cursor)))
-        });
-        let Some(at) = hit else { return (x, y) };
-        let cursor = cursor_at(&self.text(), at);
-        let (x, y, h) = self.editor.with_buffer(|b| cursor_rect(b, cursor));
-        (x, y + h / 2)
+        self.editor.with_buffer(|b| {
+            let Some(m) = self.shown_markup() else {
+                return hit_point(b, x, y);
+            };
+            let (x, y) = hit_point(&m.buffer, x, y);
+            let Some(hit) = m.buffer.hit(x as f32, y as f32) else {
+                return (x, y);
+            };
+            let at = m.offsets.edited(offset_of(&m.buffer, hit));
+            let (x, y, h) = cursor_rect(b, cursor_at(b, at));
+            hit_point(b, x, y + h / 2)
+        })
     }
 
     /// Runs of the text in `start..end`.
@@ -1431,20 +1577,27 @@ impl ParaBlock {
     }
 
     /// Shapes the text and places the paragraph, with its images, at `(x_left, y_top)`. The
-    /// indents and the list level narrow the text, but never below 80 pixels.
+    /// indents and the list level narrow the text, leaving at least 24 pixels for wrapping.
     pub(super) fn layout(&mut self, fonts: &mut FontSystem, x_left: i32, y_top: i32, text_w: i32) {
         let indent = self.indent.as_ref();
         let px = |twips: Option<i32>| twips.map_or(0, twips_to_px).max(0);
         let list = self.list.as_ref();
         let list = list.map_or(0, |l| (i32::from(l.level) + 1) * LIST_INDENT);
-        let left = (px(indent.and_then(|i| i.left_twips)) + list).min((text_w - 80).max(0));
-        let right = px(indent.and_then(|i| i.right_twips)).min((text_w - 80 - left).max(0));
-        let width = (text_w - left - right) as f32;
+        let room = (text_w - 24).max(0);
+        let left = (px(indent.and_then(|i| i.left_twips)) + list).min(room);
+        let right = px(indent.and_then(|i| i.right_twips)).min(room - left);
+        let advance = |t: Option<u32>| twips_to_px(t.unwrap_or_default() as i32);
+        let first = advance(indent.and_then(|i| i.first_line_twips));
+        let hanging = advance(indent.and_then(|i| i.hanging_twips));
+        let delta = if hanging > 0 {
+            -hanging.min(left)
+        } else {
+            first.min(room - right - left)
+        };
+        let width = (text_w - left - right).max(24) as f32;
         self.editor
-            .with_buffer_mut(|buffer| buffer.set_size(Some(width), None));
-        self.editor.shape_as_needed(fonts, false);
-        let hanging = indent.and_then(|i| i.hanging_twips).is_some_and(|h| h > 0);
-        self.settle_tabs(fonts, left as f32, hanging);
+            .with_buffer_mut(|b| b.set_size(Some(width), None));
+        self.shape_text(fonts, left, delta);
         (self.x_left, self.y_top) = (x_left + left, y_top);
         self.height = self.text_height();
         for image in &mut self.images {
@@ -1474,28 +1627,31 @@ impl ParaBlock {
     }
 
     pub fn caret(&self) -> usize {
-        offset_of(&self.text(), self.editor.cursor())
+        self.editor
+            .with_buffer(|b| offset_of(b, self.editor.cursor()))
     }
 
     pub fn set_caret(&mut self, offset: usize) {
-        let text = self.text();
         self.editor
-            .set_cursor(cursor_at(&text, offset.min(text.len())));
+            .set_cursor(self.editor.with_buffer(|b| cursor_at(b, offset)));
     }
 
-    /// Selected byte range, if any text is selected.
     pub fn selection(&self) -> Option<(usize, usize)> {
         let (start, end) = self.editor.selection_bounds()?;
-        let text = self.text();
-        let range = (offset_of(&text, start), offset_of(&text, end));
+        let range = self
+            .editor
+            .with_buffer(|b| (offset_of(b, start), offset_of(b, end)));
         (range.0 < range.1).then_some(range)
     }
 
     pub fn select(&mut self, start: usize, end: usize) {
-        let text = self.text();
-        self.editor
-            .set_selection(Selection::Normal(cursor_at(&text, start)));
-        self.editor.set_cursor(cursor_at(&text, end));
+        let anchor = self.editor.with_buffer(|b| cursor_at(b, start));
+        self.editor.set_selection(Selection::Normal(anchor));
+        self.set_caret(end);
+    }
+
+    pub fn first_line_offset(&self) -> i32 {
+        self.editor.with_buffer(|b| line_offset(b, 0))
     }
 
     /// Style of the character before `offset`, which is what typing there continues.
@@ -1593,9 +1749,26 @@ impl ParaBlock {
         }
     }
 
-    /// Puts every tab of the text on its tab stop, `origin` pixels right of the text margin.
-    /// The tabs are shaped again with what the last shaping measured until they stay put.
-    pub(super) fn settle_tabs(&mut self, fonts: &mut FontSystem, origin: f32, hanging: bool) {
+    pub(super) fn shape_text(&mut self, fonts: &mut FontSystem, left: i32, delta: i32) {
+        self.indent_origin = left;
+        let remap = delta != 0 || self.first_line_offset() != 0;
+        let saved = remap.then(|| (self.caret(), self.selection()));
+        if self.first_line_offset() != 0 {
+            self.set_text(InstalledFonts::of(fonts));
+        }
+        self.editor
+            .with_buffer_mut(|b| shape_lines(b, fonts, delta));
+        self.settle_tabs(fonts, left as f32, delta);
+        if let Some((caret, selection)) = saved {
+            if let Some((a, b)) = selection {
+                self.select(if caret == a { b } else { a }, caret);
+            } else {
+                self.set_caret(caret);
+            }
+        }
+    }
+
+    fn settle_tabs(&mut self, fonts: &mut FontSystem, origin: f32, delta: i32) {
         if !self.runs.iter().any(|run| run.text.contains('\t')) {
             self.tab_fit.clear();
             return;
@@ -1605,7 +1778,7 @@ impl ParaBlock {
             let grid = TabGrid {
                 stops: &self.tabs,
                 origin,
-                hanging,
+                hanging: delta < 0,
                 default_px: self.tab_px.max(1.0),
             };
             let now = &self.tab_fit;
@@ -1618,7 +1791,8 @@ impl ParaBlock {
             }
             self.tab_fit = fit;
             self.set_text(InstalledFonts::of(fonts));
-            self.editor.shape_as_needed(fonts, false);
+            self.editor
+                .with_buffer_mut(|b| shape_lines(b, fonts, delta));
         }
     }
 
@@ -2594,6 +2768,8 @@ fn lines_up(mine: &CanvasBlock, theirs: &BodyBlock) -> bool {
 
 /// The editable document: ordered blocks plus the font system that lays them out.
 pub struct CanvasDoc {
+    web_sources: HashMap<String, Vec<WebSource>>,
+    behind_images: Vec<(String, usize)>,
     pub fonts: FontSystem,
     pub blocks: Vec<CanvasBlock>,
     pub text_w: f32,
@@ -2635,6 +2811,8 @@ impl CanvasDoc {
     pub fn from_docx(fonts: FontSystem, docx: &DocxDocument, text_w: f32) -> (Self, SavedBaseline) {
         let mut doc = Self {
             fonts,
+            web_sources: HashMap::new(),
+            behind_images: vec![],
             blocks: Vec::new(),
             text_w,
             page_text_px: 0,
@@ -2687,6 +2865,54 @@ impl CanvasDoc {
         }
         self.formats.clear();
         self.table_format_error = visit(docx, docx.blocks(), &mut self.formats).err();
+        self.read_objects(docx);
+    }
+
+    fn read_objects(&mut self, docx: &DocxDocument) {
+        self.web_sources.clear();
+        for eq in docx.equations() {
+            self.web_sources
+                .entry(eq.para_path.clone())
+                .or_default()
+                .push(WebSource::Equation(eq.clone()));
+        }
+        for chart in docx.charts() {
+            self.web_sources
+                .entry(chart.para_path.clone())
+                .or_default()
+                .push(WebSource::Card {
+                    kind: ObjectKind::Chart,
+                    target: chart.target.clone(),
+                    lines: chart_lines(chart),
+                    width: chart.width_emu.map(|emu| (emu / 9525) as i32),
+                    behind: false,
+                });
+        }
+        self.behind_images.clear();
+        for a in docx
+            .floating_anchors()
+            .iter()
+            .filter(|a| a.textbox_target.is_none() && behind(a))
+        {
+            self.behind_images
+                .push((a.anchor_path.clone(), a.drawing_index));
+        }
+        for b in docx.textboxes() {
+            let a = docx
+                .floating_anchors()
+                .iter()
+                .find(|a| a.textbox_target.as_ref() == Some(&b.target));
+            self.web_sources
+                .entry(b.anchor_path.clone())
+                .or_default()
+                .push(WebSource::Card {
+                    kind: ObjectKind::Textbox,
+                    target: b.target.clone(),
+                    lines: b.paragraphs.clone(),
+                    width: a.map(|a| (a.width_emu / 9525) as i32),
+                    behind: a.is_some_and(behind),
+                });
+        }
     }
 
     fn load(&mut self, docx: &DocxDocument, old: Vec<CanvasBlock>) -> SavedBaseline {
@@ -3174,10 +3400,18 @@ impl CanvasDoc {
                     p.markup = None;
                     p.layout(&mut self.fonts, 0, y + before, text_w as i32);
                     p.project(&mut self.fonts, self.markup);
+                    p.place_objects(&mut self.fonts, &self.web_sources);
                     y += before + after;
                 }
                 CanvasBlock::Table(t) => {
-                    t.layout(&mut self.fonts, text_w, self.page_text_px, y, self.markup);
+                    t.layout_with_objects(
+                        &mut self.fonts,
+                        text_w,
+                        self.page_text_px,
+                        y,
+                        self.markup,
+                        &self.web_sources,
+                    );
                 }
             }
             y += block.height() + BLOCK_GAP;
@@ -3285,6 +3519,30 @@ impl CanvasDoc {
 
     pub fn para_at_mut(&mut self, at: Focus) -> Option<&mut ParaBlock> {
         para_in(&mut self.blocks, at)
+    }
+
+    /// Visible text in reading order, visiting a merged cell only at its master.
+    pub fn reading_order_focuses(&self) -> Vec<Focus> {
+        let mut out = Vec::new();
+        for (block, b) in self.blocks.iter().enumerate() {
+            match b {
+                CanvasBlock::Paragraph(_) => out.push(Focus::Paragraph(block)),
+                CanvasBlock::Table(t) => {
+                    for f in &t.footprints {
+                        let (row, col) = (f.physical_row, f.physical_col);
+                        out.extend((0..t.rows[row].cells[col].paras.len()).map(|para| {
+                            Focus::Cell {
+                                block,
+                                row,
+                                col,
+                                para,
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Every editable paragraph in document order: body paragraphs and those of table cells.
@@ -3464,17 +3722,14 @@ impl CanvasDoc {
         p.markup = None;
         p.layout(fonts, 0, y_top, self.text_w as i32);
         p.project(fonts, self.markup);
+        p.place_objects(fonts, &self.web_sources);
         let grown = p.height - old_h;
         self.height += grown;
         for block in below.iter_mut().filter(|_| grown != 0) {
             match block {
                 CanvasBlock::Paragraph(p) => p.y_top += grown,
                 CanvasBlock::Table(t) => {
-                    t.y_top += grown;
-                    let cells = t.rows.iter_mut().flat_map(|row| &mut row.cells);
-                    cells
-                        .flat_map(|cell| &mut cell.paras)
-                        .for_each(|p| p.y_top += grown);
+                    t.shift(0, grown);
                 }
             }
         }
@@ -4222,6 +4477,222 @@ impl CanvasDoc {
             }
         }
         self.layout();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    Image,
+    Textbox,
+    Equation,
+    Chart,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedObjectHit {
+    pub orig_para_path: String,
+    pub block_idx: usize,
+    pub kind: ObjectKind,
+    pub engine_target: String,
+    pub drawing_index: Option<usize>,
+    pub rect_doc_px: PxRect,
+    pub behind_doc: bool,
+    pub z_order: usize,
+}
+impl RenderedObjectHit {
+    pub(super) fn new(
+        path: &str,
+        block_idx: usize,
+        kind: ObjectKind,
+        target: &str,
+        rect: PxRect,
+    ) -> Self {
+        Self {
+            orig_para_path: path.into(),
+            block_idx,
+            kind,
+            engine_target: target.into(),
+            rect_doc_px: rect,
+            drawing_index: None,
+            behind_doc: false,
+            z_order: 0,
+        }
+    }
+    pub(super) fn image(p: &ParaBlock, i: &ImageItem, block: usize, rect: PxRect) -> Self {
+        let path = p.orig_path.as_deref().unwrap_or_default();
+        let mut hit = Self::new(path, block, ObjectKind::Image, path, rect);
+        hit.drawing_index = Some(i.drawing_index);
+        hit
+    }
+    pub(super) fn contains(&self, x: i32, y: i32, include_behind: bool) -> bool {
+        let (l, t, w, h) = self.rect_doc_px;
+        (include_behind || !self.behind_doc) && (l..l + w).contains(&x) && (t..t + h).contains(&y)
+    }
+}
+
+pub(super) fn behind(a: &bitefoundry_docx::FloatingAnchor) -> bool {
+    use bitefoundry_docx::FloatingWrap;
+    matches!(a.wrap, FloatingWrap::BehindText) || (a.wrap == FloatingWrap::None && a.behind_doc)
+}
+
+pub(super) enum WebSource {
+    Equation(bitefoundry_docx::MathEquation),
+    Card {
+        kind: ObjectKind,
+        target: String,
+        lines: Vec<String>,
+        width: Option<i32>,
+        behind: bool,
+    },
+}
+
+pub(super) struct WebObject {
+    pub rect: PxRect,
+    pub kind: ObjectKind,
+    target: String,
+    behind: bool,
+    pub math: Option<MathBox>,
+    pub paras: Vec<ResolvedStoryPara>,
+}
+
+impl ParaBlock {
+    // Continuous view stacks objects below their host, like inline pictures.
+    pub(super) fn place_objects(
+        &mut self,
+        fonts: &mut FontSystem,
+        sources: &HashMap<String, Vec<WebSource>>,
+    ) {
+        self.web_objects.clear();
+        let Some(items) = self.orig_path.as_ref().and_then(|p| sources.get(p)) else {
+            return;
+        };
+        for item in items {
+            let width = self.text_width();
+            let top = self.height;
+            let object = match item {
+                WebSource::Equation(eq) => {
+                    let size = self.editor.with_buffer(|b| b.metrics().font_size);
+                    let math = layout_equation(fonts, &eq.nodes, size);
+                    let w = math.width_px.ceil() as i32;
+                    let h = math.height_px().ceil() as i32 + 2 * EQUATION_PAD_PX;
+                    let x = if eq.display {
+                        ((width - w) / 2).max(0)
+                    } else {
+                        0
+                    };
+                    WebObject {
+                        rect: (x, top, w, h),
+                        kind: ObjectKind::Equation,
+                        target: eq.target.clone(),
+                        behind: false,
+                        math: Some(math),
+                        paras: vec![],
+                    }
+                }
+                WebSource::Card {
+                    kind,
+                    target,
+                    lines,
+                    width: requested,
+                    behind,
+                } => {
+                    let w = requested.unwrap_or(width).min(width).max(24);
+                    let (paras, h) = card_paras(fonts, lines, w, *kind == ObjectKind::Chart);
+                    WebObject {
+                        rect: (0, top, w, h),
+                        kind: *kind,
+                        target: target.clone(),
+                        behind: *behind,
+                        math: None,
+                        paras,
+                    }
+                }
+            };
+            self.height += object.rect.3 + FLOAT_PAD_PX;
+            self.web_objects.push(object);
+        }
+    }
+}
+pub(super) fn card_paras(
+    fonts: &mut FontSystem,
+    lines: &[String],
+    width: i32,
+    heading: bool,
+) -> (Vec<ResolvedStoryPara>, i32) {
+    let mut at = 0;
+    let mut paras = Vec::new();
+    for (nth, text) in lines.iter().enumerate() {
+        let run = StyledRunInput {
+            text: text.clone(),
+            bold: heading && nth == 0,
+            ..Default::default()
+        };
+        let mut para = story_para(
+            fonts,
+            vec![run],
+            ParagraphAlign::Left,
+            (width - 2 * FLOAT_PAD_PX).max(1),
+        );
+        para.y_offset_px = at;
+        at += para.height_px;
+        paras.push(para);
+    }
+    (paras, at + 2 * FLOAT_PAD_PX)
+}
+
+impl CanvasDoc {
+    pub fn rendered_objects(&self) -> Vec<RenderedObjectHit> {
+        fn cells<'a>(t: &'a TableBlock, visit: &mut impl FnMut(&'a ParaBlock)) {
+            for f in &t.footprints {
+                let cell = &t.rows[f.physical_row].cells[f.physical_col];
+                for p in &cell.paras {
+                    visit(p);
+                }
+                for nested in &cell.nested_tables {
+                    cells(nested, visit);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (idx, block) in self.blocks.iter().enumerate() {
+            let mut visit = |p: &ParaBlock| {
+                let rect = |(x, y, w, h): PxRect| (p.x_left + x, p.y_top + y, w, h);
+                let path = p.orig_path.as_deref().unwrap_or_default();
+                for image in &p.images {
+                    let mut hit = RenderedObjectHit::image(p, image, idx, rect(image.rect));
+                    hit.behind_doc = self
+                        .behind_images
+                        .iter()
+                        .any(|(host, i)| host == path && *i == image.drawing_index);
+                    out.push(hit);
+                }
+                for item in &p.web_objects {
+                    let mut hit =
+                        RenderedObjectHit::new(path, idx, item.kind, &item.target, rect(item.rect));
+                    hit.behind_doc = item.behind;
+                    out.push(hit);
+                }
+            };
+            match block {
+                CanvasBlock::Paragraph(p) => visit(p),
+                CanvasBlock::Table(t) => cells(t, &mut visit),
+            }
+        }
+        for (z, hit) in out.iter_mut().enumerate() {
+            hit.z_order = z;
+        }
+        out
+    }
+    pub fn hit_test_object(
+        &self,
+        x: i32,
+        y: i32,
+        include_behind: bool,
+    ) -> Option<RenderedObjectHit> {
+        self.rendered_objects()
+            .into_iter()
+            .rev()
+            .find(|hit| hit.contains(x, y, include_behind))
     }
 }
 
