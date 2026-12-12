@@ -33,7 +33,7 @@ pub struct MergeParams {
     pub pdf: bool,
     /// Write the PDFs alone, without the merged documents.
     pub pdf_only: bool,
-    /// How the PDFs print tracked changes: `none`, `simple` or `all`. Goes with `pdf`.
+    /// How the PDFs print tracked changes: `none`, `simple`, `all` or `original`. Goes with `pdf`.
     pub markup: Option<String>,
 }
 

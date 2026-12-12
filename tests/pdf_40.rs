@@ -357,6 +357,7 @@ fn painted_paths(contents: &str) -> usize {
 
 fn header_footer(kind: HeaderFooterKind, section: usize) -> HeaderFooterParams {
     HeaderFooterParams {
+        edits: None,
         section_index: Some(section),
         kind,
         slot: HeaderFooterSlot::Default,
@@ -387,6 +388,7 @@ fn rich_doc(dir: &Path) -> PathBuf {
         ops::header_footer(&doc, None, footer).unwrap();
     }
     let note = NoteEditParams {
+        edits: None,
         action: "add".to_string(),
         kind: bitefoundry_docx::NoteKind::Footnote,
         target: Some("/body/p[1]".to_string()),

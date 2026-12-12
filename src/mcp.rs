@@ -1,14 +1,4 @@
-//! MCP tools (`docx_outline`, `docx_stats`, `docx_get`, `docx_diff`, `docx_revisions_list`,
-//! `docx_comments_list`, `docx_fill`, `docx_new`, `docx_set_paragraph`, `docx_table_edit`,
-//! `docx_image_insert`, `docx_compare`, `docx_revisions_review`, `docx_comments_edit`,
-//! `docx_notes_list`, `docx_styles_list`, `docx_page_setup`, `docx_header_footer`,
-//! `docx_notes_edit`, `docx_export_pdf`, `docx_sanitize`, `docx_export_md`, `docx_export_rtf`,
-//! `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`, `docx_fields_list`,
-//! `docx_merge`, `docx_toc_update`, `docx_sdt_list`, `docx_watermark_get`, `docx_sdt_set`,
-//! `docx_watermark_set`, `docx_textboxes_list`, `docx_equations_list`, `docx_columns_set`, `docx_textbox_set`,
-//! `docx_equation_edit`, `docx_render_pages`, `docx_insert_paragraph`, `docx_delete_block`, `docx_batch`,
-//! `docx_toc_insert`, `docx_sdt_insert`, `docx_charts_list`)
-//! over stdio and HTTP `/mcp`.
+//! Read and write tools shared by the stdio and HTTP MCP transports.
 
 use std::path::{Path, PathBuf};
 
@@ -23,10 +13,9 @@ use serde_json::{json, Value};
 use crate::merge_cli::MergeParams;
 use crate::ops::{
     self, BatchParams, ColumnsParams, CommentEditParams, DeleteBlockParams, EquationEditParams,
-    Forced, HeaderFooterParams, InsertImageParams, InsertParagraphParams, NoteEditParams,
-    PageSetupParams, PathScope, ResizeImageParams, ReviewRevisionsParams, SanitizeParams,
-    SdtInsertParams, SdtSetParams, SetParagraphParams, TableEditParams, TextboxSetParams,
-    TocInsertParams, WatermarkParams,
+    InsertImageParams, InsertParagraphParams, PageSetupParams, PathScope, ResizeImageParams,
+    ReviewRevisionsParams, SanitizeParams, SdtInsertParams, SdtSetParams, SetParagraphParams,
+    TableEditParams, TextboxSetParams, TocInsertParams, WatermarkParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
@@ -53,13 +42,252 @@ fn merged(mut first: Value, second: Value) -> Value {
     first
 }
 
+fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
+    let string = json!({"type":"string"});
+    let integer = json!({"type":"integer"});
+    let boolean = json!({"type":"boolean"});
+    let strings = json!({"type":"array","items":string});
+    let spacing = schema(
+        json!({"before_twips":integer,"after_twips":integer,"line":integer,"line_rule":string}),
+        &[],
+    );
+    let indent = schema(
+        json!({"left_twips":integer,"right_twips":integer,"first_line_twips":integer,"hanging_twips":integer}),
+        &[],
+    );
+    let para = schema(
+        json!({"align":string,"spacing":spacing,"indent":indent,"keep_next":boolean,"keep_lines":boolean,"page_break_before":boolean,"heading_level":integer}),
+        &[],
+    );
+    let mut run = schema(runs["items"]["properties"].clone(), &[]);
+    run["properties"].as_object_mut().unwrap().remove("text");
+    let mut props = json!({"author": string, "clear_author": boolean});
+    for name in [
+        "title",
+        "creator",
+        "subject",
+        "description",
+        "keywords",
+        "last_modified_by",
+        "category",
+        "content_status",
+        "created",
+        "modified",
+        "revision",
+    ] {
+        props[name] = string.clone();
+        props[format!("clear_{name}")] = boolean.clone();
+    }
+    let series = schema(json!({"name":string,"values":strings}), &["values"]);
+    let write = |name: &str, description: &str, fields: Value, required: &[&str]| {
+        McpToolDef::write(
+            name,
+            description,
+            schema(merged(save.clone(), fields), required),
+        )
+    };
+    vec![
+        write(
+            "docx_style_upsert",
+            "Create or update a paragraph or character style. run_props uses run formatting without text.",
+            json!({
+                "style_id":string,
+                "name":string,
+                "is_character":boolean,
+                "based_on":string,
+                "next":string,
+                "is_default":boolean,
+                "quick_format":boolean,
+                "para_props":para,
+                "run_props":run
+            }),
+            &["path","style_id"],
+        ),
+        write(
+            "docx_doc_defaults",
+            "Change the default run and paragraph formatting.",
+            json!({
+                "font":string,
+                "east_asia_font":string,
+                "font_size_half_pt":integer,
+                "color":string,
+                "spacing":spacing,
+                "align":string
+            }),
+            &["path"],
+        ),
+        write(
+            "docx_properties_set",
+            "Patch core properties. creator is the author. Use clear_title, clear_creator, etc. to remove individual fields.",
+            props,
+            &["path"],
+        ),
+        write(
+            "docx_track_revisions_set",
+            "Set the saved document's track revisions preference.",
+            json!({"enabled":boolean}),
+            &["path","enabled"],
+        ),
+        write(
+            "docx_protection_set",
+            "Set passwordless document protection or clear it with clear or kind none. Changing existing protection needs force_unprotect.",
+            json!({
+                "kind":{"type":"string","enum":["none","read_only","comments","tracked_changes","forms"]},
+                "clear":boolean,
+                "enforced":boolean,
+                "formatting":boolean
+            }),
+            &["path"],
+        ),
+        write(
+            "docx_bookmark_edit",
+            "Add a bookmark at start_path or delete by name. Offsets count Unicode characters.",
+            json!({
+                "action":{"type":"string","enum":["add","delete"]},
+                "name":string,
+                "start_path":string,
+                "start_char":integer,
+                "end_path":string,
+                "end_char":integer
+            }),
+            &["path","action","name"],
+        ),
+        write(
+            "docx_field_insert",
+            "Insert a field in a paragraph at a Unicode character offset.",
+            json!({"target":string,"instruction":string,"at_char":integer,"cached_result":string}),
+            &["path","target","instruction"],
+        ),
+        write(
+            "docx_fields_update",
+            "Refresh cached results of supported fields and return the updated count.",
+            json!({}),
+            &["path"],
+        ),
+        write(
+            "docx_chart_update",
+            "Update the chart cache and optionally replace its embedded workbook.",
+            json!({
+                "target":string,
+                "title":string,
+                "categories":strings,
+                "series":{"type":"array",
+                "items":series},
+                "xlsx_path":string
+            }),
+            &["path","target"],
+        ),
+        write(
+            "docx_chart_delete",
+            "Delete one chart by its target.",
+            json!({"target":string}),
+            &["path","target"],
+        ),
+    ]
+}
+
+/// Derive each tagged step from its tool, excluding the document and save options.
+/// Both stories and the main body accept the same wire format.
+fn ordered_steps(tools: &[McpToolDef]) -> Value {
+    let mut variants = Vec::new();
+    let mut fields = json!({});
+    let mut names = Vec::new();
+    for (op, tool, required) in [
+        ("set_paragraph", "docx_set_paragraph", &["target"][..]),
+        ("insert_paragraph", "docx_insert_paragraph", &[]),
+        ("delete_block", "docx_delete_block", &["target"]),
+        ("table", "docx_table_edit", &["action"]),
+        ("insert_image", "docx_image_insert", &["image_path"]),
+        (
+            "insert_inline_image",
+            "docx_image_insert",
+            &["target", "image_path"],
+        ),
+        (
+            "replace_image",
+            "docx_image_insert",
+            &["target", "image_path"],
+        ),
+        (
+            "resize_image",
+            "docx_image_insert",
+            &["target", "width_mm", "height_mm"],
+        ),
+        ("delete_image", "docx_image_insert", &["target"]),
+        (
+            "insert_field",
+            "docx_field_insert",
+            &["target", "instruction"],
+        ),
+        ("update_chart", "docx_chart_update", &["target"]),
+        ("delete_chart", "docx_chart_delete", &["target"]),
+        (
+            "add_bookmark",
+            "docx_bookmark_edit",
+            &["name", "start_path"],
+        ),
+        ("delete_bookmark", "docx_bookmark_edit", &["name"]),
+    ] {
+        let def = tools.iter().find(|t| t.name == tool).expect("batch tool");
+        let mut props = def.input_schema["properties"].clone();
+        props.as_object_mut().unwrap().retain(|key, _| {
+            let key = key.as_str();
+            if matches!(
+                key,
+                "path"
+                    | "output_path"
+                    | "author"
+                    | "force_unprotect"
+                    | "strip_signatures"
+                    | "track_changes"
+            ) {
+                return false;
+            }
+            match op {
+                "insert_image" => matches!(
+                    key,
+                    "image_path" | "after" | "width_mm" | "height_mm" | "alt_name"
+                ),
+                "insert_inline_image" => matches!(
+                    key,
+                    "image_path" | "target" | "at_char" | "width_mm" | "height_mm" | "alt_name"
+                ),
+                "replace_image" => {
+                    matches!(key, "image_path" | "target" | "drawing_index" | "alt_name")
+                }
+                "resize_image" => {
+                    matches!(key, "target" | "drawing_index" | "width_mm" | "height_mm")
+                }
+                "delete_image" => matches!(key, "target" | "drawing_index"),
+                "add_bookmark" => key != "action",
+                "delete_bookmark" => key == "name",
+                _ => true,
+            }
+        });
+        for key in props.as_object().unwrap().keys() {
+            fields[key] = if key == "runs" {
+                props[key].clone()
+            } else {
+                json!({})
+            };
+        }
+        props["op"] = json!({"const":op});
+        names.push(op);
+        variants.push(schema(props, &[&["op"], required].concat()));
+    }
+    fields["op"] = json!({"type":"string","enum":names});
+    let mut item = schema(fields, &["op"]);
+    item["oneOf"] = json!(variants);
+    json!({"type":"array","items":item})
+}
+
 impl DocxMcp {
     pub fn new(scope: PathScope) -> Self {
         let path = json!({ "type": "string", "description": "Path to a .docx or .docm document" });
         let output_path =
             json!({ "type": "string", "description": "Save a copy here instead of in place" });
         let author = json!({ "type": "string", "description": "Tracked-change author (default: OS user name)" });
-        let markup = json!({ "type": "string", "enum": ["none", "simple", "all"], "default": "none", "description": "Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all also marks insertions and deletions" });
+        let markup = json!({ "type": "string", "enum": ["none", "simple", "all", "original"], "default": "none", "description": "Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all marks insertions and deletions, original shows pre-edit text" });
         let strip_signatures = json!({
             "type": "boolean",
             "default": false,
@@ -93,6 +321,7 @@ impl DocxMcp {
                     "italic": { "type": "boolean", "default": false },
                     "underline": { "type": "boolean", "default": false },
                     "strike": { "type": "boolean", "default": false },
+                    "double_strike":{"type":"boolean"},"underline_style":{"type":"string"},"letter_spacing_twips":{"type":"integer"},"east_asia_font":{"type":"string"},"char_style":{"type":"string"},
                     "font": { "type": "string", "description": "Font family name" },
                     "size_pt": { "type": "number", "description": "Font size in points" },
                     "color": { "type": "string", "description": "Text color as RRGGBB" },
@@ -145,11 +374,67 @@ impl DocxMcp {
             "force_unprotect": force_unprotect,
             "runs": runs
         });
-        let tools = vec![
+        let string = json!({"type":"string"});
+        let integer = json!({"type":"integer"});
+        let boolean = json!({"type":"boolean"});
+        let margins = schema(
+            json!({"top":integer,"bottom":integer,"left":integer,"right":integer}),
+            &[],
+        );
+        let look = schema(
+            json!({"first_row":boolean,"last_row":boolean,"first_column":boolean,"last_column":boolean,"no_h_band":boolean,"no_v_band":boolean}),
+            &[],
+        );
+        let height = schema(
+            json!({"val_twips":integer,"rule":{"type":"string","enum":["auto","at_least","exact"]}}),
+            &["val_twips"],
+        );
+        let borders = schema(
+            json!({"top":border,"bottom":border,"left":border,"right":border,"inside_h":border,"inside_v":border}),
+            &[],
+        );
+        let table_props = json!({
+            "align":string,
+            "indent_dxa":integer,
+            "look":look,
+            "tbl_style":string,
+            "cell_margins":margins,
+            "layout_fixed":boolean,
+            "borders":borders,
+            "margins":margins,
+            "clear_margins":boolean,
+            "text_direction":{"type":"string","enum":["lr_tb","tb_rl","bt_lr"]},
+            "clear_text_direction":boolean,
+            "no_wrap":boolean,
+            "height":height,
+            "clear_height":boolean
+        });
+        let page_borders = schema(
+            json!({"top":border,"bottom":border,"left":border,"right":border,"offset_from":string,"display":string,"z_order":string,"space_pt":integer}),
+            &[],
+        );
+        let line_numbering = schema(
+            json!({"count_by":integer,"start":integer,"distance_twips":integer,"restart":string}),
+            &[],
+        );
+        let decorations = json!({
+            "after":string,
+            "break_type":{"type":"string","enum":["next_page","next_column","continuous","odd_page","even_page"]},
+            "delete_section_break":boolean,
+            "page_borders":page_borders,
+            "clear_page_borders":boolean,
+            "page_background":string,
+            "clear_page_background":boolean,
+            "vertical_align":string,
+            "clear_vertical_align":boolean,
+            "line_numbering":line_numbering,
+            "clear_line_numbering":boolean
+        });
+        let mut tools = vec![
             McpToolDef::read_only(
                 "docx_outline",
-                "Document summary: headings with paths, paragraph/table/revision/comment counts, digital-signature flag and, on a protected document, protection (kind, enforced, formatting)",
-                path_only(),
+                "Document summary: headings with paths, paragraph/table/revision/comment counts, digital-signature flag and, on a protected document, protection (kind, enforced, formatting). include_properties adds metadata, track_revisions and floating anchors.",
+                schema(json!({"path":path,"include_properties":boolean}),&["path"]),
             ),
             McpToolDef::read_only(
                 "docx_get",
@@ -162,6 +447,7 @@ impl DocxMcp {
                             "default": ops::DEFAULT_TARGET,
                             "description": "\"/body\", \"/body/p[2]\", \"/body/tbl[1]\", \"/body/tbl[1]/tr[1]/tc[2]\" or \"/body/tbl[1]/tr[1]/tc[2]/p[1]\" (1-based)"
                         },
+                        "include_table_format":boolean,
                         "format": { "type": "string", "enum": ["json", "annotated_md"], "default": "json" }
                     }),
                     &["path"],
@@ -200,8 +486,8 @@ impl DocxMcp {
             ),
             McpToolDef::read_only(
                 "docx_styles_list",
-                "Paragraph styles: id (the value docx_set_paragraph style takes), name, heading level, resolved font, size, color, bold, italic, alignment and which one is the default",
-                path_only(),
+                "Paragraph styles: id (the value docx_set_paragraph style takes), name, heading level, resolved font, size, color, bold, italic, alignment and which one is the default. detail adds character styles and document defaults.",
+                schema(json!({"path":path,"detail":boolean}),&["path"]),
             ),
             McpToolDef::read_only(
                 "docx_export_md",
@@ -252,6 +538,8 @@ impl DocxMcp {
                     "limit": { "type": "integer", "minimum": 0, "default": 20 }
                 }), &["query"]),
             ),
+            McpToolDef::read_only("docx_bookmarks_list","List named bookmarks and their ranges.",path_only()),
+            McpToolDef::read_only("docx_page_setup_get","Read sections, page decorations and background.",path_only()),
             McpToolDef::write(
                 "docx_fill",
                 "Replace {{key}} placeholders (including ones split across runs) and save to output_path, which must differ from path. Fails without writing if a placeholder crosses a tracked change, field, hyperlink or similar boundary. Returns each replacement's path and keys with no placeholder",
@@ -301,10 +589,12 @@ impl DocxMcp {
                         "italic": { "type": "boolean", "default": false },
                         "underline": { "type": "boolean", "default": false },
                         "strike": { "type": "boolean", "default": false },
+                        "double_strike":{"type":"boolean"},"underline_style":{"type":"string"},"letter_spacing_twips":{"type":"integer"},"east_asia_font":{"type":"string"},"char_style":{"type":"string"},
                         "hyperlink": { "type": "string", "description": "Make the new text a link to this URL or #bookmark" },
                         "align": { "type": "string", "enum": ["left", "center", "right", "justify"] },
                         "page_break_before": { "type": "boolean", "description": "Start the paragraph on a new page; false removes the break" },
-                        "list": { "type": "string", "enum": ["bullet", "decimal", "ganada", "none"], "description": "Make the paragraph a list item; none takes it out of its list" },
+                        "list": { "type": "string", "enum": ["bullet", "decimal", "ganada", "lower_letter","upper_letter","lower_roman","upper_roman","chosung","korean_counting","decimal_enclosed_circle", "none"], "description": "Make the paragraph a list item; none takes it out of its list" },
+                        "list_start":{"type":"integer","minimum":0},
                         "list_level": { "type": "integer", "minimum": 0, "maximum": 8, "description": "0-based nesting level inside list" },
                         "list_num_id": { "type": "integer", "description": "Continue the list with this num_id instead of starting a new one" },
                         "highlight": { "type": "string", "description": "Highlight color name, e.g. yellow, green, cyan, magenta" },
@@ -322,13 +612,13 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_table_edit",
-                "Insert a table, add / delete one row or column, style one cell, merge / split cells, set the width of an existing table and its columns, or set whether a row stays on one page or repeats as a header, and save in place, or to output_path when given. Row and column numbers are 1-based. Returns the paths it created. delete_row with track_changes marks the row deleted as a tracked change instead of removing it; no other action is tracked. Adding or deleting rows and columns fails without writing on a table with merged cells; every action fails on a digitally signed document unless strip_signatures is true",
+                "Insert a table, add / delete one row or column, style one cell, merge / split cells, set the width of an existing table and its columns, or set whether a row stays on one page or repeats as a header, and save in place, or to output_path when given. Row and column numbers are 1-based. Returns the paths it created. set_props accepts table formatting and widths together. delete_row with track_changes marks the row deleted as a tracked change instead of removing it; no other action is tracked. Column edits support merged tables. Every action fails on a digitally signed document unless strip_signatures is true",
                 schema(
-                    json!({
+                    merged(json!({
                         "path": path,
                         "action": {
                             "type": "string",
-                            "enum": ["insert_table", "add_row", "delete_row", "add_col", "delete_col", "style_cell", "merge", "split", "set_widths", "row_props"]
+                            "enum": ["insert_table", "add_row", "delete_row", "add_col", "delete_col", "style_cell", "merge", "split", "set_widths", "row_props","set_props"]
                         },
                         "target": {
                             "type": "string",
@@ -377,20 +667,21 @@ impl DocxMcp {
                         "strip_signatures": strip_signatures,
                         "force_unprotect": force_unprotect,
                         "output_path": output_path
-                    }),
+                    }),table_props),
                     &["path", "action"],
                 ),
             ),
             McpToolDef::write(
                 "docx_image_insert",
-                "Insert an image file (PNG, JPEG, ...) as an inline picture, or with action \"resize\" resize the image drawing_index of paragraph target, and save in place, or to output_path when given. Insert returns the path it created. Fails without writing on a digitally signed document unless strip_signatures is true",
+                "Insert a PNG, JPEG or GIF after a block (insert) or at at_char inside target (inline). replace and resize use the zero-based drawing_index in target. Save in place or to output_path. Fails without writing on a digitally signed document unless strip_signatures is true",
                 schema(
                     json!({
                         "path": path,
-                        "action": { "type": "string", "enum": ["insert", "resize"], "default": "insert" },
-                        "image_path": { "type": "string", "description": "insert: image file to insert (required)" },
-                        "target": { "type": "string", "description": "resize: paragraph that holds the image, e.g. \"/body/p[2]\" (required)" },
-                        "drawing_index": { "type": "integer", "minimum": 0, "default": 0, "description": "resize: 0-based image in target" },
+                        "action": { "type": "string", "enum": ["insert", "resize", "inline", "replace"], "default": "insert" },
+                        "at_char":integer,
+                        "image_path": { "type": "string", "description": "Image file for insert, inline or replace" },
+                        "target": { "type": "string", "description": "inline / replace / resize: paragraph that holds the image, e.g. \"/body/p[2]\" (required)" },
+                        "drawing_index": { "type": "integer", "minimum": 0, "default": 0, "description": "replace / resize: 0-based image in target" },
                         "height_mm": { "type": "number", "description": "resize: new height in millimetres; with only width_mm or height_mm the other keeps the aspect ratio" },
                         "after": {
                             "type": "string",
@@ -413,7 +704,7 @@ impl DocxMcp {
                 "docx_page_setup",
                 "Change the paper, orientation, margins, first-page header and page numbering of one section and save in place, or to output_path when given. Only the given properties change",
                 schema(
-                    json!({
+                    merged(json!({
                         "path": path,
                         "section_index": { "type": "integer", "minimum": 0, "description": "0-based section (default: the last one)" },
                         "paper": { "type": "string", "enum": ["a4", "letter", "a5", "legal"] },
@@ -433,13 +724,13 @@ impl DocxMcp {
                         "strip_signatures": strip_signatures,
                         "force_unprotect": force_unprotect,
                         "output_path": output_path
-                    }),
+                    }),decorations),
                     &["path"],
                 ),
             ),
             McpToolDef::write(
                 "docx_header_footer",
-                "Set one header or footer of a section to text and / or page numbers, clear it, or make it inherit the section before, and save in place, or to output_path when given. Pass exactly one of text / page_numbers, clear and inherit",
+                "Set one header or footer of a section to text and / or page numbers, clear it, or make it inherit the section before, and save in place, or to output_path when given. Pass text / page_numbers, clear, inherit, or ordered edits using /hdr or /ftr paths",
                 schema(
                     json!({
                         "path": path,
@@ -460,7 +751,7 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_notes_edit",
-                "Add a footnote or endnote referred to from a paragraph, replace the text of one, or delete one with its reference, and save in place, or to output_path when given",
+                "Add a footnote or endnote referred to from a paragraph, edit text or apply ordered edits at /footnote or /endnote paths, or delete one with its reference, and save in place, or to output_path when given",
                 schema(
                     json!({
                         "path": path,
@@ -525,7 +816,7 @@ impl DocxMcp {
                 schema(
                     json!({
                         "path": path,
-                        "action": { "type": "string", "enum": ["add", "reply", "resolve", "delete"] },
+                        "action": { "type": "string", "enum": ["add", "reply", "edit", "resolve", "delete"] },
                         "target": { "type": "string", "description": "add: paragraph to comment on, e.g. \"/body/p[2]\"" },
                         "text": { "type": "string", "description": "add / reply: comment text" },
                         "start_char": { "type": "integer", "minimum": 0, "description": "add: 0-based character where the commented range starts (default: paragraph start)" },
@@ -615,7 +906,7 @@ impl DocxMcp {
                         "strict_missing": { "type": "boolean", "default": true, "description": "Refuse the batch when a record lacks a value the template asks for; false leaves that field empty" },
                         "pdf": { "type": "boolean", "default": false, "description": "Also write each merged document as a PDF beside it" },
                         "pdf_only": { "type": "boolean", "default": false, "description": "Write only the PDFs, without the merged documents" },
-                        "markup": { "type": "string", "enum": ["none", "simple", "all"], "description": "Only with pdf or pdf_only: tracked changes in the PDFs, none (when absent) as if every change was accepted, simple with a bar beside each changed paragraph, all with insertions and deletions marked too" },
+                        "markup": { "type": "string", "enum": ["none", "simple", "all", "original"], "description": "Only with pdf or pdf_only: tracked changes in the PDFs, none (when absent) as if every change was accepted, simple with a bar beside each changed paragraph, all with insertions and deletions marked, original with pre-edit text" },
                         "force_unprotect": force_unprotect,
                         "strip_signatures": strip_signatures
                     }),
@@ -694,26 +985,29 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_textbox_set",
-                "Replace the text of one text box with paragraphs, in its DrawingML and its VML copy alike, and save in place, or to output_path when given. The shape around the text and the formatting of its first paragraph are kept",
+                "Insert a floating text box at target (width_mm and height_mm), delete it, or replace the text of one text box with paragraphs, in its DrawingML and its VML copy alike, and save in place, or to output_path when given. The shape around the text and the formatting of its first paragraph are kept",
                 schema(
                     json!({
                         "path": path,
                         "target": { "type": "string", "description": "target from docx_textboxes_list such as \"/body/p[2]/txbx[1]\"" },
+                        "action":{"type":"string","enum":["insert","set","delete"]},
+ "width_mm":{"type":"number"},"height_mm":{"type":"number"},"x_mm":{"type":"number"},"y_mm":{"type":"number"},
+ "wrap":{"type":"string","enum":["none","top_and_bottom","square","tight","through","behind_text"]},"wrap_side":string,"fill_color":string,"border_color":string,
                         "paragraphs": { "type": "array", "items": { "type": "string" }, "description": "Text of each paragraph" },
                         "output_path": output_path,
                         "force_unprotect": force_unprotect,
                         "strip_signatures": strip_signatures
                     }),
-                    &["path", "target", "paragraphs"],
+                    &["path", "target"],
                 ),
             ),
             McpToolDef::write(
                 "docx_equation_edit",
-                "Add an equation at the end of a paragraph (action: insert, target: the paragraph path) or replace one (action: set, target: the equation's target from docx_equations_list), and save in place, or to output_path when given. latex takes letters, digits, operators, Greek letters and common symbols, \\frac, ^, _, \\sqrt, \\sum, \\int and \\prod with limits, \\left ... \\right and the matrix, pmatrix and bmatrix environments",
+                "Delete an equation (action: delete, target only). Add an equation at the end of a paragraph (action: insert, target: the paragraph path) or replace one (action: set, target: the equation's target from docx_equations_list), and save in place, or to output_path when given. latex takes letters, digits, operators, Greek letters and common symbols, \\frac, ^, _, \\sqrt, \\sum, \\int and \\prod with limits, \\left ... \\right and the matrix, pmatrix and bmatrix environments",
                 schema(
                     json!({
                         "path": path,
-                        "action": { "type": "string", "enum": ["insert", "set"] },
+                        "action": { "type": "string", "enum": ["insert", "set","delete"] },
                         "target": { "type": "string", "description": "insert: paragraph path such as \"/body/p[2]\"; set: equation target such as \"/body/p[2]/math[1]\"" },
                         "latex": { "type": "string", "description": "The equation, e.g. \"x = \\\\frac{a + b}{c}\"" },
                         "display": { "type": "boolean", "default": false, "description": "insert only: set the equation on a line of its own" },
@@ -721,7 +1015,7 @@ impl DocxMcp {
                         "force_unprotect": force_unprotect,
                         "strip_signatures": strip_signatures
                     }),
-                    &["path", "action", "target", "latex"],
+                    &["path", "action", "target"],
                 ),
             ),
             McpToolDef::write(
@@ -753,6 +1047,7 @@ impl DocxMcp {
                         "italic": { "type": "boolean", "default": false },
                         "underline": { "type": "boolean", "default": false },
                         "strike": { "type": "boolean", "default": false },
+                        "double_strike":{"type":"boolean"},"underline_style":{"type":"string"},"letter_spacing_twips":{"type":"integer"},"east_asia_font":{"type":"string"},"char_style":{"type":"string"},
                         "hyperlink": { "type": "string", "description": "Make the text a link to this URL or #bookmark" },
                         "highlight": { "type": "string", "description": "Highlight color name, e.g. yellow" },
                         "vert_align": { "type": "string", "enum": ["baseline", "superscript", "subscript"] },
@@ -762,7 +1057,8 @@ impl DocxMcp {
                         "heading_level": { "type": "integer", "minimum": 1, "maximum": 9, "description": "Make it a heading of this level" },
                         "align": { "type": "string", "enum": ["left", "center", "right", "justify"] },
                         "style": { "type": "string", "description": "Paragraph style: an id or name from docx_styles_list, or a built-in such as Quote" },
-                        "list": { "type": "string", "enum": ["bullet", "decimal", "ganada"], "description": "Make the paragraph a list item" },
+                        "list": { "type": "string", "enum": ["bullet", "decimal", "ganada", "lower_letter","upper_letter","lower_roman","upper_roman","chosung","korean_counting","decimal_enclosed_circle"], "description": "Make the paragraph a list item" },
+                        "list_start":{"type":"integer","minimum":0},
                         "list_level": { "type": "integer", "minimum": 0, "maximum": 8, "description": "0-based nesting level inside list" },
                         "list_num_id": { "type": "integer", "description": "Continue the list with this num_id instead of starting a new one" },
                         "track_changes": { "type": "boolean", "default": false },
@@ -792,21 +1088,11 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_batch",
-                "Apply several edits in order and save once, in place or to output_path when given: all of them, or none when one fails (the error names it as ops[i]). Each item of ops is {\"op\": ...} plus that edit's own arguments: set_paragraph takes those of docx_set_paragraph, insert_paragraph those of docx_insert_paragraph, delete_block target, table those of docx_table_edit. path, output_path, track_changes, author, strip_signatures and force_unprotect go here once, not inside an op. An op's paths are those of the document as the ops before it left it; created_paths lists the new blocks in order. With track_changes, deleted paragraphs, rows and tables stay in the XML until accepted, so later ops address them at the same paths: two delete_row ops with at 2 mark row 2 once",
+                "Apply several edits in order and save once, in place or to output_path when given: all of them, or none when one fails (the error names it as ops[i]). Each item of ops is {\"op\": ...} plus that edit's own arguments: set_paragraph takes those of docx_set_paragraph, insert_paragraph those of docx_insert_paragraph, delete_block target, table those of docx_table_edit. Use insert_inline_image or replace_image with image_path and target, or update_chart with optional xlsx_path. path, output_path, track_changes, author, strip_signatures and force_unprotect go here once, not inside an op. An op's paths are those of the document as the ops before it left it; created_paths lists the new blocks in order. With track_changes, deleted paragraphs, rows and tables stay in the XML until accepted, so later ops address them at the same paths: two delete_row ops with at 2 mark row 2 once",
                 schema(
                     json!({
                         "path": path,
-                        "ops": {
-                            "type": "array",
-                            "description": "e.g. [{\"op\":\"insert_paragraph\",\"after\":\"/body/p[1]\",\"text\":\"New\",\"list\":\"bullet\"},{\"op\":\"table\",\"action\":\"add_row\",\"target\":\"/body/tbl[1]\",\"cells\":[\"a\",\"b\"]},{\"op\":\"delete_block\",\"target\":\"/body/p[4]\"}]",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "op": { "type": "string", "enum": ["set_paragraph", "insert_paragraph", "delete_block", "table"] }
-                                },
-                                "required": ["op"]
-                            }
-                        },
+                        "ops": {"type":"array"},
                         "track_changes": { "type": "boolean", "default": false, "description": "Track paragraph text and formatting (pPrChange / rPrChange), paragraph insertions and deletions, table delete_row and whole-table deletion (trPr/del) by author. Other table actions (delete_col, add_row, merge, style_cell, ...) apply directly" },
                         "author": author,
                         "strip_signatures": strip_signatures,
@@ -874,6 +1160,16 @@ impl DocxMcp {
                 ),
             ),
         ];
+        tools.extend(authoring_tools(json!({"path":path,"output_path":output_path,"force_unprotect":force_unprotect,"strip_signatures":strip_signatures}),&runs));
+        let steps = ordered_steps(&tools);
+        for tool in &mut tools {
+            let key = match tool.name.as_str() {
+                "docx_batch" => "ops",
+                "docx_header_footer" | "docx_notes_edit" => "edits",
+                _ => continue,
+            };
+            tool.input_schema["properties"][key] = steps.clone();
+        }
         Self { scope, tools }
     }
 
@@ -899,6 +1195,15 @@ fn params<T: DeserializeOwned>(raw: &Value) -> Result<T, McpError> {
     serde_json::from_value(raw.clone()).map_err(|e| McpError::invalid_params(e.to_string()))
 }
 
+fn edit_params<T: DeserializeOwned>(raw: &Value) -> Result<T, McpError> {
+    let mut fields = raw.clone();
+    if let Some(object) = fields.as_object_mut() {
+        object.remove("path");
+        object.remove("output_path");
+    }
+    serde_json::from_value(fields).map_err(|e| McpError::invalid_params(e.to_string()))
+}
+
 impl McpHandler for DocxMcp {
     fn tools(&self) -> &[McpToolDef] {
         &self.tools
@@ -911,9 +1216,18 @@ impl McpHandler for DocxMcp {
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
         Box::pin(async move {
             let args = Args::new(&raw)?;
+            // Use the same keys for discovery and execution on both transports.
+            let tool = self
+                .tools
+                .iter()
+                .find(|t| t.name == name)
+                .ok_or_else(|| McpError::unknown_tool(name))?;
+            let properties = tool.input_schema["properties"]
+                .as_object()
+                .expect("tool properties");
+            args.reject_unknown(&properties.keys().map(String::as_str).collect::<Vec<_>>())?;
             match name {
                 "docx_search" => {
-                    args.reject_unknown(&["query", "dir", "limit"])?;
                     let query = raw["query"]
                         .as_str()
                         .ok_or_else(|| McpError::invalid_params("query must be a string"))?;
@@ -926,15 +1240,85 @@ impl McpHandler for DocxMcp {
                     .map_err(op_error)?;
                     ToolCallOutput::json_structured(&json!({"hits":hits}))
                 }
+                "docx_bookmarks_list" | "docx_page_setup_get" => {
+                    let path = self.path(&args.required_str("path")?)?;
+                    if name == "docx_bookmarks_list" {
+                        let bookmarks = ops::bookmarks(&path).map_err(op_error)?;
+                        ToolCallOutput::json_structured(&json!({"bookmarks":bookmarks}))
+                    } else {
+                        ToolCallOutput::json_structured(
+                            &ops::page_setup_get(&path).map_err(op_error)?,
+                        )
+                    }
+                }
+                "docx_style_upsert"
+                | "docx_doc_defaults"
+                | "docx_properties_set"
+                | "docx_track_revisions_set"
+                | "docx_protection_set"
+                | "docx_bookmark_edit"
+                | "docx_field_insert"
+                | "docx_fields_update"
+                | "docx_chart_update"
+                | "docx_chart_delete" => {
+                    let path = self.path(&args.required_str("path")?)?;
+                    let output = self.output(&args)?;
+                    let out = output.as_deref();
+                    match name {
+                        "docx_style_upsert" => ToolCallOutput::json_structured(
+                            &ops::style_upsert(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                        ),
+                        "docx_doc_defaults" => ToolCallOutput::json_structured(
+                            &ops::doc_defaults(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                        ),
+                        "docx_properties_set" => ToolCallOutput::json_structured(
+                            &ops::properties_set(&path, out, edit_params(&raw)?)
+                                .map_err(op_error)?,
+                        ),
+                        "docx_track_revisions_set" => ToolCallOutput::json_structured(
+                            &ops::track_revisions_set(&path, out, edit_params(&raw)?)
+                                .map_err(op_error)?,
+                        ),
+                        "docx_protection_set" => ToolCallOutput::json_structured(
+                            &ops::protection_set(&path, out, edit_params(&raw)?)
+                                .map_err(op_error)?,
+                        ),
+                        "docx_bookmark_edit" => ToolCallOutput::json_structured(
+                            &ops::bookmark_edit(&path, out, edit_params(&raw)?)
+                                .map_err(op_error)?,
+                        ),
+                        "docx_field_insert" => ToolCallOutput::json_structured(
+                            &ops::field_insert(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                        ),
+                        "docx_fields_update" => ToolCallOutput::json_structured(
+                            &ops::fields_update(&path, out, edit_params(&raw)?)
+                                .map_err(op_error)?,
+                        ),
+                        "docx_chart_update" => ToolCallOutput::json_structured(
+                            &ops::chart_update(&path, out, edit_params(&raw)?, &self.scope)
+                                .map_err(op_error)?,
+                        ),
+                        "docx_chart_delete" => ToolCallOutput::json_structured(
+                            &ops::chart_delete(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
                 "docx_outline"
                 | "docx_stats"
                 | "docx_revisions_list"
                 | "docx_comments_list"
                 | "docx_notes_list"
                 | "docx_styles_list" => {
-                    args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     match name {
+                        "docx_outline"
+                            if args.optional_bool("include_properties")?.unwrap_or(false) =>
+                        {
+                            let outline = ops::outline(&path).map_err(op_error)?;
+                            let props = ops::properties(&path).map_err(op_error)?;
+                            ToolCallOutput::json_structured(&merged(json!(outline), props))
+                        }
                         "docx_outline" => {
                             ToolCallOutput::json_structured(&ops::outline(&path).map_err(op_error)?)
                         }
@@ -949,6 +1333,11 @@ impl McpHandler for DocxMcp {
                             let notes = ops::notes_list(&path).map_err(op_error)?;
                             ToolCallOutput::json_structured(&json!({ "notes": notes }))
                         }
+                        "docx_styles_list" if args.optional_bool("detail")?.unwrap_or(false) => {
+                            ToolCallOutput::json_structured(
+                                &ops::styles_detail(&path).map_err(op_error)?,
+                            )
+                        }
                         "docx_styles_list" => {
                             let styles = ops::styles_list(&path).map_err(op_error)?;
                             ToolCallOutput::json_structured(&json!({ "styles": styles }))
@@ -960,11 +1349,17 @@ impl McpHandler for DocxMcp {
                     }
                 }
                 "docx_get" => {
-                    args.reject_unknown(&["path", "target", "format"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let target = args.optional_str("target")?;
                     let target = target.as_deref();
                     match args.optional_str("format")?.as_deref() {
+                        None | Some("json")
+                            if args.optional_bool("include_table_format")?.unwrap_or(false) =>
+                        {
+                            ToolCallOutput::json_structured(
+                                &ops::get_with_table_format(&path, target).map_err(op_error)?,
+                            )
+                        }
                         None | Some("json") => ToolCallOutput::json_structured(
                             &ops::get(&path, target).map_err(op_error)?,
                         ),
@@ -977,20 +1372,11 @@ impl McpHandler for DocxMcp {
                     }
                 }
                 "docx_diff" => {
-                    args.reject_unknown(&["old_path", "new_path"])?;
                     let old = self.path(&args.required_str("old_path")?)?;
                     let new = self.path(&args.required_str("new_path")?)?;
                     ToolCallOutput::json_structured(&ops::diff(&old, &new).map_err(op_error)?)
                 }
                 "docx_compare" => {
-                    args.reject_unknown(&[
-                        "old_path",
-                        "new_path",
-                        "output_path",
-                        "author",
-                        "strip_signatures",
-                        "force_unprotect",
-                    ])?;
                     let old = self.path(&args.required_str("old_path")?)?;
                     let new = self.path(&args.required_str("new_path")?)?;
                     let output = self.path(&args.required_str("output_path")?)?;
@@ -1003,14 +1389,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_revisions_review" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "action",
-                        "id",
-                        "strip_signatures",
-                        "force_unprotect",
-                        "output_path",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let params: ReviewRevisionsParams = serde_json::from_value(raw.clone())
@@ -1021,22 +1399,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_comments_edit" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "action",
-                        "target",
-                        "text",
-                        "start_char",
-                        "end_target",
-                        "end_char",
-                        "parent_id",
-                        "id",
-                        "resolved",
-                        "author",
-                        "strip_signatures",
-                        "force_unprotect",
-                        "output_path",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let params: CommentEditParams = serde_json::from_value(raw.clone())
@@ -1046,7 +1408,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_fill" => {
-                    args.reject_unknown(&["path", "output_path", "vars", "force_unprotect"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.path(&args.required_str("output_path")?)?;
                     let vars = args.get("vars").ok_or_else(|| {
@@ -1059,12 +1420,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_new" => {
-                    args.reject_unknown(&[
-                        "output_path",
-                        "from_template",
-                        "strip_signatures",
-                        "force_unprotect",
-                    ])?;
                     let output = self.path(&args.required_str("output_path")?)?;
                     let result = match args.optional_str("from_template")? {
                         Some(template) => ops::create_from_template(
@@ -1078,110 +1433,26 @@ impl McpHandler for DocxMcp {
                     ToolCallOutput::json_structured(&result.map_err(op_error)?)
                 }
                 "docx_set_paragraph" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "target",
-                        "text",
-                        "runs",
-                        "output_path",
-                        "font",
-                        "size_pt",
-                        "color",
-                        "bold",
-                        "italic",
-                        "underline",
-                        "strike",
-                        "hyperlink",
-                        "align",
-                        "page_break_before",
-                        "keep_next",
-                        "keep_lines",
-                        "widow_control",
-                        "list",
-                        "list_level",
-                        "list_num_id",
-                        "highlight",
-                        "vert_align",
-                        "space_before_pt",
-                        "space_after_pt",
-                        "line_spacing",
-                        "indent_left_pt",
-                        "track_changes",
-                        "author",
-                        "strip_signatures",
-                        "style",
-                        "shading",
-                        "clear_shading",
-                        "border_box",
-                        "borders",
-                        "clear_borders",
-                        "tabs",
-                        "clear_tabs",
-                        "run_shading",
-                        "caps",
-                        "small_caps",
-                        "force_unprotect",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = match args.optional_str("output_path")? {
                         Some(raw) => Some(self.path(&raw)?),
                         None => None,
                     };
-                    let params: SetParagraphParams = serde_json::from_value(raw.clone())
-                        .map_err(|e| McpError::invalid_params(e.to_string()))?;
+                    let params: SetParagraphParams = edit_params(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::set_paragraph(&path, output.as_deref(), params).map_err(op_error)?,
                     )
                 }
                 "docx_insert_paragraph" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "after",
-                        "text",
-                        "runs",
-                        "font",
-                        "size_pt",
-                        "color",
-                        "bold",
-                        "italic",
-                        "underline",
-                        "strike",
-                        "hyperlink",
-                        "highlight",
-                        "vert_align",
-                        "run_shading",
-                        "caps",
-                        "small_caps",
-                        "heading_level",
-                        "align",
-                        "style",
-                        "list",
-                        "list_level",
-                        "list_num_id",
-                        "track_changes",
-                        "author",
-                        "strip_signatures",
-                        "force_unprotect",
-                        "output_path",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
-                    let params: InsertParagraphParams = params(&raw)?;
+                    let params: InsertParagraphParams = edit_params(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::insert_paragraph(&path, output.as_deref(), params)
                             .map_err(op_error)?,
                     )
                 }
                 "docx_delete_block" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "target",
-                        "track_changes",
-                        "author",
-                        "strip_signatures",
-                        "force_unprotect",
-                        "output_path",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let params: DeleteBlockParams = params(&raw)?;
@@ -1190,33 +1461,15 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_batch" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "output_path",
-                        "ops",
-                        "track_changes",
-                        "author",
-                        "strip_signatures",
-                        "force_unprotect",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let params: BatchParams = params(&raw)?;
                     ToolCallOutput::json_structured(
-                        &ops::batch(&path, output.as_deref(), params).map_err(op_error)?,
+                        &ops::batch_scoped(&path, output.as_deref(), params, &self.scope)
+                            .map_err(op_error)?,
                     )
                 }
                 "docx_toc_insert" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "after",
-                        "min_level",
-                        "max_level",
-                        "use_hyperlinks",
-                        "output_path",
-                        "force_unprotect",
-                        "strip_signatures",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let params: TocInsertParams = params(&raw)?;
@@ -1225,27 +1478,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_sdt_insert" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "kind",
-                        "after",
-                        "in_paragraph",
-                        "at_char",
-                        "alias",
-                        "tag",
-                        "placeholder",
-                        "options",
-                        "date_format",
-                        "lock",
-                        "checked",
-                        "dropdown",
-                        "date",
-                        "display_text",
-                        "text",
-                        "output_path",
-                        "force_unprotect",
-                        "strip_signatures",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let params: SdtInsertParams = params(&raw)?;
@@ -1254,63 +1486,14 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_table_edit" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "action",
-                        "target",
-                        "cell_path",
-                        "shading",
-                        "clear_shading",
-                        "v_align",
-                        "clear_v_align",
-                        "border_color",
-                        "border_style",
-                        "start_row",
-                        "start_col",
-                        "end_row",
-                        "end_col",
-                        "row",
-                        "col",
-                        "after",
-                        "rows",
-                        "cols",
-                        "at",
-                        "cells",
-                        "width_mm",
-                        "width_pct",
-                        "col_widths_mm",
-                        "cant_split",
-                        "repeat_header",
-                        "track_changes",
-                        "author",
-                        "strip_signatures",
-                        "force_unprotect",
-                        "output_path",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
-                    let params: TableEditParams = serde_json::from_value(raw.clone())
-                        .map_err(|e| McpError::invalid_params(e.to_string()))?;
+                    let params: TableEditParams = edit_params(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::table_edit(&path, output.as_deref(), params).map_err(op_error)?,
                     )
                 }
                 "docx_image_insert" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "action",
-                        "image_path",
-                        "after",
-                        "target",
-                        "drawing_index",
-                        "width_mm",
-                        "height_mm",
-                        "alt_name",
-                        "author",
-                        "strip_signatures",
-                        "force_unprotect",
-                        "output_path",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let output = output.as_deref();
@@ -1318,50 +1501,18 @@ impl McpHandler for DocxMcp {
                         Some("resize") => {
                             ops::resize_image(&path, output, params::<ResizeImageParams>(&raw)?)
                         }
-                        None | Some("insert") => {
+                        None | Some("insert" | "inline" | "replace") => {
                             let image = self.path(&args.required_str("image_path")?)?;
                             let params = params::<InsertImageParams>(&raw)?;
                             ops::insert_image(&path, &image, output, params)
                         }
-                        Some(other) => {
-                            Err(anyhow::anyhow!("action {other:?} is not insert or resize"))
-                        }
+                        Some(other) => Err(anyhow::anyhow!(
+                            "action {other:?} is not insert, inline, replace or resize"
+                        )),
                     };
                     ToolCallOutput::json_structured(&result.map_err(op_error)?)
                 }
                 "docx_page_setup" | "docx_header_footer" | "docx_notes_edit" => {
-                    let known: &[&str] = match name {
-                        "docx_page_setup" => &[
-                            "section_index",
-                            "paper",
-                            "landscape",
-                            "margin_top_mm",
-                            "margin_bottom_mm",
-                            "margin_left_mm",
-                            "margin_right_mm",
-                            "margin_header_mm",
-                            "margin_footer_mm",
-                            "margin_gutter_mm",
-                            "different_first_page",
-                            "page_num_start",
-                            "clear_page_num_start",
-                            "page_num_fmt",
-                            "clear_page_num_fmt",
-                        ],
-                        "docx_header_footer" => &[
-                            "section_index",
-                            "kind",
-                            "slot",
-                            "text",
-                            "align",
-                            "page_numbers",
-                            "clear",
-                            "inherit",
-                        ],
-                        _ => &["action", "kind", "target", "at_char", "id", "text"],
-                    };
-                    let shared = ["path", "output_path", "strip_signatures", "force_unprotect"];
-                    args.reject_unknown(&[known, &shared[..]].concat())?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let output = output.as_deref();
@@ -1370,24 +1521,13 @@ impl McpHandler for DocxMcp {
                             ops::page_setup(&path, output, params::<PageSetupParams>(&raw)?)
                         }
                         "docx_header_footer" => {
-                            let Forced::<HeaderFooterParams> {
-                                params,
-                                force_unprotect,
-                            } = params(&raw)?;
-                            ops::header_footer_with(&path, output, params, force_unprotect)
+                            ops::header_footer_scoped(&path, output, params(&raw)?, &self.scope)
                         }
-                        _ => {
-                            let Forced::<NoteEditParams> {
-                                params,
-                                force_unprotect,
-                            } = params(&raw)?;
-                            ops::notes_edit_with(&path, output, params, force_unprotect)
-                        }
+                        _ => ops::notes_edit_scoped(&path, output, params(&raw)?, &self.scope),
                     };
                     ToolCallOutput::json_structured(&result.map_err(op_error)?)
                 }
                 "docx_export_pdf" => {
-                    args.reject_unknown(&["path", "output_path", "markup"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.path(&args.required_str("output_path")?)?;
                     let markup = args.optional_str("markup")?;
@@ -1397,7 +1537,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_render_pages" => {
-                    args.reject_unknown(&["path", "out_dir", "pages", "markup"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let out_dir = self.path(&args.required_str("out_dir")?)?;
                     let pages = args.optional_str("pages")?;
@@ -1409,19 +1548,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_sanitize" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "output_path",
-                        "remove_properties",
-                        "remove_thumbnail",
-                        "remove_rsids",
-                        "remove_hidden_text",
-                        "remove_web_hidden",
-                        "remove_comments",
-                        "accept_revisions",
-                        "force_unprotect",
-                        "strip_signatures",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.path(&args.required_str("output_path")?)?;
                     let params = params::<SanitizeParams>(&raw)?;
@@ -1434,12 +1560,7 @@ impl McpHandler for DocxMcp {
                 | "docx_export_rtf"
                 | "docx_export_rtf_file" => {
                     let (md, to_file) = (name.contains("_md"), name.ends_with("_file"));
-                    let known = [
-                        Some("path"),
-                        to_file.then_some("output_path"),
-                        md.then_some("revisions"),
-                    ];
-                    args.reject_unknown(&known.into_iter().flatten().collect::<Vec<_>>())?;
+
                     let path = self.path(&args.required_str("path")?)?;
                     let output = match to_file {
                         true => Some(self.path(&args.required_str("output_path")?)?),
@@ -1459,7 +1580,6 @@ impl McpHandler for DocxMcp {
                     }
                 }
                 "docx_fields_list" => {
-                    args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     ToolCallOutput::json_structured(&ops::fields(&path).map_err(op_error)?)
                 }
@@ -1468,7 +1588,6 @@ impl McpHandler for DocxMcp {
                 | "docx_textboxes_list"
                 | "docx_equations_list"
                 | "docx_charts_list" => {
-                    args.reject_unknown(&["path"])?;
                     let path = self.path(&args.required_str("path")?)?;
                     match name {
                         "docx_textboxes_list" => ToolCallOutput::json_structured(
@@ -1489,18 +1608,6 @@ impl McpHandler for DocxMcp {
                     }
                 }
                 "docx_sdt_set" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "selector",
-                        "checked",
-                        "dropdown",
-                        "date",
-                        "display_text",
-                        "text",
-                        "output_path",
-                        "force_unprotect",
-                        "strip_signatures",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let set = params::<SdtSetParams>(&raw)?;
@@ -1509,17 +1616,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_columns_set" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "num",
-                        "section_index",
-                        "space_twips",
-                        "sep",
-                        "widths_twips",
-                        "output_path",
-                        "force_unprotect",
-                        "strip_signatures",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let set = params::<ColumnsParams>(&raw)?;
@@ -1528,14 +1624,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_textbox_set" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "target",
-                        "paragraphs",
-                        "output_path",
-                        "force_unprotect",
-                        "strip_signatures",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let set = params::<TextboxSetParams>(&raw)?;
@@ -1544,16 +1632,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_equation_edit" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "action",
-                        "target",
-                        "latex",
-                        "display",
-                        "output_path",
-                        "force_unprotect",
-                        "strip_signatures",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let set = params::<EquationEditParams>(&raw)?;
@@ -1562,19 +1640,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_watermark_set" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "text",
-                        "clear",
-                        "font",
-                        "color",
-                        "diagonal",
-                        "semitransparent",
-                        "section_index",
-                        "output_path",
-                        "force_unprotect",
-                        "strip_signatures",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let set = params::<WatermarkParams>(&raw)?;
@@ -1583,20 +1648,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_merge" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "data_path",
-                        "records",
-                        "out_dir",
-                        "name_field",
-                        "eval_date_utc",
-                        "strict_missing",
-                        "force_unprotect",
-                        "strip_signatures",
-                        "pdf",
-                        "pdf_only",
-                        "markup",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let out_dir = self.path(&args.required_str("out_dir")?)?;
                     let data = match args.optional_str("data_path")? {
@@ -1611,12 +1662,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_toc_update" => {
-                    args.reject_unknown(&[
-                        "path",
-                        "output_path",
-                        "force_unprotect",
-                        "strip_signatures",
-                    ])?;
                     let path = self.path(&args.required_str("path")?)?;
                     let output = self.output(&args)?;
                     let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
@@ -1627,7 +1672,6 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_import_md" => {
-                    args.reject_unknown(&["output_path", "markdown_path", "markdown"])?;
                     let output = self.path(&args.required_str("output_path")?)?;
                     let source = match args.optional_str("markdown_path")? {
                         Some(raw) => Some(self.path(&raw)?),

@@ -346,7 +346,7 @@ fn insert(path: &Path, target: &str, latex: &str, display: bool) {
     let params = EquationEditParams {
         action: EquationAction::Insert,
         target: target.to_string(),
-        latex: latex.to_string(),
+        latex: Some(latex.to_string()),
         display,
         ..EquationEditParams::default()
     };
@@ -1030,5 +1030,35 @@ async fn read_only_lists_and_refuses_edits_and_root_keeps_every_path_inside() {
             .equations()
             .len(),
         2
+    );
+}
+
+#[tokio::test]
+async fn replacing_password_protection_requires_explicit_force_even_when_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("memo.docx");
+    let original = memo(
+        r#"<w:documentProtection w:edit="readOnly" w:enforcement="0" w:hash="YWJjZA==" w:salt="ZGVmZw=="/>"#,
+        false,
+    );
+    fs::write(&file, &original).unwrap();
+    let scope = PathScope::new(Some(dir.path())).unwrap();
+    let handler = DocxMcp::new(scope);
+    let (app, token) = hardened(dir.path(), false);
+    let args = json!({"path":"memo.docx","kind":"comments"});
+    let reply = mcp_call(&handler, false, "docx_protection_set", args.clone()).await;
+    assert!(
+        tool_failed(&reply) && reply.to_string().contains("force_unprotect"),
+        "{reply}"
+    );
+    let (status, body) = post(&app, &token, "/api/protection", args.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let mut forced = args;
+    forced["force_unprotect"] = json!(true);
+    mcp_ok(&handler, "docx_protection_set", forced).await;
+    assert_eq!(
+        ops::properties(&file).unwrap()["protection"]["kind"],
+        "comments"
     );
 }

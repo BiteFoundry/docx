@@ -1,13 +1,4 @@
-//! Hardened loopback HTTP API (`/api/outline`, `/api/stats`, `/api/get`, `/api/diff`,
-//! `/api/revisions`, `/api/comments`, `/api/fill`, `/api/new`, `/api/set`, `/api/batch`,
-//! `/api/table`,
-//! `/api/image`, `/api/compare`, `/api/revisions/review`, `/api/comments/edit`, `/api/notes`,
-//! `/api/notes/edit`, `/api/page-setup`, `/api/header-footer`, `/api/export/pdf`,
-//! `/api/render/png`, `/api/styles`,
-//! `/api/sanitize`, `/api/import/md`, `/api/export/md`, `/api/export/rtf`, `/api/fields`,
-//! `/api/merge`, `/api/toc/update`, `/api/toc/insert`, `/api/sdt`, `/api/sdt/insert`, `/api/watermark`, `/api/columns`,
-//! `/api/textboxes`, `/api/textbox`, `/api/equations`, `/api/equation`, `/api/charts`) plus Streamable HTTP
-//! `/mcp`.
+//! Loopback HTTP API and Streamable HTTP MCP transport.
 
 use std::{
     collections::BTreeMap,
@@ -24,8 +15,8 @@ use axum::{
     Json, Router,
 };
 use bitefoundry_docx::{
-    CommentItem, DocDiff, DocOutline, DocStats, DocxError, MarkdownRevisionView, NoteItem,
-    RevisionItem, StyleSummary,
+    CommentItem, DocDefaults, DocDiff, DocOutline, DocStats, DocxError, MarkdownRevisionView,
+    NoteItem, RevisionItem,
 };
 use bitefoundry_serve::{
     bind_and_serve, default_http_mcp_config, mcp_router, ApiError, ServeOptions,
@@ -59,10 +50,14 @@ struct AppState {
 #[derive(Deserialize)]
 struct PathQuery {
     path: String,
+    #[serde(default)]
+    detail: bool,
 }
 
 #[derive(Deserialize)]
 struct GetQuery {
+    #[serde(default)]
+    include_table_format: bool,
     path: String,
     target: Option<String>,
     format: Option<String>,
@@ -146,7 +141,7 @@ struct TableBody {
     params: TableEditParams,
 }
 
-/// `action` is `insert` (the default, with `image_path`) or `resize`; `params` are those of
+/// Image insertion, inline insertion, replacement or resize. Parameters come from
 /// [`InsertImageParams`] or [`ResizeImageParams`].
 #[derive(Deserialize)]
 struct ImageBody {
@@ -251,6 +246,9 @@ fn output(state: &AppState, raw: Option<&str>) -> Result<Option<PathBuf>, ApiErr
 /// `404` for a missing target, `400` for everything else the caller sent.
 fn op_error(err: anyhow::Error) -> ApiError {
     let message = format!("{err:#}");
+    if err.is::<OutsideRoot>() {
+        return ApiError::forbidden(message);
+    }
     match err.downcast_ref::<DocxError>() {
         Some(DocxError::TargetNotFound(_)) => ApiError::not_found(message),
         _ => ApiError::bad_request(message),
@@ -284,7 +282,24 @@ pub fn build_router(scope: PathScope, read_only: bool) -> Router {
         .route("/api/comments/edit", post(http_comment))
         .route("/api/notes", get(http_notes))
         .route("/api/notes/edit", post(http_note))
-        .route("/api/page-setup", post(http_page_setup))
+        .route(
+            "/api/page-setup",
+            get(http_page_setup_get).post(http_page_setup),
+        )
+        .route("/api/bookmarks", get(http_bookmarks))
+        .route(
+            "/api/properties",
+            get(http_properties).post(http_properties_set),
+        )
+        .route("/api/styles/upsert", post(http_style_upsert))
+        .route("/api/styles/defaults", post(http_doc_defaults))
+        .route("/api/track-revisions", post(http_track_revisions_set))
+        .route("/api/protection", post(http_protection_set))
+        .route("/api/bookmarks/edit", post(http_bookmark_edit))
+        .route("/api/fields/insert", post(http_field_insert))
+        .route("/api/fields/update", post(http_fields_update))
+        .route("/api/charts/update", post(http_chart_update))
+        .route("/api/charts/delete", post(http_chart_delete))
         .route("/api/header-footer", post(http_header_footer))
         .route("/api/export/pdf", post(http_export_pdf))
         .route("/api/render/png", post(http_render_png))
@@ -372,6 +387,9 @@ async fn http_get(
     let path = document(&state, &q.path)?;
     let target = q.target.as_deref();
     match q.format.as_deref() {
+        None | Some("json") if q.include_table_format => {
+            Ok(Json(ops::get_with_table_format(&path, target).map_err(op_error)?).into_response())
+        }
         None | Some("json") => Ok(Json(ops::get(&path, target).map_err(op_error)?).into_response()),
         Some("annotated_md") => {
             let markdown = ops::get_annotated_markdown(&path, target).map_err(op_error)?;
@@ -481,7 +499,9 @@ async fn http_batch(
     State(state): State<AppState>,
     body: Result<Json<EditBody<BatchParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::batch)
+    http_edit(&state, body, |p, o, b| {
+        ops::batch_scoped(p, o, b, &state.scope)
+    })
 }
 
 async fn http_table(
@@ -517,15 +537,22 @@ async fn http_image(
         Some("resize") => {
             ops::resize_image(&path, output, params::<ResizeImageParams>(body.params)?)
         }
-        None | Some("insert") => {
+        None | Some("insert" | "inline" | "replace") => {
             let Some(image) = &body.image_path else {
                 return Err(ApiError::bad_request("missing field `image_path`"));
             };
             let image = existing(&state, image, "image")?;
-            let params = params::<InsertImageParams>(body.params)?;
+            let mut params = params::<InsertImageParams>(body.params)?;
+            params.action = match body.action.as_deref() {
+                Some("inline") => ops::ImageAction::Inline,
+                Some("replace") => ops::ImageAction::Replace,
+                _ => ops::ImageAction::Insert,
+            };
             ops::insert_image(&path, &image, output, params)
         }
-        Some(other) => Err(anyhow::anyhow!("action {other:?} is not insert or resize")),
+        Some(other) => Err(anyhow::anyhow!(
+            "action {other:?} is not insert, inline, replace or resize"
+        )),
     };
     Ok(Json(result.map_err(op_error)?))
 }
@@ -593,11 +620,11 @@ fn writable<T>(state: &AppState, body: Result<Json<T>, JsonRejection>) -> Result
     Ok(body.map_err(|e| ApiError::bad_request(e.body_text()))?.0)
 }
 
-fn http_edit<P>(
+fn http_edit<P, T>(
     state: &AppState,
     body: Result<Json<EditBody<P>>, JsonRejection>,
-    edit: fn(&Path, Option<&Path>, P) -> Result<EditResult>,
-) -> Result<Json<EditResult>, ApiError> {
+    edit: impl FnOnce(&Path, Option<&Path>, P) -> Result<T>,
+) -> Result<Json<T>, ApiError> {
     let body = writable(state, body)?;
     let path = document(state, &body.path)?;
     let output = output(state, body.output_path.as_deref())?;
@@ -606,12 +633,111 @@ fn http_edit<P>(
     ))
 }
 
+async fn http_style_upsert(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<ops::StyleParams>>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::style_upsert)
+}
+
+async fn http_doc_defaults(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<DocDefaults>>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::doc_defaults)
+}
+
+async fn http_properties_set(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<ops::PropertiesParams>>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::properties_set)
+}
+
+async fn http_track_revisions_set(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<ops::TrackParams>>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::track_revisions_set)
+}
+
+async fn http_protection_set(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<ops::ProtectionParams>>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::protection_set)
+}
+
+async fn http_bookmark_edit(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<ops::BookmarkParams>>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::bookmark_edit)
+}
+
+async fn http_field_insert(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<ops::FieldParams>>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::field_insert)
+}
+
+async fn http_fields_update(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<ops::RefreshParams>>>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    http_edit(&state, body, ops::fields_update)
+}
+
+async fn http_chart_update(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<ops::ChartParams>>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, |p, o, b| {
+        ops::chart_update(p, o, b, &state.scope)
+    })
+}
+
+async fn http_chart_delete(
+    State(state): State<AppState>,
+    body: Result<Json<EditBody<ops::Write<ops::TargetParams>>>, JsonRejection>,
+) -> Result<Json<EditResult>, ApiError> {
+    http_edit(&state, body, ops::chart_delete)
+}
+
+async fn http_page_setup_get(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        ops::page_setup_get(&document(&state, &q.path)?).map_err(op_error)?,
+    ))
+}
+
+async fn http_bookmarks(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<Vec<bitefoundry_docx::BookmarkItem>>, ApiError> {
+    Ok(Json(
+        ops::bookmarks(&document(&state, &q.path)?).map_err(op_error)?,
+    ))
+}
+
+async fn http_properties(
+    State(state): State<AppState>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        ops::properties(&document(&state, &q.path)?).map_err(op_error)?,
+    ))
+}
+
 async fn http_note(
     State(state): State<AppState>,
     body: Result<Json<EditBody<Forced<NoteEditParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
     http_edit(&state, body, |path, output, forced| {
-        ops::notes_edit_with(path, output, forced.params, forced.force_unprotect)
+        ops::notes_edit_scoped(path, output, forced, &state.scope)
     })
 }
 
@@ -627,7 +753,7 @@ async fn http_header_footer(
     body: Result<Json<EditBody<Forced<HeaderFooterParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
     http_edit(&state, body, |path, output, forced| {
-        ops::header_footer_with(path, output, forced.params, forced.force_unprotect)
+        ops::header_footer_scoped(path, output, forced, &state.scope)
     })
 }
 
@@ -661,9 +787,12 @@ async fn http_render_png(
 async fn http_styles(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
-) -> Result<Json<Vec<StyleSummary>>, ApiError> {
+) -> Result<Response, ApiError> {
     let path = document(&state, &q.path)?;
-    Ok(Json(ops::styles_list(&path).map_err(op_error)?))
+    if q.detail {
+        return Ok(Json(ops::styles_detail(&path).map_err(op_error)?).into_response());
+    }
+    Ok(Json(ops::styles_list(&path).map_err(op_error)?).into_response())
 }
 
 async fn http_sanitize(
