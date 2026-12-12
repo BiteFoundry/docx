@@ -1997,7 +1997,7 @@ impl<'a> From<&'a UndoBlockData> for BlockView<'a> {
 }
 
 /// 1-based semantic path of `live[idx]`, counting blocks of the same kind before it.
-fn live_path(live: &[(BlockId, bool)], idx: usize) -> String {
+pub(super) fn live_path(live: &[(BlockId, bool)], idx: usize) -> String {
     let is_table = live[idx].1;
     let n = live[..=idx].iter().filter(|b| b.1 == is_table).count();
     if is_table {
@@ -2232,6 +2232,14 @@ pub fn diff_blocks_with(
     current: &[BlockView<'_>],
     track_changes: bool,
 ) -> Vec<DocEdit> {
+    diff_blocks_and_order(baseline, current, track_changes).0
+}
+
+fn diff_blocks_and_order(
+    baseline: &SavedBaseline,
+    current: &[BlockView<'_>],
+    track_changes: bool,
+) -> (Vec<DocEdit>, Vec<(BlockId, bool)>) {
     let mut edits = Vec::new();
     let mut live: Vec<(BlockId, bool)> = baseline
         .blocks
@@ -2363,7 +2371,7 @@ pub fn diff_blocks_with(
                     if let Some(edit) = image.insert_edit(Some(live_path(&live, at))) {
                         edits.push(edit);
                         at += 1;
-                        live.insert(at, (BlockId(0), false));
+                        live.insert(at, (image.id, false));
                     }
                 }
             }
@@ -2451,7 +2459,7 @@ pub fn diff_blocks_with(
         }
         cursor += 1;
     }
-    edits
+    (edits, live)
 }
 
 pub fn diff_to_edits(baseline: &SavedBaseline, doc: &CanvasDoc) -> Vec<DocEdit> {
@@ -2464,6 +2472,15 @@ pub fn diff_to_edits_with(
     doc: &CanvasDoc,
     track_changes: bool,
 ) -> Vec<DocEdit> {
+    diff_and_order(baseline, doc, track_changes).0
+}
+
+/// Physical body order after all edits, including tracked deletions and restored images.
+pub(super) fn diff_and_order(
+    baseline: &SavedBaseline,
+    doc: &CanvasDoc,
+    track_changes: bool,
+) -> (Vec<DocEdit>, Vec<(BlockId, bool)>) {
     let views: Vec<BlockView<'_>> = doc
         .blocks
         .iter()
@@ -2521,7 +2538,7 @@ pub fn diff_to_edits_with(
             },
         })
         .collect();
-    diff_blocks_with(baseline, &views, track_changes)
+    diff_blocks_and_order(baseline, &views, track_changes)
 }
 
 /// The paragraphs of a file cell; a nested table is not one of them.
