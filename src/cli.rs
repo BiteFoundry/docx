@@ -116,8 +116,8 @@ pub struct MailMergeArgs {
     /// Write only the PDFs, without the merged documents
     #[arg(long)]
     pub pdf_only: bool,
-    /// With --pdf or --pdf-only, tracked changes in the PDFs: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all also marks insertions and deletions
-    #[arg(long, value_parser = ["none", "simple", "all"])]
+    /// With --pdf or --pdf-only, tracked changes in the PDFs: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all marks insertions and deletions, original shows pre-edit text
+    #[arg(long, value_parser = ["none", "simple", "all", "original"])]
     pub markup: Option<String>,
     #[arg(long)]
     pub json: bool,
@@ -363,6 +363,31 @@ pub enum TextboxAction {
     },
     /// Replace the text of one text box, in its DrawingML and its VML copy alike
     Set(TextboxSetArgs),
+    Delete {
+        target: String,
+        #[command(flatten)]
+        save: EditSaveArgs,
+    },
+    Insert {
+        #[command(flatten)]
+        content: TextboxSetArgs,
+        #[arg(long)]
+        width_mm: f64,
+        #[arg(long)]
+        height_mm: f64,
+        #[arg(long, allow_hyphen_values = true)]
+        x_mm: Option<f64>,
+        #[arg(long, allow_hyphen_values = true)]
+        y_mm: Option<f64>,
+        #[arg(long)]
+        wrap: Option<String>,
+        #[arg(long, value_parser = parse_choice::<bitefoundry_docx::WrapSide>)]
+        wrap_side: Option<bitefoundry_docx::WrapSide>,
+        #[arg(long)]
+        fill_color: Option<String>,
+        #[arg(long)]
+        border_color: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -375,7 +400,7 @@ pub struct TextboxArgs {
 #[derive(Debug, Args)]
 pub struct EquationInsertArgs {
     /// Path of the paragraph that takes the equation, e.g. /body/p[2]
-    pub path: String,
+    pub target: String,
     /// The equation in LaTeX, e.g. "x = \\frac{a + b}{c}"
     #[arg(long, allow_hyphen_values = true)]
     pub latex: String,
@@ -408,6 +433,11 @@ pub enum EquationAction {
     Insert(EquationInsertArgs),
     /// Replace one equation
     Set(EquationSetArgs),
+    Delete {
+        target: String,
+        #[command(flatten)]
+        save: EditSaveArgs,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -430,8 +460,8 @@ pub struct ExportArgs {
     /// PDF to write (must differ from the document)
     #[arg(short, long)]
     pub output: PathBuf,
-    /// Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all also marks insertions and deletions
-    #[arg(long, value_parser = ["none", "simple", "all"], default_value = "none")]
+    /// Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all marks insertions and deletions, original shows pre-edit text
+    #[arg(long, value_parser = ["none", "simple", "all", "original"], default_value = "none")]
     pub markup: String,
     #[arg(long)]
     pub json: bool,
@@ -446,8 +476,8 @@ pub struct RenderArgs {
     /// Pages to render, 1-based, such as "1,3-5" (default: every page)
     #[arg(long)]
     pub pages: Option<String>,
-    /// Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all also marks insertions and deletions
-    #[arg(long, value_parser = ["none", "simple", "all"], default_value = "none")]
+    /// Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all marks insertions and deletions, original shows pre-edit text
+    #[arg(long, value_parser = ["none", "simple", "all", "original"], default_value = "none")]
     pub markup: String,
     #[arg(long)]
     pub json: bool,
@@ -488,8 +518,33 @@ pub struct ExportRtfArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct PageSetupArgs {
-    pub file: PathBuf,
+    pub file: Option<PathBuf>,
+    #[command(subcommand)]
+    pub action: Option<PageAction>,
+    #[arg(long)]
+    pub after: Option<String>,
+    #[arg(long, value_parser = parse_choice::<bitefoundry_docx::SectionBreakType>)]
+    pub break_type: Option<bitefoundry_docx::SectionBreakType>,
+    #[arg(long,conflicts_with_all=["after","break_type"])]
+    pub delete_section_break: bool,
+    #[arg(long, value_parser = parse_json::<bitefoundry_docx::PageBorders>)]
+    pub page_borders: Option<bitefoundry_docx::PageBorders>,
+    #[arg(long)]
+    pub clear_page_borders: bool,
+    #[arg(long)]
+    pub page_background: Option<String>,
+    #[arg(long)]
+    pub clear_page_background: bool,
+    #[arg(long, value_parser = parse_choice::<bitefoundry_docx::PageVerticalAlign>)]
+    pub vertical_align: Option<bitefoundry_docx::PageVerticalAlign>,
+    #[arg(long)]
+    pub clear_vertical_align: bool,
+    #[arg(long, value_parser = parse_json::<bitefoundry_docx::LineNumbering>)]
+    pub line_numbering: Option<bitefoundry_docx::LineNumbering>,
+    #[arg(long)]
+    pub clear_line_numbering: bool,
     /// 0-based section (default: the last one)
     #[arg(long)]
     pub section: Option<usize>,
@@ -536,13 +591,16 @@ pub struct PageSetupArgs {
     /// Output document (default: save in place)
     #[arg(short, long)]
     pub output: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub json: bool,
 }
 
 /// `docx header` and `docx footer`: one of --text / --page-numbers, --clear and --inherit.
 #[derive(Debug, Args)]
 pub struct HeaderFooterArgs {
+    /// Ordered story edits (JSON array or @FILE)
+    #[arg(long)]
+    pub edits: Option<String>,
     pub file: PathBuf,
     /// 0-based section (default: the last one)
     #[arg(long)]
@@ -590,7 +648,13 @@ pub enum NotesAction {
         at_char: Option<usize>,
     },
     /// Replace the text of the note with the id shown by "list"
-    Edit { id: i32, text: String },
+    Edit {
+        id: i32,
+        #[arg(required_unless_present = "edits")]
+        text: Option<String>,
+        #[arg(long, conflicts_with = "text")]
+        edits: Option<String>,
+    },
     /// Delete a note and its reference
     Delete { id: i32 },
 }
@@ -611,6 +675,11 @@ pub enum RevisionsAction {
 
 #[derive(Debug, Subcommand)]
 pub enum CommentsAction {
+    Edit {
+        id: String,
+        #[arg(long)]
+        text: String,
+    },
     /// List comments
     List,
     /// Comment on a paragraph, or on part of it with --start-char / --end-char
@@ -664,7 +733,9 @@ pub enum TableAction {
         cells: Cells,
     },
     /// Delete row R (1-based)
-    DelRow { row: usize },
+    DelRow {
+        row: usize,
+    },
     /// Add a column to the table
     AddCol {
         /// 1-based position of the new column (default: after the last column)
@@ -672,7 +743,9 @@ pub enum TableAction {
         at: Option<usize>,
     },
     /// Delete column C (1-based)
-    DelCol { col: usize },
+    DelCol {
+        col: usize,
+    },
     /// Shade, align or border one cell such as "/body/tbl[1]/tr[1]/tc[2]"
     StyleCell(StyleCellArgs),
     /// Merge the cells from (start-row, start-col) to (end-row, end-col), 1-based
@@ -688,6 +761,31 @@ pub enum TableAction {
     SetWidths(TableSetWidthsArgs),
     /// Keep a row on one page or repeat it as a header on every page
     RowProps(TableRowPropsArgs),
+    SetProps(Box<TablePropsArgs>),
+}
+
+#[derive(Debug, Args)]
+pub struct TablePropsArgs {
+    #[command(flatten)]
+    widths: TableSetWidthsArgs,
+    #[arg(long, value_parser = parse_choice::<ParagraphAlign>)]
+    align: Option<ParagraphAlign>,
+    #[arg(long, allow_hyphen_values = true)]
+    indent_dxa: Option<i32>,
+    #[arg(long, value_parser = parse_json::<bitefoundry_docx::TableLook>)]
+    look: Option<bitefoundry_docx::TableLook>,
+    #[arg(long)]
+    tbl_style: Option<String>,
+    #[arg(long, value_parser = parse_json::<bitefoundry_docx::CellMargins>)]
+    cell_margins: Option<bitefoundry_docx::CellMargins>,
+    #[arg(long, value_parser = parse_json::<Box<bitefoundry_docx::CellBorders>>)]
+    borders: Option<Box<bitefoundry_docx::CellBorders>>,
+    #[arg(long)]
+    layout_fixed: Option<bool>,
+    #[arg(long)]
+    shading: Option<String>,
+    #[arg(long)]
+    clear_shading: bool,
 }
 
 #[derive(Debug, Args)]
@@ -705,6 +803,11 @@ pub struct TableSetWidthsArgs {
 
 #[derive(Debug, Args)]
 pub struct TableRowPropsArgs {
+    /// JSON row height with val_twips and rule (auto, at_least, exact)
+    #[arg(long, value_parser = parse_json::<bitefoundry_docx::RowHeight>)]
+    pub height: Option<bitefoundry_docx::RowHeight>,
+    #[arg(long)]
+    pub clear_height: bool,
     /// Row to change (1-based)
     #[arg(long)]
     pub row: usize,
@@ -755,6 +858,16 @@ pub struct SaveArgs {
 
 #[derive(Debug, Args)]
 pub struct StyleCellArgs {
+    #[arg(long, value_parser = parse_json::<bitefoundry_docx::CellMargins>)]
+    pub margins: Option<bitefoundry_docx::CellMargins>,
+    #[arg(long)]
+    pub clear_margins: bool,
+    #[arg(long, value_parser = parse_choice::<bitefoundry_docx::TextDirection>)]
+    pub text_direction: Option<bitefoundry_docx::TextDirection>,
+    #[arg(long)]
+    pub clear_text_direction: bool,
+    #[arg(long)]
+    pub no_wrap: Option<bool>,
     pub cell_path: String,
     /// Fill color as RRGGBB
     #[arg(long)]
@@ -804,7 +917,9 @@ pub struct ParagraphArgs {
     /// Never leave one line of the paragraph alone on a page ("--widow-control false" allows it)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub widow_control: Option<bool>,
-    /// bullet, decimal or ganada to make it a list item; none to take it out of its list
+    /// List kind, or none to remove numbering.
+    /// Kinds: bullet, decimal, ganada, lower_letter, upper_letter, lower_roman,
+    /// upper_roman, chosung, korean_counting, decimal_enclosed_circle
     #[arg(long)]
     pub list: Option<String>,
     /// 0-based nesting level inside --list
@@ -813,6 +928,11 @@ pub struct ParagraphArgs {
     /// Continue the list with this number id instead of starting a new one
     #[arg(long)]
     pub list_num_id: Option<i32>,
+    /// Restart numbering at this value, including zero
+    #[arg(long)]
+    pub list_start: Option<u32>,
+    #[command(flatten)]
+    pub run: RunArgs,
     #[arg(long)]
     pub strike: bool,
     /// Make the new text a link to this URL or #bookmark
@@ -1037,7 +1157,7 @@ pub struct InsertArgs {
     /// left, center, right or justify
     #[arg(long, value_parser = parse_choice::<ParagraphAlign>)]
     pub align: Option<ParagraphAlign>,
-    /// bullet, decimal or ganada to make it a list item
+    /// List kind, e.g. lower_roman, chosung or decimal_enclosed_circle
     #[arg(long)]
     pub list: Option<String>,
     /// 0-based nesting level inside --list
@@ -1046,6 +1166,11 @@ pub struct InsertArgs {
     /// Continue the list with this number id instead of starting a new one
     #[arg(long)]
     pub list_num_id: Option<i32>,
+    /// Restart numbering at this value, including zero
+    #[arg(long)]
+    pub list_start: Option<u32>,
+    #[command(flatten)]
+    pub run: RunArgs,
     /// Record the insertion as a tracked change
     #[arg(long)]
     pub track_changes: bool,
@@ -1125,6 +1250,7 @@ pub struct TableArgs {
 pub enum ImageAction {
     /// Insert an image file as an inline picture
     Insert {
+        #[arg(value_parser = parse_file, value_name = "IMAGE_PATH")]
         image: PathBuf,
         /// Block to insert after, e.g. "/body/p[2]" (default: start of the body)
         #[arg(long)]
@@ -1133,6 +1259,30 @@ pub enum ImageAction {
         #[arg(long)]
         width_mm: Option<f64>,
         /// Alternative text (default: the image file name)
+        #[arg(long)]
+        alt: Option<String>,
+    },
+    /// Insert an inline image at a Unicode character offset
+    Inline {
+        target: String,
+        #[arg(value_parser = parse_file, value_name = "IMAGE_PATH")]
+        image: PathBuf,
+        #[arg(long)]
+        at_char: Option<usize>,
+        #[arg(long)]
+        width_mm: Option<f64>,
+        #[arg(long)]
+        height_mm: Option<f64>,
+        #[arg(long)]
+        alt: Option<String>,
+    },
+    /// Replace the image at the zero-based drawing index
+    Replace {
+        target: String,
+        #[arg(value_parser = parse_file, value_name = "IMAGE_PATH")]
+        image: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
         #[arg(long)]
         alt: Option<String>,
     },
@@ -1150,33 +1300,403 @@ pub enum ImageAction {
     },
 }
 
+fn parse_file(raw: &str) -> Result<PathBuf, ops::OutsideRoot> {
+    ops::PathScope::default().resolve(raw)
+}
+
+fn parse_json<T: DeserializeOwned>(raw: &str) -> Result<T> {
+    Ok(serde_json::from_str(&json_arg(raw)?)?)
+}
+
+#[derive(Debug, Args)]
+pub struct WriteArgs {
+    #[arg(value_parser = parse_file)]
+    file: PathBuf,
+    #[arg(short, long, value_parser = parse_file)]
+    output: Option<PathBuf>,
+    #[arg(long)]
+    force_unprotect: bool,
+    #[arg(long)]
+    strip_signatures: bool,
+}
+
+impl WriteArgs {
+    fn apply<P>(
+        &self,
+        params: P,
+        json: bool,
+        edit: impl FnOnce(&Path, Option<&Path>, ops::Write<P>) -> Result<ops::EditResult>,
+    ) -> Result<()> {
+        let result = edit(&self.file, self.output.as_deref(), self.write(params))?;
+        print_updated(&result, json)
+    }
+    fn write<P>(&self, params: P) -> ops::Write<P> {
+        ops::Write {
+            params,
+            force_unprotect: self.force_unprotect,
+            strip_signatures: self.strip_signatures,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StylesAction {
+    List {
+        #[arg(value_parser = parse_file)]
+        file: PathBuf,
+        #[arg(long)]
+        detail: bool,
+    },
+    Upsert(Box<StyleArgs>),
+    Defaults(Box<DefaultsArgs>),
+}
+
+#[derive(Debug, Args)]
+pub struct StyleArgs {
+    #[command(flatten)]
+    save: WriteArgs,
+    #[arg(long)]
+    style_id: String,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long, alias = "character")]
+    is_character: bool,
+    #[arg(long)]
+    based_on: Option<String>,
+    #[arg(long)]
+    next: Option<String>,
+    #[arg(long)]
+    is_default: Option<bool>,
+    #[arg(long)]
+    quick_format: Option<bool>,
+    /// JSON paragraph properties, or @FILE
+    #[arg(long, value_parser = parse_json::<bitefoundry_docx::StyleParaProps>)]
+    para_props: Option<bitefoundry_docx::StyleParaProps>,
+    /// JSON run formatting, or @FILE
+    #[arg(long, value_parser = parse_json::<serde_json::Value>)]
+    run_props: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Args)]
+pub struct DefaultsArgs {
+    #[command(flatten)]
+    save: WriteArgs,
+    #[arg(long)]
+    font: Option<String>,
+    #[arg(long)]
+    east_asia_font: Option<String>,
+    #[arg(long)]
+    font_size_half_pt: Option<u16>,
+    #[arg(long)]
+    color: Option<String>,
+    #[arg(long, value_parser = parse_json::<bitefoundry_docx::ParagraphSpacing>)]
+    spacing: Option<bitefoundry_docx::ParagraphSpacing>,
+    #[arg(long, value_parser = parse_choice::<ParagraphAlign>)]
+    align: Option<ParagraphAlign>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FieldsAction {
+    List {
+        #[arg(value_parser = parse_file)]
+        file: PathBuf,
+    },
+    Insert {
+        #[command(flatten)]
+        save: WriteArgs,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        instruction: String,
+        #[arg(long)]
+        at_char: Option<usize>,
+        #[arg(long)]
+        cached_result: Option<String>,
+    },
+    Update(WriteArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ChartsAction {
+    List {
+        #[arg(value_parser = parse_file)]
+        file: PathBuf,
+    },
+    Update {
+        #[command(flatten)]
+        save: WriteArgs,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// JSON array of category names
+        #[arg(long)]
+        categories: Option<String>,
+        /// JSON array of {name, values} objects
+        #[arg(long)]
+        series: Option<String>,
+        #[arg(long = "xlsx-file", alias = "xlsx-path")]
+        xlsx_path: Option<String>,
+    },
+    Delete {
+        #[command(flatten)]
+        save: WriteArgs,
+        #[arg(long)]
+        target: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BookmarksAction {
+    List {
+        #[arg(value_parser = parse_file)]
+        file: PathBuf,
+    },
+    Add {
+        #[command(flatten)]
+        save: WriteArgs,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        start_path: String,
+        #[arg(long)]
+        start_char: Option<usize>,
+        #[arg(long)]
+        end_path: Option<String>,
+        #[arg(long)]
+        end_char: Option<usize>,
+    },
+    Delete {
+        #[command(flatten)]
+        save: WriteArgs,
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PropertiesAction {
+    Get {
+        #[arg(value_parser = parse_file)]
+        file: PathBuf,
+    },
+    Set(Box<PropertiesArgs>),
+}
+
+#[derive(Debug, Args)]
+pub struct PropertiesArgs {
+    #[command(flatten)]
+    save: WriteArgs,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long, conflicts_with = "title")]
+    clear_title: bool,
+    #[arg(long, alias = "author")]
+    creator: Option<String>,
+    #[arg(long, alias = "clear-author", conflicts_with = "creator")]
+    clear_creator: bool,
+    #[arg(long)]
+    subject: Option<String>,
+    #[arg(long, conflicts_with = "subject")]
+    clear_subject: bool,
+    #[arg(long)]
+    description: Option<String>,
+    #[arg(long, conflicts_with = "description")]
+    clear_description: bool,
+    #[arg(long)]
+    keywords: Option<String>,
+    #[arg(long, conflicts_with = "keywords")]
+    clear_keywords: bool,
+    #[arg(long)]
+    last_modified_by: Option<String>,
+    #[arg(long, conflicts_with = "last_modified_by")]
+    clear_last_modified_by: bool,
+    #[arg(long)]
+    category: Option<String>,
+    #[arg(long, conflicts_with = "category")]
+    clear_category: bool,
+    #[arg(long)]
+    content_status: Option<String>,
+    #[arg(long, conflicts_with = "content_status")]
+    clear_content_status: bool,
+    #[arg(long)]
+    created: Option<String>,
+    #[arg(long, conflicts_with = "created")]
+    clear_created: bool,
+    #[arg(long)]
+    modified: Option<String>,
+    #[arg(long, conflicts_with = "modified")]
+    clear_modified: bool,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long, conflicts_with = "revision")]
+    clear_revision: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProtectionAction {
+    Set {
+        #[command(flatten)]
+        save: WriteArgs,
+        #[arg(long, value_parser = parse_choice::<bitefoundry_docx::ProtectionKind>)]
+        kind: Option<bitefoundry_docx::ProtectionKind>,
+        #[arg(long, conflicts_with = "kind")]
+        clear: bool,
+        #[arg(long,default_value="true",action=clap::ArgAction::Set)]
+        enforced: bool,
+        #[arg(long)]
+        formatting: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TrackAction {
+    Set {
+        #[command(flatten)]
+        save: WriteArgs,
+        #[arg(long,action=clap::ArgAction::Set,required=true)]
+        enabled: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PageAction {
+    Get {
+        #[arg(value_parser = parse_file)]
+        file: PathBuf,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    #[arg(long,num_args=0..=1,default_missing_value="true")]
+    double_strike: Option<bool>,
+    #[arg(long)]
+    underline_style: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    letter_spacing_twips: Option<i32>,
+    #[arg(long)]
+    east_asia_font: Option<String>,
+    #[arg(long)]
+    char_style: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthoringCommand {
+    /// List or upsert styles, or change document defaults
+    #[command(args_conflicts_with_subcommands = true)]
+    Styles {
+        #[arg(value_parser = parse_file)]
+        file: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<StylesAction>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List fields and the table of contents, insert a field or refresh cached results
+    #[command(args_conflicts_with_subcommands = true)]
+    Fields {
+        #[arg(value_parser = parse_file)]
+        file: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<FieldsAction>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List, update or delete charts
+    #[command(args_conflicts_with_subcommands = true)]
+    Charts {
+        #[arg(value_parser = parse_file)]
+        file: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<ChartsAction>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Read document properties, tracking, protection and drawing anchors
+    Info {
+        #[arg(value_parser = parse_file)]
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List, add or delete named document ranges
+    Bookmarks {
+        #[command(subcommand)]
+        action: BookmarksAction,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Read or change core properties
+    Properties {
+        #[command(subcommand)]
+        action: PropertiesAction,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Set or clear document protection
+    Protection {
+        #[command(subcommand)]
+        action: ProtectionAction,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Enable or disable tracking in the saved file
+    TrackRevisions {
+        #[command(subcommand)]
+        action: TrackAction,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    query: String,
+    #[arg(long)]
+    dir: Option<String>,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct NotesArgs {
+    file: PathBuf,
+    #[command(subcommand)]
+    action: NotesAction,
+    /// footnote or endnote
+    #[arg(long, global = true, value_parser = parse_choice::<NoteKind>, default_value = "footnote")]
+    kind: NoteKind,
+    #[command(flatten)]
+    save: SaveArgs,
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct IndexArgs {
+    #[arg(default_value = ".")]
+    dir: PathBuf,
+    #[arg(long)]
+    depth: Option<usize>,
+    #[arg(long, conflicts_with = "clear")]
+    status: bool,
+    #[arg(long)]
+    clear: bool,
+    #[arg(long, requires = "clear")]
+    all: bool,
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Index documents below a directory, or inspect or clear the local index
-    Index {
-        #[arg(default_value = ".")]
-        dir: PathBuf,
-        #[arg(long)]
-        depth: Option<usize>,
-        #[arg(long, conflicts_with = "clear")]
-        status: bool,
-        #[arg(long)]
-        clear: bool,
-        #[arg(long, requires = "clear")]
-        all: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    Index(Box<IndexArgs>),
     /// Search indexed files by name, directory or document text
-    Search {
-        query: String,
-        #[arg(long)]
-        dir: Option<String>,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
+    Search(Box<SearchArgs>),
     /// Open a document in the editor (WYSIWYG canvas on pixel terminals, text viewer otherwise)
     Open {
         file: PathBuf,
@@ -1235,12 +1755,6 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List the paragraph styles with their heading level, font, size and color
-    Styles {
-        file: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
     /// Save a copy without properties, comments, hidden text and revision ids, with every tracked
     /// change accepted: docx sanitize <FILE> -o <OUT>
     Sanitize(Box<SanitizeArgs>),
@@ -1253,8 +1767,11 @@ pub enum Command {
     /// Read the body or one element: "/body", "/body/p[2]", "/body/tbl[1]/tr[1]/tc[2]"
     Get {
         file: PathBuf,
-        #[arg(default_value = ops::DEFAULT_TARGET)]
+        #[arg(default_value = ops::DEFAULT_TARGET, value_name="TARGET")]
         path: String,
+        /// Include a map of body table formats keyed by path
+        #[arg(long,conflicts_with_all=["text","annotated_md"])]
+        include_table_format: bool,
         /// Print visible text (default)
         #[arg(long, conflicts_with = "json")]
         text: bool,
@@ -1280,7 +1797,7 @@ pub enum Command {
         #[arg(long, global = true)]
         json: bool,
     },
-    /// List comments with their anchor paths ("list"), or "add", "reply", "resolve", "delete"
+    /// List comments with their anchor paths ("list"), or "add", "edit", "reply", "resolve", "delete"
     Comments {
         file: PathBuf,
         #[command(subcommand)]
@@ -1305,18 +1822,6 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List the fields of the body, headers and footers, and the table of contents
-    Fields {
-        file: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// List the charts with their target, type, title, number of series and first series
-    Charts {
-        file: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
     /// Mail merge: one document per CSV or JSON record, substituting {{key}} placeholders and
     /// Word MERGEFIELD fields across body, tables, headers and footers; --pdf also writes each
     /// as a PDF, --pdf-only the PDFs alone
@@ -1333,12 +1838,11 @@ pub enum Command {
     Sdt(Box<SdtArgs>),
     /// Text columns of a section: docx columns <FILE> --num <N>
     Columns(Box<ColumnsArgs>),
-    /// Text boxes: docx textbox <FILE> list | set <TARGET> --text <PARAGRAPH>...
+    /// List, insert, edit or delete floating text boxes
     Textbox(Box<TextboxArgs>),
-    /// Equations: docx equation <FILE> list | insert <PATH> --latex <EXPR> | set <TARGET> --latex
-    /// <EXPR>
+    /// List, insert, edit or delete equations
     Equation(Box<EquationArgs>),
-    /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf> [--markup none|simple|all]
+    /// Export the document as a PDF: docx export <FILE> -o <OUT.pdf> [--markup none|simple|all|original]
     #[command(alias = "export-pdf")]
     Export(Box<ExportArgs>),
     /// Render pages as PNG images at 96 dpi: docx render <FILE> --out-dir <DIR> [--pages 1,3-5]
@@ -1349,34 +1853,19 @@ pub enum Command {
     ExportMd(ExportMdArgs),
     /// Print the document as RTF, or write it with -o
     ExportRtf(ExportRtfArgs),
-    /// Change the paper, margins and page numbering of a section
+    #[command(flatten)]
+    Authoring(Box<AuthoringCommand>),
+    /// Read or change paper, margins, section breaks and decorations
     PageSetup(Box<PageSetupArgs>),
     /// Set, clear or inherit a section's header
     Header(Box<HeaderFooterArgs>),
     /// Set, clear or inherit a section's footer
     Footer(Box<HeaderFooterArgs>),
     /// List footnotes and endnotes ("list"), or "add", "edit", "delete" one
-    Notes {
-        file: PathBuf,
-        #[command(subcommand)]
-        action: NotesAction,
-        /// footnote or endnote
-        #[arg(long, global = true, value_parser = parse_choice::<NoteKind>, default_value = "footnote")]
-        kind: NoteKind,
-        #[command(flatten)]
-        save: SaveArgs,
-        #[arg(long, global = true)]
-        json: bool,
-    },
+    Notes(Box<NotesArgs>),
     /// Run the MCP server on stdio
     Mcp {
-        /// Hide and refuse the write tools (docx_fill, docx_new, docx_set_paragraph,
-        /// docx_table_edit, docx_image_insert, docx_compare, docx_revisions_review,
-        /// docx_comments_edit, docx_page_setup, docx_header_footer, docx_notes_edit,
-        /// docx_export_pdf, docx_sanitize, docx_import_md, docx_export_md_file,
-        /// docx_export_rtf_file, docx_merge, docx_toc_update, docx_sdt_set,
-        /// docx_watermark_set, docx_columns_set, docx_textbox_set, docx_equation_edit,
-        /// docx_render_pages)
+        /// Hide and refuse all document and export writes
         #[arg(long)]
         read_only: bool,
         /// Only allow document paths inside this directory
@@ -1386,13 +1875,7 @@ pub enum Command {
         #[arg(long)]
         max_output_chars: Option<usize>,
     },
-    /// Run the HTTP API (/api/outline, /api/stats, /api/get, /api/diff, /api/revisions,
-    /// /api/comments, /api/fill, /api/new, /api/set, /api/table, /api/image, /api/compare,
-    /// /api/revisions/review, /api/comments/edit, /api/notes, /api/notes/edit, /api/page-setup,
-    /// /api/header-footer, /api/export/pdf, /api/render/png, /api/styles, /api/sanitize, /api/import/md,
-    /// /api/export/md, /api/export/rtf, /api/fields, /api/merge, /api/toc/update, /api/sdt,
-    /// /api/watermark, /api/columns, /api/textboxes, /api/textbox, /api/equations,
-    /// /api/equation, /api/charts, /mcp)
+    /// Run the document API under /api and the MCP transport at /mcp
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -1412,9 +1895,7 @@ impl Cli {
     pub fn wants_json(&self) -> bool {
         match &self.command {
             Some(
-                Command::Index { json: true, .. }
-                | Command::Search { json: true, .. }
-                | Command::Outline { json: true, .. }
+                Command::Outline { json: true, .. }
                 | Command::Stats { json: true, .. }
                 | Command::Get { json: true, .. }
                 | Command::Diff(DiffArgs { json: true, .. })
@@ -1422,12 +1903,21 @@ impl Cli {
                 | Command::Revisions { json: true, .. }
                 | Command::Comments { json: true, .. }
                 | Command::Fill { json: true, .. }
-                | Command::Fields { json: true, .. }
-                | Command::Charts { json: true, .. }
-                | Command::Styles { json: true, .. }
-                | Command::Image { json: true, .. }
-                | Command::Notes { json: true, .. },
+                | Command::Image { json: true, .. },
             ) => true,
+            Some(Command::Authoring(a)) => match a.as_ref() {
+                AuthoringCommand::Bookmarks { json, .. }
+                | AuthoringCommand::Properties { json, .. }
+                | AuthoringCommand::Protection { json, .. }
+                | AuthoringCommand::TrackRevisions { json, .. }
+                | AuthoringCommand::Info { json, .. }
+                | AuthoringCommand::Fields { json, .. }
+                | AuthoringCommand::Charts { json, .. }
+                | AuthoringCommand::Styles { json, .. } => *json,
+            },
+            Some(Command::Search(args)) => args.json,
+            Some(Command::Notes(args)) => args.json,
+            Some(Command::Index(args)) => args.json,
             Some(Command::Set(args)) => args.json,
             Some(Command::Insert(args)) => args.json,
             Some(Command::Delete(args)) => args.json,
@@ -1456,11 +1946,14 @@ impl Cli {
             Some(Command::Textbox(args)) => match &args.action {
                 TextboxAction::List { json } => *json,
                 TextboxAction::Set(a) => a.save.json,
+                TextboxAction::Insert { content, .. } => content.save.json,
+                TextboxAction::Delete { save, .. } => save.json,
             },
             Some(Command::Equation(args)) => match &args.action {
                 EquationAction::List { json } => *json,
                 EquationAction::Insert(a) => a.save.json,
                 EquationAction::Set(a) => a.save.json,
+                EquationAction::Delete { save, .. } => save.json,
             },
             Some(Command::ImportMd(args)) => args.json,
             Some(Command::ExportMd(args)) => args.json,
@@ -1478,14 +1971,15 @@ pub async fn run(cli: Cli) -> Result<()> {
         return tui::run_interactive(cli.file.as_deref(), cli.text_ui, author(cli.author), cli.ko);
     };
     match command {
-        Command::Index {
-            dir,
-            depth,
-            status,
-            clear,
-            all,
-            json,
-        } => {
+        Command::Index(a) => {
+            let IndexArgs {
+                dir,
+                depth,
+                status,
+                clear,
+                all,
+                json,
+            } = *a;
             let index = crate::index::DocIndex::open_default()?;
             if status {
                 let stats = index.status()?;
@@ -1514,12 +2008,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Search {
-            query,
-            dir,
-            limit,
-            json,
-        } => {
+        Command::Search(a) => {
+            let SearchArgs {
+                query,
+                dir,
+                limit,
+                json,
+            } = *a;
             let hits = crate::index::search_default(
                 &query,
                 &ops::PathScope::default(),
@@ -1601,6 +2096,8 @@ pub async fn run(cli: Cli) -> Result<()> {
                         list,
                         list_level,
                         list_num_id,
+                        list_start,
+                        run,
                         strike,
                         hyperlink,
                     },
@@ -1638,6 +2135,12 @@ pub async fn run(cli: Cli) -> Result<()> {
                 list,
                 list_level,
                 list_num_id,
+                list_start,
+                double_strike: run.double_strike,
+                underline_style: run.underline_style,
+                letter_spacing_twips: run.letter_spacing_twips,
+                east_asia_font: run.east_asia_font,
+                char_style: run.char_style,
                 highlight,
                 vert_align,
                 space_before_pt,
@@ -1678,6 +2181,12 @@ pub async fn run(cli: Cli) -> Result<()> {
                 list: a.list,
                 list_level: a.list_level,
                 list_num_id: a.list_num_id,
+                list_start: a.list_start,
+                double_strike: a.run.double_strike,
+                underline_style: a.run.underline_style,
+                letter_spacing_twips: a.run.letter_spacing_twips,
+                east_asia_font: a.run.east_asia_font,
+                char_style: a.run.char_style,
                 track_changes: a.track_changes,
                 author: a.save.author,
                 strip_signatures: a.save.strip_signatures,
@@ -1768,6 +2277,11 @@ pub async fn run(cli: Cli) -> Result<()> {
                 },
                 TableAction::StyleCell(cell) => ops::TableEditParams {
                     cell_path: Some(cell.cell_path),
+                    margins: cell.margins,
+                    clear_margins: cell.clear_margins,
+                    text_direction: cell.text_direction,
+                    clear_text_direction: cell.clear_text_direction,
+                    no_wrap: cell.no_wrap,
                     shading: cell.shading,
                     clear_shading: cell.clear_shading,
                     v_align: cell.valign,
@@ -1794,7 +2308,38 @@ pub async fn run(cli: Cli) -> Result<()> {
                     col_widths_mm: w.col_widths_mm,
                     ..on(A::SetWidths)
                 },
+                TableAction::SetProps(p) => {
+                    let TablePropsArgs {
+                        widths,
+                        align,
+                        indent_dxa,
+                        look,
+                        tbl_style,
+                        cell_margins,
+                        borders,
+                        layout_fixed,
+                        shading,
+                        clear_shading,
+                    } = *p;
+                    ops::TableEditParams {
+                        align,
+                        indent_dxa,
+                        look,
+                        tbl_style,
+                        cell_margins,
+                        borders,
+                        layout_fixed,
+                        shading,
+                        clear_shading,
+                        width_mm: widths.width_mm,
+                        width_pct: widths.width_pct,
+                        col_widths_mm: widths.col_widths_mm,
+                        ..on(A::SetProps)
+                    }
+                }
                 TableAction::RowProps(p) => ops::TableEditParams {
+                    height: p.height,
+                    clear_height: p.clear_height,
                     row: Some(p.row),
                     cant_split: p.cant_split,
                     repeat_header: p.repeat_header,
@@ -1827,9 +2372,54 @@ pub async fn run(cli: Cli) -> Result<()> {
                         author,
                         strip_signatures,
                         force_unprotect,
+                        ..Default::default()
                     };
                     ops::insert_image(&file, &image, output, params)?
                 }
+                ImageAction::Inline {
+                    target,
+                    image,
+                    at_char,
+                    width_mm,
+                    height_mm,
+                    alt,
+                } => ops::insert_image(
+                    &file,
+                    &image,
+                    output,
+                    ops::InsertImageParams {
+                        action: ops::ImageAction::Inline,
+                        target: Some(target),
+                        at_char,
+                        width_mm,
+                        height_mm,
+                        alt_name: alt,
+                        author,
+                        strip_signatures,
+                        force_unprotect,
+                        ..Default::default()
+                    },
+                )?,
+                ImageAction::Replace {
+                    target,
+                    image,
+                    index,
+                    alt,
+                } => ops::insert_image(
+                    &file,
+                    &image,
+                    output,
+                    ops::InsertImageParams {
+                        action: ops::ImageAction::Replace,
+                        target: Some(target),
+                        drawing_index: index,
+                        alt_name: alt,
+                        author,
+                        strip_signatures,
+                        force_unprotect,
+                        ..Default::default()
+                    },
+                )?,
                 ImageAction::Resize {
                     target,
                     index,
@@ -1897,7 +2487,22 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Command::PageSetup(args) => {
             let a = *args;
+            if let Some(PageAction::Get { file }) = a.action {
+                return print_json(&ops::page_setup_get(&file)?);
+            }
+            let file = a.file.context("page-setup needs a file or get")?;
             let params = ops::PageSetupParams {
+                after: a.after,
+                break_type: a.break_type,
+                delete_section_break: a.delete_section_break,
+                page_borders: a.page_borders,
+                clear_page_borders: a.clear_page_borders,
+                page_background: a.page_background,
+                clear_page_background: a.clear_page_background,
+                vertical_align: a.vertical_align,
+                clear_vertical_align: a.clear_vertical_align,
+                line_numbering: a.line_numbering,
+                clear_line_numbering: a.clear_line_numbering,
                 section_index: a.section,
                 paper: a.paper,
                 landscape: match (a.landscape, a.portrait) {
@@ -1921,20 +2526,21 @@ pub async fn run(cli: Cli) -> Result<()> {
                 ..ops::PageSetupParams::default()
             };
             print_updated(
-                &ops::page_setup(&a.file, a.output.as_deref(), params)?,
+                &ops::page_setup(&file, a.output.as_deref(), params)?,
                 a.json,
             )
         }
         Command::Header(args) => header_footer(HeaderFooterKind::Header, *args),
         Command::Footer(args) => header_footer(HeaderFooterKind::Footer, *args),
-        Command::Notes {
-            file,
-            action,
-            kind,
-            save,
-            json,
-        } => {
-            let (action, target, at_char, id, text) = match action {
+        Command::Notes(a) => {
+            let NotesArgs {
+                file,
+                action,
+                kind,
+                save,
+                json,
+            } = *a;
+            let (action, target, at_char, id, text, edits) = match action {
                 NotesAction::List => {
                     let notes = ops::notes_list(&file)?;
                     if json {
@@ -1954,11 +2560,19 @@ pub async fn run(cli: Cli) -> Result<()> {
                     target,
                     text,
                     at_char,
-                } => ("add", Some(target), at_char, None, Some(text)),
-                NotesAction::Edit { id, text } => ("edit", None, None, Some(id), Some(text)),
-                NotesAction::Delete { id } => ("delete", None, None, Some(id), None),
+                } => ("add", Some(target), at_char, None, Some(text), None),
+                NotesAction::Edit { id, text, edits } => (
+                    "edit",
+                    None,
+                    None,
+                    Some(id),
+                    text,
+                    edits.as_deref().map(parse_json).transpose()?,
+                ),
+                NotesAction::Delete { id } => ("delete", None, None, Some(id), None, None),
             };
             let params = ops::NoteEditParams {
+                edits,
                 action: action.to_string(),
                 kind,
                 target,
@@ -1997,35 +2611,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Styles { file, json } => {
-            let styles = ops::styles_list(&file)?;
-            if json {
-                return print_json(&styles);
-            }
-            for s in &styles {
-                let heading = s.heading_level.map(|level| format!("h{level}"));
-                let size = s
-                    .font_size_half_pt
-                    .map(|h| format!("{}pt", f32::from(h) / 2.0));
-                let marks = [
-                    (s.bold, "bold"),
-                    (s.italic, "italic"),
-                    (s.is_default, "default"),
-                ];
-                let marks: Vec<&str> = marks.iter().filter(|m| m.0).map(|m| m.1).collect();
-                println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    clean(&s.id),
-                    clean(&s.name),
-                    opt(&heading),
-                    opt(&s.font),
-                    opt(&size),
-                    opt(&s.color),
-                    marks.join(" ")
-                );
-            }
-            Ok(())
-        }
+        Command::Authoring(a) => authoring(*a),
         Command::Sanitize(args) => {
             let a = *args;
             let params = ops::SanitizeParams {
@@ -2075,8 +2661,12 @@ pub async fn run(cli: Cli) -> Result<()> {
             path,
             json,
             annotated_md,
+            include_table_format,
             ..
         } => {
+            if include_table_format {
+                return print_json(&ops::get_with_table_format(&file, Some(&path))?);
+            }
             if annotated_md {
                 println!("{}", ops::get_annotated_markdown(&file, Some(&path))?);
                 return Ok(());
@@ -2201,6 +2791,12 @@ pub async fn run(cli: Cli) -> Result<()> {
                     end_char: add.end_char,
                     ..base
                 },
+                CommentsAction::Edit { id, text } => ops::CommentEditParams {
+                    action: A::Edit,
+                    id: Some(id),
+                    text: Some(text),
+                    ..base
+                },
                 CommentsAction::Reply { parent_id, text } => ops::CommentEditParams {
                     action: A::Reply,
                     parent_id: Some(parent_id),
@@ -2236,37 +2832,6 @@ pub async fn run(cli: Cli) -> Result<()> {
                 return print_json(&result);
             }
             print_fill(&result.output, &result.outcome);
-            Ok(())
-        }
-        Command::Charts { file, json } => {
-            let result = ops::charts(&file)?;
-            if json {
-                return print_json(&result);
-            }
-            for c in &result.charts {
-                let (title, n) = (opt(&c.title), c.series.len());
-                let preview = c.series.first().map_or_else(String::new, |s| {
-                    format!("{}: {}", opt(&s.name), clean(&s.values.join(", ")))
-                });
-                let kind = clean(&c.chart_type);
-                println!("{}\t{kind}\t{title}\t{n}\t{preview}", clean(&c.target));
-            }
-            Ok(())
-        }
-        Command::Fields { file, json } => {
-            let result = ops::fields(&file)?;
-            if json {
-                return print_json(&result);
-            }
-            for f in &result.fields {
-                let (kind, text) = (field_kind(&f.kind), clean(&f.cached_result));
-                println!("{}\t{}\t{kind}\t{text}", clean(&f.story), f.start_path);
-            }
-            if let Some(toc) = &result.toc {
-                let (min, max) = (toc.min_level, toc.max_level);
-                let entries = toc.existing_entries;
-                println!("toc: levels {min}-{max}, {entries} entries");
-            }
             Ok(())
         }
         Command::Merge(args) => {
@@ -2352,6 +2917,265 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 }
 
+fn authoring(command: AuthoringCommand) -> Result<()> {
+    match command {
+        AuthoringCommand::Info { file, .. }
+        | AuthoringCommand::Properties {
+            action: PropertiesAction::Get { file },
+            ..
+        } => print_json(&ops::properties(&file)?),
+        AuthoringCommand::Properties {
+            action: PropertiesAction::Set(a),
+            json,
+        } => a.save.apply(
+            ops::PropertiesParams {
+                title: a.title,
+                clear_title: a.clear_title,
+                creator: a.creator,
+                clear_creator: a.clear_creator,
+                subject: a.subject,
+                clear_subject: a.clear_subject,
+                description: a.description,
+                clear_description: a.clear_description,
+                keywords: a.keywords,
+                clear_keywords: a.clear_keywords,
+                last_modified_by: a.last_modified_by,
+                clear_last_modified_by: a.clear_last_modified_by,
+                category: a.category,
+                clear_category: a.clear_category,
+                content_status: a.content_status,
+                clear_content_status: a.clear_content_status,
+                created: a.created,
+                clear_created: a.clear_created,
+                modified: a.modified,
+                clear_modified: a.clear_modified,
+                revision: a.revision,
+                clear_revision: a.clear_revision,
+            },
+            json,
+            ops::properties_set,
+        ),
+        AuthoringCommand::TrackRevisions {
+            action: TrackAction::Set { save, enabled },
+            json,
+        } => save.apply(ops::TrackParams { enabled }, json, ops::track_revisions_set),
+        AuthoringCommand::Protection {
+            action:
+                ProtectionAction::Set {
+                    save,
+                    kind,
+                    clear,
+                    enforced,
+                    formatting,
+                },
+            json,
+        } => save.apply(
+            ops::ProtectionParams {
+                kind,
+                clear,
+                enforced,
+                formatting,
+            },
+            json,
+            ops::protection_set,
+        ),
+        AuthoringCommand::Bookmarks { action, json } => match action {
+            BookmarksAction::List { file } => print_json(&ops::bookmarks(&file)?),
+            BookmarksAction::Add {
+                save,
+                name,
+                start_path,
+                start_char,
+                end_path,
+                end_char,
+            } => save.apply(
+                ops::BookmarkParams {
+                    action: "add".into(),
+                    name,
+                    start_path: Some(start_path),
+                    start_char,
+                    end_path,
+                    end_char,
+                },
+                json,
+                ops::bookmark_edit,
+            ),
+            BookmarksAction::Delete { save, name } => save.apply(
+                ops::BookmarkParams {
+                    action: "delete".into(),
+                    name,
+                    start_path: None,
+                    start_char: None,
+                    end_path: None,
+                    end_char: None,
+                },
+                json,
+                ops::bookmark_edit,
+            ),
+        },
+        AuthoringCommand::Styles { file, action, json } => {
+            let file = match action {
+                None => file.context("styles needs a file or subcommand")?,
+                Some(StylesAction::List {
+                    file,
+                    detail: false,
+                }) => file,
+                Some(StylesAction::List { file, detail: true }) => {
+                    return print_json(&ops::styles_detail(&file)?)
+                }
+                Some(StylesAction::Upsert(a)) => {
+                    return a.save.apply(
+                        ops::StyleParams {
+                            style_id: a.style_id,
+                            name: a.name,
+                            is_character: a.is_character,
+                            based_on: a.based_on,
+                            next: a.next,
+                            is_default: a.is_default,
+                            quick_format: a.quick_format,
+                            para_props: a.para_props.map(Box::new),
+                            run_props: a.run_props,
+                        },
+                        json,
+                        ops::style_upsert,
+                    )
+                }
+                Some(StylesAction::Defaults(a)) => {
+                    return a.save.apply(
+                        bitefoundry_docx::DocDefaults {
+                            font: a.font,
+                            east_asia_font: a.east_asia_font,
+                            font_size_half_pt: a.font_size_half_pt,
+                            color: a.color,
+                            spacing: a.spacing,
+                            align: a.align,
+                        },
+                        json,
+                        ops::doc_defaults,
+                    )
+                }
+            };
+            let styles = ops::styles_list(&file)?;
+            if json {
+                return print_json(&styles);
+            }
+            for s in &styles {
+                let heading = s.heading_level.map(|level| format!("h{level}"));
+                let size = s
+                    .font_size_half_pt
+                    .map(|h| format!("{}pt", f32::from(h) / 2.0));
+                let marks = [
+                    (s.bold, "bold"),
+                    (s.italic, "italic"),
+                    (s.is_default, "default"),
+                ];
+                let marks: Vec<&str> = marks.iter().filter(|m| m.0).map(|m| m.1).collect();
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    clean(&s.id),
+                    clean(&s.name),
+                    opt(&heading),
+                    opt(&s.font),
+                    opt(&size),
+                    opt(&s.color),
+                    marks.join(" ")
+                );
+            }
+            Ok(())
+        }
+
+        AuthoringCommand::Charts { file, action, json } => {
+            let file = match action {
+                None => file.context("charts needs a file or subcommand")?,
+                Some(ChartsAction::List { file }) => file,
+                Some(ChartsAction::Update {
+                    save,
+                    target,
+                    title,
+                    categories,
+                    series,
+                    xlsx_path,
+                }) => {
+                    return save.apply(
+                        ops::ChartParams {
+                            target,
+                            title,
+                            categories: categories.as_deref().map(parse_json).transpose()?,
+                            series: series.as_deref().map(parse_json).transpose()?,
+                            xlsx_path,
+                        },
+                        json,
+                        |path, output, p| {
+                            ops::chart_update(path, output, p, &ops::PathScope::default())
+                        },
+                    )
+                }
+                Some(ChartsAction::Delete { save, target }) => {
+                    return save.apply(ops::TargetParams { target }, json, ops::chart_delete)
+                }
+            };
+            let result = ops::charts(&file)?;
+            if json {
+                return print_json(&result);
+            }
+            for c in &result.charts {
+                let (title, n) = (opt(&c.title), c.series.len());
+                let preview = c.series.first().map_or_else(String::new, |s| {
+                    format!("{}: {}", opt(&s.name), clean(&s.values.join(", ")))
+                });
+                let kind = clean(&c.chart_type);
+                println!("{}\t{kind}\t{title}\t{n}\t{preview}", clean(&c.target));
+            }
+            Ok(())
+        }
+        AuthoringCommand::Fields { file, action, json } => {
+            let file = match action {
+                None => file.context("fields needs a file or subcommand")?,
+                Some(FieldsAction::List { file }) => file,
+                Some(FieldsAction::Insert {
+                    save,
+                    target,
+                    instruction,
+                    at_char,
+                    cached_result,
+                }) => {
+                    return save.apply(
+                        ops::FieldParams {
+                            target,
+                            instruction,
+                            at_char,
+                            cached_result,
+                        },
+                        json,
+                        ops::field_insert,
+                    )
+                }
+                Some(FieldsAction::Update(save)) => {
+                    return print_json(&ops::fields_update(
+                        &save.file,
+                        save.output.as_deref(),
+                        save.write(ops::RefreshParams {}),
+                    )?)
+                }
+            };
+            let result = ops::fields(&file)?;
+            if json {
+                return print_json(&result);
+            }
+            for f in &result.fields {
+                let (kind, text) = (field_kind(&f.kind), clean(&f.cached_result));
+                println!("{}\t{}\t{kind}\t{text}", clean(&f.story), f.start_path);
+            }
+            if let Some(toc) = &result.toc {
+                let (min, max) = (toc.min_level, toc.max_level);
+                let entries = toc.existing_entries;
+                println!("toc: levels {min}-{max}, {entries} entries");
+            }
+            Ok(())
+        }
+    }
+}
+
 fn watermark(args: WatermarkArgs) -> Result<()> {
     let (params, save) = match args.action {
         WatermarkAction::Get { json } => {
@@ -2425,7 +3249,7 @@ fn columns(args: ColumnsArgs) -> Result<()> {
 }
 
 fn textbox(args: TextboxArgs) -> Result<()> {
-    let a = match args.action {
+    let (mut params, save) = match args.action {
         TextboxAction::List { json } => {
             let result = ops::textboxes(&args.file)?;
             if json {
@@ -2442,16 +3266,54 @@ fn textbox(args: TextboxArgs) -> Result<()> {
             }
             return Ok(());
         }
-        TextboxAction::Set(a) => a,
+        TextboxAction::Set(a) => (
+            ops::TextboxSetParams {
+                target: a.target,
+                paragraphs: Some(a.text),
+                ..Default::default()
+            },
+            a.save,
+        ),
+        TextboxAction::Delete { target, save } => (
+            ops::TextboxSetParams {
+                target,
+                action: Some("delete".into()),
+                ..Default::default()
+            },
+            save,
+        ),
+        TextboxAction::Insert {
+            content,
+            width_mm,
+            height_mm,
+            x_mm,
+            y_mm,
+            wrap,
+            wrap_side,
+            fill_color,
+            border_color,
+        } => (
+            ops::TextboxSetParams {
+                target: content.target,
+                paragraphs: Some(content.text),
+                action: Some("insert".into()),
+                width_mm: Some(width_mm),
+                height_mm: Some(height_mm),
+                x_mm,
+                y_mm,
+                wrap,
+                wrap_side,
+                fill_color,
+                border_color,
+                ..Default::default()
+            },
+            content.save,
+        ),
     };
-    let params = ops::TextboxSetParams {
-        target: a.target,
-        paragraphs: a.text,
-        strip_signatures: a.save.strip_signatures,
-        force_unprotect: a.save.force_unprotect,
-    };
-    let result = ops::set_textbox(&args.file, a.save.output.as_deref(), params)?;
-    print_updated(&result, a.save.json)
+    params.strip_signatures = save.strip_signatures;
+    params.force_unprotect = save.force_unprotect;
+    let result = ops::set_textbox(&args.file, save.output.as_deref(), params)?;
+    print_updated(&result, save.json)
 }
 
 fn equation(args: EquationArgs) -> Result<()> {
@@ -2469,12 +3331,21 @@ fn equation(args: EquationArgs) -> Result<()> {
         }
         EquationAction::Insert(a) => (
             ops::EquationAction::Insert,
-            a.path,
-            a.latex,
+            a.target,
+            Some(a.latex),
             a.display,
             a.save,
         ),
-        EquationAction::Set(a) => (ops::EquationAction::Set, a.target, a.latex, false, a.save),
+        EquationAction::Set(a) => (
+            ops::EquationAction::Set,
+            a.target,
+            Some(a.latex),
+            false,
+            a.save,
+        ),
+        EquationAction::Delete { target, save } => {
+            (ops::EquationAction::Delete, target, None, false, save)
+        }
     };
     let params = ops::EquationEditParams {
         action,
@@ -2564,6 +3435,7 @@ fn sdt(args: SdtArgs) -> Result<()> {
 fn header_footer(kind: HeaderFooterKind, a: HeaderFooterArgs) -> Result<()> {
     let params = ops::HeaderFooterParams {
         section_index: a.section,
+        edits: a.edits.as_deref().map(parse_json).transpose()?,
         kind,
         slot: a.slot,
         text: a.text,

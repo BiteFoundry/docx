@@ -365,7 +365,7 @@ fn rich_doc(dir: &Path, watermark: bool) -> PathBuf {
     let equation = EquationEditParams {
         action: EquationAction::Insert,
         target: "/body/p[2]".to_string(),
-        latex: r"x = \frac{a}{b}".to_string(),
+        latex: Some(r"x = \frac{a}{b}".to_string()),
         display: true,
         ..EquationEditParams::default()
     };
@@ -681,6 +681,7 @@ fn a_redline_pdf_marks_tracked_changes_and_keeps_links_and_note_marks_in_place()
     );
     write_docx(&doc, &[linked, cell, para("Unchanged")].concat());
     let note = NoteEditParams {
+        edits: None,
         action: "add".to_string(),
         kind: NoteKind::Footnote,
         target: Some("/body/p[1]".to_string()),

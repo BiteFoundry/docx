@@ -785,8 +785,8 @@ async fn batch_applies_every_op_in_one_save_the_same_on_cli_mcp_and_http() {
             "ops[0]: track_changes is set once for the whole batch, beside ops",
         ),
         (
-            json!({ "ops": [{ "op": "insert_image", "image_path": "a.png" }] }),
-            "ops[0]: unknown variant `insert_image`",
+            json!({ "ops": [{ "op": "misspelled_image", "image_path": "a.png" }] }),
+            "ops[0]: unknown variant `misspelled_image`",
         ),
     ] {
         let mut args = args;
