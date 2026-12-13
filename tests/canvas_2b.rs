@@ -458,6 +458,7 @@ fn row_inserted_above_an_edited_cell_shifts_the_cell_path_in_the_diff() {
         grid_span: 1,
         v_merge: None,
         paras: vec![UndoCellPara {
+            heading_level: None,
             images: Vec::new(),
             id: id(n + 100),
             runs: if text.is_empty() {

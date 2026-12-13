@@ -10,7 +10,7 @@ use bitefoundry_docx::{
     DocxDocument, DocxError, InlineSegment, ListKind, ListMarker, ListSpec, ParagraphAlign,
     ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, RevisionKind,
     RowHeight, StyledRunInput, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle,
-    TableData, TableFormat, TableRowData, TableWidth, VertAlign, WatermarkSpec,
+    TableData, TableFormat, TableWidth, VertAlign, WatermarkSpec,
 };
 use cosmic_text::skrifa::{
     instance::{LocationRef, Size},
@@ -224,8 +224,11 @@ pub(crate) fn decorations(
             .count();
         let span = &rest[..n];
         rest = &rest[n..];
-        let x = first.x.round() as i32;
-        let end = span.last().map_or(x, |g| (g.x + g.w).round() as i32);
+        let x = (first.x.round() as i32).clamp(0, MAX_PAGE_PX);
+        let end = span
+            .last()
+            .map_or(x, |g| (g.x + g.w).round() as i32)
+            .min(MAX_PAGE_PX);
         if end <= x {
             continue;
         }
@@ -240,7 +243,7 @@ pub(crate) fn decorations(
                 5 => (1, 1),
                 _ => (end - x, end - x),
             };
-            for at in (x..end).step_by(step as usize) {
+            for at in (x..end).step_by(step.max(1) as usize) {
                 let wave = if style == 5 {
                     [0, 1, 2, 1, 0, -1, -2, -1][((at - x) / thickness % 8) as usize]
                 } else {
@@ -398,7 +401,13 @@ fn push_spans<'a>(
             if let (false, Some(twips), Some(metrics)) =
                 (tab, run.letter_spacing_twips, attrs.metrics_opt)
             {
-                attrs = attrs.letter_spacing(twips as f32 / 15. / Metrics::from(metrics).font_size);
+                let size = Metrics::from(metrics).font_size;
+                if size > 0. {
+                    attrs = attrs.letter_spacing(
+                        (twips as f32 / 15.).clamp(-(MAX_PAGE_PX as f32), MAX_PAGE_PX as f32)
+                            / size,
+                    );
+                }
             }
             spans.push((String::new(), attrs));
         }
@@ -452,8 +461,8 @@ fn fit_tabs(
     now: &[(f32, TabLeader)],
     grid: &TabGrid<'_>,
 ) -> Vec<(f32, TabLeader)> {
-    let is_tab = |b: &u8| *b == b'\t';
-    let total = text.bytes().filter(|b| is_tab(b)).count();
+    let tabs: Vec<_> = text.match_indices('\t').map(|(i, _)| i).collect();
+    let total = tabs.len();
     let mut fit: Vec<(f32, TabLeader)> = (0..total)
         .map(|k| now.get(k).copied().unwrap_or((0.0, TabLeader::None)))
         .collect();
@@ -472,11 +481,12 @@ fn fit_tabs(
                 continue;
             }
             let at = (line_start + tab.start).min(text.len());
-            let k = text.as_bytes()[..at].iter().filter(|b| is_tab(b)).count();
+            let k = tabs.partition_point(|&i| i < at);
             let rest = &glyphs[i + 1..];
             let end = rest.iter().position(|g| g.metadata & META_TAB != 0);
             let segment = &rest[..end.unwrap_or(rest.len())];
-            let width = |glyphs: &[cosmic_text::LayoutGlyph]| glyphs.iter().map(|g| g.w).sum();
+            let width =
+                |glyphs: &[cosmic_text::LayoutGlyph]| glyphs.iter().map(|g| g.w).sum::<f32>();
             let is_dot = |g: &cosmic_text::LayoutGlyph| run.text.get(g.start..g.end) == Some(".");
             let dot = segment.iter().position(is_dot).unwrap_or(segment.len());
             let start = grid.origin + line_offset(buffer, i_line) as f32 + tab.x - line_x + shift;
@@ -487,7 +497,15 @@ fn fit_tabs(
                 TabAlign::Right => width(segment),
                 TabAlign::Decimal => width(&segment[..dot]),
             };
-            let advance = (stop - lead - start).max(0.0);
+            let edge =
+                (grid.origin + buffer.size().0.unwrap_or(f32::INFINITY)).min(MAX_PAGE_PX as f32);
+            // An out-of-page stop would wrap away the space that carries its leader.
+            let end = if stop > edge {
+                edge - width(segment).ceil()
+            } else {
+                stop - lead
+            };
+            let advance = (end - start).clamp(0., MAX_PAGE_PX as f32);
             shift += advance - tab.w;
             // The space as its font draws it, without the spacing it was shaped with.
             let applied = now.get(k).map_or(0.0, |f| f.0);
@@ -520,8 +538,12 @@ impl LeaderSpan {
     /// and the PDF both paint these, and dots line up from one line to the next.
     pub fn marks(&self) -> Vec<(f32, f32, f32, f32)> {
         let size = self.font_size_px;
+        if !size.is_finite() || size <= 0. {
+            return Vec::new();
+        }
         let thick = (size / 12.0).max(1.0);
-        let (x0, x1) = (self.x0_px + size * 0.1, self.x1_px - size * 0.1);
+        let x0 = self.x0_px.max(0.) + size * 0.1;
+        let x1 = self.x1_px.min(MAX_PAGE_PX as f32) - size * 0.1;
         let (w, period, y) = match self.leader {
             TabLeader::None => return Vec::new(),
             TabLeader::Underscore => {
@@ -532,10 +554,16 @@ impl LeaderSpan {
             TabLeader::Hyphen => (size * 0.25, size * 0.45, self.baseline_y_px - size * 0.3),
         };
         let mut marks = Vec::new();
-        let mut x = (x0 / period).ceil() * period;
-        while x + w <= x1 {
+        if !period.is_finite() || period <= 0. {
+            return marks;
+        }
+        let first = (x0 / period).ceil();
+        for i in 0..4096 {
+            let x = (first + i as f32) * period;
+            if !x.is_finite() || x + w > x1 {
+                break;
+            }
             marks.push((x, y, w, thick));
-            x += period;
         }
         marks
     }
@@ -548,7 +576,7 @@ pub fn run_leaders(run: &cosmic_text::LayoutRun<'_>, line_idx: usize) -> Vec<Lea
     let span = |(glyph, leader): (&cosmic_text::LayoutGlyph, TabLeader)| LeaderSpan {
         line_idx,
         x0_px: glyph.x,
-        x1_px: glyph.x + glyph.w,
+        x1_px: (glyph.x + glyph.w).min(MAX_PAGE_PX as f32),
         baseline_y_px: run.line_y,
         leader,
         color: glyph.color_opt,
@@ -564,7 +592,7 @@ pub fn leader_spans(buffer: &Buffer) -> Vec<LeaderSpan> {
         .map(|mut span| {
             let delta = line_offset(buffer, span.line_idx) as f32;
             span.x0_px += delta;
-            span.x1_px += delta;
+            span.x1_px = (span.x1_px + delta).min(MAX_PAGE_PX as f32);
             span
         })
         .collect()
@@ -598,6 +626,13 @@ pub(super) fn join_boxes<'a>(paras: impl Iterator<Item = Option<&'a mut ParaBloc
         }
         above = Some(p);
     }
+}
+
+pub(super) const MAX_TWIPS: u32 = 31_680;
+pub(super) const MAX_PAGE_PX: i32 = (MAX_TWIPS / 15) as i32;
+
+pub(super) fn bounded_twips(t: u32) -> i32 {
+    t.min(MAX_TWIPS) as i32
 }
 
 /// Twips to pixels at 96 dpi (1440 twips = 96 px).
@@ -654,7 +689,11 @@ fn split_runs_at(runs: &mut Vec<StyledRunInput>, offset: usize) -> usize {
             return i;
         }
         if offset < end {
-            let tail = runs[i].text.split_off(offset - start);
+            let at = runs[i].text.floor_char_boundary(offset - start);
+            if at == 0 {
+                return i;
+            }
+            let tail = runs[i].text.split_off(at);
             let mut right = runs[i].clone();
             right.text = tail;
             runs.insert(i + 1, right);
@@ -759,8 +798,8 @@ pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
 type CellText<'a> = Option<&'a TableCellResolvedStyle>;
 
 fn run_px(run: &StyledRunInput, cx: ParaCx<'_>) -> f32 {
-    let half_pt = run.font_size_half_pt;
-    let half_pt = half_pt.or(cx.cell.and_then(|c| c.font_size_half_pt));
+    let half_pt = run.font_size_half_pt.filter(|&v| v > 0);
+    let half_pt = half_pt.or(cx.cell.and_then(|c| c.font_size_half_pt).filter(|&v| v > 0));
     // Half-points to CSS pixels at 96 dpi.
     let own = half_pt.map(|half_pt| f32::from(half_pt) * 2.0 / 3.0);
     let level = match cx.heading {
@@ -775,6 +814,7 @@ fn run_px(run: &StyledRunInput, cx: ParaCx<'_>) -> f32 {
         StyleLook::File => own,
     };
     px.unwrap_or(f32::from(DEFAULT_HALF_PT) * 2.0 / 3.0)
+        .clamp(1., 2184.)
 }
 
 /// The first pass only needs the advance size. Resolve height after font fallback and wrapping.
@@ -814,14 +854,19 @@ pub(crate) fn active_grid_pitch(
 ) -> Option<i32> {
     let g = grid?;
     match (snap, g.grid_type.as_deref()) {
-        (None | Some(true), Some("lines" | "linesAndChars")) => g.line_pitch.filter(|p| *p > 0),
+        (None | Some(true), Some("lines" | "linesAndChars")) => g
+            .line_pitch
+            .filter(|p| *p > 0)
+            .map(|p| p.min(MAX_TWIPS as i32)),
         _ => None,
     }
 }
 
 fn line_box(n: f32, b: f32, spacing: Option<&ParagraphSpacing>, pitch: Option<i32>) -> (f32, f32) {
     let (mut h, mut base) = (n, b);
-    if let Some((l, rule)) = spacing.and_then(|s| Some((s.line? as f32, s.line_rule.as_deref()))) {
+    if let Some((l, rule)) =
+        spacing.and_then(|s| Some((bounded_twips(s.line?) as f32, s.line_rule.as_deref())))
+    {
         match rule {
             Some("exact") => {
                 h = (l / 15.).max(1.);
@@ -831,10 +876,11 @@ fn line_box(n: f32, b: f32, spacing: Option<&ParagraphSpacing>, pitch: Option<i3
                 h = n.max(l / 15.);
                 base += h - n;
             }
-            _ => h = n * l / 240.,
+            _ if l > 0. => h = n * l / 240.,
+            _ => {}
         }
     }
-    if let Some(pitch) = pitch {
+    if let Some(pitch) = pitch.filter(|&p| p > 0) {
         let unit = pitch as f32 / 15.;
         let snapped = (h / unit).ceil() * unit;
         base += (snapped - h) * 0.5;
@@ -1011,10 +1057,13 @@ pub(crate) fn para_boundary_gap_px(
 
 #[allow(dead_code, reason = "shared by table and page layout in T/P1")]
 pub(crate) fn lines_or_twips_px(lines: Option<i32>, twips: Option<i32>, pitch: Option<i32>) -> f64 {
-    lines.map_or_else(
-        || f64::from(twips.unwrap_or(0)),
-        |l| f64::from(l) / 100. * f64::from(pitch.unwrap_or(240)),
-    ) / 15.
+    lines
+        .map_or_else(
+            || f64::from(twips.unwrap_or(0)),
+            |l| f64::from(l) / 100. * f64::from(pitch.unwrap_or(240)),
+        )
+        .clamp(-f64::from(MAX_TWIPS), f64::from(MAX_TWIPS))
+        / 15.
 }
 
 pub(super) fn parse_hex_color(hex: &str) -> Option<Color> {
@@ -1093,13 +1142,13 @@ fn cosmic_align(align: ParagraphAlign) -> Align {
 
 /// A soft split has no line ending. Keep offsets in the original UTF-8 string.
 pub(crate) fn line_bytes(line: &BufferLine) -> usize {
-    line.text().len() + usize::from(line.ending() != LineEnding::None)
+    line.text().len() + line.ending().as_str().len()
 }
 
 pub(crate) fn cursor_at(buffer: &Buffer, mut at: usize) -> Cursor {
     for (i, line) in buffer.lines.iter().enumerate() {
         if at < line_bytes(line) || i + 1 == buffer.lines.len() {
-            return Cursor::new(i, at.min(line.text().len()));
+            return Cursor::new(i, line.text().floor_char_boundary(at));
         }
         at -= line_bytes(line);
     }
@@ -1266,7 +1315,7 @@ pub(crate) fn preserve_split_prefix_justify(
                 continue;
             }
             let change = advances.get(&g.start).copied().unwrap_or_default() - g.w;
-            if change.abs() > 0.001 {
+            if change.abs() > 0.001 && g.font_size > 0. {
                 let attrs = line.attrs_list().get_span(g.start);
                 let spacing = attrs.letter_spacing_opt.map_or(0., |s| s.0) + change / g.font_size;
                 adjusted
@@ -1408,6 +1457,7 @@ struct SavedProps {
 /// Display buffer for All and Original. The editable runs keep their own UTF-8 offsets.
 pub struct MarkupLayout {
     pub buffer: Buffer,
+    pub(super) visual_lines: Vec<VisualLineMetric>,
     text: String,
     /// Replacements and one-sided changes between the editing and display buffers.
     pub(super) offsets: OffsetMap,
@@ -1446,8 +1496,10 @@ impl OffsetMap {
     }
 
     pub(super) fn page_break(&mut self, at: usize) {
+        let feed_pos = at + self.feeds.len();
+        let end = self.translate(feed_pos, false) + 1;
         self.feeds.push(at);
-        self.breaks.push(self.shown(at));
+        self.breaks.push(end);
     }
 }
 
@@ -1918,6 +1970,7 @@ impl ParaBlock {
         let before = self.image_origin();
         self.markup = Some(MarkupLayout {
             buffer: shown.editor.with_buffer(Clone::clone),
+            visual_lines: shown.visual_lines,
             text,
             offsets,
         });
@@ -1971,7 +2024,7 @@ impl ParaBlock {
         let fallback = || list.map_or(0, |l| (i32::from(l.level) + 1) * LIST_INDENT);
         let left = left.map_or_else(fallback, twips_to_px).clamp(0, room);
         let right = px(indent.and_then(|i| i.right_twips)).min(room - left);
-        let advance = |t: Option<u32>| twips_to_px(t.unwrap_or_default() as i32);
+        let advance = |t: Option<u32>| twips_to_px(bounded_twips(t.unwrap_or_default()));
         let first = indent.and_then(|i| i.first_line_twips);
         let hanging = indent.and_then(|i| i.hanging_twips);
         let (first, hanging) = match (first, hanging, marker) {
@@ -2162,11 +2215,7 @@ impl ParaBlock {
         self.settle_tabs(fonts, left as f32, delta);
         self.measure_lines(fonts, delta);
         if let Some((caret, selection)) = saved {
-            if let Some((a, b)) = selection {
-                self.select(if caret == a { b } else { a }, caret);
-            } else {
-                self.set_caret(caret);
-            }
+            self.restore_selection(caret, selection);
         }
     }
 
@@ -2198,6 +2247,25 @@ impl ParaBlock {
         }
     }
 
+    pub(super) fn rebuild_cell(
+        &mut self,
+        fonts: &mut FontSystem,
+        style: &Option<TableCellResolvedStyle>,
+    ) {
+        let (caret, selection) = (self.caret(), self.selection());
+        self.cell_style.clone_from(style);
+        self.rebuild(fonts);
+        self.restore_selection(caret, selection);
+    }
+
+    fn restore_selection(&mut self, caret: usize, selection: Option<(usize, usize)>) {
+        if let Some((a, b)) = selection {
+            self.select(if caret == a { b } else { a }, caret);
+        } else {
+            self.set_caret(caret);
+        }
+    }
+
     /// Re-lays the paragraph out from `runs`; the caller places the caret afterwards.
     pub(super) fn rebuild(&mut self, fonts: &mut FontSystem) {
         self.set_text(InstalledFonts::of(fonts));
@@ -2220,6 +2288,7 @@ impl ParaBlock {
                 b.tab_width(),
                 b.hinting(),
             );
+            let split = delta != 0 && b.lines.len() > 1 && b.lines[0].ending() == LineEnding::None;
             for (idx, line) in b.lines.iter_mut().enumerate() {
                 let mut changed = None;
                 let attrs = line.attrs_list();
@@ -2245,6 +2314,11 @@ impl ParaBlock {
                 if let Some(attrs) = changed {
                     line.set_attrs_list(attrs);
                     let width = width.map(|w| if idx == 0 { w - delta as f32 } else { w });
+                    let wrap = if idx == 0 && split && line.align() == Some(Align::Justified) {
+                        cosmic_text::Wrap::None
+                    } else {
+                        wrap
+                    };
                     line.layout(fonts, size, width, wrap, ellipsize, mono, tab, hinting);
                 }
             }
@@ -2301,24 +2375,51 @@ impl ParaBlock {
         if spans.is_empty() {
             spans.push((String::new(), base_attrs.clone()));
         }
+        // Rich shaping splits ASCII and bidi text differently. Feed it one LF per
+        // hard break and retain the original byte sequence, even across run edges.
+        let mut endings = Vec::new();
+        let mut previous = None;
+        for (text, _) in &mut spans {
+            text.retain(|ch| {
+                match (previous.take(), ch) {
+                    (Some('\r'), '\n') => *endings.last_mut().unwrap() = LineEnding::CrLf,
+                    (Some('\n'), '\r') => *endings.last_mut().unwrap() = LineEnding::LfCr,
+                    (_, '\r' | '\n') => {
+                        endings.push(if ch == '\r' {
+                            LineEnding::Cr
+                        } else {
+                            LineEnding::Lf
+                        });
+                        previous = Some(ch);
+                        return true;
+                    }
+                    _ => return true,
+                }
+                false
+            });
+            if text.contains('\r') {
+                *text = text.replace('\r', "\n");
+            }
+        }
         let spans = spans
             .iter()
             .map(|(text, attrs)| (text.as_str(), attrs.clone()));
         let align = cosmic_align(self.align);
         let metrics = run_metrics(base, cx);
-        let newlines = |r: &StyledRunInput| r.text.matches('\n').count();
-        let line_count = self.runs.iter().map(newlines).sum::<usize>() + 1;
         self.editor.with_buffer_mut(|buffer| {
             buffer.set_metrics(metrics);
             buffer.set_rich_text(spans, &base_attrs, Shaping::Advanced, Some(align));
             // The buffer drops the empty line after a trailing newline; the caret needs it.
-            while buffer.lines.len() < line_count {
+            while buffer.lines.len() <= endings.len() {
                 buffer.lines.push(BufferLine::new(
                     "",
-                    LineEnding::default(),
+                    LineEnding::None,
                     AttrsList::new(&base_attrs),
                     Shaping::Advanced,
                 ));
+            }
+            for (i, line) in buffer.lines.iter_mut().enumerate() {
+                line.set_ending(endings.get(i).copied().unwrap_or(LineEnding::None));
             }
         });
     }
@@ -2400,6 +2501,9 @@ pub fn watermark_buffer(
     mark: &WatermarkSpec,
     (page_w, page_h): (f32, f32),
 ) -> (Buffer, f32, f32) {
+    if mark.text.len() > 4096 {
+        return (Buffer::new(fonts, Metrics::new(1., 1.)), 0., 0.);
+    }
     let attrs = Attrs::new().family(InstalledFonts::of(fonts).family(mark.font.as_deref()));
     let mut shape = |size: f32| {
         let mut buffer = Buffer::new(fonts, Metrics::new(size, size * 1.2));
@@ -3181,8 +3285,10 @@ fn cell_nested(cell: &TableCellData) -> (Vec<TableData>, Vec<CellChild>) {
                 paras += 1;
             }
             BodyBlock::Table(t) => {
-                order.push(CellChild::Table(tables.len()));
-                tables.push(t.clone());
+                if super::table::validate_tables(std::slice::from_ref(block)).is_ok() {
+                    order.push(CellChild::Table(tables.len()));
+                    tables.push(t.clone());
+                }
             }
         }
     }
@@ -3300,6 +3406,7 @@ impl CanvasDoc {
         ) -> Result<(), DocxError> {
             for block in blocks {
                 let BodyBlock::Table(t) = block else { continue };
+                super::table::read_columns(t)?;
                 formats.insert(
                     t.path.clone(),
                     std::sync::Arc::new(docx.table_format(&t.path)?),
@@ -3311,7 +3418,18 @@ impl CanvasDoc {
             Ok(())
         }
         self.formats.clear();
-        self.table_format_error = visit(docx, docx.blocks(), &mut self.formats).err();
+        self.table_format_error = visit(docx, docx.blocks(), &mut self.formats)
+            .and_then(|_| {
+                for story in docx
+                    .sections()
+                    .iter()
+                    .flat_map(|s| s.header_refs.iter().chain(&s.footer_refs))
+                {
+                    super::table::validate_tables(&story.blocks)?;
+                }
+                Ok(())
+            })
+            .err();
         self.read_objects(docx);
     }
 
@@ -3641,13 +3759,10 @@ impl CanvasDoc {
         kept: Option<&TableBlock>,
         pitch: Option<i32>,
     ) -> (TableBlock, BaselineTable) {
-        let span = |row: &TableRowData| -> usize {
-            let spans = row.cells.iter().map(|c| usize::from(c.grid_span.max(1)));
-            usize::from(row.grid_before) + spans.sum::<usize>()
-        };
+        // Keep the same empty placeholder in the baseline. Saving other blocks leaves
+        // the original table in the package, including its unrepresentable grid.
+        let (cols, source, grid) = super::table::display_grid(data);
         let format = self.formats.get(&data.path).cloned().unwrap_or_default();
-        let widest = data.rows.iter().map(span).max().unwrap_or(0);
-        let cols = widest.max(data.grid_cols_dxa.len());
         let mut col_ids = Vec::with_capacity(cols);
         for c in 0..cols {
             col_ids.push(match kept.and_then(|k| k.col_ids.get(c)) {
@@ -3660,7 +3775,7 @@ impl CanvasDoc {
             rows: Vec::new(),
         };
         let mut rows = Vec::new();
-        for (r, row) in data.rows.iter().enumerate() {
+        for (r, row) in source.iter().enumerate() {
             let kept_row = kept.and_then(|k| k.rows.get(r));
             let row_id = match kept_row {
                 Some(kept) => kept.id,
@@ -3680,7 +3795,7 @@ impl CanvasDoc {
                         Some(kept) => kept.id,
                         None => self.fresh_id(),
                     };
-                    let mut para = self.load_para(p, id, None);
+                    let mut para = self.load_para(p, id, p.heading_level);
                     para.grid_pitch_twips = pitch.filter(|_| p.snap_to_grid != Some(false));
                     let kept = kept.map_or(&[][..], |k| &k.images);
                     para.images = self.load_para_images(docx, p, kept);
@@ -3766,7 +3881,7 @@ impl CanvasDoc {
             id,
             format,
             orig_path: Some(data.path.clone()),
-            grid_cols_dxa: data.grid_cols_dxa.clone(),
+            grid_cols_dxa: grid.to_vec(),
             width: data.width,
             col_ids,
             has_merged_cells: rows.iter().any(merged),
@@ -3852,21 +3967,22 @@ impl CanvasDoc {
                 }
             }
         }
-        let (mut y, text_w) = (0, self.text_w);
+        let (mut y, text_w) = (0i32, self.text_w);
         for block in &mut self.blocks {
             match block {
                 CanvasBlock::Paragraph(p) => {
                     let spacing = p.spacing.as_ref();
-                    let px = |twips: Option<u32>| twips.map_or(0, |t| twips_to_px(t as i32));
+                    let px =
+                        |twips: Option<u32>| twips.map_or(0, |t| twips_to_px(bounded_twips(t)));
                     // A page break takes a strip right above the text.
                     let strip = if p.page_break_before { PAGE_BREAK_H } else { 0 };
                     let before = px(spacing.and_then(|s| s.before_twips)) + strip;
                     let after = px(spacing.and_then(|s| s.after_twips));
                     p.markup = None;
-                    p.layout(&mut self.fonts, 0, y + before, text_w as i32);
+                    p.layout(&mut self.fonts, 0, y.saturating_add(before), text_w as i32);
                     p.project(&mut self.fonts, self.markup);
                     p.place_objects(&mut self.fonts, &self.web_sources);
-                    y += before + after;
+                    y = y.saturating_add(before + after);
                 }
                 CanvasBlock::Table(t) => {
                     t.layout_with_objects(
@@ -3879,7 +3995,7 @@ impl CanvasDoc {
                     );
                 }
             }
-            y += block.height() + BLOCK_GAP;
+            y = y.saturating_add(block.height()).saturating_add(BLOCK_GAP);
         }
         self.height = (y - BLOCK_GAP).max(0);
         join_boxes(self.blocks.iter_mut().map(|block| match block {
@@ -4079,7 +4195,7 @@ impl CanvasDoc {
             list.num_id.filter(|_| list.kind == kind)
         };
         near(first.checked_sub(1))
-            .or_else(|| near(Some(last + 1)))
+            .or_else(|| near(last.checked_add(1)))
             .unwrap_or_else(|| self.fresh_list_group())
     }
 
@@ -4088,7 +4204,11 @@ impl CanvasDoc {
             CanvasBlock::Paragraph(p) => p.list.as_ref()?.num_id,
             CanvasBlock::Table(_) => None,
         });
-        ids.fold(0, i32::min) - 1
+        if let Some(next) = ids.clone().fold(0, i32::min).checked_sub(1) {
+            return next;
+        }
+        let used: std::collections::HashSet<_> = ids.filter(|&id| id < 0).collect();
+        (i32::MIN..0).rev().find(|id| !used.contains(id)).unwrap()
     }
 
     pub fn index_of(&self, id: BlockId) -> Option<usize> {
@@ -4468,6 +4588,7 @@ impl CanvasDoc {
             id: p.id,
             runs: p.runs.clone(),
             align: p.align,
+            heading_level: p.heading_level,
             images: p.images.clone(),
             props: p.props(),
         };
@@ -4615,7 +4736,12 @@ impl CanvasDoc {
                             for p in &cell.paras {
                                 let existing = paras.remove(&p.id);
                                 let mut para = self.restored_para(
-                                    existing, p.id, &p.runs, p.align, None, &p.props,
+                                    existing,
+                                    p.id,
+                                    &p.runs,
+                                    p.align,
+                                    p.heading_level,
+                                    &p.props,
                                 );
                                 if let Some(saved) = saved_paras.get(&p.id) {
                                     let (revised, comments) =
@@ -4900,23 +5026,31 @@ impl CanvasDoc {
                 } => {
                     if let Some(block) = self.index_of_path(table_path) {
                         let rows = self.table(block).map_or(0, |t| t.rows.len());
-                        self.table_add_row(block, at_row.map_or(rows, |row| row - 1));
+                        if let Some(at) = at_row.map_or(Some(rows), |row| row.checked_sub(1)) {
+                            self.table_add_row(block, at);
+                        }
                     }
                 }
                 DocEdit::TableDeleteRow { table_path, row } => {
                     if let Some(block) = self.index_of_path(table_path) {
-                        self.table_delete_row(block, row - 1);
+                        if let Some(at) = row.checked_sub(1) {
+                            self.table_delete_row(block, at);
+                        }
                     }
                 }
                 DocEdit::TableAddCol { table_path, at_col } => {
                     if let Some(block) = self.index_of_path(table_path) {
                         let cols = self.table(block).map_or(0, |t| t.col_ids.len());
-                        self.table_add_col(block, at_col.map_or(cols, |col| col - 1));
+                        if let Some(at) = at_col.map_or(Some(cols), |col| col.checked_sub(1)) {
+                            self.table_add_col(block, at);
+                        }
                     }
                 }
                 DocEdit::TableDeleteCol { table_path, col } => {
                     if let Some(block) = self.index_of_path(table_path) {
-                        self.table_delete_col(block, col - 1);
+                        if let Some(at) = col.checked_sub(1) {
+                            self.table_delete_col(block, at);
+                        }
                     }
                 }
                 DocEdit::InsertImage {
@@ -5557,5 +5691,90 @@ mod line_metric_tests {
         assert_eq!(clamp_exact_row_baselines(&mut lines, 0., 16.), 0..1);
         assert_eq!(lines[0].baseline_px, 13.);
         assert_eq!(clamp_exact_row_baselines(&mut lines, 0., 8.), 0..0);
+    }
+}
+
+#[cfg(test)]
+mod w1b {
+    use super::super::table::{read_columns, validate_tables};
+    use super::*;
+
+    #[test]
+    fn consecutive_breaks_stay_between_deleted_ranges_in_both_projections() {
+        let mut fonts = FontSystem::new();
+        let deleted = |text: &str| InlineSegment::Deleted {
+            id: "1".into(),
+            author: None,
+            date: None,
+            text: text.into(),
+        };
+        for mode in [MarkupView::Original, MarkupView::All] {
+            let mut p = ParaBlock::new(
+                &mut fonts,
+                BlockId(1),
+                vec![StyledRunInput {
+                    text: "\n\n".into(),
+                    ..Default::default()
+                }],
+                ParagraphAlign::Left,
+                None,
+                300.,
+            );
+            p.has_revisions = true;
+            p.revision_segments = vec![
+                deleted("한"),
+                InlineSegment::LineBreak,
+                InlineSegment::LineBreak,
+                deleted("😀"),
+            ];
+            p.project(&mut fonts, mode);
+            let m = p.markup.as_mut().unwrap();
+            assert_eq!(m.text, "한\n\n😀");
+            let map = &mut m.offsets;
+            map.page_break(0);
+            map.page_break(0);
+            assert_eq!(map.breaks, [4, 5]);
+            assert_eq!(map.shown(0), 9);
+            for at in [0, 3, 4, 5, 9] {
+                assert_eq!(map.edited(at), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_grid_and_nested_span_are_not_copied_or_diffed_as_partial_tables() {
+        let source = DocxDocument::create_blank().unwrap();
+        let (mut doc, _) = CanvasDoc::from_docx(FontSystem::new(), &source, 500.);
+        let mut data:TableData=serde_json::from_value(serde_json::json!({
+            "path":"/body/tbl[1]", "grid_cols_dxa":[0,100],
+            "rows":[{"grid_before":1, "cells":[{"path":"a","blocks":[],"grid_span":1022},{"path":"b","blocks":[]}]}]
+        })).unwrap();
+        assert_eq!(read_columns(&data).unwrap(), 1024);
+        data.rows[0].grid_before = 2;
+        assert!(read_columns(&data).is_err());
+        data.rows[0].grid_before = u16::MAX;
+        assert!(read_columns(&data).is_err());
+        data.rows[0].grid_before = 1;
+        data.rows[0].cells[0].grid_span = u16::MAX;
+        let (mut table, baseline) = doc.load_table(&source, &data, BlockId(2), None, None);
+        assert!(
+            baseline.rows.is_empty() && table.rows.is_empty() && table.grid_cols_dxa.is_empty()
+        );
+        table.layout(&mut doc.fonts, 500., 500, 0, MarkupView::Simple);
+        assert!(table.cell_at(0, -1).is_none());
+        let mut outer = data.clone();
+        outer.rows[0].cells[0].grid_span = 1;
+        outer.rows[0].cells[0]
+            .blocks
+            .push(BodyBlock::Table(data.clone()));
+        assert!(validate_tables(&[BodyBlock::Table(outer.clone())]).is_err());
+        let (table, _) = doc.load_table(&source, &outer, BlockId(3), None, None);
+        assert_eq!(table.grid_cols_dxa, [0, 100]);
+        assert!(table.rows[0].cells[0].nested_tables.is_empty());
+        data.rows.clear();
+        data.grid_cols_dxa = vec![0; 1025];
+        assert!(read_columns(&data).is_err());
+        data.grid_cols_dxa.clear();
+        assert_eq!(read_columns(&data).unwrap(), 0);
     }
 }

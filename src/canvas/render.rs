@@ -247,8 +247,8 @@ impl ViewportTransform {
         let (canvas_cols, canvas_rows) = (doc.width, doc.height);
         let px_w = u32::from(canvas_cols) * cell_w;
         let px_h = u32::from(canvas_rows) * cell_h;
-        let paper_w = (px_w as i32 - 40).clamp(220, 880);
-        let paper_x = ((px_w as i32 - paper_w) / 2).max(0);
+        let paper_w = px_w.saturating_sub(40).clamp(220, 880) as i32;
+        let paper_x = (px_w.saturating_sub(paper_w as u32) / 2) as i32;
         let pad_x = 44.min(paper_w / 8);
         Self {
             term_w,
@@ -639,7 +639,8 @@ impl Painter<'_> {
         let mut draw = |buffer: &Buffer, offsets: &OffsetMap| {
             self.text(
                 buffer,
-                &p.visual_lines,
+                p.shown_markup()
+                    .map_or(&p.visual_lines, |m| &m.visual_lines),
                 (ox, oy),
                 0..usize::MAX,
                 None,
@@ -887,6 +888,10 @@ impl Painter<'_> {
         let scale = self.projection.scale;
         let (tw, th) = (tw * scale as f32, th * scale as f32);
         let (left, top, pw, ph) = self.projection.project_rect((left, top, pw, ph));
+        // Include the mask's two padding pixels in the 4096² byte budget.
+        if !(tw > 0. && th > 0. && tw <= 4094. && th <= 4094.) {
+            return;
+        }
         let (mw, mh) = (tw.ceil() as i32 + 2, th.ceil() as i32 + 2);
         let mut mask = vec![0u8; (mw * mh) as usize];
         for run in visual_runs(&buffer, &[]) {
@@ -1607,6 +1612,16 @@ impl Painter<'_> {
     }
 }
 
+fn rgba_len(w: i32, h: i32) -> Option<usize> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    (w as usize)
+        .checked_mul(h as usize)?
+        .checked_mul(4)
+        .filter(|&bytes| bytes <= 128 * 1024 * 1024)
+}
+
 /// Paints the desk, the paper and every visible block into `rgba` (`vt.px_w` x `vt.px_h`).
 /// The caret is drawn only in the paragraph or cell that `focus` names, and only when
 /// `show_caret` is set; a focused image gets an outline instead.
@@ -1641,7 +1656,11 @@ pub fn paint_canvas_as(
     });
     let pal = PaperPalette::of(look.dark_paper);
     let (w, h) = (vt.px_w as i32, vt.px_h as i32);
-    rgba.resize((vt.px_w as usize) * (vt.px_h as usize) * 4, 0);
+    let Some(len) = rgba_len(w, h) else {
+        rgba.clear();
+        return;
+    };
+    rgba.resize(len, 0);
     for px in rgba.as_chunks_mut::<4>().0 {
         *px = pal.desk;
     }
@@ -1774,7 +1793,11 @@ fn paint_pages(
 ) {
     let pal = PaperPalette::of(look.dark_paper);
     let (w, h) = (view.vt.px_w as i32, view.vt.px_h as i32);
-    rgba.resize(w as usize * h as usize * 4, 0);
+    let Some(len) = rgba_len(w, h) else {
+        rgba.clear();
+        return;
+    };
+    rgba.resize(len, 0);
     rgba.as_chunks_mut::<4>().0.fill(pal.desk);
     let caret = doc.para_at(focus).map(ParaBlock::caret);
     let caret = caret.filter(|_| show_caret && !matches!(focus, Focus::Image { .. }));
@@ -1978,7 +2001,13 @@ pub fn paint_page_rgba(
     swash: &mut SwashCache,
     watermark: Option<&WatermarkSpec>,
 ) -> (u32, u32, Vec<u8>) {
-    let page = &layout.pages[page_index];
+    let Some(page) = layout
+        .pages
+        .get(page_index)
+        .filter(|p| rgba_len(p.width_px, p.height_px).is_some())
+    else {
+        return (0, 0, Vec::new());
+    };
     let (w, h) = (page.width_px as u32, page.height_px as u32);
     // The print view reads only the pixel size of the viewport.
     let mut vt = ViewportTransform::new((0, 0), (0, 0), false, 0);
@@ -2011,7 +2040,7 @@ pub fn paint_page_rgba(
 pub fn fit_cols(text: &str, cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
-    for ch in text.chars() {
+    for ch in bitefoundry_runtime::sanitize_terminal_inline(text).chars() {
         let cw = ch.width().unwrap_or(0);
         if used + cw > cols {
             break;
@@ -2034,8 +2063,8 @@ pub fn write_cells<W: Write>(
     write!(
         out,
         "\x1b[{};{}H\x1b[48;2;{};{};{}m\x1b[38;2;{};{};{}m{}\x1b[0m",
-        row + 1,
-        col + 1,
+        u32::from(row) + 1,
+        u32::from(col) + 1,
         bg.0,
         bg.1,
         bg.2,
@@ -2328,7 +2357,10 @@ impl DirectOverlay<'_> {
         let (Some(first), Some(last)) = (grid.rows.first(), grid.rows.last()) else {
             return;
         };
-        let [l, t] = self.point(grid.edges[0], first.1);
+        let Some(&edge) = grid.edges.first() else {
+            return;
+        };
+        let [l, t] = self.point(edge, first.1);
         let [r, b] = self.point(*grid.edges.last().unwrap(), last.2);
         if show_gridlines {
             let line = [151, 171, 197, 255];
@@ -2342,7 +2374,9 @@ impl DirectOverlay<'_> {
         }
         match hover {
             Some(AddCol { boundary, .. }) => {
-                self.chip("+Col", self.point(grid.edges[boundary], 0)[0], t - 16)
+                if let Some(&edge) = grid.edges.get(boundary) {
+                    self.chip("+Col", self.point(edge, 0)[0], t - 16)
+                }
             }
             Some(AddRow { after_row, .. }) => {
                 let y = grid

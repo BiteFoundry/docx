@@ -6,6 +6,18 @@ use bitefoundry_docx::{StyledRunInput, VertAlign};
 
 use super::layout::normalize_runs;
 
+const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DEPTH: usize = 256;
+
+fn allowed_link(url: &str) -> bool {
+    ["#", "https://", "http://", "mailto:"]
+        .iter()
+        .any(|prefix| {
+            url.get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        })
+        && !url.chars().any(char::is_control)
+}
 /// Multi-paragraph styled text payload for copy/cut/paste inside Canvas and via OS HTML clipboard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RichClip {
@@ -100,7 +112,10 @@ impl RichClipboard {
 
     /// Writes HTML + plain text to the native OS clipboard when available. Returns `Some(plain)`
     /// for OSC 52 ONLY when the native clipboard is unavailable (so native HTML is never clobbered).
-    pub fn copy(&mut self, clip: RichClip) -> Option<String> {
+    pub fn copy(&mut self, mut clip: RichClip) -> Option<String> {
+        for run in clip.paras.iter_mut().flatten() {
+            run.hyperlink = run.hyperlink.take().filter(|url| allowed_link(url));
+        }
         let plain = clip.to_plain();
         let html = runs_to_html(&clip.paras);
         self.internal = Some(clip);
@@ -125,8 +140,10 @@ impl RichClipboard {
     }
     pub fn paste(&mut self, plain_only: bool) -> Option<RichClip> {
         if let Some(cb) = &mut self.native {
+            let mut had_html = false;
             if !plain_only {
                 if let Ok(html) = cb.get().html() {
+                    had_html = true;
                     let paras = html_to_runs(&html);
                     if !paras.is_empty() {
                         return Some(RichClip { paras });
@@ -134,9 +151,15 @@ impl RichClipboard {
                 }
             }
             if let Ok(text) = cb.get_text() {
+                if text.len() > MAX_HTML_BYTES {
+                    return None;
+                }
                 if !text.is_empty() {
                     return Some(RichClip::from_plain(&text));
                 }
+            }
+            if had_html {
+                return None;
             }
         }
         self.internal.as_ref().map(|clip| {
@@ -184,7 +207,7 @@ fn escape(text: &str, out: &mut String) {
 /// Writes the opening tags of a run's style and returns the matching closing tags.
 fn open_tags(run: &StyledRunInput, out: &mut String) -> String {
     let mut close = String::new();
-    if let Some(url) = &run.hyperlink {
+    if let Some(url) = run.hyperlink.as_deref().filter(|url| allowed_link(url)) {
         out.push_str("<a href=\"");
         escape(url, out);
         out.push_str("\">");
@@ -204,14 +227,27 @@ fn open_tags(run: &StyledRunInput, out: &mut String) -> String {
     }
     if let Some(font) = &run.font {
         css.push_str("font-family:'");
-        escape(font, &mut css);
+        for ch in font.chars() {
+            match ch {
+                '\\' | '\'' => {
+                    css.push('\\');
+                    css.push(ch);
+                }
+                ';' | ',' | '\n' | '\r' | '\x0c' => {
+                    let _ = write!(css, "\\{:x} ", ch as u32);
+                }
+                _ => css.push(ch),
+            }
+        }
         css.push_str("';");
     }
     if let Some(half_pt) = run.font_size_half_pt {
         let _ = write!(css, "font-size:{}pt;", f32::from(half_pt) / 2.0);
     }
     if !css.is_empty() {
-        let _ = write!(out, "<span style=\"{css}\">");
+        out.push_str("<span style=\"");
+        escape(&css, out);
+        out.push_str("\">");
         close.insert_str(0, "</span>");
     }
     for (on, tag) in [
@@ -289,7 +325,7 @@ pub fn runs_to_html(paras: &[Vec<StyledRunInput>]) -> String {
 
 /// Decodes the entity at the start of `s` (which begins with `&`) and its byte length.
 fn entity(s: &str) -> Option<(char, usize)> {
-    let end = s.find(';').filter(|end| *end <= 10)?;
+    let end = 1 + s.as_bytes()[1..].iter().take(10).position(|&b| b == b';')?;
     let ch = match &s[1..end] {
         "amp" => '&',
         "lt" => '<',
@@ -389,6 +425,35 @@ fn nearest_highlight(rgb: [u8; 3]) -> Option<String> {
     (*name != "white").then(|| name.to_string())
 }
 
+fn css_family(value: &str) -> String {
+    let first = value.split(',').next().unwrap_or("").trim();
+    let Some(quote @ ('\'' | '"')) = first.chars().next() else {
+        return first.into();
+    };
+    let mut chars = value[1..].chars().peekable();
+    let mut name = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            break;
+        }
+        if ch != '\\' {
+            name.push(ch);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
+            hex.push(chars.next().unwrap());
+        }
+        if hex.is_empty() {
+            name.extend(chars.next());
+        } else {
+            chars.next_if(|c| c.is_ascii_whitespace());
+            name.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+        }
+    }
+    name
+}
+
 fn apply_css(style: &mut StyledRunInput, css: &str) {
     for decl in css.split(';') {
         let Some((prop, value)) = decl.split_once(':') else {
@@ -417,11 +482,13 @@ fn apply_css(style: &mut StyledRunInput, css: &str) {
                 }
             }
             "font-family" => {
-                let first = value.split(',').next().unwrap_or("").trim();
-                let first = first.trim_matches(['"', '\'']);
+                let first = css_family(value);
                 let generic = ["serif", "sans-serif", "monospace", "system-ui", "inherit"];
-                if !first.is_empty() && !first.starts_with('-') && !generic.contains(&first) {
-                    style.font = Some(first.to_string());
+                if !first.is_empty()
+                    && !first.starts_with('-')
+                    && !generic.contains(&first.as_str())
+                {
+                    style.font = Some(first);
                 }
             }
             "font-size" => {
@@ -430,8 +497,8 @@ fn apply_css(style: &mut StyledRunInput, css: &str) {
                     (_, Some(px)) => px.trim().parse::<f32>().ok().map(|px| px * 1.5),
                     _ => None,
                 };
-                if let Some(half_pt) = half_pt {
-                    style.font_size_half_pt = Some(half_pt.round() as u16);
+                if let Some(half_pt) = half_pt.filter(|n| n.is_finite() && *n > 0.) {
+                    style.font_size_half_pt = Some(half_pt.round().clamp(2., 3276.) as u16);
                 }
             }
             _ => {}
@@ -451,16 +518,23 @@ struct HtmlParser {
     last_ws: bool,
     /// Table cells seen in the current row.
     cells: usize,
+    style_bytes: usize,
 }
 
 impl HtmlParser {
+    // Charge inherited strings before cloning: a large font name can be repeated
+    // by every child tag or run in an otherwise small fragment.
+    fn inherited(&mut self) -> StyledRunInput {
+        let style = &self.stack.last().unwrap().1;
+        self.style_bytes += style.font.as_ref().map_or(0, String::len)
+            + style.hyperlink.as_ref().map_or(0, String::len);
+        style.clone()
+    }
+
     fn push(&mut self, text: String) {
         if !text.is_empty() {
-            let style = self.stack.last().map(|(_, style)| style.clone());
-            self.runs.push(StyledRunInput {
-                text,
-                ..style.unwrap_or_default()
-            });
+            let style = self.inherited();
+            self.runs.push(StyledRunInput { text, ..style });
         }
     }
 
@@ -543,11 +617,7 @@ impl HtmlParser {
             }
             return;
         }
-        let mut style = self
-            .stack
-            .last()
-            .map(|(_, s)| s.clone())
-            .unwrap_or_default();
+        let mut style = self.inherited();
         match name.as_str() {
             "br" => {
                 self.push("\n".to_string());
@@ -567,7 +637,7 @@ impl HtmlParser {
             "s" | "del" | "strike" => style.strike = true,
             "sup" => style.vert_align = Some(VertAlign::Superscript),
             "sub" => style.vert_align = Some(VertAlign::Subscript),
-            "a" => style.hyperlink = attr(tag, "href").filter(|url| !url.is_empty()),
+            "a" => style.hyperlink = attr(tag, "href").filter(|url| allowed_link(url)),
             _ => {}
         }
         if let Some(css) = attr(tag, "style") {
@@ -585,6 +655,9 @@ impl HtmlParser {
 
 /// Parses bounded UTF-8 HTML fragments/documents into paragraphs of styled runs.
 pub fn html_to_runs(html: &str) -> Vec<Vec<StyledRunInput>> {
+    if html.len() > MAX_HTML_BYTES {
+        return Vec::new();
+    }
     let html = match html.split_once("<!--StartFragment-->") {
         Some((_, rest)) => rest
             .split_once("<!--EndFragment-->")
@@ -599,11 +672,15 @@ pub fn html_to_runs(html: &str) -> Vec<Vec<StyledRunInput>> {
         open: false,
         last_ws: true,
         cells: 0,
+        style_bytes: 0,
     };
     let mut pos = 0;
     while pos < html.len() {
         let lt = html[pos..].find('<').map_or(html.len(), |at| pos + at);
         parser.text(&html[pos..lt]);
+        if parser.style_bytes > MAX_HTML_BYTES {
+            return Vec::new();
+        }
         if lt == html.len() {
             break;
         }
@@ -627,6 +704,9 @@ pub fn html_to_runs(html: &str) -> Vec<Vec<StyledRunInput>> {
             continue;
         }
         parser.tag(&html[lt + 1..gt]);
+        if parser.stack.len() > MAX_DEPTH + 1 || parser.style_bytes > MAX_HTML_BYTES {
+            return Vec::new();
+        }
     }
     if parser.open || !parser.runs.is_empty() {
         parser.end_para();

@@ -1,21 +1,62 @@
 //! Interactive tables: the block model, grid layout, cell hit-testing and row / column edits.
 
 use bitefoundry_docx::{
-    resolve_table_footprints, CellBorders, CellFootprint, CellFormat, CellVAlign, ParagraphAlign,
-    RowHeight, RowHeightRule, TableCellData, TableCellResolvedStyle, TableData, TableFormat,
-    TableRowData, TableWidth, VMerge,
+    resolve_table_footprints, BodyBlock, CellBorders, CellFootprint, CellFormat, CellVAlign,
+    DocxError, ParagraphAlign, RowHeight, RowHeightRule, TableCellData, TableCellResolvedStyle,
+    TableData, TableFormat, TableRowData, TableWidth, VMerge,
 };
 use cosmic_text::{Edit, FontSystem};
 
 use super::layout::{
-    join_boxes, lines_or_twips_px, para_boundary_gap_px, twips_to_px, BlockId, CanvasBlock,
-    CanvasDoc, MarkupView, ParaBlock,
+    bounded_twips, join_boxes, lines_or_twips_px, para_boundary_gap_px, twips_to_px, BlockId,
+    CanvasBlock, CanvasDoc, MarkupView, ParaBlock,
 };
 
 pub const CELL_PAD_X: i32 = 8;
 pub const CELL_PAD_Y: i32 = 0;
 /// Extra gap beyond the paragraphs' own spacing.
 pub const CELL_PARA_GAP: i32 = 0;
+
+const MAX_READ_TABLE_COLS: usize = 1024;
+
+pub(super) fn read_columns(data: &TableData) -> Result<usize, DocxError> {
+    let limit = |n: usize| {
+        (n <= MAX_READ_TABLE_COLS).then_some(n).ok_or_else(|| {
+            DocxError::Unsupported(format!(
+                "{} exceeds the {MAX_READ_TABLE_COLS}-column limit",
+                data.path
+            ))
+        })
+    };
+    let mut cols = limit(data.grid_cols_dxa.len())?;
+    for row in &data.rows {
+        let mut end = limit(usize::from(row.grid_before))?;
+        for cell in &row.cells {
+            end = limit(end + usize::from(cell.grid_span.max(1)))?;
+        }
+        cols = cols.max(end);
+    }
+    Ok(cols)
+}
+
+pub(super) fn validate_tables(blocks: &[BodyBlock]) -> Result<(), DocxError> {
+    for block in blocks {
+        if let BodyBlock::Table(t) = block {
+            read_columns(t)?;
+            for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                validate_tables(&cell.blocks)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn display_grid(data: &TableData) -> (usize, &[TableRowData], &[u32]) {
+    match read_columns(data) {
+        Ok(cols) => (cols, &data.rows, &data.grid_cols_dxa),
+        Err(_) => (0, &[], &[]),
+    }
+}
 
 /// One thing stacked in a cell: paragraph or nested table, by its index among its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,13 +96,13 @@ impl TableCellBlock {
             .unwrap_or_default();
         let left = own.left.or(table.left).or(style.left).unwrap_or(115);
         let right = own.right.or(table.right).or(style.right).unwrap_or(115);
-        let x = twips_to_px(left as i32);
-        let vertical = |v: Option<u32>| v.map_or(CELL_PAD_Y, |t| twips_to_px(t as i32));
+        let x = twips_to_px(bounded_twips(left));
+        let vertical = |v: Option<u32>| v.map_or(CELL_PAD_Y, |t| twips_to_px(bounded_twips(t)));
         (
             x,
             vertical(own.top.or(table.top).or(style.top)),
             // Round the combined inset once so both 115-twip sides cost 15px in total.
-            twips_to_px((left + right) as i32) - x,
+            twips_to_px(bounded_twips(left.saturating_add(right))) - x,
             vertical(own.bottom.or(table.bottom).or(style.bottom)),
         )
     }
@@ -109,7 +150,7 @@ impl TableCellBlock {
                         let lines = if twips.is_some() { None } else { lines };
                         lines_or_twips_px(
                             lines,
-                            twips.or(fallback).map(|t| t as i32),
+                            twips.or(fallback).map(bounded_twips),
                             p.grid_pitch_twips,
                         )
                     };
@@ -214,7 +255,7 @@ impl TableRowBlock {
     fn minimum(&self) -> i32 {
         self.height
             .filter(|h| h.rule != RowHeightRule::Auto)
-            .map_or(0, |h| twips_to_px(h.val_twips as i32))
+            .map_or(0, |h| twips_to_px(bounded_twips(h.val_twips)))
     }
 }
 
@@ -289,7 +330,9 @@ impl TableBlock {
             .row_ys
             .partition_point(|&top| top <= y)
             .saturating_sub(1);
-        let row = if self.row_hs.get(row) == Some(&0) {
+        let row = if y < *self.row_ys.first()? {
+            self.row_hs.iter().position(|&h| h > 0)?
+        } else if self.row_hs.get(row) == Some(&0) {
             self.row_hs.iter().rposition(|&h| h > 0)?
         } else {
             row
@@ -401,7 +444,7 @@ impl TableBlock {
         let share = match self.width {
             Some(TableWidth::Pct(p)) => p.min(5000) as f32 / 5000.0,
             Some(TableWidth::Dxa(w)) => {
-                (twips_to_px(w as i32) as f32 / page_text_px.max(1) as f32).min(1.0)
+                (twips_to_px(bounded_twips(w)) as f32 / page_text_px.max(1) as f32).min(1.0)
             }
             None => 1.0,
         };
@@ -526,11 +569,7 @@ impl TableBlock {
                     }
                 }
                 if p.cell_style != cell.resolved_style || p.align != direct.0 {
-                    let (cursor, selection) = (p.editor.cursor(), p.editor.selection());
-                    p.cell_style.clone_from(&cell.resolved_style);
-                    p.rebuild(fonts);
-                    p.editor.set_cursor(cursor);
-                    p.editor.set_selection(selection);
+                    p.rebuild_cell(fonts, &cell.resolved_style);
                 }
                 p.markup = None;
                 p.layout(fonts, x + l, 0, text_w);
@@ -592,8 +631,6 @@ impl TableBlock {
         self.height = if y == 0 { 0 } else { y + 1 };
     }
 
-    /// Takes the rows with a pending tracked deletion out, those of the nested tables too. A
-    /// vertical merge that started on such a row starts on the row below it.
     fn fit_no_wrap(&mut self, fonts: &mut FontSystem, markup: MarkupView, left: i32) {
         if !self.footprints.iter().any(|f| {
             self.rows[f.physical_row].cells[f.physical_col]
@@ -615,8 +652,7 @@ impl TableBlock {
             let mut width = 0;
             for p in &mut cell.paras {
                 if p.cell_style != cell.resolved_style {
-                    p.cell_style.clone_from(&cell.resolved_style);
-                    p.rebuild(fonts);
+                    p.rebuild_cell(fonts, &cell.resolved_style);
                 }
                 p.markup = None;
                 p.editor.with_buffer_mut(|b| b.set_size(None, None));
@@ -634,7 +670,9 @@ impl TableBlock {
                 });
             }
             let span = f.col_start..f.col_start + f.col_span;
-            let need = (width + l + r - min[span.clone()].iter().sum::<i32>()).max(0);
+            let need = (width.min(super::layout::MAX_PAGE_PX) + l + r
+                - min[span.clone()].iter().sum::<i32>())
+            .max(0);
             let mut remaining = need;
             for i in span.clone() {
                 let amount = remaining / (span.end - i) as i32;
@@ -796,14 +834,15 @@ impl CanvasDoc {
         let Some(table) = self.table(block) else {
             return;
         };
-        let spans: Vec<u16> = table
-            .rows
-            .get(at.saturating_sub(1))
+        let at = at.min(table.rows.len());
+        let template = table.rows.get(at.saturating_sub(1));
+        let grid_before = template.map_or(0, |row| row.grid_before);
+        let spans: Vec<u16> = template
             .map(|row| row.cells.iter().map(|cell| cell.grid_span).collect())
             .unwrap_or_default();
         let row = TableRowBlock {
             id: self.fresh_id(),
-            grid_before: 0,
+            grid_before,
             tbl_header: false,
             cant_split: false,
             deleted: false,
@@ -812,7 +851,7 @@ impl CanvasDoc {
             cells: spans.into_iter().map(|s| self.empty_cell(s)).collect(),
         };
         if let Some(table) = self.table_mut(block) {
-            table.rows.insert(at.min(table.rows.len()), row);
+            table.rows.insert(at, row);
         }
         self.layout();
     }
@@ -843,7 +882,10 @@ impl CanvasDoc {
 
     /// Deletes column `col` (0-based); deleting the last column removes the table.
     pub fn table_delete_col(&mut self, block: usize, col: usize) {
-        if let Some(table) = self.table_mut(block).filter(|t| col < t.col_ids.len()) {
+        if let Some(table) = self
+            .table_mut(block)
+            .filter(|t| !t.has_merged_cells && col < t.col_ids.len())
+        {
             table.col_ids.remove(col);
             if col < table.grid_cols_dxa.len() {
                 table.grid_cols_dxa.remove(col);
@@ -853,6 +895,8 @@ impl CanvasDoc {
                     row.cells.remove(col);
                 }
             }
+        } else {
+            return;
         }
         self.drop_table_if_empty(block);
     }
@@ -1091,13 +1135,21 @@ impl TableGeometry {
 /// neighbour for internal edges. Only the last edge changes the total.
 pub fn resized_columns(widths: &[u32], grid_col: usize, delta_px: f64) -> Vec<u32> {
     let mut out = widths.to_vec();
-    let before = i64::from(out[grid_col]);
+    let Some(&value) = out.get(grid_col) else {
+        return out;
+    };
+    let before = i64::from(value);
+    let max = i64::from(u32::MAX);
     let mut delta = (delta_px * 15.).round() as i64;
     if let Some(next) = out.get_mut(grid_col + 1) {
-        delta = delta.clamp(1 - before, i64::from(*next) - 1);
+        let after = i64::from(*next);
+        if before + after < 2 {
+            return out;
+        }
+        delta = delta.clamp((1 - before).max(after - max), (after - 1).min(max - before));
         *next = (i64::from(*next) - delta) as u32;
     }
-    out[grid_col] = (before + delta).max(1) as u32;
+    out[grid_col] = before.saturating_add(delta).clamp(1, max) as u32;
     out
 }
 
