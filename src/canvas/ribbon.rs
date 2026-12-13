@@ -86,6 +86,8 @@ pub struct RibbonSnapshot {
     pub track_session: bool,
     pub track_file: bool,
     pub hangul: bool,
+    pub show_resolved: bool,
+    pub focus_mode: bool,
     pub paginated: bool,
     pub zoom_mode: ZoomMode,
     pub zoom_pct: u16,
@@ -109,6 +111,8 @@ pub struct RibbonSnapshot {
 impl Default for RibbonSnapshot {
     fn default() -> Self {
         Self {
+            focus_mode: false,
+            show_resolved: true,
             title: "Untitled".into(),
             dirty: false,
             untitled: true,
@@ -248,7 +252,7 @@ catalog! {
         Reload: "F04", "Document", "Reload from Disk", "Reload", "F10", false, "Read the saved document again";
         Close: "F04", "Document", "Close", "Close", "", false, "Close the current document";
         Quit: "F04", "Document", "Quit", "Quit", "Ctrl+Q", false, "Exit the workspace";
-        ExportPdf: "F05", "Output", "Export PDF", "PDF", "Ctrl+P", true, "Choose pages and markup to export";
+        ExportPdf: "F05", "Output", "Export PDF", "PDF", "Ctrl+P", false, "Choose pages and markup to export";
         PrintPreview: "F06", "Output", "Print Preview", "Preview", "", false, "Preview the printed pages";
         ImportMarkdown: "F07", "Convert", "Import Markdown", "Import", "", false, "Create a document from Markdown";
         ExportMarkdown: "F07", "Convert", "Export Markdown", "MD", "", false, "Save the draft as Markdown";
@@ -299,11 +303,11 @@ catalog! {
         LetterSpacing: "H10", "Font", "Letter Spacing", "Spacing", "", false, "Adjust space between letters";
         AllCaps: "H10", "Font", "All Caps", "ABC", "", false, "Show uppercase letters";
         SmallCaps: "H10", "Font", "Small Caps", "Caps", "", false, "Show lowercase letters as small capitals";
-        ChangeCase: "H10", "Font", "Change Case", "Aa", "", true, "Convert the selected text";
+        ChangeCase: "H10", "Font", "Change Case", "Aa", "", false, "Convert the selected text";
         ClearFormatting: "H11", "Font", "Clear Formatting", "Reset", "Ctrl+Space", false, "Reset character formatting";
         Bullets: "H13", "Lists", "Bullets", "•", "Alt+U", false, "Toggle a bulleted list";
         Numbering: "H13", "Lists", "Numbering", "1.", "Alt+1", false, "Toggle a numbered list";
-        ListLevel: "H13", "Lists", "List Level", "Level", "", true, "Change nesting level";
+        ListLevel: "H13", "Lists", "List Level", "Level", "", false, "Change nesting level";
         RestartList: "H14", "Lists", "Restart Numbering", "Restart", "", false, "Choose a new starting number";
         ContinueList: "H14", "Lists", "Continue Numbering", "Continue", "", false, "Resume the previous list";
         Outdent: "H15", "Paragraph", "Outdent", "<", "Alt+[", false, "Decrease paragraph indent";
@@ -311,8 +315,8 @@ catalog! {
         FirstLine: "H15", "Paragraph", "First Line", "First", "", false, "Set the first line indent";
         ParagraphSpacing: "H16", "Paragraph", "Paragraph Spacing", "Space", "", false, "Set space before and after";
         ParagraphBox: "H17", "Paragraph", "Paragraph Box / Tabs", "Box", "Alt+B", false, "Edit borders, shading and tabs";
-        ParagraphBorders: "H17", "Paragraph", "Paragraph Borders", "Border", "", true, "Choose sides and line style";
-        ParagraphShading: "H17", "Paragraph", "Paragraph Shading", "Fill", "", true, "Choose paragraph fill";
+        ParagraphBorders: "H17", "Paragraph", "Paragraph Borders", "Border", "", false, "Choose sides and line style";
+        ParagraphShading: "H17", "Paragraph", "Paragraph Shading", "Fill", "", false, "Choose paragraph fill";
         Tabs: "H17", "Paragraph", "Tabs", "Tabs", "", false, "Set tab stops and leaders";
         ShowInvisibles: "V07", "Paragraph", "Show Invisibles", "¶", "F8", false, "Show spaces, tabs and paragraph marks";
         Sort: "H18", "Paragraph", "Sort", "A-Z", "", false, "Reorder paragraphs";
@@ -320,34 +324,34 @@ catalog! {
         UpsertStyle: "H20", "Styles", "Edit Style", "Edit", "", false, "Create or update a style definition";
         Defaults: "H20", "Styles", "Document Defaults", "Defaults", "", false, "Set default font and spacing";
         SelectAll: "H22", "Editing", "Select All", "All", "Ctrl+A", false, "Select the current story";
-        SelectObject: "H22", "Editing", "Select Object", "Object", "", true, "Choose an object in the document";
+        SelectObject: "H22", "Editing", "Select Object", "Object", "", false, "Choose an object in the document";
     }
     INSERT {
         PageBreak: "I01", "Pages", "Page Break", "Break", "Ctrl+Enter / Alt+P", false, "Toggle a break before this paragraph";
         InsertTable: "I02", "Tables", "Table", "Table", "Alt+T", true, "Choose rows and columns";
-        InsertImage: "I03", "Pictures", "Image", "Image", "Alt+I", true, "Place an image after the paragraph";
+        InsertImage: "I03", "Pictures", "Image", "Image", "Alt+I", false, "Place an image after the paragraph";
         InlineImage: "I03", "Pictures", "Inline Image", "Inline", "", false, "Place an image at the cursor";
         InsertTextbox: "I05", "Objects", "Textbox", "Box", "", false, "Insert an anchored text box";
         InsertChart: "I05", "Objects", "Chart", "Chart", "", false, "Create a chart";
-        InsertEquation: "I06", "Objects", "Equation", "Math", "Alt+Q", true, "Insert a mathematical expression";
-        Symbol: "I06", "Objects", "Symbol", "Symbol", "", true, "Choose a character";
+        InsertEquation: "I06", "Objects", "Equation", "Math", "Alt+Q", false, "Insert a mathematical expression";
+        Symbol: "I06", "Objects", "Symbol", "Symbol", "", false, "Choose a character";
         Hyperlink: "I07", "Links", "Hyperlink", "Link", "Ctrl+K", false, "Link text to a location";
         AddBookmark: "I08", "Links", "Bookmark", "Mark", "", false, "Name the current position";
-        InsertField: "I09", "Fields", "Field", "Field", "", true, "Insert a field";
-        HeaderFooter: "I10", "Stories", "Header / Footer", "H/F", "Alt+E", true, "Choose a section and story";
+        InsertField: "I09", "Fields", "Field", "Field", "", false, "Insert a field";
+        HeaderFooter: "I10", "Stories", "Header / Footer", "H/F", "Alt+E", false, "Choose a section and story";
         PageNumber: "I10", "Stories", "Page Number", "Page", "", true, "Insert a page number";
         Footnote: "I11", "Notes", "Footnote", "Foot", "Alt+N", false, "Add a note at the foot of the page";
         Endnote: "I11", "Notes", "Endnote", "End", "", false, "Add a note at the end";
         Notes: "I11", "Notes", "Notes", "Notes", "Alt+Shift+N", false, "Browse footnotes and endnotes";
-        InsertToc: "I12", "References", "Contents", "TOC", "", true, "Create a table of contents";
+        InsertToc: "I12", "References", "Contents", "TOC", "", false, "Create a table of contents";
         UpdateToc: "I12", "References", "Update Contents", "Update", "", false, "Refresh headings and page numbers";
         Caption: "I13", "References", "Caption", "Caption", "", false, "Label a figure or table";
-        InsertSdt: "I15", "Forms", "Insert Control", "Control", "", true, "Choose a content control";
+        InsertSdt: "I15", "Forms", "Insert Control", "Control", "", false, "Choose a content control";
         NextControl: "I15", "Forms", "Next Control", "Next", "Tab", false, "Move to the next control";
         SetSdtValue: "I15", "Forms", "Content Controls", "Value", "Alt+4", false, "Set the selected control value";
         SaveSnippet: "I16", "Reuse", "Save Snippet", "Save", "", false, "Store the selection for reuse";
-        InsertSnippet: "I16", "Reuse", "Insert Snippet", "Snippet", "", true, "Insert a saved passage";
-        CoverPage: "I01", "Pages", "Cover Page", "Cover", "", true, "Choose a cover design";
+        InsertSnippet: "I16", "Reuse", "Insert Snippet", "Snippet", "", false, "Insert a saved passage";
+        CoverPage: "I01", "Pages", "Cover Page", "Cover", "", false, "Choose a cover design";
         BlankPage: "I01", "Pages", "Blank Page", "Blank", "", false, "Insert an empty page";
         TextToTable: "I02", "Tables", "Text to Table", "Convert", "", false, "Convert delimited text to a table";
         PasteImage: "I04", "Pictures", "Paste Image", "Paste", "", false, "Insert a picture from the clipboard";
@@ -372,19 +376,19 @@ catalog! {
         InsertSection: "L04", "Section", "Section Break", "Break", "", true, "Choose a section break";
         DeleteSection: "L04", "Section", "Delete Break", "Delete", "", false, "Remove a section break";
         LineNumbers: "L05", "Section", "Line Numbers", "Lines", "", false, "Set line numbering";
-        VerticalAlign: "L05", "Section", "Vertical Align", "Align", "", true, "Align text on the page";
+        VerticalAlign: "L05", "Section", "Vertical Align", "Align", "", false, "Align text on the page";
         PageDecorations: "L06", "Design", "Page Decorations", "Decor", "", false, "Edit page background and borders";
-        PageBorders: "L06", "Design", "Page Borders", "Border", "", true, "Choose border sides and weight";
+        PageBorders: "L06", "Design", "Page Borders", "Border", "", false, "Choose border sides and weight";
         PageColor: "L06", "Design", "Page Color", "Color", "", true, "Set the document background";
-        Watermark: "L07", "Design", "Watermark", "Mark", "Alt+2", true, "Add or remove a watermark";
+        Watermark: "L07", "Design", "Watermark", "Mark", "Alt+2", false, "Add or remove a watermark";
         ParagraphFlow: "L08", "Paragraph", "Paragraph Flow", "Flow", "", false, "Set pagination and keep options";
         Indents: "L09", "Paragraph", "Indents", "Indent", "", false, "Set paragraph indents";
-        DocumentDesign: "L10", "Design", "Document Design", "Design", "", true, "Choose document styles";
-        ObjectPosition: "L11", "Arrange", "Position", "Pos", "", true, "Set object position";
-        WrapText: "L11", "Arrange", "Wrap Text", "Wrap", "", true, "Choose how text flows around the object";
+        DocumentDesign: "L10", "Design", "Document Design", "Design", "", false, "Choose document styles";
+        ObjectPosition: "L11", "Arrange", "Position", "Pos", "", false, "Set object position";
+        WrapText: "L11", "Arrange", "Wrap Text", "Wrap", "", false, "Choose how text flows around the object";
         BringForward: "L11", "Arrange", "Bring Forward", "Front", "", false, "Move ahead one layer";
         SendBackward: "L11", "Arrange", "Send Backward", "Back", "", false, "Move back one layer";
-        AlignObjects: "L11", "Arrange", "Align Objects", "Align", "", true, "Align selected objects";
+        AlignObjects: "L11", "Arrange", "Align Objects", "Align", "", false, "Align selected objects";
         GroupObjects: "L11", "Arrange", "Group Objects", "Group", "", false, "Combine selected objects";
     }
     REVIEW {
@@ -417,14 +421,14 @@ catalog! {
         AllMarkup: "R05", "Tracking", "All Markup", "All", "", false, "Show insertions and deletions";
         NoMarkup: "R05", "Tracking", "No Markup", "Final", "", false, "Show the final text";
         OriginalMarkup: "R05", "Tracking", "Original", "Original", "", false, "Show the text before changes";
-        FilterRevisions: "R06", "Revisions", "Filter Revisions", "Filter", "", true, "Filter by author or change type";
+        FilterRevisions: "R06", "Revisions", "Filter Revisions", "Filter", "", false, "Filter by author or change type";
     }
     VIEW {
         ToggleView: "V01", "View", "Print View", "View", "Alt+V", false, "Switch between page and web views";
         ViewPaginated: "V01", "View", "Page", "Page", "", false, "Show printed pages";
         ViewContinuous: "V01", "View", "Web", "Web", "", false, "Show a continuous document";
         PageJump: "V02", "Pages", "Go to Page", "Page", "", false, "Enter a page number";
-        PageList: "V02", "Pages", "Page List", "Pages", "", true, "Pick a page";
+        PageList: "V02", "Pages", "Page List", "Pages", "", false, "Pick a page";
         PreviousPage: "V02", "Pages", "Previous Page", "Prev", "", false, "Go back one page";
         NextPage: "V02", "Pages", "Next Page", "Next", "", false, "Advance one page";
         Stats: "V03", "Statistics", "Stats", "Stats", "Ctrl+Shift+G / Alt+W", false, "Compare selection and document counts";
@@ -435,9 +439,9 @@ catalog! {
         ZoomReset: "V05", "Zoom", "Zoom 100%", "100%", "Ctrl+0 / Alt+0", false, "Restore actual size";
         FitWidth: "V06", "Zoom", "Fit Width", "Width", "", false, "Fit the page width";
         FitPage: "V06", "Zoom", "Fit Page", "Page", "", false, "Show one whole page";
-        RepeatFit: "V06", "Zoom", "Fit", "Fit", "", true, "Repeat the last fit";
+        RepeatFit: "V06", "Zoom", "Fit", "Fit", "", false, "Repeat the last fit";
         ShowRuler: "V07", "Show", "Ruler", "Ruler", "", false, "Toggle the ruler";
-        RulerUnit: "V07", "Show", "Units", "Unit", "", true, "Choose centimeters or inches";
+        RulerUnit: "V07", "Show", "Units", "Unit", "", false, "Choose centimeters or inches";
         MiniBar: "V07", "Show", "Mini Bar", "Mini", "", false, "Toggle selection tools";
         CompactToolbar: "V07", "Show", "Compact Toolbar", "Compact", "", false, "Switch between compact toolbar and full ribbon";
         DarkPaper: "V08", "Display", "Dark Paper", "Dark", "Alt+D", false, "Toggle dark paper";
@@ -457,7 +461,7 @@ catalog! {
         ScrollHome: "V15", "Scroll", "Scroll Home", "Home", "Ctrl+Home", false, "Return to the origin";
     }
     TABLE_LAYOUT {
-        SelectCell: "T01", "Selection", "Select Cell", "Select", "Alt+T", true, "Select a cell or expand selection";
+        SelectCell: "T01", "Selection", "Select Cell", "Select", "Alt+T", false, "Select a cell or expand selection";
         RowAbove: "T02", "Insert", "Insert Above", "Above", "", false, "Insert a row above";
         RowBelow: "T02", "Insert", "Insert Below", "Below", "Alt+T R", false, "Insert a row below";
         ColumnLeft: "T02", "Insert", "Insert Left", "Left", "", false, "Insert a column to the left";
@@ -469,14 +473,14 @@ catalog! {
         RowHeight: "T05", "Size", "Row Height", "Height", "", false, "Set row height and sizing mode";
         DistributeRows: "T05", "Size", "Distribute Rows", "Rows", "", false, "Make row heights equal";
         DistributeColumns: "T05", "Size", "Distribute Columns", "Cols", "", false, "Make columns equally wide";
-        AutoFitContents: "T06", "Table", "AutoFit Contents", "Fit", "", true, "Fit columns to their contents";
+        AutoFitContents: "T06", "Table", "AutoFit Contents", "Fit", "", false, "Fit columns to their contents";
         AutoFitWindow: "T06", "Table", "Fit Window", "Window", "", false, "Fit the table to the text area";
         FixedWidth: "T06", "Table", "Fixed Width", "Fixed", "", false, "Use fixed column widths";
         TableProperties: "T06", "Table", "Table Properties", "Props", "", false, "Set width, alignment and indent";
         RepeatHeader: "T07", "Rows", "Repeat Header", "Repeat", "", false, "Repeat heading rows on each page";
         AllowRowSplit: "T07", "Rows", "Allow Row Split", "Split", "", false, "Let a row span pages";
-        CellAlign: "T08", "Cells", "Cell Alignment", "Align", "Alt+T V", true, "Align text within cells";
-        CellDirection: "T08", "Cells", "Cell Direction", "Dir", "", true, "Set cell text direction";
+        CellAlign: "T08", "Cells", "Cell Alignment", "Align", "Alt+T V", false, "Align text within cells";
+        CellDirection: "T08", "Cells", "Cell Direction", "Dir", "", false, "Set cell text direction";
         CellMargins: "T08", "Cells", "Cell Margins", "Margins", "", false, "Adjust cell padding";
         CellNoWrap: "T08", "Cells", "No Wrap", "Wrap", "", false, "Keep cell text on one line";
         TableToText: "T11", "Data", "Table to Text", "Text", "", false, "Convert cells to delimited text";
@@ -489,15 +493,15 @@ catalog! {
         DeleteTable: "T03", "Delete", "Delete Table", "Table", "", false, "Remove the table";
     }
     TABLE_DESIGN {
-        TableStyle: "T09", "Style", "Table Style", "Style", "", true, "Choose a table style";
+        TableStyle: "T09", "Style", "Table Style", "Style", "", false, "Choose a table style";
         FirstRow: "T09", "Style", "First Row", "Top", "", false, "Emphasize the top row";
         LastRow: "T09", "Style", "Last Row", "Bottom", "", false, "Emphasize the bottom row";
         FirstColumn: "T09", "Style", "First Column", "Left", "", false, "Emphasize the left column";
         LastColumn: "T09", "Style", "Last Column", "Right", "", false, "Emphasize the right column";
         BandedRows: "T09", "Style", "Banded Rows", "Rows", "", false, "Alternate row shading";
         BandedColumns: "T09", "Style", "Banded Columns", "Cols", "", false, "Alternate column shading";
-        CellFill: "T10", "Borders", "Cell Fill", "Fill", "Alt+T H", true, "Choose cell shading";
-        CellBorders: "T10", "Borders", "Cell Borders", "Borders", "", true, "Apply borders to selected cells";
+        CellFill: "T10", "Borders", "Cell Fill", "Fill", "Alt+T H", false, "Choose cell shading";
+        CellBorders: "T10", "Borders", "Cell Borders", "Borders", "", false, "Apply borders to selected cells";
         BorderPen: "T10", "Borders", "Border Pen", "Pen", "", false, "Draw table borders";
         BorderEraser: "T10", "Borders", "Eraser", "Erase", "", false, "Remove table borders";
     }
@@ -534,7 +538,7 @@ catalog! {
         PageCount: "S04", "Fields", "Page Count", "Count", "", false, "Insert the total number of pages";
         PageNumberFormat: "S04", "Fields", "Number Format", "Format", "", false, "Set numbering format and start";
         StoryDate: "S05", "Insert", "Date", "Date", "", false, "Insert the date";
-        StoryProperty: "S05", "Insert", "Property", "Prop", "", true, "Insert a document property";
+        StoryProperty: "S05", "Insert", "Property", "Prop", "", false, "Insert a document property";
         StoryImage: "S05", "Insert", "Image", "Image", "", false, "Insert a picture in this story";
         StoryTable: "S05", "Insert", "Table", "Table", "", false, "Insert a table in this story";
         StoryPosition: "S05", "Insert", "Position", "Pos", "", false, "Adjust distance from the page edge";
@@ -651,6 +655,8 @@ impl RibbonSnapshot {
             NoMarkup => self.markup == MarkupView::NoMarkup,
             OriginalMarkup => self.markup == MarkupView::Original,
             HangulToggle => self.hangul,
+            ShowResolved => self.show_resolved,
+            FocusMode => self.focus_mode,
             ViewPaginated | ToggleView => self.paginated,
             ViewContinuous => !self.paginated,
             ShowRuler => self.show_ruler,

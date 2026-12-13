@@ -11,6 +11,7 @@ use bitefoundry_docx::{
     },
     CellVAlign, NoteKind, ParagraphAlign, PropChange, ProtectionKind,
 };
+use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_tui_chrome::{
     edit_line,
     frame::{draw_elevated_card, fill_surface, FrameStyles},
@@ -37,6 +38,7 @@ pub struct Editor {
     pub cursor: Option<(u16, u16)>,
     composer: HangulComposer,
     width: u16,
+    clipped_rows: usize,
 }
 impl Editor {
     pub fn flush(&mut self) {
@@ -114,7 +116,9 @@ impl Editor {
         self.flush();
         let col = x.saturating_sub(r.x);
         self.caret = if multi {
-            let scroll = (self.visual_row(s, r.width) + 1).saturating_sub(r.height as usize);
+            let scroll = (self.visual_row(s, r.width) + 1)
+                .saturating_sub(r.height as usize)
+                .max(self.clipped_rows);
             wrapped_click_to_byte_offset(s, r.width, scroll, col, y.saturating_sub(r.y))
         } else {
             let start = self.start(s, r.width);
@@ -140,7 +144,9 @@ impl Editor {
         } else {
             0
         };
-        let scroll = (current + 1).saturating_sub(r.height as usize);
+        let scroll = (current + 1)
+            .saturating_sub(r.height as usize)
+            .max(self.clipped_rows);
         for dy in 0..r.height {
             let n = scroll + dy as usize;
             let (start, end) = if multi {
@@ -267,6 +273,8 @@ pub enum Destination {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum DialogResult {
+    EditTextbox(String),
+    EditEquation(String),
     Story {
         section: usize,
         footer: bool,
@@ -386,7 +394,6 @@ pub enum DialogResult {
         lock_aspect: bool,
     },
     ResizeImage {
-        alt: String,
         width_mm: f64,
         height_mm: f64,
         lock_aspect: bool,
@@ -465,6 +472,7 @@ pub struct Field {
     original: String,
     choice: usize,
     caret: usize,
+    clipped_rows: usize,
 }
 impl Field {
     pub fn new(label: &'static str, kind: FieldKind) -> Self {
@@ -478,6 +486,7 @@ impl Field {
             clearable: false,
             choice: 0,
             caret: 0,
+            clipped_rows: 0,
         }
     }
     pub fn preset(mut self, v: impl ToString) -> Self {
@@ -802,7 +811,7 @@ impl DialogKind {
                         ],
                     )
                     .clearable(),
-                    integer("Start page", 0).clearable(),
+                    integer("Start page", 0).preset("").clearable(),
                     color("Borders").clearable(),
                     color("Page background").clearable(),
                     check("Different first page", false),
@@ -968,9 +977,9 @@ impl DialogKind {
             InsertImage | ResizeImage => {
                 let mut fields = Vec::new();
                 if self == InsertImage {
-                    fields.push(text("Path"))
+                    fields.push(text("Path"));
+                    fields.push(text("Alt text"));
                 }
-                fields.push(text("Alt text"));
                 fields.extend(size());
                 fields.push(check("Lock aspect", true));
                 (
@@ -1066,6 +1075,7 @@ pub struct FormDialog {
     reveal: bool,
     max_scroll: u16,
     chart_series: Option<usize>,
+    last_axis: Option<&'static str>,
 }
 use DialogOutcome::{Cancelled, Pending, Submitted};
 
@@ -1088,21 +1098,36 @@ impl FormDialog {
             reveal: true,
             max_scroll: 0,
             chart_series: None,
+            last_axis: None,
         }
     }
 
+    pub(super) fn for_command(kind: DialogKind, cmd: Cmd) -> Self {
+        let mut form = Self::new(kind);
+        if matches!(cmd, Cmd::EditTextbox | Cmd::EditEquation) {
+            form.fields.truncate(1);
+        }
+        form
+    }
+    pub(super) fn height_drives(&self) -> bool {
+        let changed = |label| {
+            let f = self.field(label);
+            f.value != f.original
+        };
+        changed("Height") && (!changed("Width") || self.last_axis == Some("Height"))
+    }
     pub fn chart(chart: &ChartSummary) -> Self {
         let mut d = Self::new(DialogKind::ChartData);
-        d.preset("Title", chart.title.as_deref().unwrap_or_default());
+        d.preset(
+            "Title",
+            &sanitize_terminal_inline(chart.title.as_deref().unwrap_or_default()),
+        );
         if !chart.series.is_empty() {
             d.chart_series = Some(chart.series.len());
             let mut headers = vec!["Category".into()];
-            headers.extend(
-                chart
-                    .series
-                    .iter()
-                    .map(|s| s.name.clone().unwrap_or_default()),
-            );
+            headers.extend(chart.series.iter().map(|s| {
+                sanitize_terminal_inline(s.name.as_deref().unwrap_or_default()).into_owned()
+            }));
             let count = chart
                 .series
                 .iter()
@@ -1113,13 +1138,17 @@ impl FormDialog {
                 .max(1);
             let rows = (0..count)
                 .map(|i| {
-                    let mut row = vec![chart.categories.get(i).cloned().unwrap_or_default()];
-                    row.extend(
-                        chart
-                            .series
-                            .iter()
-                            .map(|s| s.values.get(i).cloned().unwrap_or_default()),
-                    );
+                    let mut row = vec![chart
+                        .categories
+                        .get(i)
+                        .map(|s| sanitize_terminal_inline(s).into_owned())
+                        .unwrap_or_default()];
+                    row.extend(chart.series.iter().map(|s| {
+                        s.values
+                            .get(i)
+                            .map(|v| sanitize_terminal_inline(v).into_owned())
+                            .unwrap_or_default()
+                    }));
                     row
                 })
                 .collect();
@@ -1152,7 +1181,7 @@ impl FormDialog {
         .enumerate()
         {
             if let Some(value) = value {
-                d.preset(PROPERTIES[i].0, value)
+                d.preset(PROPERTIES[i].0, &sanitize_terminal_inline(value))
             }
         }
         d
@@ -1170,7 +1199,9 @@ impl FormDialog {
             .expect("field in dialog schema")
     }
     pub fn preset(&mut self, label: &str, value: &str) {
-        let f = self.field_mut(label);
+        let Some(f) = self.fields.iter_mut().find(|f| f.label == label) else {
+            return;
+        };
         f.original = value.into();
         f.value = value.into();
         f.caret = value.len();
@@ -1228,7 +1259,7 @@ impl FormDialog {
         let section = || (num("Section") as usize).saturating_sub(1);
         let width = || num("Width");
         let height = || num("Height");
-        if matches!(self.kind, Textbox | InsertImage | ResizeImage) {
+        if self.fields.len() > 1 && matches!(self.kind, Textbox | InsertImage | ResizeImage) {
             for l in ["Width", "Height"] {
                 if num(l) <= 0. {
                     return Err((l, "Use a positive size in mm".into()));
@@ -1479,6 +1510,9 @@ impl FormDialog {
             Equation => {
                 let latex = required("LaTeX")?;
                 bitefoundry_docx::parse_latex(&latex).map_err(|e| ("LaTeX", e.to_string()))?;
+                if self.fields.len() == 1 {
+                    return Ok(R::EditEquation(latex));
+                }
                 R::Equation {
                     latex,
                     display: yes("Display"),
@@ -1510,6 +1544,7 @@ impl FormDialog {
                 },
                 cached: v("Cached text"),
             },
+            Textbox if self.fields.len() == 1 => R::EditTextbox(v("Text")),
             Textbox => {
                 let side = WrapSide::BothSides;
                 R::Textbox {
@@ -1534,7 +1569,6 @@ impl FormDialog {
                 lock_aspect: yes("Lock aspect"),
             },
             ResizeImage => R::ResizeImage {
-                alt: v("Alt text"),
                 width_mm: width(),
                 height_mm: height(),
                 lock_aspect: yes("Lock aspect"),
@@ -1632,11 +1666,9 @@ impl FormDialog {
         self.focus_field(i);
     }
     pub fn set_error(&mut self, label: &str, error: impl Into<String>) {
-        let index = self
-            .fields
-            .iter()
-            .position(|f| f.label == label)
-            .expect("field in dialog schema");
+        let Some(index) = self.fields.iter().position(|f| f.label == label) else {
+            return;
+        };
         self.fields[index].error = Some(error.into());
         self.focus_field(index)
     }
@@ -1715,7 +1747,10 @@ impl FormDialog {
         } else {
             let multiline = matches!(field.kind, FieldKind::MultilineText);
             if let Some(s) = field.text_mut() {
-                self.editor.paste(s, value, multiline)
+                self.editor.paste(s, value, multiline);
+                if matches!(field.label, "Width" | "Height") {
+                    self.last_axis = Some(field.label);
+                }
             }
         }
     }
@@ -1762,6 +1797,7 @@ impl FormDialog {
                 let value = (current + if key == Up { *step } else { -*step }).clamp(*min, *max);
                 f.value = format!("{value:.prec$}", prec = *decimals);
                 self.editor.caret = f.value.len();
+                self.last_axis = Some(f.label);
             }
             _ => return false,
         }
@@ -1808,6 +1844,9 @@ impl FormDialog {
                     }
                 } else if let Some(s) = f.text_mut() {
                     if self.editor.edit(s, key, ime) {
+                        if matches!(f.label, "Width" | "Height") {
+                            self.last_axis = Some(f.label);
+                        }
                         f.clear = false;
                         f.error = None;
                     }
@@ -1870,6 +1909,7 @@ impl FormDialog {
                     self.editor.caret = 0
                 }
                 let f = &mut self.fields[i];
+                self.editor.clipped_rows = f.clipped_rows;
                 match &mut f.kind {
                     FieldKind::Checkbox(v) => *v ^= true,
                     FieldKind::Select { .. } => {
@@ -2090,22 +2130,37 @@ impl FormDialog {
         self.scroll = self.scroll.min(self.max_scroll);
         let w = body.width / cols as u16;
         for (i, (top, _)) in positions.into_iter().enumerate() {
-            if top < self.scroll || top - self.scroll >= body.height {
+            let skip = self.scroll.saturating_sub(top);
+            let height = self.fields[i].height();
+            if skip >= height || top.saturating_sub(self.scroll) >= body.height {
                 continue;
             }
             let x = body.x + (i % cols) as u16 * w;
-            let y = body.y + (top - self.scroll);
-            let field = Rect::new(x, y, w - 1, self.fields[i].height()).intersection(body);
-            self.render_field(i, field, buf, s);
+            let y = body.y + top.saturating_sub(self.scroll);
+            let field = Rect::new(x, y, w - 1, height - skip).intersection(body);
+            self.render_field(i, field, skip, buf, s);
         }
         r
     }
-    fn render_field(&mut self, i: usize, mut area: Rect, buf: &mut Buffer, s: &FrameStyles) {
+    fn render_field(
+        &mut self,
+        i: usize,
+        mut area: Rect,
+        skip: u16,
+        buf: &mut Buffer,
+        s: &FrameStyles,
+    ) {
         use DialogHit::*;
+        self.fields[i].clipped_rows = skip.saturating_sub(1) as usize;
+        self.editor.clipped_rows = self.fields[i].clipped_rows;
         let f = &self.fields[i];
         let focused = i == self.focus;
         let disabled = self.disabled(f.label);
-        let mut head = take_top(&mut area);
+        let mut head = if skip == 0 {
+            take_top(&mut area)
+        } else {
+            Rect::ZERO
+        };
         let label = if let FieldKind::Number { unit, .. } = f.kind {
             format!("{}  {unit}", f.label)
         } else {
@@ -2126,7 +2181,7 @@ impl FormDialog {
         if disabled || area.is_empty() {
             return;
         }
-        if f.clearable {
+        if f.clearable && skip == 0 {
             let pad = head.width.saturating_sub(8);
             take(&mut head, pad);
             paint(
@@ -2138,10 +2193,13 @@ impl FormDialog {
             self.hits.push(head, Clear(i));
         }
         if let Some(error) = &f.error {
-            if area.height > 1 {
+            if skip.max(1) + area.height == f.height() {
                 paint(buf, row(area, area.bottom() - 1), error, s.accent);
                 area.height -= 1;
             }
+        }
+        if area.is_empty() {
+            return;
         }
         let style = if focused { s.selected } else { s.pill };
         self.hits.push(area, Field(i));
@@ -2165,7 +2223,11 @@ impl FormDialog {
                 let count = headers.len().min((area.width / 10).max(1) as usize);
                 let width = area.width / count as u16;
                 let left = (*cur_col + 1).saturating_sub(count);
-                let top = (*cur_row + 1).saturating_sub(area.height as usize);
+                let top = (*cur_row + 1).saturating_sub(if self.reveal {
+                    area.height as usize
+                } else {
+                    6
+                }) + skip.saturating_sub(1) as usize;
                 for (r, cells) in std::iter::once(headers)
                     .chain(rows)
                     .enumerate()

@@ -166,9 +166,10 @@ impl CanvasApp {
     }
 
     pub(super) fn at_char(&self, at: Focus, byte: usize) -> usize {
-        self.doc
-            .para_at(at)
-            .map_or(0, |p| p.text()[..byte].chars().count())
+        self.doc.para_at(at).map_or(0, |p| {
+            let text = p.text();
+            text[..text.floor_char_boundary(byte)].chars().count()
+        })
     }
 
     pub(super) fn live_doc(&self) -> Result<DocxDocument> {
@@ -178,9 +179,12 @@ impl CanvasApp {
     }
 
     pub(super) fn refresh_fields(&mut self) -> Result<()> {
+        anyhow::ensure!(!self.reading, "Exit Read Mode to edit");
         let live = self.live_doc()?;
         let (bytes, count) = crate::ops::update_fields_draft_bytes(&live, &self.edit_options())?;
-        self.commit_draft(bytes, None).map_err(anyhow::Error::msg)?;
+        if count > 0 {
+            self.commit_draft(bytes, None).map_err(anyhow::Error::msg)?;
+        }
         self.status = format!("Fields refreshed: {count}");
         Ok(())
     }
@@ -503,7 +507,7 @@ impl CanvasApp {
             (layout.max_page_w_px - page.width_px) / 2 + x,
             page.sheet_y_px + y,
         ];
-        let (path, at) = self.story_position();
+        let (path, _, run) = self.active_run()?;
         let index = path
             .rsplit_once("/p[")?
             .1
@@ -516,13 +520,14 @@ impl CanvasApp {
             .filter(|s| s.slot == slot)
             .and_then(|s| s.paragraphs().nth(index))
         {
-            let byte = p
-                .runs
-                .iter()
-                .flat_map(|r| r.text.chars())
-                .take(at?)
-                .map(char::len_utf8)
-                .sum();
+            let byte = p.runs.iter().take(run).map(|r| r.text.len()).sum::<usize>()
+                + p.runs.get(run).map_or(0, |r| {
+                    r.text
+                        .chars()
+                        .take(self.story_byte)
+                        .map(char::len_utf8)
+                        .sum()
+                });
             let (dx, dy, h) = layout::cursor_rect(&p.buffer, layout::cursor_at(&p.buffer, byte));
             return Some((
                 [
@@ -579,8 +584,8 @@ impl CanvasApp {
         }
     }
 
-    pub(super) fn active_run(&self) -> (String, Vec<StyledRunInput>, usize) {
-        let (i, k, s) = self.editing_story.unwrap();
+    pub(super) fn active_run(&self) -> Option<(String, Vec<StyledRunInput>, usize)> {
+        let (i, k, s) = self.editing_story?;
         let (blocks, part) = self.story_blocks(Story::Header(Some(i), k, s));
         let mut n = self.story_run;
         let mut last = None;
@@ -595,7 +600,7 @@ impl CanvasApp {
                 n -= indices.len();
             }
         }
-        last.unwrap_or_else(|| {
+        Some(last.unwrap_or_else(|| {
             (
                 (if k == HeaderFooterKind::Header {
                     "/hdr/p[1]"
@@ -606,11 +611,11 @@ impl CanvasApp {
                 vec![StyledRunInput::default()],
                 0,
             )
-        })
+        }))
     }
-    pub(super) fn story_position(&self) -> (String, Option<usize>) {
-        let (path, runs, i) = self.active_run();
-        (
+    pub(super) fn story_position(&self) -> Option<(String, Option<usize>)> {
+        let (path, runs, i) = self.active_run()?;
+        Some((
             path,
             Some(
                 runs[..i]
@@ -619,7 +624,7 @@ impl CanvasApp {
                     .sum::<usize>()
                     + self.story_byte.min(runs[i].text.chars().count()),
             ),
-        )
+        ))
     }
     pub(super) fn story_hit(
         &self,
@@ -651,7 +656,7 @@ impl CanvasApp {
             if (0..shaped.height_px).contains(&dy) {
                 let hit = shaped.buffer.hit(x as f32, dy as f32)?;
                 let mut byte = layout::offset_of(&shaped.buffer, hit);
-                for (i, r) in runs.iter().enumerate() {
+                for (i, r) in shaped.runs.iter().enumerate() {
                     if let Some(j) = editable.iter().position(|k| *k == i) {
                         if byte <= r.text.len() || j + 1 == editable.len() {
                             return Some((
@@ -662,13 +667,38 @@ impl CanvasApp {
                     }
                     byte = byte.saturating_sub(r.text.len());
                 }
+                if editable.last() == Some(&runs.len().saturating_sub(1)) {
+                    return Some((index + editable.len() - 1, 0));
+                }
             }
             index += editable.len();
         }
         None
     }
+    fn story_run_end(&self, all: bool) -> usize {
+        let Some((i, k, s)) = self.editing_story else {
+            return 0;
+        };
+        let (blocks, part) = self.story_blocks(Story::Header(Some(i), k, s));
+        let mut end = 0;
+        for b in blocks {
+            if let BodyBlock::Paragraph(p) = b {
+                end += self.story_runs(p, part).1.len();
+                if !all && end > self.story_run {
+                    break;
+                }
+            }
+        }
+        end.max(1)
+    }
     pub(super) fn story_status(&mut self) {
-        let (path, runs, i) = self.active_run();
+        self.story_run = self.story_run.min(self.story_run_end(true) - 1);
+        let Some((path, runs, i)) = self.active_run() else {
+            return;
+        };
+        if self.story_byte != usize::MAX {
+            self.story_byte = self.story_byte.min(runs[i].text.chars().count());
+        }
         self.style = runs[i].clone();
         self.status = format!(
             "{} · run {} [{}] · ↑↓ runs · Esc close",
@@ -678,7 +708,7 @@ impl CanvasApp {
         );
     }
     pub(super) fn story_apply(&mut self, edits: Vec<DocEdit>) -> Result<(), String> {
-        let (i, kind, slot) = self.editing_story.unwrap();
+        let (i, kind, slot) = self.editing_story.ok_or("Open a header or footer first")?;
         self.apply_semantic_edit(DocEdit::EditHeaderFooter {
             section_index: Some(i),
             kind,
@@ -690,7 +720,9 @@ impl CanvasApp {
         Ok(())
     }
     pub(super) fn update_story_run(&mut self, f: impl FnOnce(&mut StyledRunInput)) {
-        let (path, mut runs, i) = self.active_run();
+        let Some((path, mut runs, i)) = self.active_run() else {
+            return;
+        };
         f(&mut runs[i]);
         if let Err(e) = self.story_apply(vec![set_runs(path, runs)]) {
             self.status = e;
@@ -735,6 +767,21 @@ impl CanvasApp {
         }
         self.prompt_composer.flush();
         let n = self.style.text.chars().count();
+        if let Char(c) = key.code {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                let c = c.to_ascii_lowercase();
+                match c {
+                    'a' => self.story_byte = usize::MAX,
+                    'v' | 'c' | 'x' | 's' | 'z' | 'y' | 'b' | 'i' | 'u' | 'p' | 'q' | 'l' | 'e'
+                    | 'r' | 'j' | ' ' => self.ctrl_key(
+                        c,
+                        matches!(c, 's' | 'z' | 'v') && key.modifiers.contains(KeyModifiers::SHIFT),
+                    ),
+                    _ => {}
+                }
+                return true;
+            }
+        }
         match key.code {
             Esc => self.close_story(),
             Up | Down | Tab | BackTab => {
@@ -753,13 +800,18 @@ impl CanvasApp {
             Left => self.story_byte = self.story_byte.min(n).saturating_sub(1),
             Right => self.story_byte = self.story_byte.saturating_add(1).min(n),
             Backspace => self.story_type("", true),
+            Delete if self.story_byte == usize::MAX => self.story_type("", false),
             Delete if self.story_byte < n => {
                 self.story_byte += 1;
                 self.story_type("", true);
             }
             Enter => {
+                let Some((path, _)) = self.story_position() else {
+                    return true;
+                };
+                let next = self.story_run_end(false);
                 let edit = DocEdit::InsertParagraphAfter {
-                    after_path: Some(self.story_position().0),
+                    after_path: Some(path),
                     runs: vec![],
                     heading_level: None,
                     align: None,
@@ -768,34 +820,26 @@ impl CanvasApp {
                 };
                 match self.story_apply(vec![edit]) {
                     Ok(()) => {
-                        self.story_run += 1;
+                        self.story_run = next;
                         self.story_byte = 0;
                         self.story_status();
                     }
                     Err(e) => self.status = e,
                 }
             }
-            Char(ch @ ('v' | 'c' | 'x')) if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.ctrl_key(ch, false)
-            }
-            Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.story_byte = usize::MAX
-            }
-            Char('s' | 'z' | 'y' | 'b' | 'i' | 'u' | 'p')
-                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                return false
-            }
             Char('e' | 'E') if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.story_command(Cmd::SwitchStory)
             }
-            F(6) | F(9) => return false,
+            F(1 | 3 | 4 | 5 | 6 | 9 | 12) => return false,
             _ => {}
         }
         true
     }
     pub(super) fn story_field(&mut self, name: &str) {
-        let (path, at_char) = self.story_position();
+        let Some((path, at_char)) = self.story_position() else {
+            self.status = "Open a header or footer first".into();
+            return;
+        };
         let edit = DocEdit::InsertField {
             path,
             at_char,
@@ -805,6 +849,58 @@ impl CanvasApp {
         if let Err(e) = self.story_apply(vec![edit]) {
             self.status = e;
         }
+    }
+    pub(super) fn page_total(&mut self) -> Result<(), String> {
+        let (i, kind, slot) = self.editing_story.ok_or("Open a header or footer first")?;
+        let (blocks, _) = self.story_blocks(Story::Header(Some(i), kind, slot));
+        let paths: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| {
+                if let BodyBlock::Paragraph(p) = b {
+                    Some(p.path.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if blocks.is_empty() {
+            self.apply_semantic_edit(DocEdit::SetHeaderFooter {
+                section_index: Some(i),
+                kind,
+                slot,
+                action: HeaderFooterAction::Set {
+                    text_runs: vec![],
+                    align: None,
+                    page_numbers: Some(PageNumberStyle::PageOfTotal),
+                },
+            })?;
+            self.story_status();
+            self.reveal_story();
+            return Ok(());
+        }
+        let part = if kind == HeaderFooterKind::Footer {
+            "ftr"
+        } else {
+            "hdr"
+        };
+        let field = |name: &str, at| DocEdit::InsertField {
+            path: format!("/{part}/p[{}]", paths.len() + 1),
+            at_char: Some(at),
+            instruction: name.into(),
+            cached_result: None,
+        };
+        let para = DocEdit::InsertParagraphAfter {
+            after_path: paths.last().cloned(),
+            runs: vec![StyledRunInput {
+                text: "Page  of ".into(),
+                ..Default::default()
+            }],
+            heading_level: None,
+            align: None,
+            style_id: None,
+            list: None,
+        };
+        self.story_apply(vec![para, field("NUMPAGES", 9), field("PAGE", 5)])
     }
     pub(super) fn story_command(&mut self, cmd: Cmd) {
         use Cmd::*;
