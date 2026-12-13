@@ -58,7 +58,7 @@ fn twips(x: f64) -> i32 {
 }
 
 impl RulerSnapshot {
-    fn step(&self) -> (f64, i32) {
+    pub(super) fn step(&self) -> (f64, i32) {
         match self.unit {
             RulerUnit::Cm => (96. / 25.4, 10),
             RulerUnit::Inch => (12., 8),
@@ -149,6 +149,7 @@ impl RulerSnapshot {
         let mut hits = RulerHits {
             area,
             markers: Vec::new(),
+            rows: Vec::new(),
         };
         if area.is_empty() {
             return hits;
@@ -248,8 +249,25 @@ impl RulerSnapshot {
 pub struct RulerHits {
     area: Rect,
     pub markers: Vec<(i32, RulerMarker)>,
+    rows: Vec<u16>,
 }
 impl RulerHits {
+    /// Marker targets are local (column, row, marker), independent of marker_x.
+    pub fn from_pixel(
+        area: Rect,
+        markers_with_rows: impl IntoIterator<Item = (i32, u16, RulerMarker)>,
+    ) -> Self {
+        let (markers, rows) = markers_with_rows
+            .into_iter()
+            .map(|(x, y, marker)| ((x, marker), y))
+            .unzip();
+        Self {
+            area,
+            markers,
+            rows,
+        }
+    }
+
     pub fn hit(&self, col: u16, row: u16) -> Option<(ChromeHit, Option<RulerMarker>)> {
         if !self.area.contains((col, row).into()) {
             return None;
@@ -264,8 +282,11 @@ impl RulerHits {
             hit,
             self.markers
                 .iter()
-                .find(|m| m.0 == i32::from(x))
-                .map(|m| m.1),
+                .enumerate()
+                .find(|(i, m)| {
+                    m.0 == i32::from(x) && self.rows.get(*i).is_none_or(|&y| y == row - self.area.y)
+                })
+                .map(|(_, m)| m.1),
         ))
     }
 }
