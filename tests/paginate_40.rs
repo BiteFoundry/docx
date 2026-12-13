@@ -373,7 +373,9 @@ fn continuous_next_and_even_page_breaks_start_pages_as_word_does() {
 fn a_table_repeats_its_header_rows_and_splits_a_row_taller_than_a_page() {
     let row = |props: &str, text: &str| {
         let cells = cell(&para(text), "") + &cell(&para("값"), "");
-        format!("<w:tr><w:trPr>{props}</w:trPr>{cells}</w:tr>")
+        format!(
+            r#"<w:tr><w:trPr>{props}<w:trHeight w:val="450" w:hRule="atLeast"/></w:trPr>{cells}</w:tr>"#
+        )
     };
     let mut rows = row("<w:tblHeader/>", "머리글");
     for i in 1..=40 {
