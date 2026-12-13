@@ -10,19 +10,20 @@ use cosmic_text::{Attrs, Buffer, Color, Edit, Family, FontSystem, Metrics, Shapi
 use ratatui::layout::Rect as CellRect;
 use unicode_width::UnicodeWidthChar;
 
-use super::image::{blit, blit_clipped, ImageItem, EMU_PER_PX};
+use super::image::{blit_rect, DecodedImage, ImageItem, EMU_PER_PX};
 use super::layout::{
-    cursor_at, decorations, glyph_highlight, glyph_shading, leader_spans, line_offset,
-    parse_hex_color, run_leaders, watermark_buffer, BoxPaint, CanvasBlock, CanvasDoc, Focus,
-    InlineAnchorKind, InstalledFonts, LeaderSpan, MarkupView, ParaBlock, INK, META_BOLD, META_TAB,
-    PAGE_BREAK_H,
+    cursor_at, decorations, glyph_highlight, glyph_shading, line_offset, parse_hex_color,
+    run_leaders, visual_runs, watermark_buffer, BoxPaint, CanvasBlock, CanvasDoc, Focus,
+    InlineAnchorKind, InstalledFonts, LeaderSpan, MarkupView, OffsetMap, ParaBlock,
+    VisualLineMetric, INK, META_BOLD, META_TAB, PAGE_BREAK_H,
 };
-use super::math_layout::paint_math_box_rgba;
+use super::math_layout::{paint_math_box_rgba, MathDraw};
 use super::paginate::{
     PageLayout, PageSheet, PageSlice, PageSliceKind, PaginatedCellPara, PaginatedTable,
     ResolvedStoryPara, StoryBlock, CHART_FILL_RGB, EQUATION_PAD_PX, FLOAT_PAD_PX,
     FOOTNOTE_RULE_GAP_PX,
 };
+use super::pixel_ui::{snapped_glyph, PixelSurface};
 use super::table::TableBlock;
 
 /// Border of the focused table cell and outline of the selected image.
@@ -194,6 +195,8 @@ pub struct ViewportTransform {
     pub canvas_rows: u16,
     pub px_w: u32,
     pub px_h: u32,
+    /// Bottom of the drawable viewport, excluding unsent Sixel rows.
+    pub paint_h: i32,
     pub paper_x: i32,
     pub paper_w: i32,
     pub text_x: i32,
@@ -260,6 +263,7 @@ impl ViewportTransform {
             canvas_rows,
             px_w,
             px_h,
+            paint_h: px_h as i32,
             paper_x,
             paper_w,
             text_x: paper_x + pad_x,
@@ -270,6 +274,10 @@ impl ViewportTransform {
 
     pub fn viewport_px(&self) -> [f64; 2] {
         [self.px_w.into(), self.px_h.into()]
+    }
+    pub(super) fn paint_projection(&self, mut view: CanvasProjection) -> CanvasProjection {
+        view.viewport_px[1] = self.paint_h.into();
+        view
     }
 
     pub(super) fn web_size(&self, height: i32) -> [f64; 2] {
@@ -384,7 +392,7 @@ impl PageView {
             CanvasProjection::new(
                 vt.viewport_px(),
                 [layout.max_page_w_px.into(), layout.total_height_px.into()],
-                f64::from(zoom_pct) / 100.,
+                CanvasProjection::manual_scale(zoom_pct, (vt.cell_w as u16, vt.cell_h as u16)),
                 [scroll_x_px.into(), vt.scroll_y_px.into()],
             ),
         )
@@ -407,73 +415,17 @@ impl PageView {
     }
 }
 
-/// The integer scratch raster encloses the logical window. Sample at the inverse
-/// projection of each destination pixel centre, independent of the rounded extent.
-struct Raster {
-    start: [i32; 2],
-    size: [i32; 2],
-    projection: CanvasProjection,
-}
-impl Raster {
-    fn new(projection: CanvasProjection) -> Self {
-        let mut start = projection.doc([0.; 2]).map(|v| v.floor() as i32);
-        let mut end = projection.doc(projection.viewport_px);
-        // Tiny fit scales can leave thousands of logical pixels of empty desk.
-        // Keep only the sheet and its shadow, extending the outermost pixels.
-        if projection.scale < 1. {
-            for i in 0..2 {
-                start[i] = start[i].max(-8);
-                end[i] = end[i].min(projection.doc_size[i] + 8.);
-            }
-        }
-        let size = std::array::from_fn(|i| end[i].ceil() as i32 - start[i]);
-        Self {
-            start,
-            size,
-            projection,
-        }
-    }
-
-    fn finish(&self, canvas: Vec<u8>, out: &mut Vec<u8>) {
-        let [w, h] = self.projection.viewport_px.map(|v| v as usize);
-        let [width, height] = self.size.map(|v| v as usize);
-        if self.projection.scale == 1. && (w, h) == (width, height) {
-            *out = canvas;
-            return;
-        }
-        out.resize(w * h * 4, 0);
-        let offset = self.projection.doc([0.5; 2]);
-        let sample = |axis: usize, i: usize| {
-            let p =
-                offset[axis] + i as f64 / self.projection.scale - f64::from(self.start[axis]) - 0.5;
-            let p = p.clamp(0., f64::from(self.size[axis] - 1));
-            (p as usize, (p.fract() * 256.) as u32)
-        };
-        let xs: Vec<_> = (0..w).map(|x| sample(0, x)).collect();
-        for y in 0..h {
-            let (sy, fy) = sample(1, y);
-            for (x, &(sx, fx)) in xs.iter().enumerate() {
-                let row = |r: usize, c: usize| {
-                    let at = |u: usize| u32::from(canvas[(r * width + u) * 4 + c]);
-                    at(sx) * (256 - fx) + at((sx + 1).min(width - 1)) * fx
-                };
-                for c in 0..4 {
-                    out[(y * w + x) * 4 + c] =
-                        ((row(sy, c) * (256 - fy) + row((sy + 1).min(height - 1), c) * fy + 32768)
-                            >> 16) as u8;
-                }
-            }
-        }
-    }
-}
-
-/// `(x, y, width, height)` in canvas pixels.
+/// A (left, top, width, height) rectangle with exclusive right and bottom edges.
 type Rect = (i32, i32, i32, i32);
 
-/// The part of `rect` between canvas rows `clip.0` and `clip.1`.
-fn clip_rect((x, y, w, h): (i32, i32, i32, i32), clip: (i32, i32)) -> (i32, i32, i32, i32) {
-    let top = y.max(clip.0);
-    (x, top, w, (y + h).min(clip.1) - top)
+fn intersect((x, y, w, h): Rect, (l, t, cw, ch): Rect) -> Rect {
+    let (left, top) = (x.max(l), y.max(t));
+    (
+        left,
+        top,
+        (x + w).min(l + cw) - left,
+        (y + h).min(t + ch) - top,
+    )
 }
 
 /// Fill of `cell`: its own shading, else its table style's, else the tint `header` in the
@@ -537,8 +489,7 @@ pub fn selection_rects(
 ) -> Vec<(i32, i32, i32, i32)> {
     let (a, b) = (cursor_at(buffer, range.start), cursor_at(buffer, range.end));
     let mut out = Vec::new();
-    for (i, run) in buffer
-        .layout_runs()
+    for (i, run) in visual_runs(buffer, &[])
         .enumerate()
         .skip(lines.start)
         .take(lines.len())
@@ -564,7 +515,8 @@ struct PageCx<'a> {
     markup: MarkupView,
     focus: Focus,
     page: usize,
-    /// Canvas pixel of the sheet's top-left corner.
+    sheet_clip: Rect,
+    /// Logical top-left corner in the page stack.
     origin: (i32, i32),
 }
 
@@ -636,8 +588,8 @@ struct Painter<'a> {
     fonts: &'a mut FontSystem,
     swash: &'a mut SwashCache,
     vt: &'a ViewportTransform,
-    /// Canvas rows that the print view paints in: a table row cut by a page shows only its part.
-    clip: (i32, i32),
+    projection: CanvasProjection,
+    clip_px: Rect,
     pal: &'static PaperPalette,
     /// Ink of text that sets no colour, on what is being painted: the paper or a cell's fill.
     ink: Color,
@@ -664,7 +616,7 @@ impl Painter<'_> {
             self.fill(moved(rect), color);
         }
         for (rect, color) in &paint.lines {
-            self.fill(moved(*rect), color.unwrap_or(self.ink.as_rgba()));
+            self.rule(moved(*rect), color.unwrap_or(self.ink.as_rgba()));
         }
         paint
             .fill
@@ -681,40 +633,43 @@ impl Painter<'_> {
     /// Draws the text of `p` and the images below it. `selected` is the index of the image
     /// that has the focus.
     fn para(&mut self, p: &mut ParaBlock, caret: bool, selected: Option<usize>) {
-        let (w, h) = self.size;
-        let (ox, oy) = self.vt.doc_to_canvas(p.x_left, p.y_top);
+        let (ox, oy) = self.web_point(p.x_left, p.y_top);
         let paper_ink = self.ink;
-        self.ink = self.boxed(&p.doc_box(), self.vt.doc_to_canvas(0, 0));
-        if p.first_line_offset() != 0 {
-            let mut draw = |buffer: &Buffer, offsets: &super::layout::OffsetMap| {
-                self.selection(p, buffer, offsets, (ox, oy), 0..usize::MAX);
-                self.text(buffer, (ox, oy), 0..usize::MAX, None);
-                if self.show_invisibles {
-                    self.invisibles(buffer, (ox, oy), 0..usize::MAX);
-                }
-            };
-            match p.shown_markup() {
-                Some(m) => draw(&m.buffer, &m.offsets),
-                None => p.editor.with_buffer(|b| draw(b, &Default::default())),
-            }
-            if caret {
-                let (x, y, h) = p.caret_rect();
-                self.blend((ox + x, oy + y, 2, h), self.pal.cursor);
-            }
-        } else {
-            self.editor_text(p, caret, (ox, oy));
+        self.ink = self.boxed(&p.doc_box(), self.web_point(0, 0));
+        let mut draw = |buffer: &Buffer, offsets: &OffsetMap| {
+            self.text(
+                buffer,
+                &p.visual_lines,
+                (ox, oy),
+                0..usize::MAX,
+                None,
+                Some((p, offsets)),
+            );
+        };
+        match p.shown_markup() {
+            Some(m) => draw(&m.buffer, &m.offsets),
+            None => p.editor.with_buffer(|b| draw(b, &Default::default())),
+        }
+        if caret {
+            let (x, y, h) = p.caret_rect();
+            paint_cursor(
+                self.rgba,
+                self.vt.paint_projection(self.projection),
+                [(ox + x).into(), (oy + y).into()],
+                h,
+                false,
+                self.pal.cursor,
+            );
         }
         for (idx, image) in p.images.iter().enumerate() {
             let (ix, iy, iw, ih) = image.rect;
             let rect = (ox + ix, oy + iy, iw, ih);
             match &image.pixels {
-                Some(pixels) => blit_clipped(self.rgba, w, h, rect, self.clip, pixels),
+                Some(pixels) => self.blit(rect, pixels),
                 None => self.placeholder(rect, image),
             }
             if selected == Some(idx) {
-                let outline = (rect.0 - 2, rect.1 - 2, iw + 4, ih + 4);
-                stroke_rect(self.rgba, self.size, outline, 2, FOCUS_BORDER);
-                image_handles(self.rgba, self.size, rect);
+                self.selected_image(rect);
             }
         }
         for item in &p.web_objects {
@@ -731,171 +686,6 @@ impl Painter<'_> {
         self.ink = paper_ink;
     }
 
-    fn editor_text(&mut self, p: &mut ParaBlock, caret: bool, (ox, oy): (i32, i32)) {
-        let (w, h) = self.size;
-        let rgba = &mut *self.rgba;
-        let db = self.fonts.db();
-        let (pal, ink) = (self.pal, self.ink);
-        // Glyph boxes `(x0, x1, y0, y1, dy, faux_bold, alternate_ink)`: the pixels of super- and
-        // subscript move by `dy`, bold text in a font without a bold face is drawn twice, a pixel
-        // apart, and light ink on a light highlight is drawn dark.
-        let mut shifted: Vec<(i32, i32, i32, i32, i32, bool, bool)> = Vec::new();
-        // With all markup on, the tracked changes are drawn in place of the editor's text.
-        let selection = p.selection();
-        let clip = self.clip;
-        let caret_at = p.shown_markup().map(|_| p.caret_rect());
-        let mut glyph_boxes = |buffer: &Buffer| {
-            for run in buffer.layout_runs() {
-                let (top, line_h) = (run.line_top as i32, run.line_height as i32);
-                for glyph in run.glyphs {
-                    let (x, gw) = (glyph.x as i32, glyph.w.ceil() as i32 + 1);
-                    // The highlight of a run lies over its shading.
-                    let shade = glyph_shading(glyph.metadata);
-                    let highlight = glyph_highlight(glyph.metadata);
-                    for color in [shade, highlight].into_iter().flatten() {
-                        fill_rect(
-                            rgba,
-                            w,
-                            h,
-                            clip_rect((ox + x, oy + top, gw, line_h), clip),
-                            color,
-                        );
-                    }
-                    let back = highlight.or(shade);
-                    let alternate_ink = back.is_some() && pal.ink_on(back) != ink;
-                    let dy = match glyph.metadata & 3 {
-                        1 => -(run.line_height * 0.22),
-                        2 => run.line_height * 0.16,
-                        _ => 0.0,
-                    };
-                    let faux_bold = glyph.metadata & META_BOLD != 0
-                        && db.face(glyph.font_id).is_some_and(|f| f.weight.0 < 600);
-                    if dy != 0.0 || faux_bold || alternate_ink {
-                        let (bottom, dy) = (top + line_h, dy as i32);
-                        shifted.push((x, x + gw, top, bottom, dy, faux_bold, alternate_ink));
-                    }
-                }
-            }
-        };
-        match (caret_at, &p.markup) {
-            (Some(_), Some(markup)) => glyph_boxes(&markup.buffer),
-            _ => p.editor.with_buffer(glyph_boxes),
-        }
-        let mut put = |rx: i32, ry: i32, rw: u32, rh: u32, color: Color| {
-            // Glyphs arrive one pixel at a time; everything else is a larger rectangle.
-            let inside = |s: &&(i32, i32, i32, i32, i32, bool, bool)| {
-                (s.0..s.1).contains(&rx) && (s.2..s.3).contains(&ry)
-            };
-            let glyph = (rw, rh) == (1, 1);
-            let (dy, faux_bold, alternate_ink) = shifted
-                .iter()
-                .find(inside)
-                .filter(|_| glyph)
-                .map_or((0, false, false), |s| (s.4, s.5, s.6));
-            let ry = ry + dy;
-            let own_ink = (color.r(), color.g(), color.b()) == (ink.r(), ink.g(), ink.b());
-            let color = if alternate_ink && own_ink {
-                let opposite = if ink == PaperPalette::LIGHT.ink {
-                    PaperPalette::DARK.ink
-                } else {
-                    PaperPalette::LIGHT.ink
-                };
-                Color::rgba(opposite.r(), opposite.g(), opposite.b(), color.a())
-            } else {
-                legible(ink, color)
-            };
-            if faux_bold {
-                let (r, g, b, a) = color.as_rgba_tuple();
-                let soft = Color::rgba(r, g, b, (u16::from(a) * 3 / 4) as u8);
-                blend_rect(
-                    rgba,
-                    w,
-                    h,
-                    clip_rect((ox + rx + 1, oy + ry, 1, 1), clip),
-                    soft,
-                );
-            }
-            // The editor reports its caret as a 1px-wide rectangle of line height.
-            let is_caret = rw == 1 && rh > 1 && color == pal.cursor;
-            if is_caret && !caret {
-                return;
-            }
-            let rw = if is_caret { 2 } else { rw as i32 };
-            blend_rect(
-                rgba,
-                w,
-                h,
-                clip_rect((ox + rx, oy + ry, rw, rh as i32), clip),
-                color,
-            );
-        };
-        match (caret_at, &mut p.markup) {
-            (Some((x, y, line_h)), Some(markup)) => {
-                if let Some((a, b)) = selection {
-                    let (a, b) = (markup.cursor(a), markup.cursor(b));
-                    for run in markup
-                        .buffer
-                        .layout_runs()
-                        .filter(|r| (a.line..=b.line).contains(&r.line_i))
-                    {
-                        for (x, w) in run.highlight(a, b) {
-                            put(
-                                x as i32,
-                                run.line_top as i32,
-                                w.ceil() as u32,
-                                run.line_height as u32,
-                                pal.select_bg,
-                            );
-                        }
-                    }
-                }
-                markup.buffer.draw(self.fonts, self.swash, ink, &mut put);
-                put(x, y, 1, line_h as u32, pal.cursor);
-            }
-            _ => {
-                let (fonts, swash) = (&mut *self.fonts, &mut *self.swash);
-                let (select_bg, select_fg) = (pal.select_bg, pal.select_fg);
-                p.editor
-                    .draw(fonts, swash, ink, pal.cursor, select_bg, select_fg, put);
-            }
-        }
-        let mut lines = |buffer: &Buffer| {
-            for run in buffer.layout_runs() {
-                decorations(&run, ink, |x, y, pw, ph, c| {
-                    blend_rect(
-                        rgba,
-                        w,
-                        h,
-                        clip_rect((ox + x, oy + y, pw as i32, ph as i32), clip),
-                        legible(ink, c),
-                    )
-                });
-            }
-        };
-        match p.shown_markup() {
-            Some(m) => lines(&m.buffer),
-            None => p.editor.with_buffer(lines),
-        }
-        let leaders = match p.shown_markup() {
-            Some(markup) => leader_spans(&markup.buffer),
-            None => p.editor.with_buffer(leader_spans),
-        };
-        for span in &leaders {
-            let color = span.color.map_or(ink, |c| legible(ink, c));
-            for (x, y, mw, mh) in Self::leader_marks(span) {
-                self.blend((ox + x, oy + y, mw, mh), color);
-            }
-        }
-        if self.show_invisibles {
-            match p.shown_markup() {
-                Some(markup) => self.invisibles(&markup.buffer, (ox, oy), 0..usize::MAX),
-                None => p
-                    .editor
-                    .with_buffer(|buffer| self.invisibles(buffer, (ox, oy), 0..usize::MAX)),
-            }
-        }
-    }
-
     /// Draws one line of `text`, set in `font`, with its top at `y`. `anchor` says which point
     /// of the line is at `x`: `0.0` its left end, `0.5` its centre, `1.0` its right end.
     fn label(
@@ -905,30 +695,26 @@ impl Painter<'_> {
         (x, y): (i32, i32),
         anchor: f32,
     ) {
-        let (w, h) = self.size;
         let mut label = Buffer::new(self.fonts, metrics);
         let attrs = Attrs::new().family(self.family(font));
         label.set_text(text, &attrs, Shaping::Advanced, None);
         label.shape_until_scroll(self.fonts, false);
-        let width = label.layout_runs().next().map_or(0.0, |run| run.line_w);
+        let width = visual_runs(&label, &[])
+            .next()
+            .map_or(0.0, |run| run.line_w);
         let x = x - (width * anchor) as i32;
-        let (rgba, clip) = (&mut *self.rgba, self.clip);
-        label.draw(self.fonts, self.swash, self.ink, |rx, ry, rw, rh, color| {
-            let rect = clip_rect((x + rx, y + ry, rw as i32, rh as i32), clip);
-            blend_rect(rgba, w, h, rect, color);
-        });
+        self.text(&label, &[], (x, y), 0..usize::MAX, None, None);
     }
 
     /// The dashed line and label of a page break, in the strip that starts at canvas row `y`.
     fn page_break(&mut self, y: i32) {
-        let (w, h) = self.size;
-        let (left, right) = (self.vt.paper_x, self.vt.paper_x + self.vt.paper_w);
+        let (left, right) = (0, self.vt.paper_w);
         let centre = (left + right) / 2;
         for x in (left + 8..right - 12).step_by(8) {
             // The label sits in a gap in the middle of the line.
             if (x - centre).abs() > 48 {
                 let dash = (x, y + PAGE_BREAK_H / 2, 5, 1);
-                fill_rect(self.rgba, w, h, dash, self.pal.border);
+                self.rule(dash, self.pal.border);
             }
         }
         self.label(
@@ -944,12 +730,11 @@ impl Painter<'_> {
     fn cell_images(&mut self, p: &ParaBlock, shaped: &PaginatedCellPara, (x, y): (i32, i32)) {
         for (image, &(ix, iy, iw, ih)) in p.images.iter().zip(&shaped.image_rects) {
             let rect = (x + ix, y + iy, iw, ih);
-            if iw == 0 || rect.1 >= self.clip.1 || rect.1 + ih <= self.clip.0 {
+            if iw == 0 {
                 continue;
             }
-            let (w, h) = self.size;
             match &image.pixels {
-                Some(pixels) => blit_clipped(self.rgba, w, h, rect, self.clip, pixels),
+                Some(pixels) => self.blit(rect, pixels),
                 None => self.placeholder(rect, image),
             }
         }
@@ -957,32 +742,53 @@ impl Painter<'_> {
 
     /// A labelled box in place of an image that cannot be shown: of it the part in the clip band.
     fn placeholder(&mut self, rect: (i32, i32, i32, i32), image: &ImageItem) {
-        let (w, h) = self.size;
-        let (x, y, rw, rh) = rect;
+        let (x, y, _, _) = rect;
         self.fill(rect, self.pal.placeholder);
-        for side in [
-            (x, y, rw, 1),
-            (x, y + rh - 1, rw, 1),
-            (x, y, 1, rh),
-            (x + rw - 1, y, 1, rh),
-        ] {
-            self.fill(side, self.pal.border);
-        }
+        self.stroke(rect, 1, self.pal.border);
         let mut label = Buffer::new(self.fonts, Metrics::new(13.0, 18.0));
         label.set_size(Some((rect.2 - 12).max(24) as f32), Some(rect.3 as f32));
         let attrs = Attrs::new().family(self.family(None));
         label.set_text(&image.label(), &attrs, Shaping::Advanced, None);
         label.shape_until_scroll(self.fonts, false);
-        let (rgba, clip) = (&mut *self.rgba, self.clip);
-        label.draw(
-            self.fonts,
-            self.swash,
-            self.pal.ink,
-            |rx, ry, rw, rh, color| {
-                let at = (rect.0 + 6 + rx, rect.1 + 4 + ry, rw as i32, rh as i32);
-                blend_rect(rgba, w, h, clip_rect(at, clip), color);
-            },
+        let parent = self.clip_to(rect);
+        self.text(
+            &label,
+            &[],
+            (x + 6, y + 4),
+            0..usize::MAX,
+            Some(self.pal.ink),
+            None,
         );
+        self.clip_px = parent;
+    }
+
+    /// Shared right/bottom grid lines can extend one output pixel past the content.
+    fn cell_frame(
+        &mut self,
+        table: &TableBlock,
+        f: &CellFootprint,
+        rect: Rect,
+        edges: (bool, bool),
+        border_clip: Rect,
+    ) -> Option<[u8; 4]> {
+        let fill = cell_fill(
+            table,
+            (f.physical_row, f.physical_col),
+            edges.0,
+            self.header(),
+        );
+        if let Some(color) = fill {
+            self.fill(rect, color);
+        }
+        let parent = self.clip_px;
+        let (x, y, w, h) = self.projection.project_rect(rect);
+        self.clip_px = intersect(border_clip, (x, y, w + 1, h + 1));
+        let (x, y, w, h) = rect;
+        for (line, color) in cell_borders(table, f, (x, y, w + 1, h + 1), self.pal.border, edges) {
+            self.rule(line, color);
+        }
+        self.clip_px = parent;
+        fill
     }
 
     /// Draws every cell of `t` with its fill, borders and text; `active` is the focused cell
@@ -998,7 +804,7 @@ impl Painter<'_> {
         show_caret: bool,
         markup: MarkupView,
     ) {
-        let (ox, oy) = self.vt.doc_to_canvas(left, t.y_top);
+        let (ox, oy) = self.web_point(left, t.y_top);
         let outer_ink = self.ink;
         let focused =
             active.filter(|&(r, c, _)| t.rows.get(r).is_some_and(|row| c < row.cells.len()));
@@ -1006,31 +812,24 @@ impl Painter<'_> {
         let mut focus_rect = None;
         for f in t.footprints.clone() {
             let (x, y, cw, ch) = t.cell_rect(&f);
-            // One pixel wider and taller, so neighbouring cells share their border line.
-            let (x, y, cw, ch) = (ox + x, oy + y, cw + 1, ch + 1);
+            let (x, y) = (ox + x, oy + y);
+            let rect = (x, y, cw, ch);
             let at = (f.physical_row, f.physical_col);
-            let fill = cell_fill(t, at, y == oy, self.header());
-            if let Some(fill) = fill {
-                self.fill((x, y, cw, ch), fill);
-            }
-            self.ink = fill.map_or(outer_ink, |c| self.pal.ink_on(Some(c)));
-            for (line, color) in cell_borders(
+            let fill = self.cell_frame(
                 t,
                 &f,
-                (x, y, cw, ch),
-                self.pal.border,
-                (y == oy, y + ch == oy + t.height),
-            ) {
-                self.fill(line, color);
-            }
+                rect,
+                (y == oy, y + ch + 1 == oy + t.height),
+                self.clip_px,
+            );
+            self.ink = fill.map_or(outer_ink, |c| self.pal.ink_on(Some(c)));
             if focused == Some(at) {
-                focus_rect = Some((x, y, cw, ch));
+                focus_rect = Some((x, y, cw + 1, ch + 1));
             }
-            let clip = self.clip;
-            self.clip = (clip.0.max(y), clip.1.min(y + ch - 1));
+            let clip = self.clip_to(rect);
             let caret = active.filter(|_| show_caret && focused == Some(at));
             for (idx, p) in t.rows[at.0].cells[at.1].paras.iter_mut().enumerate() {
-                let (px, py) = self.vt.doc_to_canvas(p.x_left, p.y_top);
+                let (px, py) = self.web_point(p.x_left, p.y_top);
                 if let Some(list) = &p.list {
                     let metrics = p.editor.with_buffer(Buffer::metrics);
                     self.label(
@@ -1045,7 +844,7 @@ impl Painter<'_> {
                     self.fill((x + 3, py, 3, p.height), REVISION_BAR);
                 }
                 if !p.comment_ids.is_empty() {
-                    self.fill((x + cw - 7, py + 4, 4, 8), COMMENT_MARK);
+                    self.fill((x + cw - 6, py + 4, 4, 8), COMMENT_MARK);
                 }
                 self.para(p, caret.is_some_and(|a| a.2 == idx), None);
             }
@@ -1054,7 +853,7 @@ impl Painter<'_> {
             for nested in &mut t.rows[at.0].cells[at.1].nested_tables {
                 self.table(nested, text_left, None, false, markup);
             }
-            self.clip = clip;
+            self.clip_px = clip;
             self.ink = outer_ink;
         }
         let table_w = t.col_ws.iter().sum();
@@ -1076,7 +875,7 @@ impl Painter<'_> {
             );
         }
         if let Some(rect) = focus_rect {
-            stroke_rect(self.rgba, self.size, rect, 2, FOCUS_BORDER);
+            self.stroke(rect, 2, FOCUS_BORDER);
         }
     }
 
@@ -1084,19 +883,25 @@ impl Painter<'_> {
     /// text is drawn into a mask, and each pixel of the sheet takes the colour of the mark by
     /// what the mask holds where the pixel lies in the turned text.
     fn watermark(&mut self, mark: &WatermarkSpec, (left, top, pw, ph): (i32, i32, i32, i32)) {
-        let (mut buffer, tw, th) = watermark_buffer(self.fonts, mark, (pw as f32, ph as f32));
+        let (buffer, tw, th) = watermark_buffer(self.fonts, mark, (pw as f32, ph as f32));
+        let scale = self.projection.scale;
+        let (tw, th) = (tw * scale as f32, th * scale as f32);
+        let (left, top, pw, ph) = self.projection.project_rect((left, top, pw, ph));
         let (mw, mh) = (tw.ceil() as i32 + 2, th.ceil() as i32 + 2);
         let mut mask = vec![0u8; (mw * mh) as usize];
-        buffer.draw(self.fonts, self.swash, INK, |x, y, w, h, color| {
-            for (px, py) in
-                (y..y + h as i32).flat_map(|py| (x..x + w as i32).map(move |px| (px, py)))
-            {
-                if (0..mw).contains(&px) && (0..mh).contains(&py) {
-                    let at = (py * mw + px) as usize;
-                    mask[at] = mask[at].max(color.a());
-                }
+        for run in visual_runs(&buffer, &[]) {
+            for g in run.glyphs {
+                let at = snapped_glyph(g, [0., f64::from(run.line_y) * scale], scale);
+                self.swash
+                    .with_pixels(self.fonts, at.cache_key, INK, |x, y, color| {
+                        let (px, py) = (at.x + x, at.y + y);
+                        if (0..mw).contains(&px) && (0..mh).contains(&py) {
+                            let i = (py * mw + px) as usize;
+                            mask[i] = mask[i].max(color.a());
+                        }
+                    });
             }
-        });
+        }
         let covered = |x: i32, y: i32| {
             let inside = (0..mw).contains(&x) && (0..mh).contains(&y);
             f32::from(if inside {
@@ -1115,23 +920,39 @@ impl Painter<'_> {
         // Half the box that the turned text takes on the sheet.
         let half_w = (tw * cos.abs() + th * sin.abs()) / 2.0 + 1.0;
         let half_h = (tw * sin.abs() + th * cos.abs()) / 2.0 + 1.0;
-        let rows = ((cy - half_h) as i32).max(0)..((cy + half_h) as i32 + 1).min(ph);
-        let cols = ((cx - half_w) as i32).max(0)..((cx + half_w) as i32 + 1).min(pw);
+        let (l, t, w, h) = self.clip_px;
+        let rows = ((cy - half_h) as i32).max(t - top)..((cy + half_h) as i32 + 1).min(t + h - top);
+        let cols =
+            ((cx - half_w) as i32).max(l - left)..((cx + half_w) as i32 + 1).min(l + w - left);
         for (sx, sy) in rows.flat_map(|sy| cols.clone().map(move |sx| (sx, sy))) {
-            let (dx, dy) = (sx as f32 - cx, sy as f32 - cy);
-            // The point of the level text that the turn brings to this pixel.
-            let (u, v) = (
-                dx * cos + dy * sin + tw / 2.0,
-                dy * cos - dx * sin + th / 2.0,
-            );
-            let (x0, y0) = (u.floor(), v.floor());
-            let (fx, fy) = (u - x0, v - y0);
-            let (x0, y0) = (x0 as i32, y0 as i32);
-            let top_row = covered(x0, y0) * (1.0 - fx) + covered(x0 + 1, y0) * fx;
-            let bottom_row = covered(x0, y0 + 1) * (1.0 - fx) + covered(x0 + 1, y0 + 1) * fx;
-            let alpha = ((top_row * (1.0 - fy) + bottom_row * fy) * strength) as u8;
+            let coverage = if mark.diagonal {
+                let (dx, dy) = (sx as f32 - cx, sy as f32 - cy);
+                // The point of the level text that the turn brings to this pixel.
+                let (u, v) = (
+                    dx * cos + dy * sin + tw / 2.0,
+                    dy * cos - dx * sin + th / 2.0,
+                );
+                let (x0, y0) = (u.floor(), v.floor());
+                let (fx, fy) = (u - x0, v - y0);
+                let (x0, y0) = (x0 as i32, y0 as i32);
+                let top_row = covered(x0, y0) * (1.0 - fx) + covered(x0 + 1, y0) * fx;
+                let bottom_row = covered(x0, y0 + 1) * (1.0 - fx) + covered(x0 + 1, y0 + 1) * fx;
+                top_row * (1.0 - fy) + bottom_row * fy
+            } else {
+                covered(
+                    sx - (cx - tw / 2.).round() as i32,
+                    sy - (cy - th / 2.).round() as i32,
+                )
+            };
+            let alpha = (coverage * strength) as u8;
             if alpha > 0 {
-                self.blend((left + sx, top + sy, 1, 1), Color::rgba(r, g, b, alpha));
+                blend_rect(
+                    self.rgba,
+                    self.size.0,
+                    self.size.1,
+                    (left + sx, top + sy, 1, 1),
+                    Color::rgba(r, g, b, alpha),
+                );
             }
         }
     }
@@ -1143,7 +964,7 @@ impl Painter<'_> {
             let (x, y, w, h) = float.rect_px;
             let rect = (left + x, top + y, w, h);
             match float.image.as_ref().map(|image| (image, &image.pixels)) {
-                Some((_, Some(pixels))) => blit(self.rgba, self.size.0, self.size.1, rect, pixels),
+                Some((_, Some(pixels))) => self.blit(rect, pixels),
                 Some((image, None)) => self.placeholder(rect, image),
                 None => {}
             }
@@ -1177,15 +998,24 @@ impl Painter<'_> {
         let fill = fill.map_or(self.pal.paper, rgba);
         self.fill(rect, fill);
         let line = line.map_or(self.pal.border, rgba);
-        stroke_rect(self.rgba, self.size, rect, 1, line);
+        self.stroke(rect, 1, line);
+        let parent = self.clip_to(rect);
         let paper_ink = std::mem::replace(&mut self.ink, self.pal.ink_on(Some(fill)));
         for para in paras {
             let at = (
                 rect.0 + FLOAT_PAD_PX,
                 rect.1 + FLOAT_PAD_PX + para.y_offset_px,
             );
-            self.text(&para.buffer, at, 0..usize::MAX, None);
+            self.text(
+                &para.buffer,
+                &para.visual_lines,
+                at,
+                0..usize::MAX,
+                None,
+                None,
+            );
         }
+        self.clip_px = parent;
         self.ink = paper_ink;
     }
 
@@ -1197,28 +1027,126 @@ impl Painter<'_> {
     }
 
     fn equation(&mut self, math: &super::math_layout::MathBox, x: i32, y: i32) {
-        let ((w, h), clip, ink) = (self.size, self.clip, self.ink);
-        let rgba = &mut *self.rgba;
-        let mut put =
-            |x, y, rw, rh, color| blend_rect(rgba, w, h, clip_rect((x, y, rw, rh), clip), color);
+        let scale = self.projection.scale as f32;
+        let [x, y] = self
+            .projection
+            .screen([x.into(), (y + EQUATION_PAD_PX).into()]);
+        let mut math = math.clone();
+        math.width_px *= scale;
+        math.ascent_px *= scale;
+        math.descent_px *= scale;
+        for item in &mut math.items {
+            match item {
+                MathDraw::Text {
+                    x,
+                    y_baseline,
+                    font_size_px,
+                    ..
+                } => {
+                    *x *= scale;
+                    *y_baseline *= scale;
+                    *font_size_px *= scale;
+                }
+                MathDraw::Line {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    thickness,
+                } => {
+                    for value in [x0, y0, x1, y1, thickness] {
+                        *value *= scale;
+                    }
+                }
+            }
+        }
+        let ((w, h), clip) = (self.size, self.clip_px);
         paint_math_box_rgba(
             self.fonts,
             self.swash,
-            math,
-            (x as f32, (y + EQUATION_PAD_PX) as f32),
-            ink,
-            &mut put,
+            &math,
+            (x as f32, y as f32),
+            self.ink,
+            &mut |x, y, rw, rh, color| {
+                blend_rect(self.rgba, w, h, intersect((x, y, rw, rh), clip), color)
+            },
         );
     }
 
-    fn fill(&mut self, rect: (i32, i32, i32, i32), color: [u8; 4]) {
-        let (w, h) = self.size;
-        fill_rect(self.rgba, w, h, clip_rect(rect, self.clip), color);
+    fn web_point(&self, x: i32, y: i32) -> (i32, i32) {
+        let [x, y] = self.vt.web_point(x, y);
+        (x as i32, y as i32)
     }
 
-    fn blend(&mut self, rect: (i32, i32, i32, i32), color: Color) {
-        let (w, h) = self.size;
-        blend_rect(self.rgba, w, h, clip_rect(rect, self.clip), color);
+    fn clip_to(&mut self, rect: Rect) -> Rect {
+        let parent = self.clip_px;
+        self.clip_px = intersect(parent, self.projection.project_rect(rect));
+        parent
+    }
+
+    fn visible_doc(&self) -> ([f64; 2], [f64; 2]) {
+        let (x, y, w, h) = self.clip_px;
+        (
+            self.projection.doc([x.into(), y.into()]),
+            self.projection.doc([(x + w).into(), (y + h).into()]),
+        )
+    }
+
+    fn fill(&mut self, rect: Rect, color: [u8; 4]) {
+        let px = intersect(self.projection.project_rect(rect), self.clip_px);
+        fill_rect(self.rgba, self.size.0, self.size.1, px, color);
+    }
+
+    fn blend(&mut self, rect: Rect, color: Color) {
+        let px = intersect(self.projection.project_rect(rect), self.clip_px);
+        blend_rect(self.rgba, self.size.0, self.size.1, px, color);
+    }
+
+    fn rule(&mut self, rect: Rect, color: [u8; 4]) {
+        if rect.2 > 0 && rect.3 > 0 {
+            let (x, y, w, h) = self.projection.project_rect(rect);
+            let px = intersect((x, y, w.max(1), h.max(1)), self.clip_px);
+            let [r, g, b, a] = color;
+            blend_rect(
+                self.rgba,
+                self.size.0,
+                self.size.1,
+                px,
+                Color::rgba(r, g, b, a),
+            );
+        }
+    }
+
+    fn stroke(&mut self, (x, y, w, h): Rect, t: i32, color: [u8; 4]) {
+        for side in [
+            (x, y, w, t),
+            (x, y + h - t, w, t),
+            (x, y, t, h),
+            (x + w - t, y, t, h),
+        ] {
+            self.rule(side, color);
+        }
+    }
+
+    fn blit(&mut self, rect: Rect, image: &DecodedImage) {
+        blit_rect(
+            self.rgba,
+            self.size,
+            self.projection.project_rect(rect),
+            self.clip_px,
+            image,
+        );
+    }
+
+    fn selected_image(&mut self, rect: Rect) {
+        let (x, y, w, h) = rect;
+        self.stroke((x - 2, y - 2, w + 4, h + 4), 2, FOCUS_BORDER);
+        image_handles(
+            self.rgba,
+            self.size,
+            self.projection.project_rect(rect),
+            self.clip_px,
+        );
     }
 
     /// The marks of a table row with a pending tracked deletion that takes `(x, y, w, h)`: the
@@ -1242,84 +1170,124 @@ impl Painter<'_> {
     fn text(
         &mut self,
         buffer: &Buffer,
+        metrics: &[VisualLineMetric],
         (ox, oy): (i32, i32),
         lines: Range<usize>,
         ink: Option<Color>,
+        source: Option<(&ParaBlock, &OffsetMap)>,
     ) {
-        let ((w, h), clip) = (self.size, self.clip);
-        let (pal, paper_ink) = (self.pal, self.ink);
-        let rgba = &mut *self.rgba;
-        let mut put = |ox: i32, x: i32, y: i32, pw: u32, ph: u32, color: Color| {
-            let color = ink.map_or(color, |i| Color::rgba(i.r(), i.g(), i.b(), color.a()));
-            let rect = clip_rect((ox + x, oy + y, pw as i32, ph as i32), clip);
-            blend_rect(rgba, w, h, rect, color);
-        };
-        // What is behind a glyph: the shading of its run, and over it the highlight.
-        let backs = |glyph: &cosmic_text::LayoutGlyph| {
-            [
-                glyph_shading(glyph.metadata),
-                glyph_highlight(glyph.metadata),
-            ]
-        };
-        for (i, run) in buffer
-            .layout_runs()
+        let (l, t, w, h) = self.clip_px;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let ([left, top], [right, bottom]) = self.visible_doc();
+        let selection = source
+            .filter(|_| !self.print_mode)
+            .and_then(|(p, offsets)| {
+                let (a, b) = p.selection()?;
+                Some((
+                    cursor_at(buffer, offsets.shown(a)),
+                    cursor_at(buffer, offsets.shown(b)),
+                ))
+            });
+        let mut runs = visual_runs(buffer, metrics)
             .enumerate()
             .skip(lines.start)
-            .take(lines.len())
-        {
+            .peekable();
+        while let Some((i, run)) = runs.next() {
+            if i >= lines.end {
+                break;
+            }
             let ox = ox + line_offset(buffer, i);
-            let (top, line_h) = (run.line_top as i32, run.line_height as u32);
-            for glyph in run.glyphs {
-                for [r, g, b, a] in backs(glyph).into_iter().flatten() {
-                    let mark = Color::rgba(r, g, b, a);
-                    put(
-                        ox,
-                        glyph.x as i32,
-                        top,
-                        glyph.w.ceil() as u32 + 1,
-                        line_h,
-                        mark,
+            let base = f64::from(oy) + f64::from(run.line_y);
+            let y = run.line_top;
+            let end = y + run.line_height;
+            let (a, b) = metrics.get(i).map_or((y, end), |m| {
+                (
+                    y.min(run.line_y + m.ink_top_px),
+                    end.max(run.line_y + m.ink_bottom_px),
+                )
+            });
+            if f64::from(oy) + f64::from(a) >= bottom || f64::from(oy) + f64::from(b) <= top {
+                continue;
+            }
+            let y0 = oy + y.round() as i32;
+            let height = oy + end.round() as i32 - y0;
+            for g in run.glyphs {
+                for color in [glyph_shading(g.metadata), glyph_highlight(g.metadata)]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.fill((ox + g.x as i32, y0, g.w.ceil() as i32 + 1, height), color);
+                }
+            }
+            let selected = selection.filter(|(a, b)| (a.line..=b.line).contains(&run.line_i));
+            if let Some((a, b)) = selected {
+                for (x, width) in run.highlight(a, b) {
+                    self.blend(
+                        (ox + x as i32, y0, width.ceil() as i32, height),
+                        self.pal.select_bg,
                     );
                 }
             }
-            for glyph in run.glyphs {
-                // Super- and subscript move, and bold text in a font without a bold face is
-                // drawn twice, a pixel apart: as on the continuous canvas.
-                let dy = match glyph.metadata & 3 {
-                    1 => -(run.line_height * 0.22),
-                    2 => run.line_height * 0.16,
-                    _ => 0.0,
-                } as i32;
-                let face = self.fonts.db().face(glyph.font_id);
-                let faux_bold =
-                    glyph.metadata & META_BOLD != 0 && face.is_some_and(|f| f.weight.0 < 600);
-                let at = glyph.physical((0.0, run.line_y), 1.0);
-                // Ink on the paper or the cell's fill, dark ink on a light highlight.
-                let [shade, highlight] = backs(glyph);
-                let glyph_ink = match highlight.or(shade) {
-                    Some(mark) => pal.ink_on(Some(mark)),
-                    None => paper_ink,
+            let mut surface = PixelSurface::new(self.rgba, self.size.0 as u32, self.size.1 as u32);
+            for g in run.glyphs {
+                let x = f64::from(ox) + f64::from(g.x);
+                let em = f64::from(g.font_size);
+                if x - em >= right || x + f64::from(g.w) + em <= left {
+                    continue;
+                }
+                let dy = f64::from(run.line_height)
+                    * match g.metadata & 3 {
+                        1 => -0.22,
+                        2 => 0.16,
+                        _ => 0.,
+                    };
+                let baseline = self.projection.screen([ox.into(), base + dy]);
+                let glyph = snapped_glyph(g, baseline, self.projection.scale);
+                let Some(image) = self.swash.get_image(self.fonts, glyph.cache_key) else {
+                    continue;
                 };
-                let color = glyph.color_opt.map_or(glyph_ink, |c| legible(glyph_ink, c));
-                let key = at.cache_key;
-                self.swash
-                    .with_pixels(self.fonts, key, color, |x, y, color| {
-                        put(ox, at.x + x, at.y + y + dy, 1, 1, color);
-                        if faux_bold {
-                            let (r, g, b, a) = color.as_rgba_tuple();
-                            let soft = Color::rgba(r, g, b, (u16::from(a) * 3 / 4) as u8);
-                            put(ox, at.x + x + 1, at.y + y + dy, 1, 1, soft);
-                        }
-                    });
+                let back = glyph_highlight(g.metadata).or_else(|| glyph_shading(g.metadata));
+                let default = back.map_or(self.ink, |_| self.pal.ink_on(back));
+                let color = if selected.is_some_and(|(a, b)| {
+                    (run.line_i, g.end) > (a.line, a.index)
+                        && (run.line_i, g.start) < (b.line, b.index)
+                }) {
+                    self.pal.select_fg
+                } else {
+                    ink.or(g.color_opt.map(|c| legible(default, c)))
+                        .unwrap_or(default)
+                };
+                surface.blend_glyph_image(
+                    self.fonts,
+                    &glyph,
+                    image,
+                    color.as_rgba(),
+                    g.metadata & META_BOLD != 0,
+                    [l, t, l + w, t + h],
+                );
             }
+            let paper_ink = self.ink;
+            let color = |c| ink.unwrap_or_else(|| legible(paper_ink, c)).as_rgba();
             decorations(&run, paper_ink, |x, y, pw, ph, c| {
-                put(ox, x, y, pw, ph, legible(paper_ink, c))
+                self.rule((ox + x, oy + y, pw as i32, ph as i32), color(c));
             });
             for span in run_leaders(&run, 0) {
-                let color = span.color.map_or(paper_ink, |c| legible(paper_ink, c));
                 for (x, y, mw, mh) in Self::leader_marks(&span) {
-                    put(ox, x, y, mw as u32, mh as u32, color);
+                    self.rule(
+                        (ox + x, oy + y, mw, mh),
+                        color(span.color.unwrap_or(paper_ink)),
+                    );
                 }
+            }
+            if self.show_invisibles && source.is_some() {
+                self.invisibles(
+                    buffer,
+                    &run,
+                    (ox, oy),
+                    runs.peek().map(|(_, next)| next.line_i),
+                );
             }
         }
     }
@@ -1339,57 +1307,37 @@ impl Painter<'_> {
     /// whose top-left is at `(ox, oy)`: a dot in each space, an arrow in each tab, and after
     /// the last glyph of a line a return arrow where a line break ends it or a pilcrow where
     /// the paragraph ends. The marks are painted over the text and take no room.
-    fn invisibles(&mut self, buffer: &Buffer, (ox, oy): (i32, i32), lines: Range<usize>) {
-        let mut runs = buffer.layout_runs().enumerate().peekable();
-        while let Some((i, run)) = runs.next() {
-            let next_line = runs.peek().map(|(_, next)| next.line_i);
-            if !lines.contains(&i) {
-                continue;
-            }
-            let ox = ox + line_offset(buffer, i);
-            let mid = oy + (run.line_top + run.line_height / 2.0) as i32;
-            let mut end = 0.0f32;
-            for glyph in run.glyphs {
-                end = end.max(glyph.x + glyph.w);
-                match run.text.get(glyph.start..glyph.end) {
-                    // A tab is shaped as a space as wide as the way to its tab stop.
-                    _ if glyph.metadata & META_TAB != 0 => {
-                        self.mark(TAB_MARK, (ox + glyph.x as i32 + 2, mid));
-                    }
-                    Some(" " | "\u{a0}") => {
-                        let centre = ox + (glyph.x + glyph.w / 2.0) as i32;
-                        self.fill((centre - 1, mid - 1, 2, 2), self.pal.invisible);
-                    }
-                    Some("\t") => self.mark(TAB_MARK, (ox + glyph.x as i32 + 2, mid)),
-                    _ => {}
-                }
-            }
-            match next_line {
-                // The line only wraps.
-                Some(line)
-                    if line == run.line_i
-                        || buffer.lines[run.line_i].ending() == cosmic_text::LineEnding::None => {}
-                Some(_) => self.mark(BREAK_MARK, (ox + end as i32 + 3, mid)),
-                None => self.mark(PILCROW_MARK, (ox + end as i32 + 3, mid)),
-            }
-        }
-    }
-
-    fn selection(
+    fn invisibles(
         &mut self,
-        p: &ParaBlock,
         buffer: &Buffer,
-        offsets: &super::layout::OffsetMap,
+        run: &cosmic_text::LayoutRun<'_>,
         (ox, oy): (i32, i32),
-        lines: Range<usize>,
+        next_line: Option<usize>,
     ) {
-        if self.print_mode {
-            return;
-        }
-        if let Some((a, b)) = p.selection() {
-            for (x, y, w, h) in selection_rects(buffer, offsets.shown(a)..offsets.shown(b), lines) {
-                self.blend((ox + x, oy + y, w, h), self.pal.select_bg);
+        let mid = oy + (run.line_top + run.line_height / 2.0) as i32;
+        let mut end = 0.0f32;
+        for glyph in run.glyphs {
+            end = end.max(glyph.x + glyph.w);
+            match run.text.get(glyph.start..glyph.end) {
+                // A tab is shaped as a space as wide as the way to its tab stop.
+                _ if glyph.metadata & META_TAB != 0 => {
+                    self.mark(TAB_MARK, (ox + glyph.x as i32 + 2, mid));
+                }
+                Some(" " | "\u{a0}") => {
+                    let centre = ox + (glyph.x + glyph.w / 2.0) as i32;
+                    self.fill((centre - 1, mid - 1, 2, 2), self.pal.invisible);
+                }
+                Some("\t") => self.mark(TAB_MARK, (ox + glyph.x as i32 + 2, mid)),
+                _ => {}
             }
+        }
+        match next_line {
+            // The line only wraps.
+            Some(line)
+                if line == run.line_i
+                    || buffer.lines[run.line_i].ending() == cosmic_text::LineEnding::None => {}
+            Some(_) => self.mark(BREAK_MARK, (ox + end as i32 + 3, mid)),
+            None => self.mark(PILCROW_MARK, (ox + end as i32 + 3, mid)),
         }
     }
 
@@ -1421,17 +1369,14 @@ impl Painter<'_> {
         if let Some(paint) = nth.and_then(|i| cx.layout.para_box(sheet, i, cx.blocks)) {
             self.ink = self.boxed(&paint, cx.origin);
         }
-        self.selection(
-            src,
+        self.text(
             &shaped.buffer,
-            &shaped.offsets,
+            &shaped.visual_lines,
             (x, top),
             *line_start..*line_end,
+            None,
+            Some((src, &shaped.offsets)),
         );
-        self.text(&shaped.buffer, (x, top), *line_start..*line_end, None);
-        if self.show_invisibles {
-            self.invisibles(&shaped.buffer, (x, top), *line_start..*line_end);
-        }
         if let Some(list) = src.list.as_ref().filter(|_| *is_first) {
             self.label(
                 (&list.marker, src.font_at(0)),
@@ -1452,6 +1397,7 @@ impl Painter<'_> {
             }
         }
         self.ink = paper_ink;
+        let body = std::mem::replace(&mut self.clip_px, cx.sheet_clip);
         if src.has_revisions && cx.markup.bars() {
             let bar = (x - shaped.left_indent_px - 12, y, 3, slice.h_px);
             self.fill(bar, REVISION_BAR);
@@ -1459,6 +1405,7 @@ impl Painter<'_> {
         if !src.comment_ids.is_empty() && *is_first {
             self.fill((x + slice.w_px + 6, y + 4, 8, 8), COMMENT_MARK);
         }
+        self.clip_px = body;
         for idx in *image_start..*image_end {
             let ((ix, iy, iw, ih), image) = (shaped.image_rects[idx], &src.images[idx]);
             // A floating drawing is painted with the floats of its page.
@@ -1467,7 +1414,7 @@ impl Painter<'_> {
             }
             let rect = (x + ix, top + iy, iw, ih);
             match &image.pixels {
-                Some(pixels) => blit(self.rgba, self.size.0, self.size.1, rect, pixels),
+                Some(pixels) => self.blit(rect, pixels),
                 None => self.placeholder(rect, image),
             }
             let selected = Focus::Image {
@@ -1475,9 +1422,7 @@ impl Painter<'_> {
                 image_idx: idx,
             };
             if !self.print_mode && cx.focus == selected {
-                let outline = (rect.0 - 2, rect.1 - 2, iw + 4, ih + 4);
-                stroke_rect(self.rgba, self.size, outline, 2, FOCUS_BORDER);
-                image_handles(self.rgba, self.size, rect);
+                self.selected_image(rect);
             }
         }
     }
@@ -1491,63 +1436,8 @@ impl Painter<'_> {
         (x, y): (i32, i32),
         markup: MarkupView,
     ) {
-        let outer_ink = self.ink;
         for f in &t.footprints {
-            let at = (f.physical_row, f.physical_col);
-            let cell = &src.rows[at.0].cells[at.1];
-            let (left, right) = (t.edge(f.col_start), t.edge(f.col_start + f.col_span));
-            let height: i32 = t.row_hs[f.row_start..f.row_start + f.row_span].iter().sum();
-            let rect = (
-                x + left,
-                y + t.row_ys[f.row_start],
-                right - left + 1,
-                height + 1,
-            );
-            let fill = cell_fill(src, at, t.row_ys[at.0] == 0, self.header());
-            if let Some(fill) = fill {
-                self.fill(rect, fill);
-            }
-            let cell_ink = fill.map_or(outer_ink, |c| self.pal.ink_on(Some(c)));
-            for (line, color) in cell_borders(
-                src,
-                f,
-                rect,
-                self.pal.border,
-                (
-                    t.row_ys[at.0] == 0,
-                    t.row_ys[at.0] + height + 1 == t.total_h_px,
-                ),
-            ) {
-                self.fill(line, color);
-            }
-            let clip = self.clip;
-            self.clip = (clip.0.max(rect.1), clip.1.min(rect.1 + height));
-            let (l, r) = t.padding[at.0][at.1];
-            let text_x = x + left + l;
-            for (shaped, p) in t.cells[at.0][at.1].iter().zip(&cell.paras) {
-                let (px, py) = (text_x + shaped.left_indent_px, y + shaped.y_offset_px);
-                let width = x + right - r - px;
-                let paint = p.box_paint((px, py, width, shaped.height_px), (true, true), p.join);
-                self.ink = cell_ink;
-                self.ink = self.boxed(&paint, (0, 0));
-                if let Some(list) = &p.list {
-                    let marker = (list.marker.as_str(), p.font_at(0));
-                    self.label(
-                        marker,
-                        shaped.buffer.metrics(),
-                        (px + line_offset(&shaped.buffer, 0) - 6, py),
-                        1.0,
-                    );
-                }
-                self.text(&shaped.buffer, (px, py), 0..usize::MAX, None);
-                self.cell_images(p, shaped, (px, py));
-            }
-            let nested = t.nested_tables[at.0][at.1].iter().zip(&cell.nested_tables);
-            for ((top, shaped), nested) in nested {
-                self.ink = cell_ink;
-                self.page_nested((shaped, nested), (text_x, y + top), markup);
-            }
-            self.clip = clip;
+            self.page_cell((t, src), f, (x, y), markup, self.clip_px);
         }
         for (r, row) in src
             .rows
@@ -1566,7 +1456,76 @@ impl Painter<'_> {
                 ),
             );
         }
+    }
+
+    /// Paint a master cell at the table's logical origin. A split row and a nested
+    /// table use the same cell bounds, visible line range and child clip.
+    fn page_cell(
+        &mut self,
+        (t, src): (&PaginatedTable, &TableBlock),
+        f: &CellFootprint,
+        (x, y): (i32, i32),
+        markup: MarkupView,
+        border_clip: Rect,
+    ) -> Rect {
+        let outer_ink = self.ink;
+        let at = (f.physical_row, f.physical_col);
+        let cell = &src.rows[at.0].cells[at.1];
+        let (left, right) = (t.edge(f.col_start), t.edge(f.col_start + f.col_span));
+        let height: i32 = t.row_hs[f.row_start..f.row_start + f.row_span].iter().sum();
+        let rect = (x + left, y + t.row_ys[f.row_start], right - left, height);
+        let edges = (
+            t.row_ys[at.0] == 0,
+            t.row_ys[at.0] + height + 1 == t.total_h_px,
+        );
+        let fill = self.cell_frame(src, f, rect, edges, border_clip);
+        let cell_ink = fill.map_or(outer_ink, |c| self.pal.ink_on(Some(c)));
+        let clip = self.clip_to(rect);
+        let (l, r) = t.padding[at.0][at.1];
+        let text_x = x + left + l;
+        for (shaped, p) in t.cells[at.0][at.1].iter().zip(&cell.paras) {
+            let (px, py) = (text_x + shaped.left_indent_px, y + shaped.y_offset_px);
+            let width = x + right - r - px;
+            let paint = p.box_paint((px, py, width, shaped.height_px), (true, true), p.join);
+            self.ink = cell_ink;
+            self.ink = self.boxed(&paint, (0, 0));
+            if let Some(list) = p
+                .list
+                .as_ref()
+                .filter(|_| shaped.visible_lines.contains(&0))
+            {
+                let marker = (list.marker.as_str(), p.font_at(0));
+                self.label(
+                    marker,
+                    shaped.buffer.metrics(),
+                    (px + line_offset(&shaped.buffer, 0) - 6, py),
+                    1.0,
+                );
+            }
+            if p.has_revisions && markup.bars() {
+                self.fill((rect.0 + 3, py, 3, shaped.height_px), REVISION_BAR);
+            }
+            if !p.comment_ids.is_empty() {
+                self.fill((rect.0 + rect.2 - 6, py + 4, 4, 8), COMMENT_MARK);
+            }
+            self.text(
+                &shaped.buffer,
+                &shaped.visual_lines,
+                (px, py),
+                shaped.visible_lines.clone(),
+                None,
+                Some((p, &shaped.offsets)),
+            );
+            self.cell_images(p, shaped, (px, py));
+        }
+        let nested = t.nested_tables[at.0][at.1].iter().zip(&cell.nested_tables);
+        for ((top, shaped), nested) in nested {
+            self.ink = cell_ink;
+            self.page_nested((shaped, nested), (text_x, y + top), markup);
+        }
+        self.clip_px = clip;
         self.ink = outer_ink;
+        rect
     }
 
     /// The rows of a table that `slice` puts on this page, each in its own clip band: a row
@@ -1585,10 +1544,6 @@ impl Painter<'_> {
         };
         let t = &cx.layout.tables[block_idx];
         let (x, y) = (cx.origin.0 + slice.x_px, cx.origin.1 + slice.y_px);
-        let right_end = t.col_xs.last().zip(t.col_ws.last());
-        let right_end = right_end.map_or(0, |(x, w)| x + w);
-        let edge = |g: usize| t.col_xs.get(g).copied().unwrap_or(right_end);
-        let outer_ink = self.ink;
         let focused = match cx.focus {
             Focus::Cell {
                 block, row, col, ..
@@ -1601,113 +1556,54 @@ impl Painter<'_> {
             // A row that ends here also shows its bottom border, one pixel below it.
             let border = i32::from(to == t.row_hs[row]);
             let band_top = y + offset;
-            self.clip = (
-                band_top.max(0),
-                (band_top + to - from + border).min(self.size.1),
-            );
+            let sheet = &cx.layout.pages[cx.page];
+            let body = self.clip_to((cx.origin.0, band_top, sheet.width_px, to - from));
+            let (l, top, w, h) = self.clip_px;
+            let border_clip = intersect(cx.sheet_clip, (l, top, w, h + border));
             let table_top = y + offset - from - t.row_ys[row];
             let mut focus_rect = None;
             let in_row =
                 |f: &&CellFootprint| (f.row_start..f.row_start + f.row_span).contains(&row);
             for f in t.footprints.iter().filter(in_row) {
-                let at = (f.physical_row, f.physical_col);
-                let cell = &src.rows[at.0].cells[at.1];
-                let (left, right) = (edge(f.col_start), edge(f.col_start + f.col_span));
-                let height: i32 = t.row_hs[f.row_start..f.row_start + f.row_span].iter().sum();
-                // One pixel wider and taller, so neighbouring cells share their border line.
-                let cell_top = table_top + t.row_ys[f.row_start];
-                let rect = (x + left, cell_top, right - left + 1, height + 1);
-                let fill = cell_fill(src, at, t.row_ys[at.0] == 0, self.header());
-                if let Some(fill) = fill {
-                    self.fill(rect, fill);
+                let rect = self.page_cell((t, src), f, (x, table_top), cx.markup, border_clip);
+                if focused == Some((f.physical_row, f.physical_col)) {
+                    focus_rect = Some((rect.0, rect.1, rect.2 + 1, rect.3 + 1));
                 }
-                self.ink = fill.map_or(outer_ink, |c| self.pal.ink_on(Some(c)));
-                for (line, color) in cell_borders(
-                    src,
-                    f,
-                    rect,
-                    self.pal.border,
-                    (
-                        t.row_ys[at.0] == 0,
-                        t.row_ys[at.0] + height + 1 == t.total_h_px,
-                    ),
-                ) {
-                    self.fill(line, color);
-                }
-                if focused == Some(at) {
-                    focus_rect = Some(rect);
-                }
-                let clip = self.clip;
-                self.clip.1 = self.clip.1.min(band_top + to - from);
-                let (l, r) = t.padding[at.0][at.1];
-                let text_x = left + l;
-                let text_box = (
-                    slice.x_px + text_x,
-                    slice.y_px,
-                    right - text_x - r,
-                    slice.h_px,
-                );
-                for (shaped, p) in t.cells[at.0][at.1].iter().zip(&cell.paras) {
-                    let (px, py) = (
-                        x + text_x + shaped.left_indent_px,
-                        table_top + shaped.y_offset_px,
-                    );
-                    let width = text_box.2 - shaped.left_indent_px;
-                    let paint =
-                        p.box_paint((px, py, width, shaped.height_px), (true, true), p.join);
-                    let cell_ink = self.ink;
-                    self.ink = self.boxed(&paint, (0, 0));
-                    self.selection(p, &shaped.buffer, &shaped.offsets, (px, py), 0..usize::MAX);
-                    if let Some(list) = &p.list {
-                        let marker = (list.marker.as_str(), p.font_at(0));
-                        self.label(
-                            marker,
-                            shaped.buffer.metrics(),
-                            (px + line_offset(&shaped.buffer, 0) - 6, py),
-                            1.0,
-                        );
-                    }
-                    // The marks of the paragraph sit inside the cell, as on the continuous
-                    // canvas: revisions left, comments right.
-                    if p.has_revisions && cx.markup.bars() {
-                        self.fill((rect.0 + 3, py, 3, shaped.height_px), REVISION_BAR);
-                    }
-                    if !p.comment_ids.is_empty() {
-                        self.fill((rect.0 + rect.2 - 7, py + 4, 4, 8), COMMENT_MARK);
-                    }
-                    self.text(&shaped.buffer, (px, py), 0..usize::MAX, None);
-                    self.cell_images(p, shaped, (px, py));
-                    self.ink = cell_ink;
-                    if self.show_invisibles {
-                        self.invisibles(&shaped.buffer, (px, py), 0..usize::MAX);
-                    }
-                }
-                let nested = t.nested_tables[at.0][at.1].iter().zip(&cell.nested_tables);
-                for ((top, shaped), nested) in nested {
-                    self.page_nested((shaped, nested), (x + text_x, table_top + top), cx.markup);
-                }
-                self.clip = clip;
-                self.ink = outer_ink;
             }
             if src.rows[row].deleted || src.rows[row].inserted {
                 self.revised_row(
                     cx.markup,
                     src.rows[row].deleted,
-                    (x + edge(0), band_top, right_end - edge(0), to - from),
+                    (
+                        x + t.edge(0),
+                        band_top,
+                        t.edge(usize::MAX) - t.edge(0),
+                        to - from,
+                    ),
                 );
             }
-            if let Some((fx, fy, fw, fh)) = focus_rect {
-                for side in [
-                    (fx, fy, fw, 2),
-                    (fx, fy + fh - 2, fw, 2),
-                    (fx, fy, 2, fh),
-                    (fx + fw - 2, fy, 2, fh),
-                ] {
-                    self.fill(side, FOCUS_BORDER);
-                }
+            if let Some(rect) = focus_rect {
+                self.clip_px = border_clip;
+                self.stroke(rect, 2, FOCUS_BORDER);
             }
+            self.clip_px = body;
         }
-        self.clip = (0, self.size.1);
+    }
+
+    fn page_body(&mut self, cx: &PageCx<'_>, sheet: &PageSheet, clip_doc: Rect) {
+        let (left, top) = cx.origin;
+        let (x, y, w, h) = clip_doc;
+        let parent = self.clip_to((left + x, top + y, w, h));
+        for slice in &sheet.slices {
+            self.page_para(cx, slice);
+            self.page_table(cx, slice);
+        }
+        self.equations(sheet, cx.origin);
+        self.charts(sheet, cx.origin);
+        for &(x, y0, y1) in &sheet.column_separators {
+            self.rule((left + x, top + y0, 1, y1 - y0), self.pal.border);
+        }
+        self.clip_px = parent;
     }
 }
 
@@ -1736,64 +1632,19 @@ pub fn paint_canvas_as(
     look: CanvasLook,
     rgba: &mut Vec<u8>,
 ) {
-    if let Some(web) = vt.web {
-        let raster = Raster::new(web);
-        let [x, y] = raster.start;
-        let [w, h] = raster.size;
-        let local = ViewportTransform {
-            web: None,
-            px_w: w as u32,
-            px_h: h as u32,
-            paper_x: -x,
-            text_x: vt.text_x - vt.paper_x - x,
-            scroll_y_px: PAPER_TOP + y,
-            ..*vt
-        };
-        let mut canvas = std::mem::take(rgba);
-        paint_canvas_as(doc, swash, &local, focus, false, look, &mut canvas);
-        raster.finish(canvas, rgba);
-        if let Some(p) = doc
-            .para_at(focus)
-            .filter(|_| show_caret && !matches!(focus, Focus::Image { .. }))
-        {
-            let (x, y, height) = p.caret_rect();
-            let point = vt.web_point(p.x_left + x, p.y_top + y);
-            paint_cursor(
-                rgba,
-                web,
-                point,
-                height,
-                false,
-                PaperPalette::of(look.dark_paper).cursor,
-            );
-        }
-        return;
-    }
+    let projection = vt.web.unwrap_or_else(|| {
+        let mut view = vt.text_projection();
+        let [x, y] = vt.web_point(0, 0);
+        view.origin[0] -= x;
+        view.origin[1] -= y;
+        view
+    });
     let pal = PaperPalette::of(look.dark_paper);
     let (w, h) = (vt.px_w as i32, vt.px_h as i32);
     rgba.resize((vt.px_w as usize) * (vt.px_h as usize) * 4, 0);
     for px in rgba.as_chunks_mut::<4>().0 {
         *px = pal.desk;
     }
-    let paper_y = PAPER_TOP - vt.scroll_y_px;
-    let paper_h = (doc.height + 2 * PAD_Y).max(h - paper_y);
-    let paper = (vt.paper_x, paper_y, vt.paper_w, paper_h);
-    fill_rect(
-        rgba,
-        w,
-        h,
-        (paper.0 + 5, paper.1 + 5, paper.2, paper.3),
-        pal.shadow,
-    );
-    fill_rect(
-        rgba,
-        w,
-        h,
-        (paper.0 - 1, paper.1 - 1, paper.2 + 2, paper.3 + 2),
-        pal.border,
-    );
-    fill_rect(rgba, w, h, paper, pal.paper);
-
     let CanvasDoc {
         fonts,
         blocks,
@@ -1806,15 +1657,21 @@ pub fn paint_canvas_as(
         fonts,
         swash,
         vt,
-        clip: (0, h),
+        projection,
+        clip_px: (0, 0, w, vt.paint_h),
         pal,
         ink: pal.ink,
         show_invisibles: look.show_invisibles,
         print_mode: false,
     };
+    let ([_, top], [_, bottom]) = painter.visible_doc();
+    let paper_h = (doc.height + 2 * PAD_Y).max(bottom.ceil() as i32);
+    painter.fill((5, 5, vt.paper_w, paper_h), pal.shadow);
+    painter.stroke((-1, -1, vt.paper_w + 2, paper_h + 2), 1, pal.border);
+    painter.fill((0, 0, vt.paper_w, paper_h), pal.paper);
     for (idx, block) in blocks.iter_mut().enumerate() {
-        let (ox, oy) = vt.doc_to_canvas(0, block.y_top());
-        if oy + block.height() < 0 || oy - PAGE_BREAK_H >= h {
+        let (ox, oy) = painter.web_point(0, block.y_top());
+        if f64::from(oy + block.height()) < top || f64::from(oy - PAGE_BREAK_H) >= bottom {
             continue;
         }
         match block {
@@ -1834,17 +1691,17 @@ pub fn paint_canvas_as(
                     );
                 }
                 if p.has_revisions && markup.bars() {
-                    fill_rect(painter.rgba, w, h, (ox - 12, oy, 3, p.height), REVISION_BAR);
+                    painter.fill((ox - 12, oy, 3, p.height), REVISION_BAR);
                 }
                 if !p.comment_ids.is_empty() {
                     let right = ox + vt.text_w as i32;
-                    fill_rect(painter.rgba, w, h, (right + 6, oy + 4, 8, 8), COMMENT_MARK);
+                    painter.fill((right + 6, oy + 4, 8, 8), COMMENT_MARK);
                 }
                 let selected = match focus {
                     Focus::Image { block, image_idx } if block == idx => Some(image_idx),
                     _ => None,
                 };
-                painter.para(p, show_caret && focus.block() == idx, selected);
+                painter.para(p, show_caret && focus == Focus::Paragraph(idx), selected);
             }
             CanvasBlock::Table(t) => {
                 let active = match focus {
@@ -1870,7 +1727,7 @@ pub fn paint_control_mark(doc: &CanvasDoc, vt: &ViewportTransform, focus: Focus,
     if let Some(web) = vt.web {
         return paint_cursor(
             rgba,
-            web,
+            vt.paint_projection(web),
             vt.web_point(p.x_left + cx, p.y_top + cy),
             line_h,
             true,
@@ -1879,12 +1736,11 @@ pub fn paint_control_mark(doc: &CanvasDoc, vt: &ViewportTransform, focus: Focus,
     }
     let (x, y) = vt.doc_to_canvas(p.x_left + cx, p.y_top + cy);
     let bar = (x - CONTROL_BAR_W - 2, y, CONTROL_BAR_W, line_h);
-    fill_rect(rgba, vt.px_w as i32, vt.px_h as i32, bar, FOCUS_BORDER);
+    fill_rect(rgba, vt.px_w as i32, vt.paint_h, bar, FOCUS_BORDER);
 }
 
 /// Paints the print view: the desk and every page of `layout` that `view` shows, with its
-/// watermark, header, footer, body slices and notes, then the caret or the bar of `marks`. The pages are painted unzoomed and
-/// the canvas is scaled once at the end, so at 100% no pixel is resampled.
+/// watermark, header, footer, body slices and notes, then the caret or the bar of `marks`.
 pub fn paint_paginated_canvas(
     layout: &PageLayout,
     doc: &mut CanvasDoc,
@@ -1917,42 +1773,42 @@ fn paint_pages(
     rgba: &mut Vec<u8>,
 ) {
     let pal = PaperPalette::of(look.dark_paper);
-    let raster = Raster::new(view.projection);
-    let [w, h] = raster.size;
-    let mut canvas = std::mem::take(rgba);
-    canvas.resize((w as usize) * (h as usize) * 4, 0);
-    for px in canvas.as_chunks_mut::<4>().0 {
-        *px = pal.desk;
-    }
+    let (w, h) = (view.vt.px_w as i32, view.vt.px_h as i32);
+    rgba.resize(w as usize * h as usize * 4, 0);
+    rgba.as_chunks_mut::<4>().0.fill(pal.desk);
     let caret = doc.para_at(focus).map(ParaBlock::caret);
     let caret = caret.filter(|_| show_caret && !matches!(focus, Focus::Image { .. }));
     let caret = caret.and_then(|byte| layout.caret_in_pages(focus, byte, &doc.blocks));
-    let origin = |page: &PageSheet| {
-        let centred = (layout.max_page_w_px - page.width_px) / 2;
-        (centred - raster.start[0], page.sheet_y_px - raster.start[1])
-    };
     let mut painter = Painter {
-        rgba: &mut canvas,
+        rgba,
         size: (w, h),
         fonts: &mut doc.fonts,
         swash,
         vt: &view.vt,
-        clip: (0, h),
+        projection: view.projection,
+        clip_px: (0, 0, w, view.vt.paint_h),
         pal,
         ink: pal.ink,
         show_invisibles: look.show_invisibles,
         print_mode,
     };
     let editing = look.editing_story.filter(|_| !print_mode);
+    let ([x0, y0], [x1, y1]) = painter.visible_doc();
     for page in &layout.pages {
-        let (left, top) = origin(page);
-        if top + page.height_px + 5 < 0 || top > h {
+        let (pw, ph) = (page.width_px, page.height_px);
+        let (left, top) = ((layout.max_page_w_px - pw) / 2, page.sheet_y_px);
+        if f64::from(left + pw + 5) <= x0
+            || f64::from(left - 1) >= x1
+            || f64::from(top + ph + 5) <= y0
+            || f64::from(top - 1) >= y1
+        {
             continue;
         }
-        let (pw, ph) = (page.width_px, page.height_px);
         painter.fill((left + 5, top + 5, pw, ph), pal.shadow);
-        painter.fill((left - 1, top - 1, pw + 2, ph + 2), pal.border);
-        painter.fill((left, top, pw, ph), page.background.unwrap_or(pal.paper));
+        painter.stroke((left - 1, top - 1, pw + 2, ph + 2), 1, pal.border);
+        let sheet = (left, top, pw, ph);
+        let viewport = painter.clip_to(sheet);
+        painter.fill(sheet, page.background.unwrap_or(pal.paper));
         painter.ink = pal.ink_on(page.background);
         if page.borders_behind {
             painter.boxed(&page.borders, (left, top));
@@ -1965,6 +1821,7 @@ fn paint_pages(
             let active = editing == Some((page.section_index, story.kind, story.slot));
             let story_ink = (!print_mode && !active).then_some(pal.muted);
             let (x, y) = (left + story.rect_px.0, top + story.rect_px.1);
+            let parent = painter.clip_to((x, y, story.rect_px.2, story.rect_px.3));
             for block in &story.blocks {
                 let para = match block {
                     StoryBlock::Paragraph(para) => para,
@@ -1978,16 +1835,24 @@ fn paint_pages(
                     }
                 };
                 let at = (x, y + para.y_offset_px);
-                painter.text(&para.buffer, at, 0..usize::MAX, story_ink);
+                painter.text(
+                    &para.buffer,
+                    &para.visual_lines,
+                    at,
+                    0..usize::MAX,
+                    story_ink,
+                    None,
+                );
                 for image in &para.images {
                     let (ix, iy, iw, ih) = image.rect;
                     let rect = (at.0 + ix, at.1 + iy, iw, ih);
                     match &image.pixels {
-                        Some(pixels) => blit(painter.rgba, w, h, rect, pixels),
+                        Some(pixels) => painter.blit(rect, pixels),
                         None => painter.placeholder(rect, image),
                     }
                 }
             }
+            painter.clip_px = parent;
         }
         let cx = PageCx {
             layout,
@@ -1996,26 +1861,33 @@ fn paint_pages(
             focus,
             page: page.page_index,
             origin: (left, top),
+            sheet_clip: painter.clip_px,
         };
-        for slice in &page.slices {
-            painter.page_para(&cx, slice);
-            painter.page_table(&cx, slice);
-        }
-        painter.equations(page, (left, top));
-        painter.charts(page, (left, top));
-        for &(x, y0, y1) in &page.column_separators {
-            painter.fill((left + x, top + y0, 1, y1 - y0), pal.border);
-        }
+        // Keep outdents and the right table edge in the sheet margins.
+        let cr = page.content_rect_px;
+        let body_bottom = page
+            .footnote_rule_y_px
+            .map_or(cr.1 + cr.3, |r| (cr.1 + cr.3).min(r));
+        painter.page_body(&cx, page, (0, cr.1, pw, (body_bottom - cr.1).max(0)));
         if let Some(rule_y) = page.footnote_rule_y_px {
             let (content_left, _, content_w, _) = page.content_rect_px;
             let y = top + rule_y + FOOTNOTE_RULE_GAP_PX / 2;
-            painter.fill((left + content_left, y, content_w / 3, 1), pal.border);
+            painter.rule((left + content_left, y, content_w / 3, 1), pal.border);
         }
         for note in &page.footnotes {
             let (x, y) = (left + note.rect_px.0, top + note.rect_px.1);
+            let parent = painter.clip_to((x, y, note.rect_px.2, note.rect_px.3));
             for para in &note.paragraphs {
-                painter.text(&para.buffer, (x, y + para.y_offset_px), 0..usize::MAX, None);
+                painter.text(
+                    &para.buffer,
+                    &para.visual_lines,
+                    (x, y + para.y_offset_px),
+                    0..usize::MAX,
+                    None,
+                    None,
+                );
             }
+            painter.clip_px = parent;
         }
         for label in &page.line_labels {
             painter.label(
@@ -2039,23 +1911,17 @@ fn paint_pages(
             let band = page.story_band(kind);
             if (sec, slot) == (band.section_index, band.slot) {
                 let (x, y, w, h) = band.rect_px;
-                stroke_rect(
-                    painter.rgba,
-                    painter.size,
-                    (left + x, top + y, w, h),
-                    2,
-                    FOCUS_BORDER,
-                );
+                painter.stroke((left + x, top + y, w, h), 2, FOCUS_BORDER);
             }
         }
+        painter.clip_px = viewport;
     }
-    raster.finish(canvas, rgba);
     if let Some(c) = caret.filter(|_| editing.is_none()) {
         let page = &layout.pages[c.page_index];
         let x = (layout.max_page_w_px - page.width_px) / 2 + c.sheet_x_px;
         paint_cursor(
             rgba,
-            view.projection,
+            view.vt.paint_projection(view.projection),
             [x.into(), c.doc_y_px.into()],
             c.height_px,
             marks.control,
@@ -2064,7 +1930,7 @@ fn paint_pages(
     }
 }
 
-/// Live caret on the composed surface, independent of document rasterization.
+/// Pass `vt.paint_projection(view)` to restrict the caret to the sent rows.
 pub(super) fn live_caret(
     surf: &mut super::pixel_ui::PixelSurface<'_>,
     view: CanvasProjection,
@@ -2073,10 +1939,9 @@ pub(super) fn live_caret(
     dark: bool,
 ) {
     let [x, y] = view.screen(point).map(|v| v.round() as f32);
-    surf.fill_rect(
-        [x, y, 2., (height * view.scale).round().max(1.) as f32],
-        PaperPalette::of(dark).cursor.as_rgba(),
-    );
+    let paint_h = view.viewport_px[1] as f32;
+    let height = ((height * view.scale).round().max(1.) as f32).min(paint_h - y);
+    surf.fill_rect([x, y, 2., height], PaperPalette::of(dark).cursor.as_rgba());
 }
 
 fn paint_cursor(
@@ -2118,6 +1983,7 @@ pub fn paint_page_rgba(
     // The print view reads only the pixel size of the viewport.
     let mut vt = ViewportTransform::new((0, 0), (0, 0), false, 0);
     (vt.px_w, vt.px_h) = (w, h);
+    vt.paint_h = h as i32;
     let mut print = CanvasProjection::new(vt.viewport_px(), vt.viewport_px(), 1., [0.; 2]);
     print.origin = [
         -f64::from((layout.max_page_w_px - page.width_px) / 2),
@@ -2311,12 +2177,23 @@ pub fn compute_resized_emu(
     }
 }
 
-fn image_handles(rgba: &mut [u8], size: (i32, i32), (x, y, w, h): super::layout::PxRect) {
+fn image_handles(
+    rgba: &mut [u8],
+    size: (i32, i32),
+    (x, y, w, h): super::layout::PxRect,
+    clip: Rect,
+) {
     for handle in ResizeHandle::ALL {
         let (px, py) = handle.point((x.into(), y.into(), w.into(), h.into()));
         let square = (px.round() as i32 - 3, py.round() as i32 - 3, 7, 7);
-        fill_rect(rgba, size.0, size.1, square, FOCUS_BORDER);
-        stroke_rect(rgba, size, square, 1, [255; 4]);
+        fill_rect(rgba, size.0, size.1, intersect(square, clip), [255; 4]);
+        fill_rect(
+            rgba,
+            size.0,
+            size.1,
+            intersect((square.0 + 1, square.1 + 1, 5, 5), clip),
+            FOCUS_BORDER,
+        );
     }
 }
 
@@ -2393,26 +2270,32 @@ impl DirectOverlay<'_> {
         let mut b = Buffer::new(self.fonts, Metrics::new(12., 16.));
         b.set_text(text, &Attrs::new(), Shaping::Advanced, None);
         b.shape_until_scroll(self.fonts, false);
-        let width = b.layout_runs().next().map_or(0., |r| r.line_w).ceil() as i32 + 8;
+        let width = visual_runs(&b, &[]).next().map_or(0., |r| r.line_w).ceil() as i32 + 8;
         let x = (cx - width / 2).clamp(0, (w - width).max(0));
         let y = (cy - 9).clamp(0, (h - 18).max(0));
         let rect = (x, y, width, 18);
         fill_rect(self.rgba, w, h, rect, [239, 246, 255, 255]);
         stroke_rect(self.rgba, (w, h), rect, 1, FOCUS_BORDER);
-        b.draw(
-            self.fonts,
-            self.swash,
-            Color::rgb(24, 66, 152),
-            |rx, ry, rw, rh, c| {
-                blend_rect(
-                    self.rgba,
-                    w,
-                    h,
-                    (x + 4 + rx, y + 1 + ry, rw as i32, rh as i32),
-                    c,
+        let mut surface = PixelSurface::new(self.rgba, w as u32, h as u32);
+        for run in visual_runs(&b, &[]) {
+            for g in run.glyphs {
+                let at = snapped_glyph(
+                    g,
+                    [(x + 4).into(), f64::from(y + 1) + f64::from(run.line_y)],
+                    1.,
                 );
-            },
-        );
+                if let Some(image) = self.swash.get_image(self.fonts, at.cache_key) {
+                    surface.blend_glyph_image(
+                        self.fonts,
+                        &at,
+                        image,
+                        [24, 66, 152, 255],
+                        false,
+                        [x, y, x + width, y + 18],
+                    );
+                }
+            }
+        }
     }
     pub fn image(&mut self, rect: super::layout::PxRect, preview_emu: Option<(u64, u64)>) {
         let (x, y, w, h) = rect;
@@ -2431,7 +2314,7 @@ impl DirectOverlay<'_> {
             self.chip(&label, (l + r) / 2, t - 16);
         } else {
             stroke_rect(self.rgba, size, screen, 1, FOCUS_BORDER);
-            image_handles(self.rgba, size, screen);
+            image_handles(self.rgba, size, screen, (0, 0, size.0, size.1));
         }
     }
 
@@ -2476,6 +2359,167 @@ impl DirectOverlay<'_> {
                 self.dashed(false, self.point(0, y_px)[1], l, r, FOCUS_BORDER)
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pixel_ui::blend_glyph_mask;
+    use super::*;
+    use cosmic_text::{CacheKey, SwashContent};
+
+    #[test]
+    fn sheet_width_body_band_keeps_grid_and_excludes_hidden_ink() {
+        use super::super::paginate::paginate;
+        use bitefoundry_docx::DocxDocument;
+        let source = DocxDocument::create_blank().unwrap();
+        let (mut doc, _) = CanvasDoc::from_docx(FontSystem::new(), &source, 600.);
+        doc.insert_table(0, 1, 1);
+        doc.insert(
+            Focus::Cell {
+                block: 0,
+                row: 0,
+                col: 0,
+                para: 0,
+            },
+            0,
+            "Hidden",
+            &Default::default(),
+        );
+        let mut layout = paginate(&mut doc.fonts, &doc.blocks, &source, doc.markup);
+        let table = layout.tables.get_mut(&0).unwrap();
+        table.cells[0][0][0].visible_lines = 0..0;
+        let page = &mut layout.pages[0];
+        let (left, _, width, _) = page.content_rect_px;
+        let top = page.slices[0].y_px;
+        let bottom = top + table.row_hs[0];
+        page.footnote_rule_y_px = Some(bottom);
+        let (w, h, pixels) = paint_page_rgba(&layout, 0, &mut doc, &mut SwashCache::new(), None);
+        assert_eq!(
+            (w as i32, h as i32),
+            (layout.pages[0].width_px, layout.pages[0].height_px)
+        );
+        let rows = pixels.as_chunks::<4>().0;
+        let pixel = |x: i32, y: i32| rows[(w as i32 * y + x) as usize];
+        let pal = PaperPalette::LIGHT;
+        assert_eq!(pixel(left + width, top + 3), pal.border);
+        assert_eq!(pixel(left + width / 2, bottom), pal.border);
+        assert_eq!(pixel(left + width / 2, bottom + 1), pal.paper);
+        for y in top + 1..bottom {
+            assert!((left + 1..left + width).all(|x| pixel(x, y) == pal.paper));
+        }
+    }
+
+    #[test]
+    fn live_caret_stops_at_paint_height() {
+        let mut vt = ViewportTransform::new((10, 4), (10, 20), false, 0);
+        vt.paint_h = 36;
+        let mut pixels = vec![255; 100 * 40 * 4];
+        let mut surf = PixelSurface::new(&mut pixels, 100, 40);
+        let view = CanvasProjection::new(vt.viewport_px(), [100., 40.], 1., [0.; 2]);
+        live_caret(&mut surf, vt.paint_projection(view), [0., 16.], 12., false);
+        let rows = pixels.as_chunks::<4>().0;
+        assert_eq!(rows[35 * 100 + 16], PaperPalette::LIGHT.cursor.as_rgba());
+        assert!(rows[36 * 100..].iter().all(|p| *p == [255; 4]));
+    }
+
+    #[test]
+    fn odd_origin_and_scaled_ink() {
+        let vt = ViewportTransform::new((100, 7), (10, 20), false, 0);
+        let mut fonts = FontSystem::new();
+        let mut swash = SwashCache::new();
+        let mut buffer = Buffer::new(&mut fonts, Metrics::new(17., 24.));
+        buffer.set_text("한글 Ag 123", &Attrs::new(), Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut fonts, false);
+        let lines = [VisualLineMetric {
+            top_px: 3.,
+            height_px: 24.,
+            baseline_px: 18.25,
+            ink_top_px: -17.,
+            ink_bottom_px: 5.,
+        }];
+        let black = Color::rgb(0, 0, 0);
+        let mut pixels = vec![255; 1000 * 100 * 4];
+        let mut painter = Painter {
+            rgba: &mut pixels,
+            size: (1000, 100),
+            fonts: &mut fonts,
+            swash: &mut swash,
+            vt: &vt,
+            projection: CanvasProjection::new(vt.viewport_px(), [795., 100.], 1., [0.; 2]),
+            clip_px: (0, 0, 1000, 100),
+            pal: &PaperPalette::LIGHT,
+            ink: black,
+            show_invisibles: false,
+            print_mode: false,
+        };
+        for (width, x) in [(795., 103), (796., 102)] {
+            painter.projection =
+                CanvasProjection::new(vt.viewport_px(), [width, 100.], 1., [0.; 2]);
+            painter.rgba.fill(255);
+            painter.rule((0, 0, 1, 40), black.as_rgba());
+            for row in painter
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .chunks(1000)
+                .skip(16)
+                .take(40)
+            {
+                assert_eq!(row[x - 1..=x + 1], [[255; 4], black.as_rgba(), [255; 4]]);
+            }
+        }
+        for scale in [1.25, 1.5, 2.] {
+            painter.projection =
+                CanvasProjection::new(vt.viewport_px(), [795., 100.], scale, [0.; 2]);
+            painter.rgba.fill(255);
+            painter.text(&buffer, &lines, (7, 4), 0..1, None, None);
+            // Independently place each target-size Swash mask at its final integer origin.
+            let mut expected = vec![[255; 4]; 1000 * 100];
+            let mut cache = SwashCache::new();
+            for g in visual_runs(&buffer, &lines).next().unwrap().glyphs {
+                let size = f64::from(g.font_size);
+                let x = 16. + scale * (7. + f64::from(g.x) + size * f64::from(g.x_offset));
+                let y =
+                    16. + scale * (4. + 3. + 18.25 + f64::from(g.y) - size * f64::from(g.y_offset));
+                let (key, x, y) = CacheKey::new(
+                    g.font_id,
+                    g.glyph_id,
+                    (scale * size) as f32,
+                    (x.round() as f32, y.round() as f32),
+                    g.font_weight,
+                    g.cache_key_flags,
+                );
+                let Some(image) = cache.get_image(painter.fonts, key) else {
+                    continue;
+                };
+                assert_eq!(image.content, SwashContent::Mask);
+                let p = image.placement;
+                for (i, &alpha) in image.data.iter().enumerate() {
+                    let col = x + p.left + (i as i32 % p.width as i32);
+                    let row = y - p.top + (i as i32 / p.width as i32);
+                    let dst = &mut expected[(row * 1000 + col) as usize];
+                    *dst = blend_glyph_mask(*dst, black.as_rgba(), alpha);
+                }
+            }
+            assert!(expected.iter().any(|px| (1..255).contains(&px[0])));
+            for (i, (actual, want)) in painter
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected)
+                .enumerate()
+            {
+                assert_eq!(
+                    *actual,
+                    want,
+                    "scale {scale} at ({},{})",
+                    i % 1000,
+                    i / 1000
+                );
+            }
         }
     }
 }
