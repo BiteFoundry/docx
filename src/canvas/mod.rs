@@ -43,6 +43,7 @@ use bitefoundry_docx::{
 };
 use bitefoundry_media::{
     flush_kitty_cleanup_if_used, kitty_cleanup_sequence, PixelLayerTracker, TerminalGraphicsCaps,
+    TerminalImageProtocol,
 };
 use bitefoundry_runtime::{sanitize_terminal_inline, watch::FileStamp};
 use bitefoundry_theme::{editorial_light, SemanticStyles};
@@ -118,6 +119,8 @@ pub struct CanvasViewState {
     pub scroll_x_px: i32,
     pub scroll_y_px: i32,
     pub relative_y: Option<(i32, u32)>,
+    pub web_width: Option<(u16, i32)>,
+    pub selection_anchor: Option<(usize, usize)>,
     pub markup: MarkupView,
     pub drawer: Option<Panel>,
     pub hangul_mode: bool,
@@ -151,6 +154,8 @@ impl Default for CanvasViewState {
             scroll_x_px: 0,
             scroll_y_px: 0,
             relative_y: None,
+            web_width: None,
+            selection_anchor: None,
             markup: MarkupView::default(),
             drawer: None,
             hangul_mode: false,
@@ -529,6 +534,8 @@ pub struct CanvasApp {
     author: String,
     caps: TerminalGraphicsCaps,
     swash: SwashCache,
+    swash_scale: u32,
+    ui_swash: SwashCache,
     pub doc: CanvasDoc,
     pub baseline: SavedBaseline,
     /// Index of the block that has the focus.
@@ -662,10 +669,85 @@ pub struct CanvasApp {
     pub exit: Option<ExitRequest>,
 }
 
+fn trim_swash(cache: &mut SwashCache, rgba_bytes: usize) {
+    let bytes: usize = cache
+        .image_cache
+        .values()
+        .flatten()
+        .map(|image| image.data.len())
+        .sum();
+    if bytes > rgba_bytes {
+        *cache = SwashCache::new();
+    }
+}
+
+fn paint_overlay(
+    px: &mut PixelCompositor,
+    protocol: TerminalImageProtocol,
+    area: Rect,
+    draw: impl FnOnce(pixel_ui::PixelSurface<'_>),
+) {
+    let mut bands = Vec::new();
+    if protocol == TerminalImageProtocol::Sixel {
+        for id in RegionId::ALL {
+            let r = px.region(id);
+            let clip = area.intersection(r.rect);
+            if clip.is_empty() || clip.bottom() != r.rect.bottom() {
+                continue;
+            }
+            let (cw, ch) = (i32::from(r.cell.0), i32::from(r.cell.1));
+            let y = (i32::from(r.rect.y) - i32::from(area.y)) * ch;
+            let safe = y + r.safe_height(protocol) as i32;
+            let end = y + i32::from(r.rect.height) * ch;
+            if safe < end {
+                let x = i32::from(clip.x - area.x) * cw;
+                bands.push((x, x + i32::from(clip.width) * cw, safe, end));
+            }
+        }
+    }
+    px.composite_overlay(area, |mut surface| {
+        surface.set_tail_bands(bands);
+        draw(surface);
+    });
+}
+
+fn viewport(
+    term: (u16, u16),
+    caps: TerminalGraphicsCaps,
+    rect: Rect,
+    scroll: i32,
+    web_width: Option<(u16, i32)>,
+) -> ViewportTransform {
+    let mut vt = ViewportTransform::from_rect(term, caps.cell_px, rect, scroll);
+    if caps.protocol == TerminalImageProtocol::Sixel {
+        vt.paint_h =
+            bitefoundry_media::compute_sixel_safe_pixel_height(vt.canvas_rows, vt.cell_h as u16)
+                as i32;
+    }
+    // Continuous layout depends on column count. DPI changes only move the paper.
+    if let Some((_, width)) = web_width.filter(|&(cols, _)| cols == vt.canvas_cols) {
+        let pad = 44.min(width / 8);
+        vt.paper_w = width;
+        vt.paper_x = ((vt.px_w as i32 - width) / 2).max(0);
+        vt.text_x = vt.paper_x + pad;
+        vt.text_w = (width - 2 * pad) as f32;
+    }
+    vt
+}
+
 impl CanvasApp {
     pub fn new(docx: DocxDocument, launch: CanvasLaunch, term: (u16, u16)) -> Self {
-        let layout = CanvasLayoutRects::compute_pixel(term.0, term.1, true, true, false, None);
-        let vt = ViewportTransform::from_rect(term, launch.caps.cell_px, layout.doc, 0);
+        let vs = launch.view_state.as_ref();
+        let layout = CanvasLayoutRects::compute_pixel(
+            term.0,
+            term.1,
+            vs.is_none_or(|v| v.ribbon_expanded),
+            vs.is_none_or(|v| v.show_ruler),
+            vs.is_some_and(|v| v.drawer.is_some()),
+            vs.and_then(|v| v.drawer_width),
+        );
+        let width = vs.and_then(|v| v.web_width);
+        let vt = viewport(term, launch.caps, layout.doc, 0, width);
         let (mut doc, baseline) = CanvasDoc::from_docx(FontSystem::new(), &docx, vt.text_w);
         doc.apply_edits(&launch.pending_edits);
         let families = font_families(doc.fonts.db());
@@ -696,6 +778,8 @@ impl CanvasApp {
             author: launch.author,
             caps: launch.caps,
             swash: SwashCache::new(),
+            swash_scale: 0,
+            ui_swash: SwashCache::new(),
             doc,
             baseline,
             active,
@@ -827,7 +911,12 @@ impl CanvasApp {
             app.show_invisibles = vs.show_invisibles;
             app.place(vs.focus);
             app.clamp_focus();
-            if let Some(p) = app.para_mut() {
+            if let Some((block, offset)) = vs.selection_anchor.filter(|_| app.focus() == vs.focus) {
+                if block != app.active {
+                    app.doc_anchor = Some((block, offset));
+                }
+                app.reselect(vs.caret, Some((offset, vs.caret)));
+            } else if let Some(p) = app.para_mut() {
                 p.set_caret(vs.caret);
             }
             app.vt.scroll_y_px = vs.scroll_y_px.max(0);
@@ -845,11 +934,17 @@ impl CanvasApp {
                 .is_some_and(|(_, height)| height != app.vt.px_h)
                 || app.focus() != vs.focus
             {
-                app.restore_y(vs.relative_y);
+                if app.zoom_mode == ZoomMode::FitPage {
+                    app.center_sheet();
+                } else {
+                    app.restore_y(vs.relative_y);
+                }
             }
         } else {
             app.ensure_paginated();
-            if app.projection().doc_size[0] + 32. > f64::from(app.vt.px_w) {
+            if CanvasProjection::density(app.cell_px()) * app.projection().doc_size[0] + 32.
+                > f64::from(app.vt.px_w)
+            {
                 app.zoom_mode = ZoomMode::FitWidth;
             }
             app.scroll_to_caret();
@@ -967,6 +1062,11 @@ impl CanvasApp {
             markup: self.doc.markup,
             fit_page_anchor: self.fit_page_anchor,
             originally_signed: self.originally_signed,
+            web_width: (self.view_mode == ViewMode::Continuous)
+                .then_some((self.vt.canvas_cols, self.vt.paper_w)),
+            selection_anchor: self
+                .doc_anchor
+                .or_else(|| self.para()?.selection().map(|_| self.anchor_here())),
             relative_y: if self.vt.scroll_y_px == 0
                 && self.caret() == 0
                 && self.focus() == Focus::Paragraph(0)
@@ -1139,6 +1239,9 @@ impl CanvasApp {
     /// there; `None` while the caret is scrolled out of view.
     pub fn caret_cell(&self) -> Option<(u16, u16)> {
         let [x, y] = self.caret_center()?;
+        if y >= f64::from(self.vt.paint_h) {
+            return None;
+        }
         self.vt.canvas_to_cell(x, y)
     }
 
@@ -2373,7 +2476,7 @@ impl CanvasApp {
                 height = image.rect.3.into();
             }
         }
-        let projection = self.projection();
+        let projection = self.vt.paint_projection(self.projection());
         let [x, y] = projection.screen(point);
         let [w, h] = projection.viewport_px;
         let bottom = y + height * projection.scale;
@@ -2692,6 +2795,10 @@ impl CanvasApp {
         self.page_view().map(|(_, v)| v)
     }
 
+    fn cell_px(&self) -> (u16, u16) {
+        (self.vt.cell_w as u16, self.vt.cell_h as u16)
+    }
+
     pub fn projection(&self) -> CanvasProjection {
         let viewport = self.vt.viewport_px();
         let size = match (&self.paginated, self.view_mode) {
@@ -2701,7 +2808,7 @@ impl CanvasApp {
             _ => self.vt.web_size(self.doc.height),
         };
         let scale = match self.zoom_mode {
-            ZoomMode::Manual(pct) => f64::from(pct.clamp(50, 200)) / 100.,
+            ZoomMode::Manual(pct) => CanvasProjection::manual_scale(pct, self.cell_px()),
             ZoomMode::FitWidth => CanvasProjection::fit_width_scale(viewport, size[0]),
             ZoomMode::FitPage => {
                 let page = self
@@ -2725,8 +2832,8 @@ impl CanvasApp {
 
     pub fn zoom_pct(&self) -> u16 {
         match self.zoom_mode {
-            ZoomMode::Manual(pct) => pct.clamp(50, 200),
-            _ => CanvasProjection::display_pct(self.projection().scale),
+            ZoomMode::Manual(pct) => pct,
+            _ => CanvasProjection::display_pct(self.fit_zoom()),
         }
     }
 
@@ -3015,18 +3122,25 @@ impl CanvasApp {
     fn set_zoom(&mut self, pct: u16) {
         self.set_zoom_mode(ZoomMode::Manual(pct));
     }
+    fn fit_zoom(&self) -> f64 {
+        self.projection().scale / CanvasProjection::density(self.cell_px())
+    }
+
     fn next_zoom(&self, step: isize) -> u16 {
-        let current = self.projection().scale;
+        let compare = |p: &u16| match self.zoom_mode {
+            ZoomMode::Manual(pct) => p.cmp(&pct),
+            _ => (f64::from(*p) / 100.).total_cmp(&self.fit_zoom()),
+        };
         if step > 0 {
             ZOOM_STOPS
                 .into_iter()
-                .find(|p| f64::from(*p) / 100. > current)
+                .find(|p| compare(p).is_gt())
                 .unwrap_or(200)
         } else {
             ZOOM_STOPS
                 .into_iter()
                 .rev()
-                .find(|p| f64::from(*p) / 100. < current)
+                .find(|p| compare(p).is_lt())
                 .unwrap_or(50)
         }
     }
@@ -3509,18 +3623,28 @@ impl CanvasApp {
         );
         self.chrome_dirty = true;
         self.overlay_dirty = true;
-        let vt = ViewportTransform::from_rect(term, self.caps.cell_px, self.layout.doc, scroll);
-        if old == self.layout.doc && (vt.cell_w, vt.cell_h) == (self.vt.cell_w, self.vt.cell_h) {
+        let width = Some((self.vt.canvas_cols, self.vt.paper_w));
+        let vt = viewport(term, self.caps, self.layout.doc, scroll, width);
+        let cell_changed = (vt.cell_w, vt.cell_h) != (self.vt.cell_w, self.vt.cell_h);
+        if old == self.layout.doc && !cell_changed {
             self.vt.sidebar_w = self.layout.drawer.width;
             return;
         }
         self.doc_dirty = true;
+        let relative = cell_changed.then(|| self.relative_y()).flatten();
+        if cell_changed {
+            self.ui_swash = SwashCache::new();
+        }
+        if vt.canvas_cols != self.vt.canvas_cols {
+            self.doc.set_width(vt.text_w);
+        }
         self.vt = vt;
         self.vt.sidebar_w = self.layout.drawer.width;
-        self.doc.set_width(self.vt.text_w);
         self.clamp_scroll();
         if self.zoom_mode == ZoomMode::FitPage {
             self.center_sheet();
+        } else if relative.is_some() {
+            self.restore_y(relative);
         }
         self.cancel_pan();
     }
@@ -4741,6 +4865,7 @@ impl CanvasApp {
             disk_stamp: None,
             external_change: false,
             cursor_path: None,
+            selection_anchor: None,
             fit_page_anchor: 0,
             originally_signed: docx.outline().digitally_signed,
             ..self.view_state()
@@ -4802,6 +4927,14 @@ impl CanvasApp {
             paras: slices.iter().filter_map(runs).collect(),
         }
     }
+    fn focus_gained(&mut self, passive: TerminalGraphicsCaps) {
+        if passive.cell_px_exact && self.caps.cell_px != passive.cell_px {
+            self.caps.cell_px = passive.cell_px;
+            self.caps.cell_px_exact = true;
+            self.resize(self.vt.term_w, self.vt.term_h);
+        }
+    }
+
     pub fn handle_event(&mut self, event: Event) {
         match event {
             Event::FocusLost => {
@@ -4813,7 +4946,8 @@ impl CanvasApp {
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => self.paste(&text),
             Event::Resize(w, h) => self.resize(w, h),
-            _ => {}
+            // Passive window_size only. An active probe can consume keys on ConPTY.
+            Event::FocusGained => self.focus_gained(bitefoundry_media::detect_graphics_caps_auto()),
         }
     }
 
@@ -7973,6 +8107,11 @@ impl CanvasApp {
         }
         self.clamp_scroll();
         let view = self.print_view();
+        let scale = (self.projection().scale as f32).to_bits();
+        if scale != self.swash_scale {
+            self.swash = SwashCache::new();
+            self.swash_scale = scale;
+        }
         let vt = self.vt;
         let focus = self.focus();
         let look = CanvasLook {
@@ -8018,7 +8157,9 @@ impl CanvasApp {
                 }
             }
         }
-        &self.pixels.region(RegionId::Doc).base_rgba
+        let rgba = &self.pixels.region(RegionId::Doc).base_rgba;
+        trim_swash(&mut self.swash, rgba.len());
+        rgba
     }
 
     fn needs_frame(&self) -> bool {
@@ -8384,12 +8525,22 @@ impl CanvasApp {
     }
 
     fn build_chrome(&mut self) -> (Buffer, Vec<Rect>) {
+        let result = self.paint_chrome();
+        let bytes = RegionId::ALL
+            .into_iter()
+            .map(|id| self.pixels.region(id).base_rgba.len())
+            .sum();
+        trim_swash(&mut self.ui_swash, bytes);
+        result
+    }
+
+    fn paint_chrome(&mut self) -> (Buffer, Vec<Rect>) {
         use RegionId::*;
         let l = self.layout;
         let area = self.menu_area();
         let mut buf = Buffer::empty(area);
         let mut cuts = Vec::new();
-        let cell = (self.vt.cell_w as u16, self.vt.cell_h as u16);
+        let cell = self.cell_px();
         let palette = self.studio_palette();
         // Hovering between the bars cannot change the page, ruler, rail or
         // drawer. Keep their composed surfaces and their hit targets intact.
@@ -8475,7 +8626,7 @@ impl CanvasApp {
                     surf: &mut $surface,
                     palette: &palette,
                     fonts: &mut self.doc.fonts,
-                    swash: &mut self.swash,
+                    swash: &mut self.ui_swash,
                 }
             };
         }
@@ -8609,7 +8760,8 @@ impl CanvasApp {
                 self.vt.px_h,
             );
             if let Some((point, height)) = caret {
-                render::live_caret(&mut surf, proj, point, height, self.dark_paper);
+                let view = self.vt.paint_projection(proj);
+                render::live_caret(&mut surf, view, point, height, self.dark_paper);
             }
             side::paint_overlay_scrollbars(
                 ctx!(surf),
@@ -8667,7 +8819,7 @@ impl CanvasApp {
                 hover,
             };
             if l.drawer_overlay {
-                px.composite_overlay(input.surface_area(), |surface| {
+                paint_overlay(px, protocol, input.surface_area(), |surface| {
                     let mut surf = surface;
                     result.drawer = side::paint_pixel_drawer(ctx!(surf), input, hits);
                 });
@@ -8683,7 +8835,7 @@ impl CanvasApp {
             }
         }
         if let Some(t) = tooltip {
-            px.composite_overlay(t.area, |surface| {
+            paint_overlay(px, protocol, t.area, |surface| {
                 let mut surf = surface;
                 side::paint_rail_tooltip(ctx!(surf), &t)
             });
@@ -8709,7 +8861,7 @@ impl CanvasApp {
         if toast {
             let rect = cards::plan_toast_rect(l.doc, &notice);
             let origin = padded(rect);
-            px.composite_overlay(origin, |surface| {
+            paint_overlay(px, protocol, origin, |surface| {
                 let mut surf = surface;
                 cards::paint_pixel_toast(ctx!(surf), origin, cell, l.doc, &notice);
             });
@@ -8720,7 +8872,7 @@ impl CanvasApp {
         }
         self.mini_rect = cards::plan_minibar_rect(l.doc, &self.mini_bar, &[l.drawer]);
         let origin = padded(self.mini_rect);
-        px.composite_overlay(origin, |surface| {
+        paint_overlay(px, protocol, origin, |surface| {
             let mut surf = surface;
             cards::paint_pixel_minibar(ctx!(surf), origin, cell, self.mini_rect, hits);
         });
@@ -8730,7 +8882,7 @@ impl CanvasApp {
         self.find_rect = Rect::ZERO;
         if let Some(bar) = &mut self.find_bar {
             let origin = padded(cards::plan_find_bar_rect(l.doc, bar));
-            px.composite_overlay(origin, |surface| {
+            paint_overlay(px, protocol, origin, |surface| {
                 let mut surf = surface;
                 let find = cards::paint_pixel_find_bar(ctx!(surf), origin, cell, l.doc, bar, hits);
                 self.find_rect = find.rect;
@@ -8740,7 +8892,7 @@ impl CanvasApp {
         }
         if let Some(menu) = &self.menu {
             let origin = padded(cards::plan_context_menu_rect(area, &menu.state));
-            px.composite_overlay(origin, |surface| {
+            paint_overlay(px, protocol, origin, |surface| {
                 let mut surf = surface;
                 let menu =
                     cards::paint_pixel_context_menu(ctx!(surf), origin, cell, area, &menu.state);
@@ -8754,7 +8906,7 @@ impl CanvasApp {
         if let Some(pop) = &mut self.popover {
             let rect = cards::plan_popover_rect(area, cell, pop);
             let origin = padded(rect);
-            px.composite_overlay(origin, |surface| {
+            paint_overlay(px, protocol, origin, |surface| {
                 let mut surf = surface;
                 let card = cards::paint_pixel_popover(ctx!(surf), origin, cell, rect, pop, hits);
                 cursor = card.cursor;
@@ -8762,7 +8914,7 @@ impl CanvasApp {
             });
         }
         if let Some(Panel::Palette(picker)) = &self.panel {
-            px.composite_overlay(area, |surface| {
+            paint_overlay(px, protocol, area, |surface| {
                 let mut surf = surface;
                 let card =
                     cards::paint_pixel_command_palette(ctx!(surf), area, cell, picker, composing);
@@ -8817,11 +8969,8 @@ impl CanvasApp {
         }
         if self.doc_dirty || self.force_full {
             let started = Instant::now();
-            self.pixels.layout(
-                &self.layout,
-                (self.vt.cell_w as u16, self.vt.cell_h as u16),
-                &self.studio_palette(),
-            );
+            self.pixels
+                .layout(&self.layout, self.cell_px(), &self.studio_palette());
             self.paint();
             self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.;
         }
@@ -9542,6 +9691,162 @@ mod shell_ux {
     }
 
     #[test]
+    fn cell_refresh_and_cache() {
+        let mut a = app();
+        let small = TerminalGraphicsCaps {
+            cell_px: (10, 20),
+            ..a.caps
+        };
+        let large = TerminalGraphicsCaps {
+            cell_px: (15, 30),
+            ..small
+        };
+        a.caps = small;
+        a.resize(120, 36);
+        a.toggle_view();
+        // With the drawer open the sheet is narrower than the 880 px cap.
+        a.set_panel(Some(Panel::Outline));
+        a.set_zoom(100);
+        // Keep the font explicit when the text editor materializes the pending edit.
+        a.style.font = Some(layout::DEFAULT_FONT.into());
+        a.type_text(&"one two three four five ".repeat(48));
+        a.para_mut().unwrap().select(7, 2);
+        a.scroll_to_caret();
+        let lines = |a: &CanvasApp| {
+            a.para().unwrap().editor.with_buffer(|b| {
+                b.layout_runs()
+                    .map(|run| run.glyphs.first().unwrap().start)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let breaks = lines(&a);
+        let width = (a.vt.paper_w, a.vt.text_w);
+        assert!(width.0 < 880 && breaks.len() > 1);
+        let check = |a: &mut CanvasApp, caps: TerminalGraphicsCaps, moved: bool| {
+            assert_eq!(a.cell_px(), caps.cell_px);
+            assert_eq!((a.vt.paper_w, a.vt.text_w), width);
+            assert_eq!(lines(a), breaks);
+            assert_eq!(a.para().unwrap().selection(), Some((2, 7)));
+            assert_eq!((a.caret(), a.zoom_pct(), a.next_zoom(1)), (2, 100, 110));
+            assert_eq!(a.projection().scale, if caps == small { 1. } else { 1.5 });
+            assert!(a.doc_dirty && a.chrome_dirty && a.overlay_dirty);
+            assert!(a.ui_swash.image_cache.is_empty());
+            let out = frame(a);
+            assert!(!a.ui_swash.image_cache.is_empty());
+            for id in RegionId::ALL {
+                let r = a.pixels.region(id);
+                assert_eq!(r.cell, caps.cell_px);
+                let w = usize::from(r.rect.width) * usize::from(r.cell.0);
+                let h = usize::from(r.rect.height) * usize::from(r.cell.1);
+                assert_eq!(r.present_rgba().len(), w * h * 4);
+                if moved {
+                    let delete = format!("a=d,d=I,i={},", id.kitty_base());
+                    assert!(out.find(&delete).unwrap() < out.find("a=T").unwrap());
+                }
+            }
+            let (x, y) = a.caret_cell().unwrap();
+            assert!(out.ends_with(&format!("\x1b[{};{}H\x1b[?25h", y + 1, x + 1)));
+        };
+        frame(&mut a);
+        a.caps = large;
+        a.handle_event(Event::Resize(120, 36));
+        check(&mut a, large, true);
+        a.focus_gained(small);
+        check(&mut a, small, true);
+
+        a.handle_key(KeyCode::F(6).into());
+        let CanvasExit::SwitchToText {
+            doc,
+            view_state,
+            pending_edits,
+            dirty,
+            ..
+        } = a.into_exit()
+        else {
+            panic!()
+        };
+        let doc = tui::materialize_for_text(&doc, &pending_edits, "tester", false).unwrap();
+        let mut text = tui::App::from_doc(
+            "test.docx".into(),
+            doc,
+            SemanticStyles::new(editorial_light()),
+            true,
+            dirty,
+        );
+        text.apply_view_state(None, Some(&view_state));
+        text.handle_key(KeyCode::F(6).into());
+        assert!(text.switch_to_canvas);
+        let mut launch = CanvasLaunch {
+            path: None,
+            author: "tester".into(),
+            caps: large,
+            pending_edits: vec![],
+            hangul_mode: false,
+            dirty,
+            view_state: Some(view_state),
+        };
+        tui::apply_text_return_to_view_state(&mut launch.view_state, &text);
+        let doc =
+            DocxDocument::from_bytes(text.doc().source_bytes().to_vec(), OpcConfig::default())
+                .unwrap();
+        let mut a = CanvasApp::new(doc, launch, (120, 36));
+        check(&mut a, large, false);
+
+        a.toggle_view();
+        assert_eq!(a.projection().scale, 1.5);
+        a.set_zoom_mode(ZoomMode::FitWidth);
+        let mut old = *a.swash.image_cache.keys().next().unwrap();
+        for cols in [108, 115, 120] {
+            a.resize(cols, 36);
+            a.paint();
+            assert!(!a.swash.image_cache.contains_key(&old));
+            assert!(!a.ui_swash.image_cache.is_empty());
+            assert_eq!(
+                a.zoom_pct(),
+                (100. * a.projection().scale / 1.5).floor() as u16
+            );
+            old = *a.swash.image_cache.keys().next().unwrap();
+            // A sentinel distinguishes actual reuse from rebuilding identical keys.
+            let mut marker = old;
+            marker.font_size_bits = 0;
+            a.swash.image_cache.insert(marker, None);
+            a.paint();
+            assert!(a.swash.image_cache.contains_key(&marker));
+            assert!(a.swash.image_cache.contains_key(&old));
+        }
+        let bytes: usize = a
+            .swash
+            .image_cache
+            .values()
+            .flatten()
+            .map(|image| image.data.len())
+            .sum();
+        trim_swash(&mut a.swash, bytes);
+        assert!(!a.swash.image_cache.is_empty());
+        trim_swash(&mut a.swash, bytes - 1);
+        assert!(a.swash.image_cache.is_empty());
+    }
+
+    #[test]
+    fn sixel_caret_scrolls_out_of_the_unsent_tail() {
+        let mut a = app();
+        a.caps.protocol = Sixel;
+        a.resize(80, 20);
+        a.set_zoom(100);
+        a.type_text(&"line of text ".repeat(180));
+        let safe = a.vt.paint_h;
+        assert_eq!(safe, a.vt.px_h as i32 / 6 * 6);
+        assert!(safe + 1 < a.vt.px_h as i32);
+        a.vt.scroll_y_px += a.caret_center().unwrap()[1].round() as i32 - safe - 1;
+        assert!(a.caret_cell().is_none());
+        a.scroll_to_caret();
+        assert!(a.caret_cell().is_some());
+        let (point, height) = a.caret_logical().unwrap();
+        let v = a.projection();
+        assert!(v.screen(point)[1] + height * v.scale <= f64::from(safe));
+    }
+
+    #[test]
     fn print_chord_and_document_replacement_keep_desktop_opt_in() {
         let mut a = app();
         assert!(!a.desktop_enabled);
@@ -10191,7 +10496,7 @@ impl CanvasApp {
         let mut overlay = render::DirectOverlay {
             rgba: self.pixels.region_mut(RegionId::Doc).overlay_rgba(),
             fonts: &mut self.doc.fonts,
-            swash: &mut self.swash,
+            swash: &mut self.ui_swash,
             view,
         };
         for grid in grids {
