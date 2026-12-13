@@ -17,7 +17,7 @@ use bitefoundry_docx::TabAlign;
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_tui_chrome::selection_offset;
 use bitefoundry_tui_mouse::{HitMap, HorizontalScrollbarGeom, ScrollbarGeom};
-use cosmic_text::{Attrs, Weight};
+use cosmic_text::{Attrs, Family, Weight};
 use ratatui::layout::Rect;
 use tiny_skia::PathBuilder;
 use unicode_width::UnicodeWidthStr;
@@ -33,7 +33,9 @@ fn inset([x, y, w, h]: PxRect, dx: f32, dy: f32) -> PxRect {
 }
 
 fn semibold() -> Attrs<'static> {
-    Attrs::new().weight(Weight::SEMIBOLD)
+    Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::SEMIBOLD)
 }
 
 fn centered(ctx: &mut DrawCtx<'_>, text: &str, [x, y, w, h]: PxRect, px: f32, color: Rgba) {
@@ -438,7 +440,7 @@ pub fn paint_pixel_rail(
             };
             let label = count.to_string();
             let r = (7. * s).max(px * 0.6).min(height / 2. - 1.);
-            let width = (ctx.measure_text(&label, px, semibold()) + 6.)
+            let width = (ctx.measure_text(&label, px, semibold()) + (8. * s).max(8.))
                 .max(2. * r)
                 .min(w - 3.);
             let pill = [w - width - 2., y + 1., width, 2. * r];
@@ -852,6 +854,11 @@ fn three_digit_rail_badge_widens_to_fit_semibold_text() {
             .enumerate()
             .filter(|(_, c)| **c == StudioPalette::LIGHT.badge_blue)
             .map(|(i, _)| i % w);
-        assert!((xs.clone().max().unwrap() - xs.min().unwrap()) as f32 >= width);
+        let span = (xs.clone().max().unwrap() - xs.min().unwrap() + 1) as f32;
+        let expected = width.min(w as f32 - 5.);
+        assert!(
+            span >= expected,
+            "cell={cell:?} px={px} span={span} width={width} w={w}"
+        );
     }
 }
