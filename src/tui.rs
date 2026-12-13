@@ -16,7 +16,6 @@ use bitefoundry_media::{
 };
 use bitefoundry_runtime::{desktop, sanitize_terminal_inline, watch::FileStamp};
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
-use bitefoundry_tui_chrome::wrap_plain_text;
 use bitefoundry_tui_chrome::{
     fill_surface, is_actionable_key, normalize_ime_key, open_resilient_stdout,
     paint_horizontal_divider, paint_vertical_divider, printable_text_char, render_context_menu,
@@ -24,6 +23,7 @@ use bitefoundry_tui_chrome::{
     truncate_width, ActionDescriptor, ActionRegistry, ContextMenuItem, ContextMenuOutcome,
     ContextMenuState, FrameStyles, HangulComposer, HelpModalConfig, TerminalGuard, TerminalOptions,
 };
+use bitefoundry_tui_chrome::{terminal::PasteBurstDetector, wrap_plain_text};
 use bitefoundry_tui_mouse::{
     divider_hit_rect, horizontal_divider_hit_rect, HitMap, PaneDividerDrag,
 };
@@ -358,6 +358,11 @@ pub enum Drawer {
     Revisions,
 }
 
+enum ScrollTarget {
+    FirstVisible,
+    LastVisible,
+}
+
 #[derive(PartialEq, Eq)]
 enum PromptKind {
     FileSearch,
@@ -463,6 +468,7 @@ pub struct App {
     divider: PaneDividerDrag<Divider>,
     drawer_width: Option<u16>,
     drawer_hit: Rect,
+    drawer_area: Rect,
     inspector: Option<DocHit>,
     inspector_hit: Rect,
     inspector_height: u16,
@@ -499,6 +505,7 @@ pub struct App {
     author: String,
     /// The paragraph that `e`, `i` and `d` act on.
     cursor_path: Option<String>,
+    scroll_target: Option<ScrollTarget>,
     prompt: Option<Prompt>,
     pub form_dialog: Option<FormDialog>,
     pub theme_picker: Option<ThemePickerState>,
@@ -571,6 +578,7 @@ impl App {
             divider: PaneDividerDrag::new(),
             drawer_width: None,
             drawer_hit: Rect::ZERO,
+            drawer_area: Rect::ZERO,
             inspector: None,
             inspector_hit: Rect::ZERO,
             inspector_height: 6,
@@ -578,6 +586,7 @@ impl App {
             path: None,
             author: ops::default_author(),
             cursor_path,
+            scroll_target: None,
             prompt: None,
             form_dialog: None,
             theme_picker: None,
@@ -1075,6 +1084,15 @@ impl App {
         self.selected = self.selected.min(self.drawer_len().saturating_sub(1));
     }
 
+    fn move_drawer(&mut self, delta: isize) {
+        let last = self.drawer_len().saturating_sub(1);
+        let selected = self
+            .file_picker
+            .as_mut()
+            .map_or(&mut self.selected, |p| &mut p.selected);
+        *selected = selected.saturating_add_signed(delta).min(last);
+    }
+
     fn drawer_action(&mut self, ch: char) {
         let edit = match self.drawer {
             Some(Drawer::Comments) => {
@@ -1506,6 +1524,16 @@ impl App {
         if matches!(key.code, KeyCode::Char('o' | 'O')) && ctrl {
             return self.toggle(Drawer::Files);
         }
+        if in_drawer && !ctrl {
+            let page = self.drawer_area.height.saturating_sub(1).max(1) as isize;
+            match key.code {
+                KeyCode::PageDown => return self.move_drawer(page),
+                KeyCode::PageUp => return self.move_drawer(-page),
+                KeyCode::Home | KeyCode::Char('g') => return self.move_drawer(isize::MIN),
+                KeyCode::End | KeyCode::Char('G') => return self.move_drawer(isize::MAX),
+                _ => {}
+            }
+        }
         if let Some(picker) = &mut self.file_picker {
             match key.code {
                 KeyCode::Esc => self.toggle(Drawer::Files),
@@ -1590,7 +1618,9 @@ impl App {
             KeyCode::Char(_) if ctrl => {}
             // Unsaved edits are lost on quit, so the first `q` only asks and `Esc` never quits.
             KeyCode::Char('q') if self.dirty && !quit_armed => self.quit_armed = true,
-            KeyCode::Esc if self.dirty => {}
+            KeyCode::Esc if self.dirty => {
+                self.status = Some("Unsaved edits: Ctrl+S saves, press q twice to discard".into());
+            }
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::F(6) if self.can_switch_canvas => self.switch_to_canvas = true,
             KeyCode::F(10) => self.reload(false),
@@ -1637,6 +1667,11 @@ impl App {
             {
                 self.drawer_action(ch)
             }
+            KeyCode::Enter | KeyCode::Char('e' | 'd')
+                if !in_drawer && self.cursor_path.is_none() =>
+            {
+                self.status = Some("No editable paragraph in view".into());
+            }
             KeyCode::Enter | KeyCode::Char('e') if !in_drawer => self.open_prompt(PromptKind::Edit),
             KeyCode::Char('i') if !in_drawer => self.open_prompt(PromptKind::Insert),
             KeyCode::Char('d') if !in_drawer => self.delete(),
@@ -1657,10 +1692,72 @@ impl App {
             }
             KeyCode::Down | KeyCode::Char('j') => self.state.scroll_down(1),
             KeyCode::Up | KeyCode::Char('k') => self.state.scroll_up(1),
-            KeyCode::PageDown => self.state.page_down(),
-            KeyCode::PageUp => self.state.page_up(),
-            KeyCode::Home | KeyCode::Char('g') => self.state.scroll = 0,
-            KeyCode::End | KeyCode::Char('G') => self.state.scroll_down(usize::MAX),
+            KeyCode::PageDown
+            | KeyCode::PageUp
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Char('g' | 'G')
+                if !in_drawer =>
+            {
+                self.cursor_path = None;
+                self.scroll_target = Some(ScrollTarget::FirstVisible);
+                match key.code {
+                    KeyCode::PageDown => self.state.page_down(),
+                    KeyCode::PageUp => self.state.page_up(),
+                    KeyCode::Home | KeyCode::Char('g') => self.state.scroll = 0,
+                    _ => {
+                        self.state.scroll = usize::MAX;
+                        self.scroll_target = Some(ScrollTarget::LastVisible);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Feed unframed input one event at a time. None ends a burst after a quiet interval.
+    pub fn dispatch_unframed(&mut self, burst: &mut PasteBurstDetector, event: Option<Event>) {
+        if let Some(Event::Key(mut key)) = event {
+            if !is_actionable_key(key) {
+                // ConPTY can interleave key releases with the characters of one paste.
+                return self.handle_key(key);
+            }
+            if self.prompt.is_some() || self.search_input.is_some() || self.form_dialog.is_some() {
+                if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+                    key.code = KeyCode::Char('\t');
+                } else if !PasteBurstDetector::is_candidate_key(&key) {
+                    self.flush_burst(burst);
+                    return self.handle_key(key);
+                }
+                return burst.push(key);
+            }
+        }
+        self.flush_burst(burst);
+        if let Some(event) = event {
+            self.handle_event(event);
+        }
+    }
+
+    fn flush_burst(&mut self, burst: &mut PasteBurstDetector) {
+        match std::mem::take(burst).into_paste_or_keys() {
+            Ok(text) => self.paste(&text),
+            Err(keys) => {
+                for mut key in keys {
+                    if key.code == KeyCode::Char('\t') {
+                        key.code = KeyCode::Tab;
+                    }
+                    self.handle_key(key);
+                }
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Paste(text) => self.paste(&text),
+            Event::Resize(..) => self.reset_dividers(),
             _ => {}
         }
     }
@@ -1768,6 +1865,15 @@ impl App {
                         -3
                     },
                 );
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self.drawer.is_some() && self.drawer_area.contains(point) =>
+            {
+                self.move_drawer(if m.kind == MouseEventKind::ScrollDown {
+                    3
+                } else {
+                    -3
+                });
             }
             MouseEventKind::ScrollDown => self.state.scroll_down(3),
             MouseEventKind::ScrollUp => self.state.scroll_up(3),
@@ -1912,6 +2018,7 @@ impl App {
             self.last_area = area;
         }
         self.drawer_hit = Rect::ZERO;
+        self.drawer_area = Rect::ZERO;
         self.inspector_hit = Rect::ZERO;
         self.bar_open_hit = None;
         self.drawer_hits.clear();
@@ -1945,13 +2052,39 @@ impl App {
             }
             None => body,
         };
-        frame.render_stateful_widget(
-            DocViewer::from_document(&self.doc, self.styles.tokens())
-                .selected_path(self.cursor_path.as_deref())
-                .revision_mode(self.revision_mode),
-            canvas,
-            &mut self.state,
-        );
+        let mut render = |app: &mut Self| {
+            frame.render_stateful_widget(
+                DocViewer::from_document(&app.doc, app.styles.tokens())
+                    .selected_path(app.cursor_path.as_deref())
+                    .revision_mode(app.revision_mode),
+                canvas,
+                &mut app.state,
+            );
+        };
+        render(self);
+        if let Some(target) = self.scroll_target.take() {
+            // Use actual wrapped lines, including partially visible paragraphs in table cells.
+            let paras = self.paras();
+            let mut visible = canvas
+                .rows()
+                .flat_map(|row| row.columns())
+                .filter_map(|cell| {
+                    let DocHit::BlockPath(path) = self.state.hit_test(cell.x, cell.y)? else {
+                        return None;
+                    };
+                    paras.iter().any(|p| p.path == *path).then_some(path)
+                });
+            self.cursor_path = match target {
+                ScrollTarget::FirstVisible => visible.next(),
+                ScrollTarget::LastVisible => visible.next_back(),
+            }
+            .cloned();
+            if self.cursor_path.is_some() {
+                render(self);
+            } else {
+                self.status = Some("No editable paragraph in view".into());
+            }
+        }
 
         if let Some(x) = self.draw_footer(frame.buffer_mut(), footer, &fs) {
             frame.set_cursor_position((x, footer.y));
@@ -2044,6 +2177,7 @@ impl App {
             width: area.width.saturating_sub(1),
             ..area
         };
+        self.drawer_area = inner;
         let items: Vec<String> = match drawer {
             Drawer::Files => self
                 .file_picker
@@ -2315,25 +2449,32 @@ impl App {
 fn run_text(app: &mut App) -> Result<()> {
     let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
     let mut terminal = open_resilient_stdout()?;
+    let mut burst = PasteBurstDetector::new();
     let mut needs_draw = true;
     while !app.quit && !app.switch_to_canvas {
         needs_draw |= app.poll_file_scan();
         if needs_draw {
             terminal.draw(|frame| app.draw(frame))?;
         }
-        let timeout = Duration::from_millis(if app.file_scan_active() { 100 } else { 1000 });
-        if !event::poll(timeout)? {
+        // Without framing, a d arriving after the Enter timeout is indistinguishable from a command.
+        let timeout = Duration::from_millis(if !burst.is_empty() {
+            16
+        } else if app.file_scan_active() {
+            100
+        } else {
+            1000
+        });
+        let event = event::poll(timeout)?.then(event::read).transpose()?;
+        if event.is_none() && burst.is_empty() {
             needs_draw = app.check_external_change();
             continue;
         }
-        needs_draw = true;
-        match event::read()? {
-            Event::Key(key) => app.handle_key(key),
-            Event::Mouse(mouse) => app.handle_mouse(mouse),
-            Event::Paste(text) => app.paste(&text),
-            Event::Resize(..) => app.reset_dividers(),
-            _ => {}
+        if cfg!(windows) {
+            app.dispatch_unframed(&mut burst, event);
+        } else if let Some(event) = event {
+            app.handle_event(event);
         }
+        needs_draw = burst.is_empty();
     }
     Ok(())
 }
