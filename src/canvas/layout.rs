@@ -12,9 +12,14 @@ use bitefoundry_docx::{
     RowHeight, StyledRunInput, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle,
     TableData, TableFormat, TableRowData, TableWidth, VertAlign, WatermarkSpec,
 };
+use cosmic_text::skrifa::{
+    instance::{LocationRef, Size},
+    raw::TableProvider,
+    FontRef, GlyphId, MetadataProvider,
+};
 use cosmic_text::{
-    Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor, Family,
-    FontSystem, LineEnding, Metrics, Selection, Shaping, Style, Weight,
+    fontdb, Action, Align, Attrs, AttrsList, Buffer, BufferLine, Color, Cursor, Edit, Editor,
+    Family, FontSystem, LayoutRun, LineEnding, Metrics, Selection, Shaping, Style, Weight,
 };
 
 use super::image::{CachedImagePayload, ImageItem, IMAGE_GAP};
@@ -167,6 +172,14 @@ fn underline(run: &StyledRunInput) -> usize {
         }
 }
 
+fn script_shift(meta: usize) -> f32 {
+    match meta & 3 {
+        1 => -0.22,
+        2 => 0.16,
+        _ => 0.,
+    }
+}
+
 /// Generate identical stroke geometry for raster and vector painters. Keep the
 /// phase of a patterned line across all glyphs with the same decoration.
 pub(crate) fn decorations(
@@ -208,12 +221,7 @@ pub(crate) fn decorations(
         let color = first.color_opt.unwrap_or(ink);
         let size = first.font_size;
         let thickness = (size / 16.).round().max(1.) as i32;
-        let dy = match meta & 3 {
-            1 => -0.22,
-            2 => 0.16,
-            _ => 0.,
-        };
-        let base = (run.line_y + dy * run.line_height).round() as i32;
+        let base = (run.line_y + script_shift(meta) * run.line_height).round() as i32;
         let mut line = |y, style, color| {
             let (length, step) = match style {
                 3 => (thickness, 3 * thickness),
@@ -306,7 +314,6 @@ pub enum StyleLook {
 #[derive(Clone, Copy)]
 struct ParaCx<'a> {
     heading: Option<u8>,
-    spacing: Option<&'a ParagraphSpacing>,
     cell: CellText<'a>,
     look: StyleLook,
     fonts: &'static InstalledFonts,
@@ -541,7 +548,7 @@ pub fn run_leaders(run: &cosmic_text::LayoutRun<'_>, line_idx: usize) -> Vec<Lea
 
 /// The tab leaders of the shaped `buffer`, in line and text order.
 pub fn leader_spans(buffer: &Buffer) -> Vec<LeaderSpan> {
-    let runs = buffer.layout_runs().enumerate();
+    let runs = visual_runs(buffer, &[]).enumerate();
     runs.flat_map(|(i, run)| run_leaders(&run, i))
         .map(|mut span| {
             let delta = line_offset(buffer, span.line_idx) as f32;
@@ -745,25 +752,244 @@ fn run_px(run: &StyledRunInput, cx: ParaCx<'_>) -> f32 {
     px.unwrap_or(f32::from(DEFAULT_HALF_PT) * 2.0 / 3.0)
 }
 
-/// Font size and line height of `run`: super- and subscript are set smaller, and the
-/// paragraph's line spacing (a multiple of the natural height, at least so many twips, or
-/// exactly so many) sets the height.
+/// The first pass only needs the advance size. Resolve height after font fallback and wrapping.
 fn run_metrics(run: &StyledRunInput, cx: ParaCx<'_>) -> Metrics {
     let px = run_px(run, cx);
-    let natural = (px * 1.55).round();
-    let line_height = match cx
-        .spacing
-        .and_then(|s| Some((s.line?, s.line_rule.as_deref())))
-    {
-        Some((line, None | Some("auto"))) => {
-            (natural * (line as f32 / 240.0).clamp(0.8, 3.0)).round()
-        }
-        Some((line, Some("atLeast"))) => natural.max(twips_to_px(line as i32) as f32),
-        Some((line, _)) => (twips_to_px(line as i32) as f32).max(1.0),
-        None => natural,
-    };
     let small = run.vert_align.is_some_and(|v| v != VertAlign::Baseline);
-    Metrics::new(if small { px * 0.72 } else { px }, line_height)
+    Metrics::new(if small { px * 0.72 } else { px }, px)
+}
+
+/// Paragraph-local top, line-local baseline and baseline-relative ink, in 96 dpi pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct VisualLineMetric {
+    pub top_px: f32,
+    pub height_px: f32,
+    pub baseline_px: f32,
+    pub ink_top_px: f32,
+    pub ink_bottom_px: f32,
+}
+
+pub(crate) fn visual_runs<'a>(
+    buffer: &'a Buffer,
+    visual_lines: &'a [VisualLineMetric],
+) -> impl Iterator<Item = LayoutRun<'a>> {
+    buffer.layout_runs().enumerate().map(|(i, mut run)| {
+        if let Some(m) = visual_lines.get(i) {
+            run.line_top = m.top_px;
+            run.line_height = m.height_px;
+            run.line_y = m.top_px + m.baseline_px;
+        }
+        run
+    })
+}
+
+pub(crate) fn active_grid_pitch(
+    grid: Option<&bitefoundry_docx::DocGrid>,
+    snap: Option<bool>,
+) -> Option<i32> {
+    let g = grid?;
+    match (snap, g.grid_type.as_deref()) {
+        (None | Some(true), Some("lines" | "linesAndChars")) => g.line_pitch.filter(|p| *p > 0),
+        _ => None,
+    }
+}
+
+fn line_box(n: f32, b: f32, spacing: Option<&ParagraphSpacing>, pitch: Option<i32>) -> (f32, f32) {
+    let (mut h, mut base) = (n, b);
+    if let Some((l, rule)) = spacing.and_then(|s| Some((s.line? as f32, s.line_rule.as_deref()))) {
+        match rule {
+            Some("exact") => {
+                h = (l / 15.).max(1.);
+                return (h, 0.8 * h);
+            }
+            Some("atLeast") => {
+                h = n.max(l / 15.);
+                base += h - n;
+            }
+            _ => h = n * l / 240.,
+        }
+    }
+    if let Some(pitch) = pitch {
+        let unit = pitch as f32 / 15.;
+        let snapped = (h / unit).ceil() * unit;
+        base += (snapped - h) * 0.5;
+        h = snapped;
+    }
+    (h, base)
+}
+
+fn natural(a: f32, d: f32, hhea: f32, korean: bool) -> (f32, f32) {
+    if korean {
+        (1.30 * (a + d), a + 0.15 * (a + d))
+    } else {
+        let extra = (hhea - a - d).max(0.);
+        (a + d + extra, a + extra)
+    }
+}
+
+/// Group glyphs by the actual face, so each TTC face is opened once per shape.
+pub(crate) fn compute_visual_lines(
+    buffer: &Buffer,
+    fonts: &FontSystem,
+    spacing: Option<&ParagraphSpacing>,
+    pitch: Option<i32>,
+) -> Vec<VisualLineMetric> {
+    let db = fonts.db();
+    let mut faces = HashMap::<_, Vec<_>>::new();
+    let mut sizes = Vec::new();
+    let mut ink = Vec::new();
+    for (i, run) in buffer.layout_runs().enumerate() {
+        sizes.push((0f32, 0f32));
+        for g in run.glyphs {
+            faces.entry(g.font_id).or_default().push((
+                i,
+                g.font_size,
+                g.metadata,
+                (!run.text[g.start..g.end].trim().is_empty()).then_some(g),
+            ));
+        }
+        if run.glyphs.is_empty() {
+            let attrs = buffer.lines[run.line_i].attrs_list().defaults();
+            let query = fontdb::Query {
+                families: &[attrs.family],
+                weight: attrs.weight,
+                style: attrs.style,
+                stretch: attrs.stretch,
+            };
+            if let Some(id) = db.query(&query) {
+                let metrics = attrs.metrics_opt.map_or(buffer.metrics(), Metrics::from);
+                faces
+                    .entry(id)
+                    .or_default()
+                    .push((i, metrics.font_size, attrs.metadata, None));
+            }
+        }
+    }
+    for (id, glyphs) in faces {
+        db.with_face_data(id, |bytes, index| {
+            let font = FontRef::from_index(bytes, index).ok()?;
+            let upem = f32::from(font.head().ok()?.units_per_em());
+            let h = font.hhea().ok()?;
+            let asc = f32::from(h.ascender().to_i16());
+            let desc = -f32::from(h.descender().to_i16());
+            let total = asc + desc + f32::from(h.line_gap().to_i16());
+            let os = font.os2().ok();
+            let (a, d) = os.as_ref().map_or((asc, desc), |t| {
+                (f32::from(t.us_win_ascent()), f32::from(t.us_win_descent()))
+            });
+            let korean = os.and_then(|t| t.ul_code_page_range_1()).unwrap_or(0) & (1 << 19) != 0
+                && db.face(id)?.families.iter().any(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "Malgun Gothic" | "Batang" | "Gulim" | "맑은 고딕" | "바탕" | "굴림"
+                    )
+                });
+            let mut bounds = HashMap::new();
+            for (i, px, meta, glyph) in glyphs {
+                let scale = px / upem;
+                let script = meta & 3;
+                let s = if script == 0 { scale } else { scale / 0.72 };
+                let (n, b) = natural(a * s, d * s, total * s, korean);
+                let (above, below) = &mut sizes[i];
+                *above = above.max(b);
+                *below = below.max(n - b);
+                let Some(g) = glyph else { continue };
+                let (top, bottom) =
+                    *bounds.entry((px.to_bits(), g.glyph_id)).or_insert_with(|| {
+                        font.glyph_metrics(Size::new(px), LocationRef::default())
+                            .bounds(GlyphId::new(g.glyph_id.into()))
+                            .filter(|r| r.y_max > r.y_min)
+                            .map_or((-a * scale, d * scale), |r| (-r.y_max, -r.y_min))
+                    });
+                let y = g.y - px * g.y_offset;
+                ink.push((i, script, y + top, y + bottom));
+            }
+            Some(())
+        });
+    }
+    let mut top = 0f64;
+    let mut lines = Vec::with_capacity(sizes.len());
+    for (above, below) in sizes {
+        let (n, b) = if above + below > 0. {
+            (above + below, above)
+        } else {
+            (buffer.metrics().font_size, buffer.metrics().font_size * 0.8)
+        };
+        let (height_px, baseline_px) = line_box(n, b, spacing, pitch);
+        lines.push(VisualLineMetric {
+            top_px: top as f32,
+            height_px,
+            baseline_px,
+            ink_top_px: f32::INFINITY,
+            ink_bottom_px: f32::NEG_INFINITY,
+        });
+        top += f64::from(height_px);
+    }
+    for (i, script, a, b) in ink {
+        let m = &mut lines[i];
+        let dy = script_shift(script) * m.height_px;
+        m.ink_top_px = m.ink_top_px.min(a + dy);
+        m.ink_bottom_px = m.ink_bottom_px.max(b + dy);
+    }
+    for m in &mut lines {
+        if m.ink_top_px > m.ink_bottom_px {
+            (m.ink_top_px, m.ink_bottom_px) = (0., 0.);
+        }
+    }
+    lines
+}
+
+/// Keep a common baseline shift for the longest prefix whose ink fits.
+#[allow(dead_code, reason = "used by exact cell pagination in P2")]
+pub(crate) fn clamp_exact_row_baselines(
+    lines: &mut [VisualLineMetric],
+    top: f32,
+    bottom: f32,
+) -> std::ops::Range<usize> {
+    let (mut lo, mut hi, mut end) = (f32::NEG_INFINITY, f32::INFINITY, 0);
+    for m in lines.iter() {
+        let y = m.top_px + m.baseline_px;
+        let min = lo.max(top - m.ink_top_px - y);
+        let max = hi.min(bottom - m.ink_bottom_px - y);
+        if min > max {
+            break;
+        }
+        (lo, hi) = (min, max);
+        end += 1;
+    }
+    for m in &mut lines[..end] {
+        m.baseline_px += 0f32.clamp(lo, hi);
+    }
+    0..end
+}
+
+#[allow(dead_code, reason = "shared by table and page layout in T/P1")]
+pub(crate) fn para_boundary_gap_px(
+    a: f64,
+    prev_ctx: bool,
+    prev_style: Option<&str>,
+    b: f64,
+    cur_ctx: bool,
+    cur_style: Option<&str>,
+) -> f64 {
+    let mut gap = a.max(b);
+    if prev_style == cur_style {
+        if prev_ctx {
+            gap -= a;
+        }
+        if cur_ctx {
+            gap -= b;
+        }
+    }
+    gap.max(0.)
+}
+
+#[allow(dead_code, reason = "shared by table and page layout in T/P1")]
+pub(crate) fn lines_or_twips_px(lines: Option<i32>, twips: Option<i32>, pitch: Option<i32>) -> f64 {
+    lines.map_or_else(
+        || f64::from(twips.unwrap_or(0)),
+        |l| f64::from(l) / 100. * f64::from(pitch.unwrap_or(240)),
+    ) / 15.
 }
 
 pub(super) fn parse_hex_color(hex: &str) -> Option<Color> {
@@ -1267,6 +1493,8 @@ pub struct ParaBlock {
     /// and never reach `runs`.
     pub cell_style: Option<TableCellResolvedStyle>,
     pub editor: Editor<'static>,
+    pub(crate) visual_lines: Vec<VisualLineMetric>,
+    pub(crate) grid_pitch_twips: Option<i32>,
     /// Style used while the paragraph has no text.
     pub(super) empty_style: StyledRunInput,
     /// Byte range of the Hangul syllable being composed, drawn underlined.
@@ -1430,6 +1658,8 @@ impl ParaBlock {
             runs,
             cell_style: None,
             editor: Editor::new(buffer),
+            visual_lines: Vec::new(),
+            grid_pitch_twips: None,
             empty_style,
             preedit: None,
             images: Vec::new(),
@@ -1531,6 +1761,7 @@ impl ParaBlock {
             self.heading_level,
             width.unwrap_or_default(),
         );
+        shown.grid_pitch_twips = self.grid_pitch_twips;
         shown.spacing.clone_from(&self.spacing);
         shown.cell_style.clone_from(&self.cell_style);
         shown.set_props(&self.props());
@@ -1759,6 +1990,7 @@ impl ParaBlock {
         self.editor
             .with_buffer_mut(|b| shape_lines(b, fonts, delta));
         self.settle_tabs(fonts, left as f32, delta);
+        self.measure_lines(fonts, delta);
         if let Some((caret, selection)) = saved {
             if let Some((a, b)) = selection {
                 self.select(if caret == a { b } else { a }, caret);
@@ -1802,6 +2034,57 @@ impl ParaBlock {
         self.editor.set_selection(Selection::None);
         self.editor.set_cursor(Cursor::new(0, 0));
         self.editor.shape_as_needed(fonts, false);
+        self.measure_lines(fonts, 0);
+    }
+
+    /// Keep the editor's integer hit boxes on the same rounded boundaries as pagination.
+    fn measure_lines(&mut self, fonts: &mut FontSystem, delta: i32) {
+        self.editor.with_buffer_mut(|b| {
+            self.visual_lines =
+                compute_visual_lines(b, fonts, self.spacing.as_ref(), self.grid_pitch_twips);
+            let mut metrics = self.visual_lines.iter();
+            let (size, width, wrap) = (b.metrics().font_size, b.size().0, b.wrap());
+            let (ellipsize, mono, tab, hinting) = (
+                b.ellipsize(),
+                b.monospace_width(),
+                b.tab_width(),
+                b.hinting(),
+            );
+            for (idx, line) in b.lines.iter_mut().enumerate() {
+                let mut changed = None;
+                let attrs = line.attrs_list();
+                for (run, m) in line.layout_opt().into_iter().flatten().zip(&mut metrics) {
+                    let h = (m.top_px + m.height_px).round() - m.top_px.round();
+                    if run.glyphs.is_empty() && run.line_height_opt != Some(h) {
+                        changed = Some(AttrsList::new(
+                            &attrs.defaults().metrics(Metrics::new(size, h)),
+                        ));
+                    }
+                    for g in &run.glyphs {
+                        if g.line_height_opt == Some(h) {
+                            continue;
+                        }
+                        let span = attrs
+                            .get_span(g.start)
+                            .metrics(Metrics::new(g.font_size, h));
+                        changed
+                            .get_or_insert_with(|| attrs.clone())
+                            .add_span(g.start..g.end, &span);
+                    }
+                }
+                if let Some(attrs) = changed {
+                    line.set_attrs_list(attrs);
+                    let width = width.map(|w| if idx == 0 { w - delta as f32 } else { w });
+                    line.layout(fonts, size, width, wrap, ellipsize, mono, tab, hinting);
+                }
+            }
+        });
+    }
+
+    /// Visit the editable text with its fractional line boxes and resolved baselines.
+    pub fn for_each_visual_run(&self, visit: impl FnMut(LayoutRun<'_>)) {
+        self.editor
+            .with_buffer(|b| visual_runs(b, &self.visual_lines).for_each(visit));
     }
 
     /// Gives the editor what is drawn for `runs`: the same bytes line for line, in capitals
@@ -1814,7 +2097,6 @@ impl ParaBlock {
         };
         let cx = ParaCx {
             heading: self.heading_level,
-            spacing: self.spacing.as_ref(),
             cell: self.cell_style.as_ref(),
             look,
             fonts,
@@ -2922,7 +3204,10 @@ impl CanvasDoc {
         self.page_text_px = first_text_px(docx);
         self.read_formats(docx);
         self.blocks.clear();
+        let mut sections = docx.sections().iter().peekable();
         for (i, body) in docx.blocks().iter().enumerate() {
+            let section = sections.peek().copied();
+            let grid = section.and_then(|s| s.doc_grid.as_ref());
             let id = match old.get(i) {
                 Some(kept) => kept.id(),
                 None => self.fresh_id(),
@@ -2930,6 +3215,10 @@ impl CanvasDoc {
             match body {
                 BodyBlock::Paragraph(p) => {
                     let mut block = self.load_para(p, id, p.heading_level);
+                    block.grid_pitch_twips = active_grid_pitch(grid, p.snap_to_grid);
+                    if section.and_then(|s| s.end_para_path.as_ref()) == Some(&p.path) {
+                        sections.next();
+                    }
                     block.page_break_before = p.page_break_before;
                     let kept = match old.get(i) {
                         Some(CanvasBlock::Paragraph(o)) => {
@@ -2969,7 +3258,9 @@ impl CanvasDoc {
                         Some(CanvasBlock::Table(o)) => Some(o),
                         _ => None,
                     };
-                    let (table, saved) = self.load_table(docx, t, id, kept);
+                    let pitch =
+                        active_grid_pitch(grid, section.map(|s| s.adjust_line_height_in_table));
+                    let (table, saved) = self.load_table(docx, t, id, kept, pitch);
                     baseline.blocks.push(BaselineBlock {
                         id,
                         path: t.path.clone(),
@@ -3159,11 +3450,16 @@ impl CanvasDoc {
 
     /// The blocks that draw the tables `nested` in a cell. They have no baseline: nothing in
     /// them is edited or saved.
-    fn load_nested(&mut self, docx: &DocxDocument, nested: &[TableData]) -> Vec<TableBlock> {
+    fn load_nested(
+        &mut self,
+        docx: &DocxDocument,
+        nested: &[TableData],
+        pitch: Option<i32>,
+    ) -> Vec<TableBlock> {
         let mut tables = Vec::with_capacity(nested.len());
         for data in nested {
             let id = self.fresh_id();
-            tables.push(self.load_table(docx, data, id, None).0);
+            tables.push(self.load_table(docx, data, id, None, pitch).0);
         }
         tables
     }
@@ -3176,6 +3472,7 @@ impl CanvasDoc {
         data: &TableData,
         id: BlockId,
         kept: Option<&TableBlock>,
+        pitch: Option<i32>,
     ) -> (TableBlock, BaselineTable) {
         let span = |row: &TableRowData| -> usize {
             let spans = row.cells.iter().map(|c| usize::from(c.grid_span.max(1)));
@@ -3217,6 +3514,7 @@ impl CanvasDoc {
                         None => self.fresh_id(),
                     };
                     let mut para = self.load_para(p, id, None);
+                    para.grid_pitch_twips = pitch.filter(|_| p.snap_to_grid != Some(false));
                     let kept = kept.map_or(&[][..], |k| &k.images);
                     para.images = self.load_para_images(docx, p, kept);
                     saved_paras.push(BaselineCellPara {
@@ -3270,7 +3568,7 @@ impl CanvasDoc {
                     borders: cell.borders.clone(),
                     resolved_style: cell.resolved_style.as_deref().cloned(),
                     paras,
-                    nested_tables: self.load_nested(docx, &nested),
+                    nested_tables: self.load_nested(docx, &nested, pitch),
                     order,
                 });
             }
@@ -4171,7 +4469,7 @@ impl CanvasDoc {
                                 borders,
                                 resolved_style,
                                 paras: cell_paras,
-                                nested_tables: self.load_nested(docx, &nested),
+                                nested_tables: self.load_nested(docx, &nested, None),
                                 order,
                             });
                         }
@@ -4725,7 +5023,7 @@ mod rendering_tests {
             p.rebuild(&mut fonts);
             let mut strokes = Vec::new();
             p.editor.with_buffer(|b| {
-                for r in b.layout_runs() {
+                for r in visual_runs(b, &p.visual_lines) {
                     assert!(r.decorations.is_empty());
                     decorations(&r, INK, |_, y, _, _, c| strokes.push((y, c)));
                 }
@@ -4805,5 +5103,160 @@ mod rendering_tests {
         assert_eq!(m.offsets.shown(4), 1);
         assert_eq!(m.offsets.edited(1), 4);
         assert_eq!(m.offsets.edited(5), 5);
+    }
+}
+
+#[cfg(test)]
+mod line_metric_tests {
+    use super::*;
+
+    #[test]
+    fn reference_faces_and_a4_threshold() {
+        let s = 22. * 2. / 3. / 2048.;
+        let (n, b) = natural(1950. * s, 550. * s, 2500. * s, false);
+        assert!((n - 17.903646).abs() < 0.00001 && (b - 13.964844).abs() < 0.00001);
+        assert!(51. * n < 930.5333 && 52. * n > 930.5333 && 52. * n < 931.);
+        let s = 20. * 2. / 3. / 2048.;
+        let (n, b) = natural(2229. * s, 495. * s, 2724. * s, true);
+        assert!((n - 23.054688).abs() < 0.00001 && (b - 17.171875).abs() < 0.00001);
+        assert_eq!(natural(1854., 434., 2355., false), (2355., 1921.));
+    }
+
+    #[test]
+    fn grid_rounds_up_and_centres_except_for_exact_spacing() {
+        for kind in ["lines", "linesAndChars"] {
+            let mut grid = bitefoundry_docx::DocGrid {
+                grid_type: Some(kind.into()),
+                line_pitch: Some(360),
+            };
+            let pitch = active_grid_pitch(Some(&grid), None);
+            assert_eq!(line_box(18., 14., None, pitch), (24., 17.));
+            assert_eq!(active_grid_pitch(Some(&grid), Some(false)), None);
+            grid.line_pitch = Some(240);
+            let pitch = active_grid_pitch(Some(&grid), Some(true));
+            assert_eq!(line_box(18., 14., None, pitch), (32., 21.));
+            let exact = ParagraphSpacing {
+                line: Some(300),
+                line_rule: Some("exact".into()),
+                ..Default::default()
+            };
+            assert_eq!(line_box(18., 14., Some(&exact), pitch), (20., 16.));
+            grid.line_pitch = Some(0);
+            assert_eq!(active_grid_pitch(Some(&grid), None), None);
+            grid.line_pitch = Some(360);
+            grid.grid_type = None;
+            assert_eq!(active_grid_pitch(Some(&grid), None), None);
+        }
+    }
+
+    #[test]
+    fn spacing_collapses_once_at_a_shared_style_boundary() {
+        let gap = |a, b, style| para_boundary_gap_px(10., a, Some("Body"), 8., b, style);
+        assert_eq!(gap(false, false, Some("Body")), 10.);
+        assert_eq!(gap(false, true, Some("Body")), 2.);
+        assert_eq!(gap(true, false, Some("Body")), 0.);
+        assert_eq!(gap(true, true, Some("Body")), 0.);
+        assert_eq!(gap(true, true, Some("Other")), 10.);
+        assert_eq!(para_boundary_gap_px(1., false, None, 8., false, None), 8.);
+        assert_eq!(lines_or_twips_px(Some(50), Some(1000), None), 8.);
+        assert_eq!(lines_or_twips_px(Some(100), None, Some(360)), 24.);
+        assert_eq!(lines_or_twips_px(None, Some(150), None), 10.);
+    }
+
+    #[test]
+    fn script_ink_moves_with_line_height_and_whitespace_adds_no_ink() {
+        let mut fonts = FontSystem::new();
+        let mut measure = |text: &str, script| {
+            let run = StyledRunInput {
+                text: text.into(),
+                font_size_half_pt: Some(22),
+                vert_align: Some(script),
+                ..Default::default()
+            };
+            let mut p = ParaBlock::new(
+                &mut fonts,
+                BlockId(0),
+                vec![run],
+                ParagraphAlign::Left,
+                None,
+                300.,
+            );
+            p.spacing = Some(ParagraphSpacing {
+                line: Some(450),
+                line_rule: Some("exact".into()),
+                ..Default::default()
+            });
+            p.rebuild(&mut fonts);
+            p.visual_lines[0]
+        };
+        let up = measure("Ag", VertAlign::Superscript);
+        let down = measure("  Ag ", VertAlign::Subscript);
+        let shift = (0.22 + 0.16) * 30.;
+        assert!((down.ink_top_px - up.ink_top_px - shift).abs() < 0.0001);
+        assert!((down.ink_bottom_px - up.ink_bottom_px - shift).abs() < 0.0001);
+        let blank = measure(" ", VertAlign::Superscript);
+        assert_eq!((blank.ink_top_px, blank.ink_bottom_px), (0., 0.));
+    }
+
+    #[test]
+    fn exact_rows_move_ink_as_a_group_and_hide_only_overflow() {
+        let mut fonts = FontSystem::new();
+        for text in ["Ag", "한글"] {
+            let run = StyledRunInput {
+                text: format!("{text}\n{text}"),
+                font: Some("Malgun Gothic".into()),
+                font_size_half_pt: Some(20),
+                ..Default::default()
+            };
+            let p = ParaBlock::new(
+                &mut fonts,
+                BlockId(0),
+                vec![run],
+                ParagraphAlign::Left,
+                None,
+                300.,
+            );
+            let mut lines = p.visual_lines.clone();
+            assert_eq!(lines.len(), 2);
+            let distance =
+                |m: &[VisualLineMetric]| m[1].top_px + m[1].baseline_px - m[0].baseline_px;
+            let before = distance(&lines);
+            assert_eq!(clamp_exact_row_baselines(&mut lines, 12., 70.), 0..2);
+            assert!((distance(&lines) - before).abs() < 0.0001);
+            assert_eq!(clamp_exact_row_baselines(&mut lines, 0., 20.), 0..1);
+            let m = lines[0];
+            assert!(m.ink_top_px < 0. && m.ink_bottom_px > m.ink_top_px);
+            assert!(m.baseline_px + m.ink_top_px >= 0.);
+            assert!(m.baseline_px + m.ink_bottom_px <= 20.);
+            p.editor.with_buffer(|b| {
+                let mut runs = visual_runs(b, &lines);
+                assert_eq!(runs.next().unwrap().line_y, m.baseline_px);
+                let second = runs.next().unwrap();
+                assert_eq!(second.line_top, lines[1].top_px);
+                assert_eq!(second.line_height, lines[1].height_px);
+                assert_eq!(second.line_y, lines[1].top_px + lines[1].baseline_px);
+                assert_eq!(
+                    visual_runs(b, &[]).next().unwrap().line_y,
+                    b.layout_runs().next().unwrap().line_y
+                );
+            });
+        }
+        let line = VisualLineMetric {
+            top_px: 0.,
+            height_px: 24.,
+            baseline_px: 17.,
+            ink_top_px: -11.,
+            ink_bottom_px: 3.,
+        };
+        let mut lines = [
+            line,
+            VisualLineMetric {
+                top_px: 24.,
+                ..line
+            },
+        ];
+        assert_eq!(clamp_exact_row_baselines(&mut lines, 0., 16.), 0..1);
+        assert_eq!(lines[0].baseline_px, 13.);
+        assert_eq!(clamp_exact_row_baselines(&mut lines, 0., 8.), 0..0);
     }
 }
