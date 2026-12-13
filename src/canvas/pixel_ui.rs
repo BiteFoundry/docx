@@ -3,10 +3,12 @@ use super::{chrome_contract::ChromeHit, dialog::Editor};
 use bitefoundry_theme::SemanticStyles;
 use bitefoundry_tui_mouse::{visual_col_to_byte_offset, HitMap};
 use cosmic_text::{
-    Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics, Shaping,
-    SwashCache, SwashContent, Wrap,
+    Attrs, Buffer, CacheKey, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Hinting,
+    LayoutGlyph, Metrics, PhysicalGlyph, Shaping, SwashCache, SwashContent, SwashImage, Weight,
+    Wrap,
 };
 use ratatui::layout::Rect;
+use std::sync::LazyLock;
 use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PixmapMut, Stroke, Transform,
 };
@@ -190,6 +192,7 @@ pub struct DrawCtx<'a> {
 
 pub struct PixelSurface<'a> {
     pix: PixmapMut<'a>,
+    tail_bands: Vec<(i32, i32, i32, i32)>,
 }
 
 fn paint([r, g, b, a]: Rgba) -> Paint<'static> {
@@ -223,7 +226,22 @@ impl<'a> PixelSurface<'a> {
     pub fn new(data: &'a mut [u8], width: u32, height: u32) -> Self {
         Self {
             pix: PixmapMut::from_bytes(data, width, height).expect("nonempty RGBA surface"),
+            tail_bands: Vec::new(),
         }
+    }
+    /// Unsent Sixel rows in surface coordinates (x0, x1, safe bottom, region bottom).
+    pub fn set_tail_bands(&mut self, bands: Vec<(i32, i32, i32, i32)>) {
+        self.tail_bands = bands;
+    }
+
+    fn text_bottom(&self, [x, y, w, h]: PxRect) -> f32 {
+        let mut bottom = y + h;
+        for &(x0, x1, safe, end) in &self.tail_bands {
+            if x < x1 as f32 && x + w > x0 as f32 && y < end as f32 && y + h > safe as f32 {
+                bottom = bottom.min(safe as f32);
+            }
+        }
+        bottom
     }
     pub fn width(&self) -> u32 {
         self.pix.width()
@@ -372,9 +390,109 @@ pub fn cell_pixels(r: Rect, origin: Rect, (cw, ch): (u16, u16)) -> PxRect {
     ]
 }
 
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "Secondary and ScaleBadge are for the bar and ruler painters"
+)]
+pub(super) enum UiFontRole {
+    Primary,
+    Secondary,
+    ScaleBadge,
+}
+
+pub(super) fn ui_font_px((cw, ch): (u16, u16), role: UiFontRole, available_h: i32) -> i32 {
+    let base = (0.8 * f64::from(ch)).min(1.625 * f64::from(cw)).round();
+    let px = match role {
+        UiFontRole::Primary => base,
+        UiFontRole::Secondary => base * 0.875,
+        UiFontRole::ScaleBadge => base * 0.75,
+    };
+    (px.round() as i32).min((f64::from(available_h.max(0)) / 1.2) as i32)
+}
+
+/// Round the final origin once, including the shaping offsets and the viewport scale.
+pub(super) fn snapped_glyph(g: &LayoutGlyph, baseline: [f64; 2], scale: f64) -> PhysicalGlyph {
+    let size = f64::from(g.font_size);
+    let gx = baseline[0] + (f64::from(g.x) + size * f64::from(g.x_offset)) * scale;
+    let gy = baseline[1] + (f64::from(g.y) - size * f64::from(g.y_offset)) * scale;
+    let (cache_key, x, y) = CacheKey::new(
+        g.font_id,
+        g.glyph_id,
+        (size * scale) as f32,
+        (gx.round() as f32, gy.round() as f32),
+        g.font_weight,
+        g.cache_key_flags,
+    );
+    PhysicalGlyph { cache_key, x, y }
+}
+
+struct GlyphTransfer {
+    lin: [u32; 256],
+    enc: Box<[u8]>,
+    dark: [u32; 256],
+    light: [u32; 256],
+}
+
+static TRANSFER: LazyLock<GlyphTransfer> = LazyLock::new(|| {
+    let linear = |v: f64| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let fixed = |v: f64| (65535. * v).round() as u32;
+    let lin = std::array::from_fn(|i| fixed(linear(i as f64 / 255.)));
+    let enc = (0..=65535)
+        .map(|j| {
+            let v = f64::from(j) / 65535.;
+            let e = if v <= 0.0031308 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1. / 2.4) - 0.055
+            };
+            (255. * e).round() as u8
+        })
+        .collect();
+    let mut dark = [0; 256];
+    let mut light = [0; 256];
+    for i in 0..256 {
+        let c = i as f64 / 255.;
+        let t = (c + c * c * (3. - 2. * c)) / 2.;
+        let u = t + t * (1. - t) / 8.;
+        let cap = if i < 255 { 65535 - 16 } else { 65535 };
+        dark[i] = fixed(1. - linear(1. - u)).min(cap);
+        light[i] = fixed(linear(t)).min(cap);
+    }
+    GlyphTransfer {
+        lin,
+        enc,
+        dark,
+        light,
+    }
+});
+
+pub(super) fn blend_glyph_mask(dst: Rgba, ink: Rgba, coverage: u8) -> Rgba {
+    let lut = &*TRANSFER;
+    let luma = |[r, g, b, _]: Rgba| 54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b);
+    let weights = if luma(ink) < luma(dst) {
+        &lut.dark
+    } else {
+        &lut.light
+    };
+    let a = (weights[coverage as usize] * u32::from(ink[3]) + 127) / 255;
+    let mut out = [255; 4];
+    for i in 0..3 {
+        let sum = lut.lin[ink[i] as usize] * a + lut.lin[dst[i] as usize] * (65535 - a);
+        out[i] = lut.enc[((sum + 32767) / 65535) as usize];
+    }
+    out
+}
+
 // Swash blits COLR layers onto transparent black, while embedded PNGs are straight RGBA.
 // cosmic-text selects the COLR v0 outline first when both representations are present.
-fn color_outline(fonts: &FontSystem, key: cosmic_text::CacheKey) -> bool {
+pub(super) fn color_outline(fonts: &FontSystem, key: CacheKey) -> bool {
     use cosmic_text::skrifa::{color::ColorGlyphFormat, FontRef, GlyphId, MetadataProvider};
     fonts
         .db()
@@ -388,9 +506,86 @@ fn color_outline(fonts: &FontSystem, key: cosmic_text::CacheKey) -> bool {
         .unwrap_or(false)
 }
 
+pub(super) fn needs_synthetic_bold(
+    fonts: &mut FontSystem,
+    key: CacheKey,
+    content: SwashContent,
+) -> bool {
+    content == SwashContent::Mask
+        && fonts
+            .db()
+            .face(key.font_id)
+            .is_some_and(|f| f.weight.0 < 600)
+        && fonts
+            .get_font(key.font_id, key.font_weight)
+            .is_some_and(|font| {
+                font.as_swash()
+                    .variations()
+                    .find_by_tag(u32::from_be_bytes(*b"wght"))
+                    .is_none()
+            })
+}
+
+pub(super) fn widened_coverage(row: &[u8], x: usize) -> u8 {
+    // Read the original row, including one transparent sample past its right edge.
+    let a = row.get(x).copied().unwrap_or(0);
+    let left = if x == 0 { 0 } else { row[x - 1] };
+    a + ((u32::from(255 - a) * u32::from(left.saturating_sub(a)) + 255) / 510) as u8
+}
+
+impl PixelSurface<'_> {
+    /// Clip edges are [x0, y0, x1, y1], with exclusive right and bottom.
+    pub(super) fn blend_glyph_image(
+        &mut self,
+        fonts: &mut FontSystem,
+        glyph: &PhysicalGlyph,
+        image: &SwashImage,
+        color: Rgba,
+        bold: bool,
+        [x0, y0, x1, y1]: [i32; 4],
+    ) {
+        let widen = bold && needs_synthetic_bold(fonts, glyph.cache_key, image.content);
+        let premul = image.content == SwashContent::Color && color_outline(fonts, glyph.cache_key);
+        let p = image.placement;
+        let left = glyph.x + p.left;
+        let top = glyph.y - p.top;
+        let right = x1
+            .min(self.width() as i32)
+            .min(left + p.width as i32 + i32::from(widen));
+        let bottom = y1.min(self.height() as i32).min(top + p.height as i32);
+        for py in top.max(y0).max(0)..bottom {
+            let row = (py - top) as usize * p.width as usize;
+            for px in left.max(x0).max(0)..right {
+                let x = (px - left) as usize;
+                let i = row + x;
+                match image.content {
+                    SwashContent::Mask => {
+                        let coverage = if widen {
+                            widened_coverage(&image.data[row..row + p.width as usize], x)
+                        } else {
+                            image.data[i]
+                        };
+                        let pos = py as usize * self.width() as usize + px as usize;
+                        let dst = &mut self.pix.data_mut().as_chunks_mut::<4>().0[pos];
+                        *dst = blend_glyph_mask(*dst, color, coverage);
+                    }
+                    SwashContent::Color => {
+                        let src = image.data.as_chunks::<4>().0[i];
+                        self.blend(px as u32, py as u32, src, color[3], premul);
+                    }
+                    SwashContent::SubpixelMask => {
+                        self.blend(px as u32, py as u32, color, image.data[i * 4 + 1], false);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl DrawCtx<'_> {
     fn shape(&mut self, text: &str, px: f32, attrs: Attrs<'_>, width: Option<f32>) -> Buffer {
         let mut b = Buffer::new_empty(Metrics::new(px, px * 1.2));
+        b.set_hinting(Hinting::Enabled);
         b.set_wrap(Wrap::None);
         if width.is_some() {
             b.set_size(width, None);
@@ -401,6 +596,9 @@ impl DrawCtx<'_> {
         b
     }
     pub fn measure_text(&mut self, text: &str, px: f32, attrs: Attrs<'_>) -> f32 {
+        if px <= 0. {
+            return 0.;
+        }
         self.shape(text, px, attrs, None)
             .layout_runs()
             .next()
@@ -408,7 +606,7 @@ impl DrawCtx<'_> {
     }
     /// Vertically centered, clipped single line with end ellipsis.
     pub fn draw_text(&mut self, text: &str, rect: PxRect, px: f32, color: Rgba, attrs: Attrs<'_>) {
-        if rect[2] <= 0. || rect[3] <= 0. {
+        if px <= 0. || rect[2] <= 0. || rect[3] <= 0. {
             return;
         }
         let b = self.shape(text, px, attrs, Some(rect[2]));
@@ -419,33 +617,25 @@ impl DrawCtx<'_> {
         let Some(run) = b.layout_runs().next() else {
             return;
         };
-        let baseline = y + (h - run.line_height) * 0.5 + run.line_y;
-        let right = (x + w).min(self.surf.width() as f32) as i32;
-        let bottom = (y + h).min(self.surf.height() as f32) as i32;
+        let bottom = self.surf.text_bottom([x, y, w, h]);
+        let baseline = (y + (bottom - y - run.line_height) * 0.5 + run.line_y).round();
+        let clip = [x as i32, y as i32, (x + w) as i32, bottom as i32];
         for g in run.glyphs {
-            let dx = cell_w.map_or(0., |cw| run.text[..g.start].width() as f32 * cw - g.x);
-            let glyph = g.physical((x + dx, baseline), 1.);
+            let dx = cell_w.map_or(0., |cw| {
+                run.text[..g.start].width() as f64 * f64::from(cw) - f64::from(g.x)
+            });
+            let glyph = snapped_glyph(g, [f64::from(x) + dx, f64::from(baseline)], 1.);
             let Some(image) = self.swash.get_image(self.fonts, glyph.cache_key) else {
                 continue;
             };
-            let premul =
-                image.content == SwashContent::Color && color_outline(self.fonts, glyph.cache_key);
-            let p = image.placement;
-            let left = glyph.x + p.left;
-            let top = glyph.y - p.top;
-            for py in top.max(y as i32).max(0)..bottom.min(top + p.height as i32) {
-                for px in left.max(x as i32).max(0)..right.min(left + p.width as i32) {
-                    let i = ((py - top) as u32 * p.width + (px - left) as u32) as usize;
-                    let (src, opacity) = match image.content {
-                        SwashContent::Mask => (color, image.data[i]),
-                        SwashContent::Color => {
-                            (image.data[i * 4..i * 4 + 4].try_into().unwrap(), color[3])
-                        }
-                        SwashContent::SubpixelMask => (color, image.data[i * 4 + 1]),
-                    };
-                    self.surf.blend(px as u32, py as u32, src, opacity, premul);
-                }
-            }
+            self.surf.blend_glyph_image(
+                self.fonts,
+                &glyph,
+                image,
+                color,
+                g.font_weight >= Weight::BOLD,
+                clip,
+            );
         }
     }
 
@@ -476,25 +666,29 @@ impl DrawCtx<'_> {
         let visible = &tail[..visual_col_to_byte_offset(tail, field.width)];
         let rect = cell_pixels(field, origin, cell);
         let cw = f32::from(cell.0);
-        let b = self.shape(
-            visible,
-            (f32::from(cell.1) * 0.8).min(cw * 1.65),
-            Attrs::new().family(Family::Monospace),
-            None,
-        );
-        self.draw_run(&b, rect, self.palette.ink, Some(cw));
+        let px = ui_font_px(cell, UiFontRole::Primary, rect[3] as i32);
+        if px > 0 {
+            let b = self.shape(
+                visible,
+                px as f32,
+                Attrs::new().family(Family::Monospace),
+                None,
+            );
+            self.draw_run(&b, rect, self.palette.ink, Some(cw));
+        }
         if !active {
             return None;
         }
         let before = &prefix[start..];
         let col = (before.width() as u16).min(field.width - 1);
-        if editor.composing() {
+        let bottom = self.surf.text_bottom(rect);
+        if editor.composing() && bottom > rect[1] {
             let pre =
                 before[..before.floor_char_boundary(before.len().saturating_sub(1))].width() as f32;
             self.surf.fill_rect(
                 [
                     rect[0] + pre * cw,
-                    rect[1] + rect[3] - 1.,
+                    bottom - 1.,
                     (f32::from(col) - pre) * cw,
                     1.,
                 ],
@@ -503,5 +697,156 @@ impl DrawCtx<'_> {
         }
         editor.cursor = Some((field.x + col, field.y));
         editor.cursor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic_text::{CacheKeyFlags, SubpixelBin};
+
+    const BLACK: Rgba = [0, 0, 0, 255];
+    const WHITE: Rgba = [255; 4];
+
+    #[test]
+    fn snapped_mask_and_transfer() {
+        for (dst, ink, expected) in [
+            (WHITE, BLACK, [255, 198, 119, 46, 0]),
+            (BLACK, WHITE, [0, 52, 128, 204, 255]),
+        ] {
+            for (c, value) in [0, 64, 128, 192, 255].into_iter().zip(expected) {
+                let [r, g, b, a] = blend_glyph_mask(dst, ink, c);
+                assert_eq!([r, r, 255], [g, b, a]);
+                assert!(r.abs_diff(value) <= 1, "coverage {c}: {r} vs {value}");
+            }
+            assert_eq!(blend_glyph_mask(dst, ink, 0), dst);
+            assert_eq!(blend_glyph_mask(dst, ink, 255), ink);
+        }
+        for weights in [&TRANSFER.dark, &TRANSFER.light] {
+            assert!(weights[..255].iter().all(|&k| k <= 65535 - 16));
+            assert_eq!(weights[255], 65535);
+        }
+        let bg = [17, 38, 174, 255];
+        assert_eq!(blend_glyph_mask(bg, [231, 10, 19, 0], 128), bg);
+        assert_eq!(
+            blend_glyph_mask(WHITE, [0, 0, 0, 128], 255),
+            [187, 187, 187, 255]
+        );
+
+        let mut pixels = [WHITE; 12];
+        let mut surf = PixelSurface::new(pixels.as_flattened_mut(), 3, 4);
+        let mut fonts = FontSystem::new();
+        let mut ctx = DrawCtx {
+            surf: &mut surf,
+            palette: &StudioPalette::LIGHT,
+            fonts: &mut fonts,
+            swash: &mut SwashCache::new(),
+        };
+        let buffer = ctx.shape("I", 10., Attrs::new(), None);
+        assert_eq!(buffer.hinting(), Hinting::Enabled);
+        let mut g = buffer.layout_runs().next().unwrap().glyphs[0].clone();
+        g.x = 1.25;
+        g.y = 1.5;
+        g.x_offset = 0.125;
+        g.y_offset = 0.125;
+        g.font_weight = Weight::BOLD;
+        g.cache_key_flags = CacheKeyFlags::FAKE_ITALIC;
+        let glyph = snapped_glyph(&g, [-0.6, 3.3], 1.5);
+        let key = glyph.cache_key;
+        assert_eq!((glyph.x, glyph.y), (3, 4));
+        assert_eq!(
+            (key.x_bin, key.y_bin),
+            (SubpixelBin::Zero, SubpixelBin::Zero)
+        );
+        assert_eq!(key.font_size_bits, 15_f32.to_bits());
+        assert_eq!((key.font_id, key.glyph_id), (g.font_id, g.glyph_id));
+        assert_eq!(
+            (key.font_weight, key.flags),
+            (Weight::BOLD, CacheKeyFlags::FAKE_ITALIC)
+        );
+
+        let mut image = SwashImage::new();
+        image.placement.left = -2;
+        image.placement.top = 4;
+        image.placement.width = 1;
+        image.placement.height = 4;
+        image.data = vec![255; 4];
+        ctx.surf
+            .blend_glyph_image(ctx.fonts, &glyph, &image, BLACK, false, [0, 0, 3, 4]);
+        assert_eq!(pixels.as_slice(), [WHITE, BLACK, WHITE].repeat(4));
+        let row = [255, 64, 0, 255];
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|x| widened_coverage(&row, x)),
+            [255, 136, 32, 255, 128]
+        );
+        assert!(!needs_synthetic_bold(&mut fonts, key, SwashContent::Color));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn synthetic_bold_respects_face_and_weight_axis() {
+        let dir = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
+        for (file, widen) in [
+            ("arial.ttf", true),
+            ("arialbd.ttf", false),
+            ("SegUIVar.ttf", false),
+        ] {
+            let mut db = cosmic_text::fontdb::Database::new();
+            let path = dir.join(file);
+            // Segoe UI Variable ships with Windows 11.
+            if file == "SegUIVar.ttf" && !path.exists() {
+                continue;
+            }
+            db.load_font_file(path).unwrap();
+            let id = db.faces().next().unwrap().id;
+            let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+            let (key, ..) =
+                CacheKey::new(id, 1, 15., (0., 0.), Weight::BOLD, CacheKeyFlags::empty());
+            assert_eq!(
+                needs_synthetic_bold(&mut fonts, key, SwashContent::Mask),
+                widen,
+                "{file}"
+            );
+            assert!(!needs_synthetic_bold(&mut fonts, key, SwashContent::Color));
+        }
+    }
+
+    #[test]
+    fn ui_sizes_and_sixel_text_bounds() {
+        use UiFontRole::*;
+        for (cell, expected) in [
+            ((8, 16), [13, 11, 10]),
+            ((10, 20), [16, 14, 12]),
+            ((15, 30), [24, 21, 18]),
+        ] {
+            assert_eq!(
+                [Primary, Secondary, ScaleBadge].map(|role| ui_font_px(cell, role, cell.1.into())),
+                expected
+            );
+        }
+        assert_eq!(ui_font_px((15, 30), Primary, 13), 10);
+        assert_eq!(ui_font_px((8, 16), Secondary, -1), 0);
+        assert_eq!(ui_font_px((8, 16), Primary, 0), 0);
+
+        let mut pixels = [WHITE; 48 * 24];
+        let mut surf = PixelSurface::new(pixels.as_flattened_mut(), 48, 24);
+        surf.set_tail_bands(vec![(0, 16, 18, 22)]);
+        assert_eq!(surf.text_bottom([0., 22., 16., 2.]), 24.);
+        assert_eq!(surf.text_bottom([0., 0., 16., 16.]), 16.);
+        let mut ctx = DrawCtx {
+            surf: &mut surf,
+            palette: &StudioPalette::LIGHT,
+            fonts: &mut FontSystem::new(),
+            swash: &mut SwashCache::new(),
+        };
+        assert_eq!(ctx.measure_text("I", 0., Attrs::new()), 0.);
+        ctx.draw_text("I", [0., 0., 16., 22.], 0., BLACK, Attrs::new());
+        for (x, h) in [(0., 22.), (16., 18.), (32., 22.)] {
+            ctx.draw_text("I", [x, 0., 16., h], 13., BLACK, Attrs::new());
+        }
+        let rows = pixels.as_chunks::<48>().0;
+        assert!(rows.iter().all(|r| r[..16] == r[16..32]));
+        assert!(rows.iter().any(|r| r[..16] != r[32..]));
+        assert!(rows[18..].iter().all(|r| r[..16] == [WHITE; 16]));
     }
 }
