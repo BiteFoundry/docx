@@ -575,7 +575,10 @@ fn a_card_lists_six_series_and_eight_values_and_counts_the_rest() {
     let values: Vec<u32> = (1..=10).collect();
     let many: Vec<_> = (1..=8).map(|n| series(&format!("S{n}"), &values)).collect();
     let cats = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
-    let body = [chart_para("", 1), chart_para("", 2), chart_para("", 3)].concat();
+    // Three 320px cards cannot share a 931px body even with a short paragraph mark.
+    let body = [chart_para("", 1), chart_para("", 2), chart_para("", 3)]
+        .concat()
+        .replace("2743200", "3048000");
     // The third part is not a chart part at all: a chart that cannot be read.
     let parts = [
         chart_xml("Many", &cats, &many),
@@ -592,7 +595,8 @@ fn a_card_lists_six_series_and_eight_values_and_counts_the_rest() {
     assert_eq!(many[8], "+2 more series");
     assert_eq!(many.len(), 9);
     assert_eq!(cards[0][1], ["Chart (column)"]);
-    assert_eq!(cards[0][2], ["Chart"]);
+    assert_eq!(cards.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(cards[1][0], ["Chart"]);
 }
 
 #[test]

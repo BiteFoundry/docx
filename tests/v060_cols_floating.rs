@@ -836,11 +836,13 @@ fn text_goes_below_a_top_and_bottom_picture_and_beside_a_square_one() {
     // text that may only pass on the left, where there is no room, starts under it
     let left_only = placed(r#"<wp:wrapSquare wrapText="left"/>"#);
     assert_eq!(left_only[0], (96, 96 + 48 + 10, 602));
-    // a wrap this app has no layout for is painted without moving the text
-    let tight = placed(
-        r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="21600" y="0"/></wp:wrapPolygon></wp:wrapTight>"#,
-    );
-    assert_eq!(tight[0], (96, 96, 602));
+    for wrap in ["wrapTight", "wrapThrough"] {
+        let polygon = format!(
+            r#"<wp:{wrap} wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="21600" y="0"/></wp:wrapPolygon></wp:{wrap}>"#,
+        );
+        assert_eq!(placed(&polygon)[0], (202, 96, 496));
+        assert_eq!(placed(&polygon.replace("bothSides", "left")), left_only);
+    }
 }
 
 #[test]
