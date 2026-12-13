@@ -10703,13 +10703,12 @@ impl CanvasApp {
             .collect()
     }
     fn table_hit(&self, x: i32, y: i32) -> Option<Affordance> {
-        self.grids().iter().find_map(|g| {
-            g.hit(
-                x,
-                y,
-                (self.vt.cell_w as f64 * 0.55 / self.projection().scale).ceil() as i32,
-            )
-        })
+        let scale = self.projection().scale;
+        let tx = (self.vt.cell_w as f64 * 0.55 / scale).ceil() as i32;
+        let ty = (self.vt.cell_h as f64 * 0.55 / scale).ceil() as i32;
+        self.grids()
+            .iter()
+            .find_map(|g| g.hit_with_y_tolerance(x, y, tx, ty))
     }
     fn capture(&mut self, drag: DirectDrag, m: MouseEvent) {
         self.direct = Some((drag, self.pointer(m)));
@@ -10810,15 +10809,26 @@ impl CanvasApp {
                 orig_row: r,
                 y_px,
             } => {
-                if let Some(&height) = self.doc.table(b).and_then(|t| t.row_hs.get(r)) {
-                    // A short row's text and border can occupy the same terminal cell.
-                    let half = self.vt.cell_h as f64 / (2. * view.scale);
-                    if self.format_painter.is_some()
-                        || (y != y_px && f64::from((y_px - height / 2 - y).abs()) <= half)
-                    {
-                        return false;
+                if let Some(table) = self.doc.table(b) {
+                    if let Some(&height) = table.row_hs.get(r) {
+                        // A short row's text above or below can occupy the same terminal cell.
+                        let half = self.vt.cell_h as f64 / (2. * view.scale);
+                        let near_above = (f64::from(y_px) - f64::from(height) * 0.5 - f64::from(y))
+                            .abs()
+                            <= half;
+                        let near_below = table
+                            .row_hs
+                            .get(r + 1..)
+                            .and_then(|rest| rest.iter().copied().find(|&h| h > 0))
+                            .is_some_and(|next_h| {
+                                (f64::from(y_px) + f64::from(next_h) * 0.5 - f64::from(y)).abs()
+                                    <= half
+                            });
+                        if self.format_painter.is_some() || near_above || near_below {
+                            return false;
+                        }
+                        self.capture(DirectDrag::Row(b, r, height), m);
                     }
-                    self.capture(DirectDrag::Row(b, r, height), m);
                 }
                 return true;
             }

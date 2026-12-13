@@ -172,6 +172,10 @@ fn rectangular_column_delete_and_row_drag_are_single_undo_steps() {
         assert_eq!(t.rows[0].cells[0].paras[0].text(), "beta");
         ctrl(&mut a, 'z');
         assert_eq!(a.doc.table(1).unwrap().col_ids.len(), 3);
+        // Zoom so the row border occupies its own terminal row across all OS font metrics.
+        a.set_zoom_mode(ZoomMode::Manual(200));
+        a.paint();
+        let grid = a.doc.table(1).unwrap().geometry(1);
         let at = a.vt.doc_to_cell(x, grid.rows[0].2).unwrap();
         let to = (at.0, at.1 + 2);
         let before = a.docx().source_bytes().to_vec();
