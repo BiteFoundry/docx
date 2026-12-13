@@ -29,15 +29,15 @@ path = "src/main.rs"
 anyhow = "1"
 arboard = { version = "3.6", default-features = false }
 axum = "0.8"
-bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.11.0", features = ["serde", "tui"] }
-bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.0" }
-bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.0", default-features = false }
-bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.0", default-features = false, features = ["cli", "desktop"] }
-bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.0", features = ["mcp"] }
-bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.0", features = ["bundled"] }
-bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.0" }
-bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.0" }
-bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.0" }
+bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.12.0", features = ["serde", "tui"] }
+bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.1" }
+bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.1", default-features = false }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.1", default-features = false, features = ["cli", "desktop"] }
+bitefoundry-serve = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.1", features = ["mcp"] }
+bitefoundry-sqlite = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.1", features = ["bundled"] }
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.1" }
+bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.1" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.12.1" }
 clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.19"
 crossterm = "0.29"
