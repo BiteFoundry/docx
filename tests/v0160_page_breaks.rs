@@ -127,20 +127,32 @@ fn fractional_line_boxes_determine_the_last_line_on_a4() {
             .with_face_data(glyph.font_id, |data, index| {
                 let face = FontRef::from_index(data, index).unwrap();
                 let scale =
-                    f64::from(size) * 2. / 3. / f64::from(face.head().unwrap().units_per_em());
+                    (size as f32 * 2. / 3.) / f32::from(face.head().unwrap().units_per_em());
                 let hhea = face.hhea().unwrap();
-                let advance = f64::from(hhea.ascender().to_i16())
-                    - f64::from(hhea.descender().to_i16())
-                    + f64::from(hhea.line_gap().to_i16());
+                let advance = f32::from(hhea.ascender().to_i16())
+                    - f32::from(hhea.descender().to_i16())
+                    + f32::from(hhea.line_gap().to_i16());
                 let Ok(os) = face.os2() else {
-                    return advance * scale;
+                    return f64::from(advance * scale);
                 };
-                let win = f64::from(os.us_win_ascent()) + f64::from(os.us_win_descent());
-                if korean && os.ul_code_page_range_1().unwrap_or(0) & (1 << 19) != 0 {
-                    1.3 * win * scale
+                let win = f32::from(os.us_win_ascent()) + f32::from(os.us_win_descent());
+                let is_korean_face = db.face(glyph.font_id).is_some_and(|info| {
+                    info.families.iter().any(|(name, _)| {
+                        matches!(
+                            name.as_str(),
+                            "Malgun Gothic" | "Batang" | "Gulim" | "맑은 고딕" | "바탕" | "굴림"
+                        )
+                    })
+                });
+                let line = if korean
+                    && is_korean_face
+                    && os.ul_code_page_range_1().unwrap_or(0) & (1 << 19) != 0
+                {
+                    1.3 * (win * scale)
                 } else {
-                    win.max(advance) * scale
-                }
+                    (win * scale).max(advance * scale)
+                };
+                f64::from(line)
             })
             .unwrap();
         let capacity = (body / h).floor() as usize;

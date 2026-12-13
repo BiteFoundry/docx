@@ -678,7 +678,8 @@ impl Bar<'_, '_> {
             let bw = self.badge_width(code);
             let left = (x + (w - bw) / 2.)
                 .min(self.ctx.surf.width() as f32 - bw)
-                .max(0.);
+                .max(0.)
+                .round();
             let bh = (size * 1.35).min(h);
             let b = if r.height == 1 {
                 // There is no room below the glyphs. Cover the label for this badge.
@@ -696,7 +697,7 @@ impl Bar<'_, '_> {
             if cmd == tips.focused {
                 self.ctx
                     .surf
-                    .stroke_rounded_rect(inset(b, 0.5, 0.5), 3., 1., p.accent);
+                    .stroke_rounded_rect(inset(b, 0.6, 0.6), 2.4, 1., p.accent);
             }
             self.badge_text(b, code, [255; 4]);
         }
@@ -1070,7 +1071,17 @@ fn bar_fonts_and_keytips_keep_their_size_on_narrow_hits() {
             .filter(|(_, c)| **c == [22, 31, 48, 255])
             .map(|(i, _)| i % 120);
         assert!((xs.clone().max().unwrap() - xs.min().unwrap()) as f32 >= width);
-        assert!(pixels[safe as usize * 120..].iter().all(|c| *c == [0; 4]));
+        assert!(
+            pixels[safe as usize * 120..].iter().all(|c| *c == [0; 4]),
+            "cell={cell:?} safe={safe} width={width} bad={:?}",
+            pixels[safe as usize * 120..]
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c != [0; 4])
+                .take(8)
+                .map(|(i, c)| (i % 120, safe as usize + i / 120, *c))
+                .collect::<Vec<_>>()
+        );
     }
     assert_eq!(BarFonts::new((10, 20), 18).primary, 15.);
 }
