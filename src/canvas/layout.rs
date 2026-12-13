@@ -1930,6 +1930,7 @@ impl ParaBlock {
 
     /// The point of the editor's own layout that shows the text drawn at `(x, y)`.
     fn editor_point(&self, x: i32, y: i32) -> (i32, i32) {
+        let y = y.max(0);
         self.editor.with_buffer(|b| {
             let Some(m) = self.shown_markup() else {
                 return hit_point(b, x, y);
