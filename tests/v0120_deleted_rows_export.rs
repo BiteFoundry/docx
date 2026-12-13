@@ -538,11 +538,11 @@ fn a_table_with_every_row_deleted_takes_no_room_and_keeps_the_page_of_the_headin
     let body = |table: &str| heading(1, "Intro") + &para("Text") + table + &heading(1, "After");
     // A heading in the table is still listed, on the page of what follows the table.
     let inside = cell("", &heading(1, "Inside")) + &cell("", &para("gone"));
-    let deleted: String = (0..45).map(|_| row(DEL, &["ZAP", "gone"])).collect();
+    let deleted: String = (0..70).map(|_| row(DEL, &["ZAP", "gone"])).collect();
     let deleted = format!("<w:tr><w:trPr>{DEL}</w:trPr>{inside}</w:tr>{deleted}");
     let with = doc(dir.path(), "with.docx", &body(&table(&deleted)));
     let without = doc(dir.path(), "without.docx", &body(""));
-    let live = doc(dir.path(), "live.docx", &body(&table(&rows(1, 45))));
+    let live = doc(dir.path(), "live.docx", &body(&table(&rows(1, 70))));
 
     let none = prints_as_accepted(&with, &without);
     assert_eq!(none.pages.len(), 1);
