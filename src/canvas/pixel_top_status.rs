@@ -7,7 +7,7 @@ use super::{
     dialog::Editor,
     layout::{parse_hex_color, MarkupView, HIGHLIGHTS},
     pixel_icons::{draw_icon, IconId as Icon},
-    pixel_ui::{cell_pixels, DrawCtx, PixelHitCollector, PxRect, Rgba},
+    pixel_ui::{cell_pixels, ui_font_px, DrawCtx, PixelHitCollector, PxRect, Rgba, UiFontRole},
     ribbon::{
         hover_command, tab_commands, tab_label, RibbonSnapshot, RibbonState, TriState, PRIMARY,
     },
@@ -97,6 +97,23 @@ fn sans() -> Attrs<'static> {
     Attrs::new().family(Family::SansSerif)
 }
 
+struct BarFonts {
+    primary: f32,
+    secondary: f32,
+    badge: f32,
+}
+
+impl BarFonts {
+    fn new(cell: (u16, u16), safe_height: u32) -> Self {
+        let px = |role| ui_font_px(cell, role, safe_height as i32) as f32;
+        Self {
+            primary: px(UiFontRole::Primary),
+            secondary: px(UiFontRole::Secondary),
+            badge: px(UiFontRole::ScaleBadge),
+        }
+    }
+}
+
 struct Bar<'a, 'b> {
     ctx: &'a mut DrawCtx<'b>,
     hits: PixelHitCollector<'a>,
@@ -105,6 +122,7 @@ struct Bar<'a, 'b> {
     origin: Rect,
     cell: (u16, u16),
     safe: f32,
+    font: BarFonts,
     labels: &'a mut Vec<String>,
     active: &'a mut Vec<Hit>,
 }
@@ -118,10 +136,6 @@ impl Bar<'_, '_> {
 
     fn scale(&self) -> f32 {
         (self.cell.1 as f32 / 18.).min(self.cell.0 as f32 / 8.)
-    }
-
-    fn font(&self) -> f32 {
-        (13. * self.scale()).min(self.px(self.hits.area)[3] * 0.78)
     }
 
     fn pill(&self, r: Rect) -> PxRect {
@@ -145,7 +159,17 @@ impl Bar<'_, '_> {
     }
 
     fn measure(&mut self, text: &str) -> f32 {
-        self.ctx.measure_text(text, self.font(), sans())
+        self.ctx.measure_text(text, self.font.primary, sans())
+    }
+
+    fn badge_width(&mut self, code: &str) -> f32 {
+        self.ctx.measure_text(code, self.font.badge, sans()) + 6.
+    }
+
+    fn badge_text(&mut self, rect: PxRect, code: &str, ink: Rgba) {
+        self.ctx
+            .draw_text(code, inset(rect, 2.5, 0.), self.font.badge, ink, sans());
+        self.labels.push(code.to_owned());
     }
 
     fn columns(&mut self, text: &str) -> u16 {
@@ -188,7 +212,7 @@ impl Bar<'_, '_> {
         self.ctx.draw_text(
             &label,
             [x + offset, y, w - offset, h],
-            self.font(),
+            self.font.primary,
             color,
             sans(),
         );
@@ -255,9 +279,9 @@ impl Bar<'_, '_> {
         self.hits.register(row.x, row.right(), Hit::Title);
         let [left, y, w, h] = self.px(row);
         let unit = (16. * self.scale()).min(h).min(w / 2.);
-        let lock = s.lock_badge.as_deref();
-        let badge = lock.map_or(0., |label| {
-            let width = self.measure(label) + unit + 4.;
+        let lock = s.lock_badge.as_deref().map(sanitize_terminal_inline);
+        let badge = lock.as_deref().map_or(0., |label| {
+            let width = self.ctx.measure_text(label, self.font.secondary, sans()) + unit + 4.;
             if width + unit * 5. <= w {
                 width
             } else {
@@ -278,7 +302,14 @@ impl Bar<'_, '_> {
         if let Some(text) = lock {
             self.icon([x + unit, y, unit, h], Icon::Lock, p.muted);
             if badge > unit {
-                self.text([x + 2. * unit, y, badge - unit, h], text, p.muted, false);
+                self.ctx.draw_text(
+                    &text,
+                    [x + 2. * unit, y, badge - unit, h],
+                    self.font.secondary,
+                    p.muted,
+                    sans(),
+                );
+                self.labels.push(text.into_owned());
             }
         }
         self.text(
@@ -311,8 +342,13 @@ impl Bar<'_, '_> {
         let d = (16. * self.scale()).min(h - 2.);
         let mark = [x + 4., y + (h - d) / 2., d, d];
         self.ctx.surf.fill_rounded_rect(mark, 3., p.badge_blue);
-        self.ctx
-            .draw_text("D", inset(mark, d * 0.16, 0.), d * 0.75, [255; 4], sans());
+        self.ctx.draw_text(
+            "D",
+            inset(mark, d * 0.16, 0.),
+            self.font.badge,
+            [255; 4],
+            sans(),
+        );
         self.text([x + d + 4., y, w - d - 18., h], "File", p.ink, true);
         self.icon([x + w - 15., y, 12., h], Icon::ChevronDown, p.muted);
 
@@ -381,7 +417,7 @@ impl Bar<'_, '_> {
             if commands {
                 let d = (22. * self.scale()).min(w / 2.);
                 self.icon([x + 2., y, d, h], icon, ink);
-                let key = (self.measure("F9") + 6.).min(w - d - 4.);
+                let key = self.badge_width("F9");
                 let badge = [x + w - key - 2., y + 1., key, h - 2.];
                 self.ctx.surf.fill_rounded_rect(badge, 3., p.chrome_bar);
                 if full {
@@ -392,7 +428,7 @@ impl Bar<'_, '_> {
                         true,
                     );
                 }
-                self.text(badge, "F9", p.ink_soft, true);
+                self.badge_text(badge, "F9", p.ink_soft);
             } else {
                 self.icon([x, y, w, h], icon, ink);
             }
@@ -633,14 +669,16 @@ impl Bar<'_, '_> {
             badges.push((*r, tips.focused, self.snapshot.meta(tips.focused).code));
         }
         let p = self.ctx.palette;
+        let size = self.font.badge;
         for (r, cmd, code) in badges {
             let [x, y, w, h] = self.px(r);
-            let size = (10. * self.scale()).min(h * 0.70).min((w - 2.) / 2.2);
-            if size <= 0. {
+            if size <= 0. || h <= 0. {
                 continue;
             }
-            let tw = self.ctx.measure_text(code, size, sans());
-            let bw = (tw + 6.).min(w);
+            let bw = self.badge_width(code);
+            let left = (x + (w - bw) / 2.)
+                .min(self.ctx.surf.width() as f32 - bw)
+                .max(0.);
             let bh = (size * 1.35).min(h);
             let b = if r.height == 1 {
                 // There is no room below the glyphs. Cover the label for this badge.
@@ -650,9 +688,9 @@ impl Bar<'_, '_> {
                     p.chrome_bar
                 };
                 self.ctx.surf.fill_rect([x, y, w, h - 1.], background);
-                [x + (w - bw) / 2., y + (h - bh) / 2., bw, bh]
+                [left, y + (h - bh) / 2., bw, bh]
             } else {
-                [x + (w - bw) / 2., y + h - bh, bw, bh]
+                [left, y + h - bh, bw, bh]
             };
             self.ctx.surf.fill_rounded_rect(b, 3., [22, 31, 48, 255]);
             if cmd == tips.focused {
@@ -660,14 +698,7 @@ impl Bar<'_, '_> {
                     .surf
                     .stroke_rounded_rect(inset(b, 0.5, 0.5), 3., 1., p.accent);
             }
-            self.ctx.draw_text(
-                code,
-                inset(b, ((bw - tw - 1.) / 2.).max(0.), 0.),
-                size,
-                [255; 4],
-                sans(),
-            );
-            self.labels.push(code.to_owned());
+            self.badge_text(b, code, [255; 4]);
         }
     }
 }
@@ -726,6 +757,7 @@ pub fn paint_top(
         origin: area,
         cell: input.cell,
         safe: input.safe_height as f32,
+        font: BarFonts::new(input.cell, input.safe_height),
         labels: &mut result.visible_labels,
         active: &mut result.active,
     };
@@ -920,13 +952,23 @@ impl Bar<'_, '_> {
         let label = take(&mut row, cols.min(self.hits.area.width / 2));
         self.text(self.px(label), prompt.label, p.accent, true);
         take_end(&mut row, 1);
-        let cell = (
-            self.cell.0,
-            self.cell.1.min((self.safe / f32::from(row.height)) as u16),
+        let surf = &mut self.ctx.surf;
+        if self.safe < surf.height() as f32 {
+            surf.set_tail_bands(vec![(
+                0,
+                surf.width() as i32,
+                self.safe as i32,
+                surf.height() as i32,
+            )]);
+        }
+        let cursor = self.ctx.input_strip(
+            prompt.editor,
+            prompt.text,
+            row,
+            self.origin,
+            self.cell,
+            true,
         );
-        let cursor = self
-            .ctx
-            .input_strip(prompt.editor, prompt.text, row, self.origin, cell, true);
         let prefix = &prompt.text[..prompt.text.floor_char_boundary(prompt.editor.caret)];
         let skip = prefix
             .width()
@@ -956,6 +998,7 @@ pub fn paint_status(
         origin: area,
         cell: input.cell,
         safe: input.safe_height as f32,
+        font: BarFonts::new(input.cell, input.safe_height),
         labels: &mut result.visible_labels,
         active: &mut result.active,
     };
@@ -968,4 +1011,66 @@ pub fn paint_status(
             bar.status(input.alert.or(input.snapshot.status_notice.as_deref()));
     }
     result
+}
+
+#[test]
+fn bar_fonts_and_keytips_keep_their_size_on_narrow_hits() {
+    use super::pixel_ui::{PixelSurface, StudioPalette};
+    use cosmic_text::{FontSystem, SwashCache};
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    let snapshot = RibbonSnapshot::default();
+    let mut state = RibbonState::default();
+    state.handle_keytip(KeyEvent::from(KeyCode::F(12)), &snapshot);
+    let mut fonts = FontSystem::new();
+    for (cell, primary, badge) in [((10, 20), 16., 12.), ((15, 30), 24., 18.)] {
+        let area = Rect::new(0, 0, 8, 2);
+        let mut pixels = vec![[0; 4]; 120 * 60];
+        let mut surf = PixelSurface::new(pixels.as_flattened_mut(), 120, 60);
+        let mut ctx = DrawCtx {
+            surf: &mut surf,
+            palette: &StudioPalette::LIGHT,
+            fonts: &mut fonts,
+            swash: &mut SwashCache::new(),
+        };
+        let mut hits = HitMap::new();
+        hits.push(Rect::new(3, 1, 1, 1), Hit::Tab(Tab::Home));
+        let safe = if cell.1 == 20 { 36 } else { 60 };
+        let mut bar = Bar {
+            ctx: &mut ctx,
+            hits: PixelHitCollector {
+                area,
+                hits: &mut hits,
+            },
+            snapshot: &snapshot,
+            hover: None,
+            origin: area,
+            cell,
+            safe: safe as f32,
+            font: BarFonts::new(cell, safe),
+            labels: &mut vec![],
+            active: &mut vec![],
+        };
+        for row in area.rows() {
+            bar.text(bar.px(row), "A", [255; 4], false);
+        }
+        let width = bar.ctx.measure_text("Q02", badge, sans());
+        bar.keytips(&state, 0);
+        let sizes = ctx
+            .swash
+            .image_cache
+            .keys()
+            .map(|k| f32::from_bits(k.font_size_bits))
+            .collect::<Vec<_>>();
+        assert!(sizes.contains(&primary) && sizes.contains(&badge));
+        assert!(sizes.iter().all(|px| [primary, badge].contains(px)));
+        let xs = pixels
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == [22, 31, 48, 255])
+            .map(|(i, _)| i % 120);
+        assert!((xs.clone().max().unwrap() - xs.min().unwrap()) as f32 >= width);
+        assert!(pixels[safe as usize * 120..].iter().all(|c| *c == [0; 4]));
+    }
+    assert_eq!(BarFonts::new((10, 20), 18).primary, 15.);
 }

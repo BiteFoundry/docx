@@ -5,7 +5,10 @@ use super::{
     dialog::Editor,
     picker::FileEntry,
     pixel_icons::{draw_icon, IconId},
-    pixel_ui::{cell_pixels, DrawCtx, PixelHitCollector, PixelOverlayRect, PxRect, Rgba},
+    pixel_ui::{
+        cell_pixels, ui_font_px, DrawCtx, PixelHitCollector, PixelOverlayRect, PxRect, Rgba,
+        UiFontRole,
+    },
     rail::DrawerView,
     ribbon::{hover_command, RibbonSnapshot},
     ruler::{RulerHits, RulerMarker, RulerSnapshot},
@@ -29,8 +32,12 @@ fn inset([x, y, w, h]: PxRect, dx: f32, dy: f32) -> PxRect {
     [x + dx, y + dy, w - 2. * dx, h - 2. * dy]
 }
 
+fn semibold() -> Attrs<'static> {
+    Attrs::new().weight(Weight::SEMIBOLD)
+}
+
 fn centered(ctx: &mut DrawCtx<'_>, text: &str, [x, y, w, h]: PxRect, px: f32, color: Rgba) {
-    let attrs = Attrs::new().weight(Weight::SEMIBOLD);
+    let attrs = semibold();
     let width = ctx.measure_text(text, px, attrs.clone());
     let dx = ((w - width) * 0.5).max(0.);
     ctx.draw_text(text, [x + dx, y, w - dx, h], px, color, attrs);
@@ -76,6 +83,7 @@ pub fn paint_pixel_ruler(
     let p = ctx.palette;
     let s = scale(input.cell);
     let h = input.safe_height as f32;
+    let number = ui_font_px(input.cell, UiFontRole::ScaleBadge, input.safe_height as i32) as f32;
     let snap = input.snapshot;
     ctx.surf.clear(p.ruler_bg);
     let mut collector = PixelHitCollector { area, hits };
@@ -110,7 +118,7 @@ pub fn paint_pixel_ruler(
                 p.surface_elevated
             },
         );
-        centered(ctx, label, button, (10. * s).min(w * 0.52), p.accent);
+        centered(ctx, label, button, number, p.accent);
     }
     let track = collector.register(
         area.x.saturating_add(5),
@@ -139,8 +147,10 @@ pub fn paint_pixel_ruler(
     let pitch = (step * input.view.scale) as f32;
     let first = ((start - left) / pitch).ceil().max(0.) as i32;
     let last = ((right - left) / pitch).floor() as i32;
-    let number = (9. * s).min(h * 0.58);
-    let stride = (number * 1.8 / (pitch * major as f32)).ceil().max(1.) as i32;
+    let label_w = ctx.measure_text(&(last / major).to_string(), number, semibold());
+    let spacing = (label_w + 4. * s).max(number * 1.8);
+    let stride = (spacing / (pitch * major as f32)).ceil().max(1.) as i32;
+    let label_h = (h * 0.6).max(number).min(h - 1.);
     for i in first..=last {
         let x = (left + i as f32 * pitch).round();
         let length = if i % major == 0 {
@@ -150,14 +160,14 @@ pub fn paint_pixel_ruler(
         } else {
             0.14
         };
-        let len = (h * length).round();
+        let len = (h * length).round().min(h - 1. - label_h);
         ctx.surf.fill_rect([x, h - 1. - len, 1., len], p.ruler_tick);
         if i % major == 0 && (i / major) % stride == 0 {
-            let half = number.min(x - start).min(end - x);
+            let half = (spacing / 2.).min(x - start).min(end - x);
             centered(
                 ctx,
                 &(i / major).to_string(),
-                [x - half, 0., half * 2., h * 0.6],
+                [x - half, 0., half * 2., label_h],
                 number,
                 p.ruler_num,
             );
@@ -244,8 +254,8 @@ pub fn paint_pixel_ruler(
             _ => doc_x - snap.text_left_doc_x,
         } / (step * f64::from(major));
         let text = format!("{value:.2} {unit}");
-        let px = (11. * s).min(h * 0.7);
-        let width = (ctx.measure_text(&text, px, Attrs::new()) + 14. * s).min(w);
+        let px = ui_font_px(input.cell, UiFontRole::Secondary, input.safe_height as i32) as f32;
+        let width = (ctx.measure_text(&text, px, semibold()) + 14. * s).min(w);
         let x = drag.screen_x as f32;
         let side = if x + cw * 2. + width <= end {
             x + cw * 2.
@@ -330,6 +340,7 @@ pub struct RailTooltipSpec {
     pub label: String,
     card: PxRect,
     scale: f32,
+    font: f32,
 }
 
 /// Include the shadow's 6px horizontal spread and 10px bottom reach.
@@ -378,6 +389,7 @@ pub fn paint_pixel_rail(
         1
     };
     let mut tooltip = None;
+    let px = ui_font_px(input.cell, UiFontRole::ScaleBadge, input.cell.1.into()) as f32;
     for (i, (item, icon, count)) in items.into_iter().enumerate() {
         let row = if item == RailItem::Stats {
             rail.bottom() - rows
@@ -425,13 +437,15 @@ pub fn paint_pixel_rail(
                 p.badge_amber
             };
             let label = count.to_string();
-            let r = (7. * s).min(height / 2. - 1.);
-            let x = w - r - 2.;
-            let y = y + r + 1.;
-            ctx.surf.fill_circle(x, y, r + 1., p.chrome_rail);
-            ctx.surf.fill_circle(x, y, r, badge);
-            let px = (9. * s).min(2.8 * r / label.len() as f32);
-            centered(ctx, &label, [x - r, y - r, 2. * r, 2. * r], px, [255; 4]);
+            let r = (7. * s).max(px * 0.6).min(height / 2. - 1.);
+            let width = (ctx.measure_text(&label, px, semibold()) + 6.)
+                .max(2. * r)
+                .min(w - 3.);
+            let pill = [w - width - 2., y + 1., width, 2. * r];
+            ctx.surf
+                .fill_rounded_rect(inset(pill, -1., -1.), r + 1., p.chrome_rail);
+            ctx.surf.fill_rounded_rect(pill, r, badge);
+            centered(ctx, &label, pill, px, [255; 4]);
         }
         if hover && input.layout.drawer.is_empty() {
             let meta = snap.meta(hover_command(&hit).unwrap());
@@ -440,7 +454,8 @@ pub fn paint_pixel_rail(
             } else {
                 format!("{} ({})", meta.label, meta.shortcut)
             };
-            let width = ctx.measure_text(&label, 11. * s, Attrs::new()) + 20. * s;
+            let font = ui_font_px(input.cell, UiFontRole::Secondary, input.cell.1.into()) as f32;
+            let width = ctx.measure_text(&label, font, Attrs::new()) + 20. * s;
             let cols = (width / f32::from(input.cell.0)).ceil() as u16;
             let space = Rect::new(rail.right(), row, input.layout.doc.width, rows);
             let card = PixelOverlayRect::place(space, Rect::new(space.x, row, 0, 0), cols, rows);
@@ -452,6 +467,7 @@ pub fn paint_pixel_rail(
                 label,
                 card: [x + 3. * s, top + (height - bh) / 2., width - 3. * s, bh],
                 scale: s,
+                font,
             });
         }
         hits.push(rect, hit);
@@ -467,7 +483,7 @@ pub fn paint_rail_tooltip(ctx: &mut DrawCtx<'_>, spec: &RailTooltipSpec) {
     ctx.draw_text(
         &spec.label,
         inset(spec.card, 8. * s, 0.),
-        11. * s,
+        spec.font,
         ctx.palette.chrome_bg,
         Attrs::new(),
     );
@@ -557,7 +573,14 @@ impl DrawerPaintInput<'_> {
         Some(cursor)
     }
 
-    fn action(&self, ctx: &mut DrawCtx<'_>, hits: &mut HitMap<ChromeHit>, rect: Rect, label: &str) {
+    fn action(
+        &self,
+        ctx: &mut DrawCtx<'_>,
+        hits: &mut HitMap<ChromeHit>,
+        rect: Rect,
+        label: &str,
+        font: f32,
+    ) {
         let hit = ChromeHit::DrawerAction(label.into());
         let s = scale(self.cell);
         let p = ctx.palette;
@@ -568,13 +591,7 @@ impl DrawerPaintInput<'_> {
             p.accent_soft
         };
         ctx.surf.fill_rounded_rect(chip, 5. * s, color);
-        centered(
-            ctx,
-            &sanitize_terminal_inline(label),
-            chip,
-            11. * s,
-            p.accent,
-        );
+        centered(ctx, &sanitize_terminal_inline(label), chip, font, p.accent);
         hits.push(rect, hit);
     }
 }
@@ -590,6 +607,8 @@ pub fn paint_pixel_drawer(
     let p = ctx.palette;
     let s = scale(input.cell);
     let mut inner = l.drawer;
+    let primary = ui_font_px(input.cell, UiFontRole::Primary, input.cell.1.into()) as f32;
+    let secondary = ui_font_px(input.cell, UiFontRole::Secondary, input.cell.1.into()) as f32;
     if inner.is_empty() {
         return result;
     }
@@ -620,7 +639,7 @@ pub fn paint_pixel_drawer(
     ctx.draw_text(
         &sanitize_terminal_inline(view.title),
         inset(input.pixels(header), 6. * s, 0.),
-        13. * s,
+        primary,
         p.ink,
         Attrs::new().weight(Weight::BOLD),
     );
@@ -659,6 +678,7 @@ pub fn paint_pixel_drawer(
             hits,
             Rect::new(remaining.x, remaining.y, width, 1),
             label,
+            secondary,
         );
         remaining.x += width;
         remaining.width -= width;
@@ -673,12 +693,12 @@ pub fn paint_pixel_drawer(
             ctx,
             &sanitize_terminal_inline(view.empty_message),
             card,
-            11. * s,
+            secondary,
             p.muted,
         );
         if let Some(label) = view.empty_action {
             if let Some(row) = rows.nth(1) {
-                input.action(ctx, hits, row, label);
+                input.action(ctx, hits, row, label, secondary);
             }
         }
         return result;
@@ -720,7 +740,7 @@ pub fn paint_pixel_drawer(
         ctx.draw_text(
             &label,
             [x, y, w, line],
-            12. * s,
+            primary,
             if selected { p.accent } else { p.ink_soft },
             Attrs::new(),
         );
@@ -734,7 +754,7 @@ pub fn paint_pixel_drawer(
                 ctx.draw_text(
                     &sanitize_terminal_inline(&detail),
                     [x, y + line, w, line],
-                    10. * s,
+                    secondary,
                     p.muted,
                     Attrs::new(),
                 );
@@ -787,5 +807,51 @@ pub fn paint_overlay_scrollbars(ctx: &mut DrawCtx<'_>, input: OverlayScrollInput
             gutter * 0.25,
             color(ChromeHit::HScroll),
         );
+    }
+}
+
+#[test]
+fn three_digit_rail_badge_widens_to_fit_semibold_text() {
+    use super::pixel_ui::{PixelSurface, StudioPalette};
+    use cosmic_text::{FontSystem, SwashCache};
+
+    let layout = CanvasLayoutRects::compute_pixel(80, 24, true, true, false, None);
+    let snapshot = RibbonSnapshot {
+        unread_comments: 128,
+        ..Default::default()
+    };
+    let mut fonts = FontSystem::new();
+    for (cell, px) in [((10, 20), 12.), ((15, 30), 18.)] {
+        let w = usize::from(layout.rail.width * cell.0);
+        let h = u32::from(layout.rail.height * cell.1);
+        let mut pixels = vec![[0; 4]; w * h as usize];
+        let mut surf = PixelSurface::new(pixels.as_flattened_mut(), w as u32, h);
+        let mut ctx = DrawCtx {
+            surf: &mut surf,
+            palette: &StudioPalette::LIGHT,
+            fonts: &mut fonts,
+            swash: &mut SwashCache::new(),
+        };
+        let width = ctx.measure_text("128", px, semibold());
+        paint_pixel_rail(
+            &mut ctx,
+            RailInput {
+                layout: &layout,
+                cell,
+                safe_height: h,
+                snapshot: &snapshot,
+                hover: None,
+            },
+            &mut HitMap::new(),
+        );
+        let cache = &ctx.swash.image_cache;
+        assert!(!cache.is_empty());
+        assert!(cache.keys().all(|k| f32::from_bits(k.font_size_bits) == px));
+        let xs = pixels
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == StudioPalette::LIGHT.badge_blue)
+            .map(|(i, _)| i % w);
+        assert!((xs.clone().max().unwrap() - xs.min().unwrap()) as f32 >= width);
     }
 }
