@@ -1068,12 +1068,25 @@ impl TableGeometry {
     /// Strips select rows/columns. The next band outside them holds insert
     /// chips. The whole intervening strip retains the nearest boundary.
     pub fn hit(&self, x: i32, y: i32, tolerance: i32) -> Option<TableAffordance> {
+        self.hit_with_y_tolerance(x, y, tolerance, tolerance)
+    }
+
+    /// Same as [`Self::hit`], using separate horizontal and vertical snap tolerances
+    /// so tall terminal cells do not leave vertical dead zones around row borders.
+    pub fn hit_with_y_tolerance(
+        &self,
+        x: i32,
+        y: i32,
+        tol_x: i32,
+        tol_y: i32,
+    ) -> Option<TableAffordance> {
         use TableAffordance::*;
         let block_idx = self.block_idx;
         let (left, right) = (*self.edges.first()?, *self.edges.last()?);
         let (top, bottom) = (self.rows.first()?.1, self.rows.last()?.2);
-        let t = tolerance.max(1);
-        if x < left - t * 4 || x > right + t || y < top - t * 4 || y > bottom + t {
+        let t = tol_x.max(1);
+        let ty = tol_y.max(1);
+        if x < left - t * 4 || x > right + t || y < top - t * 4 || y > bottom + ty {
             return None;
         }
         let edge = self
@@ -1123,7 +1136,7 @@ impl TableGeometry {
                 x_px: *edge.1,
             });
         }
-        ((y - end).abs() <= t).then_some(RowBorder {
+        ((y - end).abs() <= ty).then_some(RowBorder {
             block_idx,
             orig_row,
             y_px: end,
