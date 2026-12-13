@@ -422,7 +422,7 @@ fn a_tall_first_page_letterhead_table_takes_room_on_its_own_page_alone() {
     let row = |i: usize| cell(None, &para(&run(&format!("row {i}")))) + &cell(None, &para(""));
     let rows: Vec<String> = (0..8).map(row).collect();
     let headers = [table(&rows) + &para(""), para(&run("short"))];
-    let lines: String = (0..120).map(|i| para(&run(&format!("line {i}")))).collect();
+    let lines: String = (0..180).map(|i| para(&run(&format!("line {i}")))).collect();
     let slots = refs(&[("first", 10), ("default", 11)]);
     let body = format!("{lines}<w:sectPr>{slots}<w:titlePg/>{A4}</w:sectPr>");
     let layout = paged(&open(&package(&body, &headers)));

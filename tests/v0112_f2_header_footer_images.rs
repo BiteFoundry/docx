@@ -377,7 +377,7 @@ fn a_tall_first_page_header_takes_room_on_its_own_page_alone() {
             ),
         ),
     ];
-    let lines: String = (0..150).map(|i| para(&run(&format!("line {i}")))).collect();
+    let lines: String = (0..200).map(|i| para(&run(&format!("line {i}")))).collect();
     let slots = refs(&[
         ("header", "first", 10),
         ("header", "even", 11),
