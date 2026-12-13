@@ -51,7 +51,7 @@ fn parse_choice<T: DeserializeOwned>(raw: &str) -> Result<T, serde_json::Error> 
 pub(crate) fn json_arg(raw: &str) -> Result<String> {
     let text = match raw.strip_prefix('@') {
         _ if raw == "-" => std::io::read_to_string(std::io::stdin()).context("cannot read stdin"),
-        Some(path) => std::fs::read_to_string(path).with_context(|| format!("cannot read {path}")),
+        Some(path) => ops::read_text(Path::new(path)),
         None => Ok(raw.to_string()),
     }?;
     Ok(text.trim_start_matches('\u{feff}').to_string())
@@ -74,10 +74,14 @@ fn parse_tab(raw: &str) -> Result<TabStop> {
     let mm: f32 = pos
         .parse()
         .with_context(|| format!("tab position {pos:?} is not a number of millimetres"))?;
+    let twips = (mm * 1440.0 / 25.4).round();
+    if !mm.is_finite() || mm < 0.0 || twips >= i32::MAX as f32 {
+        bail!("invalid tab position {pos:?}");
+    }
     let align = parts.next().context("expected POS_MM:ALIGN[:LEADER]")?;
     let leader = parts.next().map(parse_choice::<TabLeader>).transpose();
     Ok(TabStop {
-        pos_twips: (mm * 1440.0 / 25.4).round() as i32,
+        pos_twips: twips as i32,
         align: parse_choice::<TabAlign>(align)
             .context("tab alignment is left, center, right, decimal or clear")?,
         leader: leader
@@ -3229,9 +3233,12 @@ fn watermark(args: WatermarkArgs) -> Result<()> {
 }
 
 fn columns(args: ColumnsArgs) -> Result<()> {
-    let twips = |mm: f32| match mm.is_finite() && mm >= 0.0 {
-        true => Ok((mm * 1440.0 / 25.4).round() as u32),
-        false => bail!("{mm} mm is not a length"),
+    let twips = |mm: f32| -> Result<u32> {
+        let value = (mm * 1440.0 / 25.4).round();
+        if !mm.is_finite() || mm < 0.0 || value >= u32::MAX as f32 {
+            bail!("{mm} mm is not a length")
+        }
+        Ok(value as u32)
     };
     let widths = args.widths_mm.iter().map(|&mm| twips(mm));
     let widths = widths.collect::<Result<Vec<u32>>>()?;
@@ -3508,7 +3515,10 @@ fn print_comments(file: &Path, json: bool) -> Result<()> {
             line.push_str(&format!("\treply-to:#{}", clean(parent)));
         }
         if let Some(quoted) = &c.quoted_text {
-            let flat = quoted.split_whitespace().collect::<Vec<_>>().join(" ");
+            let flat = clean(quoted)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             let mut snippet: String = flat.chars().take(40).collect();
             if flat.chars().count() > 40 {
                 snippet = flat.chars().take(39).chain(['…']).collect();

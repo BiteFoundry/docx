@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use bitefoundry_docx::{
     BorderSpec, CellBorders, DocxDocument, NoteKind, RowHeightRule, StyledRunInput, WatermarkSpec,
 };
@@ -29,7 +29,7 @@ use krilla::text::{Font as KrillaFont, GlyphId, KrillaGlyph, Tag};
 use krilla::{Data, Document};
 use serde::Serialize;
 
-use crate::canvas::image::ImageItem;
+use crate::canvas::image::{validate_dimensions, validate_image_header, ImageItem};
 use crate::canvas::layout::{
     decorations, glyph_highlight, glyph_shading, line_bytes, line_offset, run_leaders, visual_runs,
     watermark_buffer, BoxPaint, CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind,
@@ -258,27 +258,23 @@ pub fn krilla_image(
     rgba: Option<(&[u8], u32, u32)>,
 ) -> Result<KrillaImage> {
     if let Some((bytes, ext)) = raw {
-        let data = Data::from(bytes.to_vec());
-        match ext {
-            "png" => {
-                if let Ok(img) = KrillaImage::from_png(data, true) {
-                    return Ok(img);
-                }
+        let (w, h) = validate_image_header(bytes)?;
+        if matches!(ext, "jpg" | "jpeg") {
+            if let Ok(img) = KrillaImage::from_jpeg(Data::from(bytes.to_vec()), true) {
+                return Ok(img);
             }
-            "jpg" | "jpeg" => {
-                if let Ok(img) = KrillaImage::from_jpeg(data, true) {
-                    return Ok(img);
-                }
-            }
-            "webp" => {
-                if let Ok(img) = KrillaImage::from_webp(data, true) {
-                    return Ok(img);
-                }
-            }
-            _ => {}
+        }
+        if rgba.is_none() {
+            let pixels = crate::canvas::image::decode_validated(bytes)?;
+            return Ok(KrillaImage::from_rgba8(pixels.into_raw(), w, h));
         }
     }
     if let Some((pixels, w, h)) = rgba {
+        validate_dimensions(w, h)?;
+        ensure!(
+            pixels.len() == w as usize * h as usize * 4,
+            "invalid RGBA image length"
+        );
         return Ok(KrillaImage::from_rgba8(pixels.to_vec(), w, h));
     }
     bail!("unsupported or missing image data for PDF export")
@@ -291,23 +287,29 @@ fn draw_image_item(
     image: &ImageItem,
     rect: (i32, i32, i32, i32),
     origin: (f32, f32),
-) {
+) -> Result<()> {
     let raw = image.source.as_ref();
     let raw = raw.map(|(bytes, ext)| (bytes.as_slice(), ext.as_str()));
     let pixels = image.pixels.as_ref();
     let pixels = pixels.map(|p| (p.rgba.as_slice(), p.width, p.height));
-    if let Ok(image) = krilla_image(raw, pixels) {
-        let at = |v: i32, origin: f32| (origin + v as f32) * PX_TO_PT;
-        let (w, h) = (rect.2 as f32 * PX_TO_PT, rect.3 as f32 * PX_TO_PT);
-        draw_image_pt(
-            surface,
-            image,
-            at(rect.0, origin.0),
-            at(rect.1, origin.1),
-            w,
-            h,
-        );
-    }
+    let image = match krilla_image(raw, pixels) {
+        Ok(image) => image,
+        Err(err) if matches!(err.downcast_ref(), Some(image::ImageError::Limits(_))) => {
+            return Err(err)
+        }
+        Err(_) => return Ok(()), // Missing or unsupported resource.
+    };
+    let at = |v: i32, origin: f32| (origin + v as f32) * PX_TO_PT;
+    let (w, h) = (rect.2 as f32 * PX_TO_PT, rect.3 as f32 * PX_TO_PT);
+    draw_image_pt(
+        surface,
+        image,
+        at(rect.0, origin.0),
+        at(rect.1, origin.1),
+        w,
+        h,
+    );
+    Ok(())
 }
 
 /// Draws `image` into the destination rectangle `(x_pt, y_pt, w_pt, h_pt)` on `surface`.
@@ -514,7 +516,8 @@ impl Painter<'_> {
         });
         let marks: Vec<(usize, (&str, Option<&str>))> = marks.collect();
         let small = buffer.metrics().font_size * 0.65;
-        for (i, run) in visual_runs(buffer, visual_lines).enumerate() {
+        let mut visual = visual_runs(buffer, visual_lines).enumerate().peekable();
+        while let Some((i, run)) = visual.next() {
             if !lines.contains(&i) {
                 continue;
             }
@@ -570,7 +573,11 @@ impl Painter<'_> {
                 let holds =
                     |g: &&cosmic_text::LayoutGlyph| (base + g.start..base + g.end).contains(at);
                 let before = run.glyphs.iter().find(holds).map(|g| g.x);
-                let ends_line = run.glyphs.iter().all(|g| base + g.end <= *at) && *at == line_end;
+                let ends_line = *at == line_end
+                    && visual
+                        .peek()
+                        .is_none_or(|(_, next)| next.line_i != run.line_i)
+                    && run.glyphs.iter().all(|g| base + g.end <= *at);
                 let end = || extent(&|_| true).map_or(0.0, |e| e.1);
                 if let Some(x) = before.or_else(|| ends_line.then(end)) {
                     let metrics = Metrics::new(small, small * 1.2);
@@ -594,7 +601,7 @@ impl Painter<'_> {
             let shaped = (&para.buffer, para.visual_lines.as_slice());
             self.text(surface, shaped, src, 0..usize::MAX, at)?;
             for image in &para.images {
-                draw_image_item(surface, image, image.rect, at);
+                draw_image_item(surface, image, image.rect, at)?;
             }
         }
         Ok(())
@@ -698,7 +705,12 @@ impl Painter<'_> {
                     for (image, &(ix, iy, iw, ih)) in p.images.iter().zip(&para.image_rects) {
                         let top = para.y_offset_px + iy - t.row_ys[row];
                         if iw > 0 && ih > 0 && top < clip.1 && top + ih > clip.0 {
-                            draw_image_item(surface, image, (ix, iy, iw, ih), (x as f32, y as f32));
+                            draw_image_item(
+                                surface,
+                                image,
+                                (ix, iy, iw, ih),
+                                (x as f32, y as f32),
+                            )?;
                         }
                     }
                 }
@@ -792,17 +804,9 @@ impl Painter<'_> {
     /// Draws the floating drawings of `sheet` that lie `behind` the text or over it: a picture,
     /// or a text box with its fill, outline and text.
     fn floats(&mut self, surface: &mut Surface<'_>, sheet: &PageSheet, behind: bool) -> Result<()> {
-        let pt = |v: i32| v as f32 * PX_TO_PT;
         for float in sheet.floats.iter().filter(|f| f.behind_doc == behind) {
-            let (x, y, w, h) = float.rect_px;
             if let Some(image) = &float.image {
-                let raw = image.source.as_ref();
-                let raw = raw.map(|(bytes, ext)| (bytes.as_slice(), ext.as_str()));
-                let pixels = image.pixels.as_ref();
-                let pixels = pixels.map(|p| (p.rgba.as_slice(), p.width, p.height));
-                if let Ok(image) = krilla_image(raw, pixels) {
-                    draw_image_pt(surface, image, pt(x), pt(y), pt(w), pt(h));
-                }
+                draw_image_item(surface, image, float.rect_px, (0., 0.))?;
             }
             if !float.textbox {
                 continue;
@@ -926,7 +930,7 @@ impl Painter<'_> {
                     // A floating drawing is drawn with the floats of its page.
                     let images = images.take(*image_end).skip(*image_start);
                     for (image, rect) in images.filter(|(_, rect)| rect.2 > 0) {
-                        draw_image_item(surface, image, *rect, (x, y));
+                        draw_image_item(surface, image, *rect, (x, y))?;
                     }
                 }
                 PageSliceKind::Table {
@@ -1262,19 +1266,7 @@ fn export_draft(
     let bytes = pdf_doc
         .finish()
         .map_err(|err| anyhow!("failed to finalize PDF: {err:?}"))?;
-    let dir = output_path.parent().filter(|p| !p.as_os_str().is_empty());
-    let dir = dir.unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let stem = output_path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let tmp = dir.join(format!(".{stem}.{}.pdf.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, output_path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written.with_context(|| format!("cannot write {}", output_path.display()))?;
+    crate::ops::write_replacing(output_path, &bytes)?;
     Ok(PdfExportOutcome {
         output: output_path.display().to_string(),
         pages: layout.pages.len(),
@@ -1345,4 +1337,56 @@ fn pdf_cell_emits_only_visible_lines_at_their_visual_baselines() {
         .unwrap();
     assert!((y / PX_TO_PT - expected).abs() <= 1.);
     assert!(matrices.next().is_none());
+}
+
+#[test]
+fn wrapped_note_mark_only_prints_on_the_actual_final_slice() {
+    let mut fonts = FontSystem::new();
+    let text = "word ".repeat(20);
+    let mut buffer = Buffer::new(&mut fonts, Metrics::new(16., 20.));
+    buffer.set_size(Some(100.), None);
+    buffer.set_text(&text, &Attrs::new(), Shaping::Advanced, None);
+    buffer.shape_until_scroll(&mut fonts, false);
+    let n = buffer.layout_runs().count();
+    assert!(n > 1);
+    let mark = InlineAnchor {
+        byte_offset: text.len(),
+        kind: InlineAnchorKind::NoteRef {
+            kind: NoteKind::Footnote,
+            id: 1,
+            display_mark: "1".into(),
+        },
+    };
+    let mut painter = Painter {
+        fonts: &mut fonts,
+        cache: &mut PdfFontCache::default(),
+        links: Vec::new(),
+        watermark: None,
+        ink: INK,
+        markup: MarkupView::NoMarkup,
+    };
+    let mut count = |lines, anchors: &[InlineAnchor]| {
+        let mut doc = Document::new_with(krilla::SerializeSettings {
+            compress_content_streams: false,
+            ..Default::default()
+        });
+        let mut page = start_page(&mut doc, 612., 792.).unwrap();
+        painter
+            .text(
+                &mut page.surface(),
+                (&buffer, &[]),
+                (&[], anchors, None),
+                lines,
+                (0., 0.),
+            )
+            .unwrap();
+        page.finish();
+        String::from_utf8_lossy(&doc.finish().unwrap())
+            .matches(" Tm")
+            .count()
+    };
+    let marks = [mark];
+    for (lines, extra) in [(0..n - 1, 0), (n - 1..n, 1), (0..n, 1)] {
+        assert_eq!(count(lines.clone(), &marks), count(lines, &[]) + extra);
+    }
 }

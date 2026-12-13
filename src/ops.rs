@@ -3,10 +3,11 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt, fs,
+    io::{ErrorKind, Read, Write as _},
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 /// What `sanitize` removes: the engine's options, as sent by `docx sanitize`, MCP and HTTP.
 pub use bitefoundry_docx::SanitizeOptions as SanitizeParams;
 use bitefoundry_docx::{
@@ -725,10 +726,18 @@ pub fn fill_with_options(
 
 /// Writes a blank document to `output`. An existing file is never replaced.
 pub fn create_new(output: &Path) -> Result<NewResult> {
-    if output.exists() {
-        bail!("{} already exists", shown(output));
+    let (bytes, _) =
+        DocxDocument::create_blank()?.apply_edits_bytes(&[], &EditOptions::default())?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .with_context(|| format!("cannot create {}", shown(output)))?;
+    if let Err(err) = file.write_all(&bytes) {
+        drop(file);
+        let _ = fs::remove_file(output);
+        return Err(err).with_context(|| format!("cannot write {}", shown(output)));
     }
-    DocxDocument::create_blank()?.apply_edits_save(output, &[], &EditOptions::default())?;
     Ok(NewResult {
         output: shown(output),
     })
@@ -1643,7 +1652,7 @@ impl ChartParams {
             .xlsx_path
             .map(|raw| -> Result<_> {
                 let file = scope.resolve(&raw)?;
-                fs::read(&file).with_context(|| format!("cannot read {}", shown(&file)))
+                read_bounded(&file, MAX_BINARY_BYTES)
             })
             .transpose()?;
         Ok(DocEdit::UpdateChart {
@@ -1716,6 +1725,9 @@ pub fn table_edit(
     save_edit(path, output, edits, author, strip, force, track)
 }
 
+pub(crate) const MAX_CREATE_TABLE_COLS: usize = 63;
+pub(crate) const MAX_CREATE_TABLE_CELLS: usize = 50_000;
+
 /// The edits of a `table` action; the save options of `params` are not used.
 pub(crate) fn table_edit_edits(params: TableEditParams) -> Result<Vec<DocEdit>> {
     let table_path = || -> Result<String> {
@@ -1745,11 +1757,21 @@ pub(crate) fn table_edit_edits(params: TableEditParams) -> Result<Vec<DocEdit>> 
         at => at,
     };
     let edit = match params.action {
-        TableEditAction::InsertTable => DocEdit::InsertTable {
-            after_path: after_path(params.after.as_deref())?,
-            rows: count(params.rows, "rows")?,
-            cols: count(params.cols, "cols")?,
-        },
+        TableEditAction::InsertTable => {
+            let rows = count(params.rows, "rows")?;
+            let cols = count(params.cols, "cols")?;
+            ensure!(
+                cols <= MAX_CREATE_TABLE_COLS && rows <= MAX_CREATE_TABLE_CELLS / cols,
+                "table exceeds {} columns or {} cells",
+                MAX_CREATE_TABLE_COLS,
+                MAX_CREATE_TABLE_CELLS
+            );
+            DocEdit::InsertTable {
+                after_path: after_path(params.after.as_deref())?,
+                rows,
+                cols,
+            }
+        }
         TableEditAction::AddRow => DocEdit::TableAddRow {
             table_path: table_path()?,
             at_row: position,
@@ -1820,11 +1842,18 @@ pub(crate) fn table_edit_edits(params: TableEditParams) -> Result<Vec<DocEdit>> 
                 || params.width_pct.is_some()
                 || params.col_widths_mm.is_some()
             {
-                let dxa = |mm: f64| (mm * 1440.0 / 25.4).round() as u32;
+                let dxa = |mm: f64| -> Result<u32> {
+                    let value = (mm * 1440.0 / 25.4).round();
+                    ensure!(
+                        mm.is_finite() && (1.0..=f64::from(u32::MAX)).contains(&value),
+                        "invalid table width {mm} mm"
+                    );
+                    Ok(value as u32)
+                };
                 let width = match (params.width_mm, params.width_pct) {
                     (Some(_), Some(_)) => bail!("pass width_mm or width_pct, not both"),
-                    (Some(mm), None) if mm > 0.0 => Some(TableWidth::Dxa(dxa(mm))),
-                    (None, Some(pct)) if pct > 0.0 && pct <= 100.0 => {
+                    (Some(mm), None) if mm > 0.0 => Some(TableWidth::Dxa(dxa(mm)?)),
+                    (None, Some(pct)) if (0.01..=100.0).contains(&pct) => {
                         Some(TableWidth::Pct((pct * 50.0).round() as u32))
                     }
                     (Some(mm), None) => bail!("width_mm must be above 0, got {mm}"),
@@ -1839,7 +1868,8 @@ pub(crate) fn table_edit_edits(params: TableEditParams) -> Result<Vec<DocEdit>> 
                     width,
                     col_widths_dxa: params
                         .col_widths_mm
-                        .map(|cols| cols.into_iter().map(dxa).collect()),
+                        .map(|cols| cols.into_iter().map(dxa).collect::<Result<_>>())
+                        .transpose()?,
                 });
             }
             if params.action == TableEditAction::SetProps {
@@ -1986,8 +2016,8 @@ fn batch_op_edits(op: BatchOp, scope: &PathScope) -> Result<Vec<DocEdit>> {
         } => DocEdit::ResizeImage {
             path: target,
             drawing_index,
-            width_emu: mm_emu(width_mm),
-            height_emu: mm_emu(height_mm),
+            width_emu: mm_emu(width_mm)?,
+            height_emu: mm_emu(height_mm)?,
         },
         BatchOp::InsertField(p) => p.edit(),
         BatchOp::UpdateChart(p) => p.edit(scope)?,
@@ -2069,27 +2099,29 @@ pub fn insert_image(
     save_edit(path, output, vec![edit], author, strip, force, false)
 }
 
-fn mm_emu(mm: f64) -> u64 {
-    (mm * 36000.).round() as u64
+fn mm_emu(mm: f64) -> Result<u64> {
+    let emu = (mm * 36_000.).round();
+    ensure!(
+        mm.is_finite() && (1.0..u64::MAX as f64).contains(&emu),
+        "invalid size {mm} mm"
+    );
+    Ok(emu as u64)
 }
 
 fn image_edit(image_path: &Path, params: InsertImageParams) -> Result<DocEdit> {
     let width_emu = match params.width_mm {
-        Some(mm) if mm.is_finite() && mm > 0.0 && mm <= 500.0 => {
-            Some((mm * 36_000.0).round() as u64)
-        }
+        Some(mm) if mm.is_finite() && mm > 0.0 && mm <= 500.0 => Some(mm_emu(mm)?),
         Some(mm) => bail!("image width {mm} mm is outside 0..=500 mm"),
         None => None,
     };
-    let image_bytes =
-        fs::read(image_path).with_context(|| format!("cannot read {}", shown(image_path)))?;
+    let height_emu = params.height_mm.map(mm_emu).transpose()?;
+    let image_bytes = read_bounded(image_path, MAX_BINARY_BYTES)?;
 
     let extension = image_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_lowercase();
-    let height_emu = params.height_mm.map(mm_emu);
     let alt_name = params.alt_name;
     Ok(match params.action {
         ImageAction::Replace => DocEdit::ReplaceImage {
@@ -2190,15 +2222,23 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     canonicalize_existing_ancestor(a) == canonicalize_existing_ancestor(b)
 }
 
-/// Writes `dst` through a sibling temp file, so it is replaced only by a complete file.
-pub(crate) fn write_replacing(dst: &Path, data: &[u8]) -> Result<()> {
-    let name = dst.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dst.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let written = fs::write(&tmp, data).and_then(|()| fs::rename(&tmp, dst));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+// Only the system alias is trusted. Keep every user-selected component for no-follow.
+fn output_path(path: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    for prefix in ["/var", "/tmp", "/etc"] {
+        if let Ok(rest) = path.strip_prefix(prefix) {
+            if !rest.as_os_str().is_empty() {
+                return Ok(fs::canonicalize(prefix)?.join(rest));
+            }
+        }
     }
-    written.with_context(|| format!("cannot write {}", shown(dst)))
+    Ok(path.to_owned())
+}
+
+/// Callers must control the parent directories throughout replacement.
+pub(crate) fn write_replacing(dst: &Path, data: &[u8]) -> Result<()> {
+    bitefoundry_runtime::util::write_atomic_no_follow(&output_path(dst)?, data)
+        .with_context(|| format!("cannot write {}", shown(dst)))
 }
 
 /// Writes the UTF-8 Markdown file `md_path` as a new document to `dst_docx`.
@@ -2206,8 +2246,7 @@ pub fn import_md(md_path: &Path, dst_docx: &Path) -> Result<ImportMdResult> {
     if same_file(md_path, dst_docx) {
         bail!("output {} is the Markdown file itself", shown(dst_docx));
     }
-    let markdown = fs::read_to_string(md_path)
-        .with_context(|| format!("cannot read {} as UTF-8 Markdown", shown(md_path)))?;
+    let markdown = read_text(md_path)?;
     import_md_str(&markdown, dst_docx)
 }
 
@@ -2325,7 +2364,12 @@ pub struct PageSetupParams {
 fn mm_twips(mm: Option<f32>, name: &str, signed: bool) -> Result<Option<i32>> {
     match mm {
         Some(v) if v.is_finite() && (signed || v >= 0.0) => {
-            Ok(Some((v * 1440.0 / 25.4).round() as i32))
+            let value = (f64::from(v) * 1440.0 / 25.4).round();
+            ensure!(
+                (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value),
+                "{name} margin out of range"
+            );
+            Ok(Some(value as i32))
         }
         Some(v) => bail!("{name} margin {v} mm is not a length"),
         None => Ok(None),
@@ -2688,11 +2732,6 @@ pub fn resize_image(
     params: ResizeImageParams,
 ) -> Result<EditResult> {
     let target = DocTarget::parse(&params.target)?;
-    let emu = |mm: Option<f32>, name: &str| match mm {
-        Some(v) if v.is_finite() && v > 0.0 => Ok(Some((f64::from(v) * 36_000.0).round() as u64)),
-        Some(v) => bail!("image {name} {v} mm must be more than 0"),
-        None => Ok(None),
-    };
     // The side that was not given follows the image's present aspect ratio: `new * other / of`.
     let keep_ratio = |new: u64, width_given: bool| -> Result<u64> {
         let GetContent::Paragraph(p) = open(path)?.get(&target)? else {
@@ -2712,11 +2751,12 @@ pub fn resize_image(
         let (of, other) = if width_given { (w, h) } else { (h, w) };
         let scaled = (u128::from(new) * u128::from(other)).checked_div(u128::from(of));
         let scaled = scaled.context("the image has no size to keep the aspect ratio of")?;
-        Ok(u64::try_from(scaled).unwrap_or(u64::MAX))
+        ensure!(scaled > 0, "scaled image size rounds to zero");
+        u64::try_from(scaled).context("scaled image size out of range")
     };
     let (width, height) = match (
-        emu(params.width_mm, "width")?,
-        emu(params.height_mm, "height")?,
+        params.width_mm.map(f64::from).map(mm_emu).transpose()?,
+        params.height_mm.map(f64::from).map(mm_emu).transpose()?,
     ) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (w, keep_ratio(w, true)?),
@@ -3015,14 +3055,21 @@ pub fn set_textbox(
                 "top_and_bottom" => FloatingWrap::TopAndBottom,
                 other => bail!("unknown wrap {other:?}"),
             };
-            let offset = |mm: Option<f64>| (mm.unwrap_or_default() * 36000.).round() as i64;
+            let offset = |mm: Option<f64>| -> Result<i64> {
+                let value = (mm.unwrap_or_default() * 36_000.).round();
+                ensure!(
+                    (i64::MIN as f64..i64::MAX as f64).contains(&value),
+                    "invalid textbox offset"
+                );
+                Ok(value as i64)
+            };
             DocEdit::InsertTextbox {
                 path: target,
                 paragraphs: need(params.paragraphs, "paragraphs")?,
-                width_emu: mm_emu(need(params.width_mm, "width_mm")?),
-                height_emu: mm_emu(need(params.height_mm, "height_mm")?),
-                x_emu: offset(params.x_mm),
-                y_emu: offset(params.y_mm),
+                width_emu: mm_emu(need(params.width_mm, "width_mm")?)?,
+                height_emu: mm_emu(need(params.height_mm, "height_mm")?)?,
+                x_emu: offset(params.x_mm)?,
+                y_emu: offset(params.y_mm)?,
                 wrap,
                 fill_color: params.fill_color,
                 border_color: params.border_color,
@@ -3274,10 +3321,32 @@ pub fn sdt_insert(
     save_edit(path, output, vec![edit], None, strip, force, false)
 }
 
+const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let read = || -> Result<_> {
+        ensure!(fs::metadata(path)?.is_file(), "expected a regular file");
+        let file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "expected a regular file");
+        ensure!(meta.len() <= max, "file exceeds {max} bytes");
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= max, "file exceeds {max} bytes");
+        Ok(bytes)
+    };
+    read().with_context(|| format!("cannot read {}", shown(path)))
+}
+
+pub(crate) fn read_text(path: &Path) -> Result<String> {
+    String::from_utf8(read_bounded(path, MAX_TEXT_BYTES)?)
+        .with_context(|| format!("cannot read {} as UTF-8", shown(path)))
+}
+
 /// Reads `--data`: a UTF-8 JSON object whose values are all strings.
 pub fn load_vars_file(data_path: &Path) -> Result<BTreeMap<String, String>> {
-    let raw = fs::read_to_string(data_path)
-        .with_context(|| format!("cannot read {}", shown(data_path)))?;
+    let raw = read_text(data_path)?;
     let value: Value = serde_json::from_str(&raw)
         .with_context(|| format!("{} is not valid JSON", shown(data_path)))?;
     vars_from_json(&value).with_context(|| shown(data_path))
@@ -3366,6 +3435,51 @@ impl PathScope {
         Ok(Self { root })
     }
 
+    pub fn resolve_write(&self, raw: &str) -> Result<PathBuf> {
+        self.write_path(raw, false)
+    }
+
+    pub(crate) fn resolve_write_dir(&self, raw: &str) -> Result<PathBuf> {
+        self.write_path(raw, true)
+    }
+
+    fn write_path(&self, raw: &str, directory: bool) -> Result<PathBuf> {
+        let resolved = self.resolve(raw)?;
+        // Inspect the request, before canonicalization can hide an in-root link.
+        let requested = output_path(Path::new(raw))?;
+        // A trailing slash would make symlink_metadata follow a directory link on Unix.
+        let requested = requested.components().as_path();
+        let root = self.root().unwrap_or(Path::new(""));
+        for part in requested.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let path = root.join(part);
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("cannot inspect {}", shown(&path)))
+                }
+            };
+            #[cfg(windows)]
+            let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+            #[cfg(not(windows))]
+            let linked = meta.is_symlink();
+            let valid = if directory || part != requested {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            };
+            ensure!(
+                !linked && valid,
+                "refusing linked or invalid output {}",
+                shown(&path)
+            );
+        }
+        Ok(resolved)
+    }
+
     /// Without `--root` the path is used as given. With `--root`, relative paths start at the
     /// root and the resolved path (symlinks followed) must stay inside it.
     pub fn resolve(&self, raw: &str) -> Result<PathBuf, OutsideRoot> {
@@ -3405,7 +3519,11 @@ impl DraftOutput {
         scope: &PathScope,
     ) -> Result<String> {
         use crate::canvas::chrome_contract::RibbonCommand::*;
-        let dst = scope.resolve(self.output.trim())?;
+        let dst = if self.command == Merge {
+            scope.resolve_write_dir(self.output.trim())?
+        } else {
+            scope.resolve_write(self.output.trim())?
+        };
         if source.is_some_and(|p| same_file(p, &dst)) {
             bail!("Choose a different path from the open document")
         }

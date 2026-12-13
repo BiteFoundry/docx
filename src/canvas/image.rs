@@ -1,9 +1,12 @@
 //! Inline images: decoded once into shared RGBA pixels, then scaled onto the canvas at paint time.
 
 use std::fmt;
+use std::io::Cursor;
 use std::sync::Arc;
 
 use bitefoundry_docx::DocEdit;
+use image::error::{LimitError, LimitErrorKind};
+use image::{ImageDecoder, ImageError, ImageReader, ImageResult, Limits};
 
 use super::layout::BlockId;
 
@@ -21,12 +24,54 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
+const MAX_IMAGE_DIM: u32 = 8192;
+const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+fn reader(bytes: &[u8]) -> ImageResult<ImageReader<Cursor<&[u8]>>> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+pub(crate) fn validate_dimensions(w: u32, h: u32) -> ImageResult<()> {
+    if !(1..=MAX_IMAGE_DIM).contains(&w)
+        || !(1..=MAX_IMAGE_DIM).contains(&h)
+        || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS
+    {
+        return Err(ImageError::Limits(LimitError::from_kind(
+            LimitErrorKind::DimensionError,
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_image_header(bytes: &[u8]) -> ImageResult<(u32, u32)> {
+    let decoder = reader(bytes)?.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    validate_dimensions(w, h)?;
+    // 16-bit samples can exceed the decoder budget even when the final RGBA8 fits.
+    if decoder.total_bytes() > MAX_DECODE_ALLOC {
+        return Err(ImageError::Limits(LimitError::from_kind(
+            LimitErrorKind::InsufficientMemory,
+        )));
+    }
+    Ok((w, h))
+}
+
+pub(crate) fn decode_validated(bytes: &[u8]) -> ImageResult<image::RgbaImage> {
+    Ok(reader(bytes)?.decode()?.into_rgba8())
+}
+
 /// Decodes PNG, JPEG, GIF (first frame), BMP or WebP bytes; also returns the file extension of the format found.
 pub fn decode(bytes: &[u8]) -> Result<(Arc<DecodedImage>, &'static str), String> {
+    validate_image_header(bytes).map_err(|err| err.to_string())?;
     let format = image::guess_format(bytes).map_err(|err| err.to_string())?;
-    let rgba = image::load_from_memory_with_format(bytes, format)
-        .map_err(|err| err.to_string())?
-        .into_rgba8();
+    let rgba = decode_validated(bytes).map_err(|err| err.to_string())?;
     let decoded = DecodedImage {
         width: rgba.width(),
         height: rgba.height(),
@@ -151,7 +196,10 @@ impl ImageItem {
             let w = u64::from(pixels.width) * EMU_PER_PX;
             let h = u64::from(pixels.height) * EMU_PER_PX;
             if w > MAX_INSERT_EMU {
-                (MAX_INSERT_EMU, (h * MAX_INSERT_EMU / w).max(1))
+                (
+                    MAX_INSERT_EMU,
+                    (u128::from(h) * u128::from(MAX_INSERT_EMU) / u128::from(w)).max(1) as u64,
+                )
             } else {
                 (w, h)
             }
@@ -178,8 +226,15 @@ impl ImageItem {
             Some(pixels) => (u64::from(pixels.width), u64::from(pixels.height)),
             None => (160, 48),
         };
-        let fitted = w.min(text_w.max(1) as u64);
-        (fitted as i32, (h * fitted / w).max(1) as i32)
+        const MAX_DISPLAY: u128 = 16_384;
+        let (w, h) = (u128::from(w.max(1)), u128::from(h.max(1)));
+        let fitted = w.min(text_w.max(1) as u128).min(MAX_DISPLAY);
+        let height = h * fitted / w;
+        if height > MAX_DISPLAY {
+            ((w * MAX_DISPLAY / h).max(1) as i32, MAX_DISPLAY as i32)
+        } else {
+            (fitted as i32, height.max(1) as i32)
+        }
     }
 
     /// Text of the box drawn when the image cannot be shown.
