@@ -1,10 +1,16 @@
 //! Fractional 96 dpi visual runs and the editor's shared integer endpoints.
-use bitefoundry_docx::{DocxDocument, ParagraphSpacing, StyledRunInput, VertAlign};
+use bitefoundry_docx::{
+    DocEdit, DocxDocument, EditOptions, InlineSegment, ListSpec, OpcConfig, ParagraphIndent,
+    ParagraphSpacing, StyledRunInput, VertAlign,
+};
 use cosmic_text::{
     skrifa::{raw::TableProvider, FontRef},
     Edit, FontSystem,
 };
-use docx_cli::canvas::layout::CanvasDoc;
+use docx_cli::canvas::{
+    image::{ImageItem, IMAGE_GAP},
+    layout::{runs_from_segments, BlockId, CanvasDoc, InstalledFonts, MarkupView},
+};
 
 fn document() -> CanvasDoc {
     CanvasDoc::from_docx(
@@ -154,4 +160,112 @@ fn a_mixed_line_uses_the_largest_distances_on_each_side_of_the_baseline() {
     let (_, height, baseline) = lines(&doc)[0];
     close(baseline, b1.max(b2));
     close(height, b1.max(b2) + (n1 - b1).max(n2 - b2));
+}
+
+#[test]
+fn mixed_insert_keeps_both_written_fonts_and_styles_each_script() {
+    let mut doc = document();
+    let segments = vec![InlineSegment::Inserted {
+        id: "1".into(),
+        author: None,
+        date: None,
+        text: "Ag한글".into(),
+        font: Some("Aptos".into()),
+        east_asia_font: Some("바탕".into()),
+        font_size_half_pt: Some(36),
+        bold: true,
+        italic: true,
+    }];
+    doc.format_para(0, |p| {
+        p.runs = runs_from_segments(&segments);
+        p.has_revisions = true;
+        p.revision_segments = segments;
+    });
+    let fonts = InstalledFonts::of(&doc.fonts);
+    let p = doc.para(0).unwrap();
+    assert_eq!(p.runs.len(), 1);
+    assert_eq!(p.font_at(0), Some("Aptos"));
+    assert_eq!(p.font_at(2), Some("바탕"));
+    assert_eq!(p.runs[0].font_size_half_pt, Some(36));
+    assert!(p.runs[0].bold && p.runs[0].italic);
+    p.editor.with_buffer(|b| {
+        let spans = b.lines[0].attrs_list();
+        for (at, name) in [(0, "Aptos"), (2, "바탕")] {
+            let attrs = spans.get_span(at);
+            assert_eq!(attrs.family, fonts.family(Some(name)));
+            assert_eq!(attrs.weight, cosmic_text::Weight::BOLD);
+            assert_eq!(attrs.style, cosmic_text::Style::Italic);
+        }
+        close(b.metrics().font_size, 24.);
+    });
+    let height = p.text_height();
+    doc.set_markup(MarkupView::All);
+    assert_eq!(doc.para(0).unwrap().text_height(), height);
+    doc.set_markup(MarkupView::Original);
+    assert_eq!(doc.para(0).unwrap().runs[0].text, "Ag한글");
+}
+
+#[test]
+fn numbering_reserves_the_marker_space_once_and_respects_explicit_zero() {
+    let edit = DocEdit::SetParagraphList {
+        path: "/body/p[1]".into(),
+        list: Some(ListSpec::default()),
+    };
+    let (bytes, _) = DocxDocument::create_blank()
+        .unwrap()
+        .apply_edits_bytes(&[edit], &EditOptions::default())
+        .unwrap();
+    let source = DocxDocument::from_bytes(bytes, OpcConfig::default()).unwrap();
+    let (mut doc, baseline) = CanvasDoc::from_docx(FontSystem::new(), &source, 500.);
+    let position = |d: &CanvasDoc| {
+        let p = d.para(0).unwrap();
+        (p.x_left, p.first_line_offset())
+    };
+    let snapshot = doc.snapshot();
+    assert_eq!(position(&doc), (48, 0));
+    for left in [720, 0, 450] {
+        doc.format_para(0, |p| {
+            p.indent = Some(ParagraphIndent {
+                left_twips: Some(left),
+                hanging_twips: Some(360),
+                ..Default::default()
+            })
+        });
+        assert_eq!(position(&doc), (left / 15, 0));
+    }
+    doc.format_para(0, |p| p.list = None);
+    assert_eq!(position(&doc), (30, -24));
+    doc.blocks.clear();
+    doc.restore(&snapshot, &baseline, &source);
+    assert_eq!(position(&doc), (48, 0));
+}
+
+#[test]
+fn body_images_start_at_zero_and_keep_gaps_and_drawing_indices() {
+    let mut doc = document();
+    doc.format_para(0, |p| {
+        for i in [1, 3] {
+            p.images.push(ImageItem::from_part(
+                BlockId(10 + i as u64),
+                i,
+                None,
+                (914400, 457200),
+                None,
+                None,
+            ));
+        }
+    });
+    let p = doc.para(0).unwrap();
+    assert_eq!(p.text_height(), 0);
+    assert_eq!(p.images[0].rect, (0, 0, 96, 48));
+    assert_eq!(p.images[1].rect, (0, 48 + IMAGE_GAP, 96, 48));
+    assert_eq!(p.height, 96 + IMAGE_GAP);
+    assert_eq!(
+        (p.images[0].drawing_index, p.images[1].drawing_index),
+        (1, 3)
+    );
+    doc.format_para(0, |p| p.runs = vec![run("Calibri", 22, "caption")]);
+    let p = doc.para(0).unwrap();
+    assert_eq!(p.images[0].rect.1, p.text_height() + IMAGE_GAP);
+    assert_eq!(p.height, p.text_height() + 96 + 2 * IMAGE_GAP);
 }

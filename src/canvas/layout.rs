@@ -79,17 +79,28 @@ impl InstalledFonts {
         if let Some(own) = requested.and_then(installed) {
             return Family::Name(own);
         }
+        let korean = &["맑은 고딕", DEFAULT_FONT, "NanumGothic", "나눔고딕"];
         let kind: &[&str] = match requested.map(str::to_lowercase).as_deref() {
+            Some("aptos") => &["Calibri", "Carlito", "Liberation Sans", "DejaVu Sans"],
             Some("calibri") => &["Carlito", "Liberation Sans", "DejaVu Sans", "Noto Sans"],
             Some("cambria") => &["Caladea", "Liberation Serif", "DejaVu Serif"],
             Some("arial" | "helvetica") => &["Liberation Sans", "Carlito", "DejaVu Sans"],
             Some("times new roman" | "times") => &["Liberation Serif", "Caladea", "DejaVu Serif"],
             Some("courier new" | "consolas") => &["Liberation Mono", "DejaVu Sans Mono"],
-            Some("malgun gothic" | "맑은 고딕") => &["Noto Sans CJK KR", "Apple SD Gothic Neo"],
+            Some("batang" | "바탕") => &["Batang", "바탕", "Noto Serif CJK KR", "NanumMyeongjo"],
+            Some("gulim" | "굴림") => &["Gulim", "굴림"],
+            Some("dotum" | "돋움") => &["Dotum", "돋움"],
+            Some("malgun gothic" | "맑은 고딕") => korean,
             _ => &[],
         };
         let first = |names: &[&str]| names.iter().find_map(|name| installed(name));
-        match first(kind) {
+        let family = first(kind).or_else(|| match kind.first() {
+            Some(&"Gulim" | &"Dotum" | &"맑은 고딕") => {
+                first(korean).or_else(|| first(&["Noto Sans CJK KR", "Apple SD Gothic Neo"]))
+            }
+            _ => None,
+        });
+        match family {
             Some(name) => Family::Name(name),
             None if kind.first() == Some(&"Liberation Mono") => Family::Monospace,
             None => first(&DEFAULT_FAMILIES).map_or(Family::SansSerif, Family::Name),
@@ -713,8 +724,21 @@ pub fn runs_from_segments(segments: &[InlineSegment]) -> Vec<StyledRunInput> {
                 small_caps: *small_caps,
                 hyperlink: hyperlink.clone(),
             }),
-            InlineSegment::Inserted { text, .. } => runs.push(StyledRunInput {
+            InlineSegment::Inserted {
+                text,
+                font,
+                east_asia_font,
+                font_size_half_pt,
+                bold,
+                italic,
+                ..
+            } => runs.push(StyledRunInput {
                 text: text.clone(),
+                font: font.clone(),
+                east_asia_font: east_asia_font.clone(),
+                font_size_half_pt: *font_size_half_pt,
+                bold: *bold,
+                italic: *italic,
                 ..StyledRunInput::default()
             }),
             InlineSegment::Tab => push_char(&mut runs, '\t'),
@@ -747,7 +771,8 @@ fn run_px(run: &StyledRunInput, cx: ParaCx<'_>) -> f32 {
     };
     let px = match cx.look {
         StyleLook::Restyled => level.or(own),
-        StyleLook::Fresh | StyleLook::File => own.or(level),
+        StyleLook::Fresh => own.or(level),
+        StyleLook::File => own,
     };
     px.unwrap_or(f32::from(DEFAULT_HALF_PT) * 2.0 / 3.0)
 }
@@ -1027,7 +1052,9 @@ fn run_attrs<'a>(run: &'a StyledRunInput, cx: ParaCx<'a>) -> Attrs<'a> {
     let heading_bold = cx.heading.is_some() && cx.look != StyleLook::File;
     let bold = run.bold || heading_bold || cell.and_then(|c| c.bold) == Some(true);
     let italic = run.italic || cell.and_then(|c| c.italic) == Some(true);
-    let font = run.font.as_deref().or(cell.and_then(|c| c.font.as_deref()));
+    let ea = run.east_asia_font.as_deref();
+    let font = run.font.as_deref().or(ea.filter(|_| run.text.is_empty()));
+    let font = font.or(cell.and_then(|c| c.font.as_deref()));
     let color = run
         .color
         .as_deref()
@@ -1175,26 +1202,39 @@ fn shape_lines(buffer: &mut Buffer, fonts: &mut FontSystem, delta: i32) {
     };
     let line = &mut buffer.lines[0];
     shape(line, fonts, wrap);
-    let cut = line
-        .layout_opt()
-        .and_then(|lines| lines.get(1))
-        .and_then(|next| next.glyphs.iter().map(|g| g.start).min());
+    if let Some(tail) = preserve_split_prefix_justify(line, 1, |prefix| {
+        shape(prefix, fonts, cosmic_text::Wrap::None)
+    }) {
+        buffer.lines.insert(1, tail);
+        buffer.line_layout(fonts, 1);
+    }
+    buffer.lines[0].set_metadata(delta as usize);
+}
+
+/// Split before visual line `keep`. Reshape the prefix at its old width, preserving
+/// justification and the zero advance of discarded wrap spaces on its last line.
+pub(crate) fn preserve_split_prefix_justify(
+    line: &mut BufferLine,
+    keep: usize,
+    mut reshape: impl FnMut(&mut BufferLine),
+) -> Option<BufferLine> {
+    let lines = line.layout_opt()?;
+    let cut = lines.get(keep)?.glyphs.iter().map(|g| g.start).min();
     if let Some(at) = cut.filter(|&at| at > 0 && at < line.text().len()) {
-        // Splitting makes the prefix a final line. Preserve the probe's
-        // justification and the zero advance of discarded wrap spaces.
         let blank = |text: &str, g: &cosmic_text::LayoutGlyph| {
             text[g.start..g.end].chars().all(char::is_whitespace)
         };
-        let advances: HashMap<_, _> = line.layout_opt().unwrap()[0]
+        let advances: HashMap<_, _> = lines[..keep]
+            .last()?
             .glyphs
             .iter()
             .filter(|g| blank(line.text(), g))
             .map(|g| (g.start, g.w))
             .collect();
         let tail = line.split_off(at);
-        shape(line, fonts, cosmic_text::Wrap::None);
+        reshape(line);
         let mut adjusted = None;
-        for g in &line.layout_opt().unwrap()[0].glyphs {
+        for g in &line.layout_opt().unwrap().last().unwrap().glyphs {
             if !blank(line.text(), g) {
                 continue;
             }
@@ -1209,12 +1249,11 @@ fn shape_lines(buffer: &mut Buffer, fonts: &mut FontSystem, delta: i32) {
         }
         if let Some(attrs) = adjusted {
             line.set_attrs_list(attrs);
-            shape(line, fonts, cosmic_text::Wrap::None);
+            reshape(line);
         }
-        buffer.lines.insert(1, tail);
-        buffer.line_layout(fonts, 1);
+        return Some(tail);
     }
-    buffer.lines[0].set_metadata(delta as usize);
+    None
 }
 
 fn buffer_height(buffer: &Buffer) -> i32 {
@@ -1325,7 +1364,7 @@ struct SavedProps {
     heights: HashMap<BlockId, (Option<RowHeight>, bool)>,
     cell_formats: HashMap<BlockId, CellFormat>,
     /// List, page break and bookmark names of each paragraph, in the body or in a cell.
-    paras: HashMap<BlockId, (Option<ListMarker>, bool, Vec<String>, ParaFlow)>,
+    paras: HashMap<BlockId, SavedPara>,
     /// Segments of each paragraph that has tracked changes.
     revisions: HashMap<BlockId, Vec<InlineSegment>>,
     anchors: HashMap<BlockId, Vec<InlineAnchor>>,
@@ -1466,6 +1505,60 @@ fn flow_of(p: &ParagraphData) -> ParaFlow {
     }
 }
 
+struct SavedPara {
+    list: Option<ListMarker>,
+    page_break_before: bool,
+    bookmarks: Vec<String>,
+    flow: ParaFlow,
+    mark: Option<Box<bitefoundry_docx::ParagraphMarkStyle>>,
+    before_lines: Option<i32>,
+    after_lines: Option<i32>,
+    contextual_spacing: Option<bool>,
+    snap_to_grid: Option<bool>,
+    grid_pitch_twips: Option<i32>,
+}
+
+impl SavedPara {
+    fn new(p: &ParagraphData, pitch: Option<i32>) -> Self {
+        Self {
+            list: p.list.clone(),
+            page_break_before: p.page_break_before,
+            bookmarks: p.bookmark_names.clone(),
+            flow: flow_of(p),
+            mark: p.para_mark_style.clone(),
+            before_lines: p.before_lines,
+            after_lines: p.after_lines,
+            contextual_spacing: p.contextual_spacing,
+            snap_to_grid: p.snap_to_grid,
+            grid_pitch_twips: pitch.filter(|_| p.snap_to_grid != Some(false)),
+        }
+    }
+
+    fn apply(&self, p: &mut ParaBlock) {
+        p.list = self.list.as_ref().map(CanvasList::from);
+        p.list_marker.clone_from(&self.list);
+        p.bookmarks.clone_from(&self.bookmarks);
+        p.flow = self.flow;
+        p.before_lines = self.before_lines;
+        p.after_lines = self.after_lines;
+        p.contextual_spacing = self.contextual_spacing;
+        p.snap_to_grid = self.snap_to_grid;
+        p.grid_pitch_twips = self.grid_pitch_twips;
+        if let Some(mark) = &self.mark {
+            p.file_mark = true;
+            p.empty_style = StyledRunInput {
+                font: mark.font.clone(),
+                east_asia_font: mark.east_asia_font.clone(),
+                font_size_half_pt: mark.size_half_pt,
+                bold: mark.bold,
+                italic: mark.italic,
+                color: mark.color.clone(),
+                ..Default::default()
+            };
+        }
+    }
+}
+
 /// One editable paragraph: `runs` is the data that gets saved, `editor` is its laid-out cache.
 pub struct ParaBlock {
     pub(super) web_objects: Vec<WebObject>,
@@ -1474,6 +1567,11 @@ pub struct ParaBlock {
     pub heading_level: Option<u8>,
     pub align: ParagraphAlign,
     pub spacing: Option<ParagraphSpacing>,
+    pub before_lines: Option<i32>,
+    pub after_lines: Option<i32>,
+    pub contextual_spacing: Option<bool>,
+    pub snap_to_grid: Option<bool>,
+    list_marker: Option<ListMarker>,
     pub indent: Option<ParagraphIndent>,
     pub has_revisions: bool,
     /// What the file holds for a paragraph with tracked changes, deleted text included.
@@ -1497,6 +1595,7 @@ pub struct ParaBlock {
     pub(crate) grid_pitch_twips: Option<i32>,
     /// Style used while the paragraph has no text.
     pub(super) empty_style: StyledRunInput,
+    file_mark: bool,
     /// Byte range of the Hangul syllable being composed, drawn underlined.
     pub preedit: Option<(usize, usize)>,
     /// Inline images, drawn below the text.
@@ -1640,6 +1739,11 @@ impl ParaBlock {
             heading_level,
             align,
             spacing: None,
+            before_lines: None,
+            after_lines: None,
+            contextual_spacing: None,
+            snap_to_grid: None,
+            list_marker: None,
             indent: None,
             has_revisions: false,
             revision_segments: Vec::new(),
@@ -1661,6 +1765,7 @@ impl ParaBlock {
             visual_lines: Vec::new(),
             grid_pitch_twips: None,
             empty_style,
+            file_mark: false,
             preedit: None,
             images: Vec::new(),
             x_left: 0,
@@ -1687,6 +1792,8 @@ impl ParaBlock {
     /// Height of the laid-out text alone, without the images below it.
     pub fn text_height(&self) -> i32 {
         match self.shown_markup() {
+            Some(m) if m.text.is_empty() && !self.images.is_empty() => 0,
+            None if self.runs.is_empty() && !self.images.is_empty() => 0,
             Some(markup) => buffer_height(&markup.buffer),
             None => self.editor.with_buffer(buffer_height),
         }
@@ -1695,6 +1802,17 @@ impl ParaBlock {
     /// The projected layout, including during selection.
     pub(super) fn shown_markup(&self) -> Option<&MarkupLayout> {
         self.markup.as_ref()
+    }
+
+    pub(crate) fn copy_para_format(&mut self, src: &Self) {
+        self.flow = src.flow;
+        self.before_lines = src.before_lines;
+        self.after_lines = src.after_lines;
+        self.contextual_spacing = src.contextual_spacing;
+        self.snap_to_grid = src.snap_to_grid;
+        self.grid_pitch_twips = src.grid_pitch_twips;
+        self.list_marker.clone_from(&src.list_marker);
+        self.empty_style.clone_from(&src.empty_style);
     }
 
     pub(super) fn project(&mut self, fonts: &mut FontSystem, mode: MarkupView) {
@@ -1761,7 +1879,7 @@ impl ParaBlock {
             self.heading_level,
             width.unwrap_or_default(),
         );
-        shown.grid_pitch_twips = self.grid_pitch_twips;
+        shown.copy_para_format(self);
         shown.spacing.clone_from(&self.spacing);
         shown.cell_style.clone_from(&self.cell_style);
         shown.set_props(&self.props());
@@ -1770,16 +1888,17 @@ impl ParaBlock {
         shown.editor.with_buffer_mut(|b| b.set_size(width, None));
         let delta = self.editor.with_buffer(|b| line_offset(b, 0));
         shown.shape_text(fonts, self.indent_origin, delta);
-        let extra = shown.text_height() - self.text_height();
-        self.height += extra;
-        for image in &mut self.images {
-            image.rect.1 += extra;
-        }
+        let before = self.image_origin();
         self.markup = Some(MarkupLayout {
             buffer: shown.editor.with_buffer(Clone::clone),
             text,
             offsets,
         });
+        let extra = self.image_origin() - before;
+        self.height += extra;
+        for image in &mut self.images {
+            image.rect.1 += extra;
+        }
     }
 
     /// The point of the editor's own layout that shows the text drawn at `(x, y)`.
@@ -1813,28 +1932,42 @@ impl ParaBlock {
         let indent = self.indent.as_ref();
         let px = |twips: Option<i32>| twips.map_or(0, twips_to_px).max(0);
         let list = self.list.as_ref();
-        let list = list.map_or(0, |l| (i32::from(l.level) + 1) * LIST_INDENT);
+        let marker = self
+            .list_marker
+            .as_ref()
+            .filter(|m| list.is_some_and(|l| l.num_id == Some(m.num_id) && l.level == m.ilvl));
         let room = (text_w - 24).max(0);
-        let left = (px(indent.and_then(|i| i.left_twips)) + list).min(room);
+        let left = indent
+            .and_then(|i| i.left_twips)
+            .or_else(|| marker?.left_twips);
+        let fallback = || list.map_or(0, |l| (i32::from(l.level) + 1) * LIST_INDENT);
+        let left = left.map_or_else(fallback, twips_to_px).clamp(0, room);
         let right = px(indent.and_then(|i| i.right_twips)).min(room - left);
         let advance = |t: Option<u32>| twips_to_px(t.unwrap_or_default() as i32);
-        let first = advance(indent.and_then(|i| i.first_line_twips));
-        let hanging = advance(indent.and_then(|i| i.hanging_twips));
-        let delta = if hanging > 0 {
-            -hanging.min(left)
-        } else {
-            first.min(room - right - left)
+        let first = indent.and_then(|i| i.first_line_twips);
+        let hanging = indent.and_then(|i| i.hanging_twips);
+        let (first, hanging) = match (first, hanging, marker) {
+            (None, None, Some(m)) => (px(m.first_line_twips), px(m.hanging_twips)),
+            _ => (advance(first), advance(hanging)),
+        };
+        // List markers already hang to the left of the body in the renderer.
+        let delta = match (list, hanging) {
+            (Some(_), 1..) => 0,
+            (None, 1..) => -hanging.min(left),
+            _ => first.min(room - right - left),
         };
         let width = (text_w - left - right).max(24) as f32;
         self.editor
             .with_buffer_mut(|b| b.set_size(Some(width), None));
         self.shape_text(fonts, left, delta);
         (self.x_left, self.y_top) = (x_left + left, y_top);
-        self.height = self.text_height();
-        for image in &mut self.images {
-            let (w, h) = image.size_px(text_w);
-            image.rect = (0, self.height + IMAGE_GAP, w, h);
-            self.height += IMAGE_GAP + h;
+        self.layout_images(text_w);
+    }
+
+    fn image_origin(&self) -> i32 {
+        match self.text_height() {
+            0 if !self.images.is_empty() => -IMAGE_GAP,
+            height => height,
         }
     }
 
@@ -1845,10 +1978,11 @@ impl ParaBlock {
             return;
         }
         let width = self.editor.with_buffer(|b| b.size().0).unwrap_or(0.0) as i32;
-        let mut bottom = match self.runs.is_empty() {
-            true => -IMAGE_GAP,
-            false => self.text_height(),
-        };
+        self.layout_images(width);
+    }
+
+    fn layout_images(&mut self, width: i32) {
+        let mut bottom = self.image_origin();
         for image in &mut self.images {
             let (w, h) = image.size_px(width);
             image.rect = (0, bottom + IMAGE_GAP, w, h);
@@ -1887,6 +2021,10 @@ impl ParaBlock {
 
     /// Style of the character before `offset`, which is what typing there continues.
     pub fn style_at(&self, offset: usize) -> StyledRunInput {
+        // Keep inherited paragraph-mark properties out of newly typed runs.
+        if self.file_mark && self.runs.is_empty() {
+            return StyledRunInput::default();
+        }
         let mut end = 0;
         for run in &self.runs {
             end += run.text.len();
@@ -1943,6 +2081,9 @@ impl ParaBlock {
 
     /// Caret rectangle inside the paragraph as `(x, y, height)`.
     pub fn caret_rect(&self) -> (i32, i32, i32) {
+        if !self.images.is_empty() && self.text_height() == 0 {
+            return (-2, 0, self.editor.with_buffer(buffer_height));
+        }
         if let Some(markup) = self.shown_markup() {
             return cursor_rect(&markup.buffer, markup.cursor(self.caret()));
         }
@@ -1974,6 +2115,7 @@ impl ParaBlock {
     }
 
     fn settle(&mut self) {
+        self.file_mark = false;
         normalize_runs(&mut self.runs);
         if let Some(first) = self.runs.first() {
             self.empty_style = style_of(first);
@@ -2090,15 +2232,10 @@ impl ParaBlock {
     /// Gives the editor what is drawn for `runs`: the same bytes line for line, in capitals
     /// where a run shows capitals and with each tab as wide as `tab_fit` has it.
     fn set_text(&mut self, fonts: &'static InstalledFonts) {
-        // A paragraph as loaded has the look of its style in its runs; one without runs has not.
-        let look = match self.look {
-            StyleLook::File if self.runs.is_empty() => StyleLook::Fresh,
-            look => look,
-        };
         let cx = ParaCx {
             heading: self.heading_level,
             cell: self.cell_style.as_ref(),
-            look,
+            look: self.look,
             fonts,
         };
         let base = self.runs.first().unwrap_or(&self.empty_style);
@@ -2943,8 +3080,8 @@ pub(super) fn diff_and_order(
         .map(|block| match block {
             CanvasBlock::Paragraph(p) => {
                 let saved = doc.saved.paras.get(&p.id);
-                let old_list = saved.and_then(|s| s.0.as_ref());
-                let old_break = saved.is_some_and(|s| s.1);
+                let old_list = saved.and_then(|s| s.list.as_ref());
+                let old_break = saved.is_some_and(|s| s.page_break_before);
                 let list = match (&p.list, old_list) {
                     (Some(list), Some(lm)) if list.unchanged(lm) => None,
                     (Some(list), _) => Some(Some(list.spec())),
@@ -3357,7 +3494,8 @@ impl CanvasDoc {
         block.shading.clone_from(&p.shading);
         // The runs of the file carry what the paragraph style resolves to.
         block.look = StyleLook::File;
-        if p.spacing.is_some() || heading.is_some() {
+        SavedPara::new(p, None).apply(&mut block);
+        if p.spacing.is_some() || heading.is_some() || block.runs.is_empty() {
             block.spacing.clone_from(&p.spacing);
             block.rebuild(&mut self.fonts);
         }
@@ -3366,9 +3504,6 @@ impl CanvasDoc {
             block.revision_segments.clone_from(&p.segments);
         }
         block.comment_ids.clone_from(&p.comment_ids);
-        block.list = p.list.as_ref().map(CanvasList::from);
-        block.bookmarks.clone_from(&p.bookmark_names);
-        block.flow = flow_of(p);
         block.inline_anchors = inline_anchors(&p.segments);
         block
     }
@@ -3383,14 +3518,8 @@ impl CanvasDoc {
     fn save_props(&mut self, docx: &DocxDocument, baseline: &SavedBaseline) {
         self.media_epoch += 1;
         let mut saved = SavedProps::default();
-        let para = |saved: &mut SavedProps, id: BlockId, p: &ParagraphData| {
-            let props = (
-                p.list.clone(),
-                p.page_break_before,
-                p.bookmark_names.clone(),
-                flow_of(p),
-            );
-            saved.paras.insert(id, props);
+        let para = |saved: &mut SavedProps, id: BlockId, p: &ParagraphData, pitch| {
+            saved.paras.insert(id, SavedPara::new(p, pitch));
             let anchors = inline_anchors(&p.segments);
             if !anchors.is_empty() {
                 saved.anchors.insert(id, anchors);
@@ -3399,10 +3528,20 @@ impl CanvasDoc {
                 saved.revisions.insert(id, p.segments.clone());
             }
         };
+        let mut sections = docx.sections().iter().peekable();
         for (block, body) in baseline.blocks.iter().zip(docx.blocks()) {
+            let section = sections.peek().copied();
+            let grid = section.and_then(|s| s.doc_grid.as_ref());
             match (body, &block.table) {
-                (BodyBlock::Paragraph(p), _) => para(&mut saved, block.id, p),
+                (BodyBlock::Paragraph(p), _) => {
+                    para(&mut saved, block.id, p, active_grid_pitch(grid, None));
+                    if section.and_then(|s| s.end_para_path.as_ref()) == Some(&p.path) {
+                        sections.next();
+                    }
+                }
                 (BodyBlock::Table(t), Some(ids)) => {
+                    let pitch =
+                        active_grid_pitch(grid, section.map(|s| s.adjust_line_height_in_table));
                     saved.tables.insert(block.id, (t.borders.clone(), t.width));
                     let format = self.formats.get(&t.path).cloned().unwrap_or_default();
                     saved.formats.insert(block.id, format.clone());
@@ -3437,7 +3576,7 @@ impl CanvasDoc {
                                 saved.nested.insert(cell_ids.id, cell_nested(cell));
                             }
                             for (ids, p) in cell_ids.paras.iter().zip(cell_paragraphs(cell)) {
-                                para(&mut saved, ids.id, p);
+                                para(&mut saved, ids.id, p, pitch);
                             }
                         }
                     }
@@ -3676,7 +3815,7 @@ impl CanvasDoc {
                     .saved
                     .paras
                     .get(id)
-                    .and_then(|s| s.0.as_ref())
+                    .and_then(|s| s.list.as_ref())
                     .filter(|lm| list.unchanged(lm))
                 {
                     list.marker.clone_from(&lm.marker);
@@ -4158,6 +4297,7 @@ impl CanvasDoc {
         let mut new = ParaBlock::new(&mut self.fonts, id, tail, p.align, heading, text_w);
         // Enter in a list item starts the next item.
         new.list.clone_from(&p.list);
+        new.list_marker.clone_from(&p.list_marker);
         if let Some(list) = &mut new.list {
             list.start_override = None;
         }
@@ -4387,10 +4527,11 @@ impl CanvasDoc {
             .unwrap_or_default();
         let segments = self.saved.revisions.get(&block.id).cloned();
         block.revision_segments = segments.unwrap_or_default();
-        if let Some((list, _, bookmarks, flow)) = self.saved.paras.get(&block.id) {
-            block.list = list.as_ref().map(CanvasList::from);
-            block.bookmarks.clone_from(bookmarks);
-            block.flow = *flow;
+        if let Some(saved) = self.saved.paras.get(&block.id) {
+            saved.apply(block);
+            if block.runs.is_empty() {
+                block.set_text(InstalledFonts::of(&self.fonts));
+            }
         }
     }
 
@@ -5109,6 +5250,129 @@ mod rendering_tests {
 #[cfg(test)]
 mod line_metric_tests {
     use super::*;
+
+    #[test]
+    fn empty_file_marks_and_unstyled_headings_use_file_sizes() {
+        let source = DocxDocument::create_blank().unwrap();
+        let (mut doc, baseline) = CanvasDoc::from_docx(FontSystem::new(), &source, 500.);
+        let BodyBlock::Paragraph(mut data) = source.blocks()[0].clone() else {
+            unreachable!()
+        };
+        let id = doc.para(0).unwrap().id;
+        let size = |p: &ParaBlock| p.editor.with_buffer(|b| b.metrics().font_size);
+        let blank = doc.para(0).unwrap();
+        assert_eq!(blank.empty_style.font, source.doc_defaults().font);
+        assert_eq!(blank.style_at(0), StyledRunInput::default());
+        data.para_mark_style = None;
+        let plain = doc.load_para(&data, id, Some(1));
+        assert_eq!(size(&plain), f32::from(DEFAULT_HALF_PT) * 2. / 3.);
+        data.before_lines = Some(100);
+        data.after_lines = Some(50);
+        data.snap_to_grid = Some(false);
+        data.contextual_spacing = Some(true);
+        data.keep_next = true;
+        let mut heights = Vec::new();
+        for half in [16, 48] {
+            data.para_mark_style = Some(Box::new(bitefoundry_docx::ParagraphMarkStyle {
+                size_half_pt: Some(half),
+                font: Some("Calibri".into()),
+                ..Default::default()
+            }));
+            let p = doc.load_para(&data, id, Some(1));
+            assert_eq!(size(&p), f32::from(half) * 2. / 3.);
+            heights.push(p.text_height());
+            doc.blocks[0] = CanvasBlock::Paragraph(p);
+        }
+        assert!(heights[1] > heights[0]);
+        doc.saved.paras.insert(id, SavedPara::new(&data, Some(360)));
+        let snapshot = doc.snapshot();
+        doc.blocks.clear();
+        doc.restore(&snapshot, &baseline, &source);
+        let p = doc.para(0).unwrap();
+        assert_eq!(p.text_height(), heights[1]);
+        assert_eq!((p.before_lines, p.after_lines), (Some(100), Some(50)));
+        assert_eq!(
+            (p.snap_to_grid, p.contextual_spacing),
+            (Some(false), Some(true))
+        );
+        assert!(p.flow.keep_next && p.grid_pitch_twips.is_none());
+        let style = StyledRunInput {
+            font_size_half_pt: Some(28),
+            ..Default::default()
+        };
+        doc.insert(Focus::Paragraph(0), 0, "A", &style);
+        doc.delete(Focus::Paragraph(0), 0, 1);
+        assert_eq!(doc.para(0).unwrap().style_at(0).font_size_half_pt, Some(28));
+    }
+
+    #[test]
+    fn font_aliases_precede_same_family_substitutes() {
+        let resolve = |names: &[&str], requested| {
+            let map = names
+                .iter()
+                .map(|&n| (n.to_lowercase(), n.to_owned()))
+                .collect();
+            Box::leak(Box::new(InstalledFonts(map))).family(Some(requested))
+        };
+        for (requested, alias, substitute) in [
+            ("Aptos", "Calibri", "Carlito"),
+            ("바탕", "Batang", "Noto Serif CJK KR"),
+            ("굴림", "Gulim", "맑은 고딕"),
+            ("돋움", "Dotum", "NanumGothic"),
+        ] {
+            assert_eq!(
+                resolve(&[requested, alias], requested),
+                Family::Name(requested)
+            );
+            assert_eq!(
+                resolve(&[alias, substitute], requested),
+                Family::Name(alias)
+            );
+            assert_eq!(resolve(&[substitute], requested), Family::Name(substitute));
+        }
+    }
+
+    #[test]
+    fn splitting_a_multiline_prefix_keeps_the_last_lines_glyph_positions() {
+        let mut fonts = FontSystem::new();
+        let text = "one two three four five six seven eight nine ten ".repeat(4);
+        for align in [Align::Justified, Align::Right] {
+            let mut b = Buffer::new(&mut fonts, Metrics::new(16., 20.));
+            b.set_size(Some(144.), None);
+            b.set_text(&text, &Attrs::new(), Shaping::Advanced, Some(align));
+            b.shape_until_scroll(&mut fonts, false);
+            let mut line = b.lines.remove(0);
+            let positions = |l: &BufferLine| {
+                l.layout_opt().unwrap()[1]
+                    .glyphs
+                    .iter()
+                    .map(|g| (g.start, g.x))
+                    .collect::<Vec<_>>()
+            };
+            let before = positions(&line);
+            let tail = preserve_split_prefix_justify(&mut line, 2, |prefix| {
+                prefix.layout(
+                    &mut fonts,
+                    16.,
+                    b.size().0,
+                    b.wrap(),
+                    b.ellipsize(),
+                    b.monospace_width(),
+                    b.tab_width(),
+                    b.hinting(),
+                );
+            })
+            .unwrap();
+            assert_eq!(format!("{}{}", line.text(), tail.text()), text);
+            assert_eq!(line.layout_opt().unwrap().len(), 2);
+            let after = positions(&line);
+            assert!(after.len() >= before.len());
+            for ((i, x), (j, y)) in before.into_iter().zip(after) {
+                assert_eq!(i, j);
+                assert!((x - y).abs() < 0.0001, "{align:?} byte {i}: {x} vs {y}");
+            }
+        }
+    }
 
     #[test]
     fn reference_faces_and_a4_threshold() {
