@@ -19,9 +19,9 @@ use super::image::{CachedImagePayload, ImageItem, EMU_PER_PX, IMAGE_GAP};
 use super::layout::{
     active_grid_pitch, behind, border_px, card_paras, compute_visual_lines, cursor_at, cursor_rect,
     hit_point, line_bytes, line_offset, lines_or_twips_px, normalize_runs, offset_of,
-    para_boundary_gap_px, parse_hex_color, runs_from_segments, twips_to_px, visual_runs, BlockId,
-    BoxJoin, BoxPaint, CanvasBlock, Focus, InlineAnchorKind, MarkupView, OffsetMap, ParaBlock,
-    ParaFlow, StyleLook, VisualLineMetric,
+    para_boundary_gap_px, parse_hex_color, runs_from_segments, twips_to_px, BlockId, BoxJoin,
+    BoxPaint, CanvasBlock, Focus, InlineAnchorKind, MarkupView, OffsetMap, ParaBlock, ParaFlow,
+    StyleLook, VisualLineMetric,
 };
 pub use super::layout::{ObjectKind, RenderedObjectHit};
 use super::math_layout::{layout_equation, MathBox};
@@ -199,15 +199,39 @@ impl PaginatedCellPara {
     /// Top and bottom of each visual line in whole px, below the top of a row that starts
     /// `row_y` px below the table's top.
     pub fn lines(&self, row_y: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
-        let mut y = f64::from(self.y_offset_px - row_y);
-        let range = self.visible_lines.clone();
-        visual_runs(&self.buffer, &self.visual_lines)
-            .enumerate()
-            .filter_map(move |(i, run)| {
-                let top = q(y);
-                y += f64::from(run.line_height);
-                range.contains(&i).then_some((top, q(y)))
+        let y = self.y_offset_px - row_y;
+        self.visual_lines[self.visible_lines.clone()]
+            .iter()
+            .map(move |m| {
+                (
+                    y + m.top_px.round() as i32,
+                    y + (m.top_px + m.height_px).round() as i32,
+                )
             })
+    }
+
+    fn protected_lines(&self, row_y: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
+        let bare = self.image_rects.iter().any(|r| r.2 > 0)
+            && self.buffer.lines.iter().all(|line| line.text().is_empty());
+        self.lines(row_y)
+            .zip(&self.visual_lines)
+            .filter_map(move |((a, b), m)| {
+                let base = m.top_px + m.baseline_px;
+                let y = self.y_offset_px - row_y;
+                (!bare).then_some((
+                    a.min(y + (base + m.ink_top_px).floor() as i32),
+                    b.max(y + (base + m.ink_bottom_px).ceil() as i32),
+                ))
+            })
+    }
+
+    // Keep glyph positions in the shaped buffer, translating only the vertical coordinate.
+    fn visual_y(&self, y: i32) -> Option<i32> {
+        self.buffer
+            .layout_runs()
+            .zip(self.lines(0))
+            .find(|(run, _)| run.line_top as i32 == y)
+            .map(|(_, (a, _))| a)
     }
 
     /// Top and bottom of each image, as [`Self::lines`] gives those of the lines.
@@ -220,16 +244,11 @@ impl PaginatedCellPara {
     /// What a page may not cut through: the lines and the images. A paragraph of images alone
     /// has no line, as the empty one the editor keeps for the caret is not printed.
     pub fn split_units(&self, row_y: i32) -> Vec<(i32, i32)> {
-        let images = self.image_spans(row_y);
-        let no_text = self.buffer.lines.iter().all(|line| line.text().is_empty());
-        let bare = no_text && !images.is_empty();
-        let lines = self.lines(row_y).filter(|_| !bare);
-        lines.chain(images).collect()
+        self.protected_lines(row_y)
+            .chain(self.image_spans(row_y))
+            .collect()
     }
 }
-
-/// What [`PaginatedTable::row_spans`] collects of a cell paragraph.
-type SpansOf = fn(&PaginatedCellPara, i32) -> Vec<(i32, i32)>;
 
 /// Physically shaped table at its section's content width.
 pub struct PaginatedTable {
@@ -296,28 +315,19 @@ impl PaginatedTable {
         self.col_xs.get(g).copied().unwrap_or(end)
     }
 
-    /// Top and bottom of what `of` gives for every paragraph of the cells of row `r`, those of
-    /// their nested tables too, with the table's top at `top`.
-    fn row_spans(&self, r: usize, top: i32, of: SpansOf) -> Vec<(i32, i32)> {
-        let paras = self.cells[r].iter().flatten();
-        let mut spans: Vec<(i32, i32)> = paras.flat_map(|p| of(p, -top)).collect();
-        for (y, nested) in self.nested_tables[r].iter().flatten() {
-            let rows = (0..nested.cells.len()).filter(|&r| nested.row_hs[r] > 0);
-            spans.extend(rows.flat_map(|row| nested.row_spans(row, top + y, of)));
-        }
-        let y = top + self.row_ys[r];
-        let bottom = y + self.row_hs[r];
-        spans.retain_mut(|(a, b)| {
-            *a = (*a).max(y);
-            *b = (*b).min(bottom);
-            *b > *a
-        });
-        spans
-    }
-
-    /// Top and bottom of every text line and image of row `r`, with the table's top at `top`.
+    /// Units belonging to masters starting in row r, in the enclosing table's coordinates.
     pub fn row_split_units(&self, r: usize, top: i32) -> Vec<(i32, i32)> {
-        self.row_spans(r, top, PaginatedCellPara::split_units)
+        let mut spans = Vec::new();
+        for f in self.footprints.iter().filter(|f| f.row_start == r) {
+            let c = f.physical_col;
+            spans.extend(self.cells[r][c].iter().flat_map(|p| p.split_units(-top)));
+            for (y, nested) in &self.nested_tables[r][c] {
+                for row in 0..nested.row_hs.len() {
+                    spans.extend(nested.row_split_units(row, top + y));
+                }
+            }
+        }
+        spans
     }
 }
 
@@ -687,10 +697,9 @@ impl PageLayout {
                                 continue;
                             };
                             let t = &self.tables[block_idx];
-                            for row in rows {
-                                let y = slice.y_px + row.slice_y_offset;
-                                let from = t.row_ys[row.row_idx] + row.clip_y_start;
-                                let band = y..y + row.clip_y_end - row.clip_y_start;
+                            for (from, to, offset) in t.content_bands(&[], rows) {
+                                let y = slice.y_px + offset;
+                                let band = y..y + to - from;
                                 let mut lines = Vec::new();
                                 t.visit_band(
                                     src,
@@ -702,9 +711,8 @@ impl PageLayout {
                                         }
                                         if spec.is_some() {
                                             lines.extend(
-                                                para.buffer
-                                                    .layout_runs()
-                                                    .map(|l| y + l.line_top as i32)
+                                                para.lines(para.y_offset_px - y)
+                                                    .map(|(top, _)| top)
                                                     .filter(|n| band.contains(n)),
                                             );
                                         }
@@ -879,18 +887,26 @@ impl PageLayout {
                         && (t.edge(f.col_start)..t.edge(f.col_start + f.col_span)).contains(&lx)
                 })?;
                 let paras = t.cells.get(f.physical_row)?.get(f.physical_col)?;
-                let above =
-                    |p: &&PaginatedCellPara| p.y_offset_px + p.height_px + CELL_PARA_GAP_PX <= ty;
-                let para = paras.iter().take_while(above).count();
-                let para = para.min(paras.len().checked_sub(1)?);
+                let para = paras
+                    .partition_point(|p| p.y_offset_px <= ty)
+                    .saturating_sub(1);
+                let cell = paras.get(para)?;
                 let focus = Focus::Cell {
                     block: *block,
                     row: f.physical_row,
                     col: f.physical_col,
                     para,
                 };
-                let x = lx - cell_para_x(t, &paras[para], f);
-                Some(hit(focus, x, ty - paras[para].y_offset_px, None))
+                let x = lx - cell_para_x(t, cell, f);
+                let y = cell
+                    .lines(0)
+                    .zip(cell.buffer.layout_runs())
+                    .take_while(|((a, _), _)| *a <= ty)
+                    .last()
+                    .map_or(0, |((a, _), run)| {
+                        run.line_top as i32 + (ty - a).min((run.line_height as i32 - 1).max(0))
+                    });
+                Some(hit(focus, x, y, None))
             }
         }
     }
@@ -946,7 +962,17 @@ impl PageLayout {
             }
         };
         let (x, y) = hit_point(buffer, hit.local_x_px, hit.local_y_px);
-        let cursor = buffer.hit(x as f32, y as f32)?;
+        let mut x = x as f32;
+        if matches!(hit.focus, Focus::Cell { .. }) {
+            // The integer caret can fall just left of a fractional right-aligned run.
+            let run = buffer
+                .layout_runs()
+                .find(|r| (r.line_top..r.line_top + r.line_height).contains(&(y as f32)))?;
+            if let Some(g) = run.glyphs.first().filter(|_| !run.rtl) {
+                x = x.max(g.x);
+            }
+        }
+        let cursor = buffer.hit(x, y as f32)?;
         let text = src.text();
         let mut edited = offsets.edited(offset_of(buffer, cursor)).min(text.len());
         while edited > 0 && !text.is_char_boundary(edited) {
@@ -1011,9 +1037,9 @@ impl PageLayout {
         let at = cell.offsets.shown(caret_byte);
         let (x, y, h) = caret_rect(&cell.buffer, &text, at);
         let own = |f: &&CellFootprint| (f.physical_row, f.physical_col) == (row, col);
-        let x = x + cell_para_x(t, cell, t.footprints.iter().find(own)?);
-        let ty = cell.y_offset_px + y;
         let f = t.footprints.iter().find(own)?;
+        let x = x + cell_para_x(t, cell, f);
+        let ty = cell.visual_y(y)?;
         if ty
             >= t.row_ys[f.row_start]
                 + t.row_hs[f.row_start..f.row_start + f.row_span]
@@ -1513,7 +1539,7 @@ fn shaped_table(
         cells.push(row_cells);
         nested_tables.push(row_nested);
     }
-    PaginatedTable {
+    let mut table = PaginatedTable {
         cells,
         nested_tables,
         padding: copy
@@ -1535,20 +1561,332 @@ fn shaped_table(
         row_hs: copy.row_hs,
         total_h_px: copy.height,
         footprints: copy.footprints,
+    };
+    table.clamp_exact(src);
+    table
+}
+
+/// A cell grows only at the last flexible row of its footprint.
+fn flexible(t: &PaginatedTable, src: &TableBlock, f: &CellFootprint) -> Option<usize> {
+    (f.row_start..f.row_start + f.row_span).rev().find(|&r| {
+        t.row_hs[r] > 0
+            && !src.rows[r]
+                .height
+                .is_some_and(|h| h.rule == bitefoundry_docx::RowHeightRule::Exact)
+    })
+}
+
+impl PaginatedTable {
+    fn bottom(&self, end: usize) -> i32 {
+        self.row_ys.get(end).copied().unwrap_or(self.total_h_px - 1)
+    }
+
+    fn clamp_exact(&mut self, src: &TableBlock) {
+        for f in &self.footprints {
+            if flexible(self, src, f).is_some() {
+                continue;
+            }
+            let (r, c) = (f.physical_row, f.physical_col);
+            let (_, t, _, b) = src.rows[r].cells[c].padding(&src.format);
+            let top = self.row_ys[r] + t;
+            let bottom = self.bottom(r + f.row_span) - b;
+            let paras = &mut self.cells[r][c];
+            let mut metrics: Vec<_> = paras
+                .iter()
+                .flat_map(|p| {
+                    p.visual_lines.iter().map(|m| VisualLineMetric {
+                        top_px: m.top_px + p.y_offset_px as f32,
+                        ..*m
+                    })
+                })
+                .collect();
+            let visible =
+                super::layout::clamp_exact_row_baselines(&mut metrics, top as f32, bottom as f32);
+            let mut shown = metrics.into_iter().take(visible.end);
+            for p in paras {
+                p.visible_lines.end = shown.len().min(p.visual_lines.len());
+                for (m, adjusted) in p.visual_lines.iter_mut().zip(&mut shown) {
+                    m.baseline_px = adjusted.baseline_px;
+                }
+            }
+        }
+    }
+
+    /// Make a common boundary in staggered cells without reshaping their justified lines.
+    fn stagger(&mut self, src: &TableBlock, cut: i32, capacity: i32) {
+        let mut growth = vec![0; self.row_hs.len()];
+        for f in &self.footprints {
+            let (r, c) = (f.physical_row, f.physical_col);
+            let bottom = self.bottom(r + f.row_span);
+            if !(self.row_ys[r] < cut && cut < bottom) {
+                continue;
+            }
+            let cell = &src.rows[r].cells[c];
+            let (mut shift, mut end) = (0, 0);
+            for child in cell.stack() {
+                match child {
+                    CellChild::Para(i) => {
+                        let p = &mut self.cells[r][c][i];
+                        p.y_offset_px += shift;
+                        let y = cut - p.y_offset_px;
+                        let crosses = |&(a, b): &(i32, i32)| a < y && y < b;
+                        let line = p
+                            .protected_lines(p.y_offset_px)
+                            .enumerate()
+                            .find(|(_, unit)| crosses(unit));
+                        let mut delta = 0;
+                        if let Some((idx, (a, _))) = line {
+                            delta = y - a;
+                            for m in &mut p.visual_lines[idx..] {
+                                m.top_px += delta as f32;
+                            }
+                        }
+                        for (_, top, w, h) in &mut p.image_rects {
+                            if *w > 0 && *h <= capacity && crosses(&(*top, *top + *h)) {
+                                delta = delta.max(y - *top);
+                            }
+                            *top += delta;
+                        }
+                        shift += delta;
+                        p.height_px += delta;
+                        end = p.y_offset_px + p.height_px;
+                    }
+                    CellChild::Table(i) => {
+                        let (y, nested) = &mut self.nested_tables[r][c][i];
+                        *y += shift;
+                        let old = nested.total_h_px;
+                        if *y < cut && cut < *y + old {
+                            nested.stagger(&cell.nested_tables[i], cut - *y, capacity);
+                        }
+                        shift += nested.total_h_px - old;
+                        end = *y + nested.total_h_px;
+                    }
+                }
+            }
+            if let Some(i) = flexible(self, src, f) {
+                growth[i] = growth[i].max(end + cell.padding(&src.format).3 - bottom);
+            }
+        }
+        let mut dy = 0;
+        for (r, extra) in growth.into_iter().enumerate() {
+            self.row_ys[r] += dy;
+            self.row_hs[r] += extra;
+            for p in self.cells[r].iter_mut().flatten() {
+                p.y_offset_px += dy;
+            }
+            for (y, _) in self.nested_tables[r].iter_mut().flatten() {
+                *y += dy;
+            }
+            dy += extra;
+        }
+        self.total_h_px += dy;
+        self.clamp_exact(src);
     }
 }
 
-/// Where row `r` of `t`, cut `clip` px below its top, can end with `avail` px left for it: the
-/// lowest bottom of a line or an image that fits, cuts through none of any cell and leaves one
-/// below it.
-fn row_split_cut(t: &PaginatedTable, r: usize, clip: i32, avail: i32) -> Option<i32> {
-    let lines = t.row_split_units(r, -t.row_ys[r]);
-    let clean = |y: i32| {
-        lines.iter().all(|&(top, bottom)| y <= top || bottom <= y)
-            && lines.iter().any(|&(top, _)| y <= top)
+#[derive(Default)]
+struct TableBreaks<'a> {
+    capacity: i32,
+    units: Vec<(i32, i32)>,
+    ties: Vec<(i32, i32)>,
+    tall: Vec<usize>,
+    edges: Vec<i32>,
+    notes: Vec<(i32, &'a InlineAnchorKind)>,
+}
+
+impl<'a> TableBreaks<'a> {
+    fn new(t: &PaginatedTable, src: &'a TableBlock, capacity: i32) -> Self {
+        let mut plan = Self {
+            capacity,
+            ..Default::default()
+        };
+        plan.collect(t, src, 0, t.total_h_px - 1);
+        plan.safe();
+        plan
+    }
+
+    fn collect(&mut self, t: &PaginatedTable, src: &'a TableBlock, y: i32, clip: i32) {
+        let mut masters = t.footprints.iter().peekable();
+        let (mut group, mut end, mut start) = (y, 0, self.units.len());
+        let mut previous = Vec::new();
+        let mut header = true;
+        for (r, row) in src.rows.iter().enumerate() {
+            let (top, bottom) = (y + t.row_ys[r], (y + t.bottom(r + 1)).min(clip));
+            if top >= clip {
+                break;
+            }
+            let first = self.units.len();
+            end = end.max(r + 1);
+            let mut next = Vec::new();
+            while let Some(f) = masters.next_if(|f| f.row_start == r) {
+                end = end.max(r + f.row_span);
+                // Only fixed-height cells clip their ink at the cell edge. In a flexible
+                // row the ink can straddle a candidate physical row boundary.
+                let (lo, limit) = if flexible(t, src, f).is_some() {
+                    (y, clip)
+                } else {
+                    (top, (y + t.bottom(r + f.row_span)).min(clip))
+                };
+                let c = f.physical_col;
+                let cell = &row.cells[c];
+                let mut keep = None;
+                for child in cell.stack() {
+                    let from = self.units.len();
+                    match child {
+                        CellChild::Para(i) => {
+                            let (p, source) = (&t.cells[r][c][i], &cell.paras[i]);
+                            self.units.extend(p.protected_lines(-y));
+                            for image in p.image_spans(-y) {
+                                if image.1 - image.0 > self.capacity {
+                                    self.tall.push(self.units.len());
+                                }
+                                self.units.push(image);
+                            }
+                            for a in &source.inline_anchors {
+                                if !matches!(
+                                    a.kind,
+                                    InlineAnchorKind::NoteRef {
+                                        kind: NoteKind::Footnote,
+                                        ..
+                                    }
+                                ) {
+                                    continue;
+                                }
+                                let cursor = cursor_at(&p.buffer, p.offsets.shown(a.byte_offset));
+                                if let Some(at) = p
+                                    .visual_y(cursor_rect(&p.buffer, cursor).1)
+                                    .filter(|at| y + at < limit)
+                                {
+                                    self.notes.push((y + at, &a.kind));
+                                }
+                            }
+                        }
+                        CellChild::Table(i) => {
+                            let (dy, nested) = &t.nested_tables[r][c][i];
+                            self.collect(nested, &cell.nested_tables[i], y + dy, limit);
+                        }
+                    }
+                    let units = &mut self.units[from..];
+                    for (a, b) in &mut *units {
+                        *a = (*a).clamp(lo, limit);
+                        *b = (*b).min(limit);
+                    }
+                    if let (Some(&(a, b)), Some(&(last, z))) = (units.first(), units.last()) {
+                        if let Some(prev) = keep.take() {
+                            self.ties.push((prev, b));
+                        }
+                        if let CellChild::Para(i) = child {
+                            let flow = cell.paras[i].flow;
+                            if flow.keep_lines {
+                                self.ties.push((a, z));
+                            }
+                            if flow.keep_next {
+                                keep = Some(last);
+                            }
+                        }
+                    }
+                }
+                next.extend(keep);
+            }
+            if top == bottom {
+                continue;
+            }
+            if let Some(b) = self.units[first..].iter().map(|u| u.1).min() {
+                self.ties.extend(previous.drain(..).map(|a| (a, b)));
+            }
+            previous.extend(next);
+            header &= row.tbl_header;
+            if header {
+                self.ties.push((y, bottom));
+            }
+            if row.cant_split {
+                self.ties.push((top, bottom));
+            }
+            self.edges.push(bottom);
+            if r + 1 < end && bottom < clip {
+                self.ties.push((bottom - 1, bottom + 1));
+                continue;
+            }
+            let units = &self.units[start..];
+            if group < top {
+                self.ties.push((group, bottom));
+            }
+            // Keep outer padding with the first and last content of this row or merge.
+            if let Some(a) = units.iter().map(|u| u.0).min() {
+                self.ties.push((group, (a + 1).min(bottom)));
+            }
+            if let Some(b) = units.iter().map(|u| u.1).max() {
+                self.ties.push((b - 1, bottom));
+            }
+            (group, start) = (bottom, self.units.len());
+        }
+    }
+
+    /// Sweep candidate endpoints. Touching intervals leave a legal cut between them.
+    fn safe(&mut self) {
+        self.edges
+            .extend(self.units.iter().flat_map(|&(a, b)| [a, b]));
+        self.edges.sort_unstable();
+        self.ties.retain(|&(a, b)| b - a <= self.capacity);
+        for (i, &unit) in self.units.iter().enumerate() {
+            if self.tall.binary_search(&i).is_err() {
+                self.ties.push(unit);
+            }
+        }
+        self.ties.sort_unstable();
+        let mut spans = self.ties.iter().peekable();
+        let mut end = 0;
+        self.edges.retain(|&y| {
+            while let Some(&(_, b)) = spans.next_if(|&&(a, _)| a < y) {
+                end = end.max(b);
+            }
+            y >= end
+        });
+    }
+}
+
+#[test]
+fn exact_cell_baseline_clamps_the_complete_ink_to_fifteen_points() {
+    use super::layout::CanvasDoc;
+    use bitefoundry_docx::{ParagraphSpacing, RowHeight, RowHeightRule};
+
+    let source = DocxDocument::create_blank().unwrap();
+    let (mut doc, _) = CanvasDoc::from_docx(FontSystem::new(), &source, 600.);
+    doc.insert_table(0, 1, 1);
+    let CanvasBlock::Table(t) = &mut doc.blocks[0] else {
+        unreachable!()
     };
-    let fits = |y: &i32| clip < *y && *y <= clip + avail && clean(*y);
-    lines.iter().map(|&(_, bottom)| bottom).filter(fits).max()
+    for text in ["Ag", "한글"] {
+        let p = &mut t.rows[0].cells[0].paras[0];
+        p.runs = vec![StyledRunInput {
+            text: text.into(),
+            font_size_half_pt: Some(20),
+            ..Default::default()
+        }];
+        p.spacing = Some(ParagraphSpacing {
+            line: Some(600),
+            line_rule: Some("exact".into()),
+            ..Default::default()
+        });
+        t.rows[0].height = None;
+        let auto = shape_table(&mut doc.fonts, t, 600, MarkupView::NoMarkup, &[]);
+        let preferred = auto.cells[0][0][0].visual_lines[0];
+        t.rows[0].height = Some(RowHeight {
+            val_twips: 300,
+            rule: RowHeightRule::Exact,
+        });
+        let fixed = shape_table(&mut doc.fonts, t, 600, MarkupView::NoMarkup, &[]);
+        let p = &fixed.cells[0][0][0];
+        assert_eq!(p.visible_lines, 0..1);
+        let m = p.visual_lines[0];
+        assert_eq!(
+            m.baseline_px,
+            preferred
+                .baseline_px
+                .clamp(-m.ink_top_px, 20. - m.ink_bottom_px)
+        );
+        assert!(m.baseline_px + m.ink_top_px >= 0. && m.baseline_px + m.ink_bottom_px <= 20.);
+    }
 }
 
 /// Text width of the first section's page.
@@ -3141,14 +3479,14 @@ impl Flow<'_> {
         if src.rows.is_empty() {
             return;
         }
-        let (mut left, width) = self.cols[self.col];
+        let (_, width) = self.cols[self.col];
         if !self.fresh() {
             self.y += self.block_gap(idx);
         }
         while let Some(below) = self.band_end(1.) {
             self.y = f64::from(below);
         }
-        let t = shape_table(
+        let mut t = shape_table(
             self.fonts,
             src,
             width,
@@ -3166,10 +3504,6 @@ impl Flow<'_> {
             .collect();
         let heads = headers.last().map_or(0, |&r| r + 1);
         let head_h: i32 = t.row_hs[..heads].iter().sum();
-        // The header rows repeat while they leave half the page to the rows below them.
-        let repeats = |flow: &Self| {
-            headers.len() < visible.len() && f64::from(head_h * 2) <= flow.sheet_geom().content_h
-        };
         type Rows = Vec<TableRowSlice>;
         let close = |flow: &mut Self, (left, top): (i32, f64), head: &[usize], rows: Rows| {
             if rows.is_empty() {
@@ -3190,80 +3524,115 @@ impl Flow<'_> {
                 h_px,
             });
         };
-        let (mut top, mut head, mut rows) = (self.y, Vec::new(), Vec::new());
-        let mut merges = Vec::new();
-        for &r in &visible {
-            let h = t.row_hs[r];
-            let starts = t.footprints.iter().filter(|f| f.row_start == r);
-            let paras: Vec<(&CellFootprint, usize, &ParaBlock)> = starts
-                .flat_map(|f| {
-                    let cell = &src.rows[f.physical_row].cells[f.physical_col];
-                    cell.paras.iter().enumerate().map(move |(i, p)| (f, i, p))
-                })
-                .collect();
-            let anchors = paras.iter().flat_map(|(.., p)| &p.inline_anchors);
-            let mut notes = self.pending(anchors.map(|a| &a.kind));
-            // A row that never splits, a header row and a row of a vertical merge move whole.
-            let merged = |f: &CellFootprint| f.row_start <= r && r < f.row_start + f.row_span;
-            let merged = t.footprints.iter().any(|f| f.row_span > 1 && merged(f));
-            let splits = !src.rows[r].cant_split && r >= heads && !merged;
-            let mut clip = 0;
-            loop {
-                let (rest, avail) = (h - clip, self.avail().floor() as i32);
-                let fresh = self.fresh() && rows.is_empty();
-                let repeat = repeats(self) && r >= heads;
-                let page_h =
-                    self.sheet_geom().content_h.floor() as i32 - if repeat { head_h } else { 0 };
-                // The row's footnotes go on the page of its first part, with all of them.
-                let room = avail - self.notes_need(&notes);
-                // An image that the end of the page would cut and that fits on the next one.
-                let images = || t.row_spans(r, -t.row_ys[r], PaginatedCellPara::image_spans);
-                let cut = clip + avail;
-                let waits = |(top, bottom): (i32, i32)| {
-                    top < cut && cut < bottom && bottom - clip <= page_h
-                };
-                let part = if rest <= room || (fresh && rest <= avail) {
-                    rest
-                } else if let Some(y) = row_split_cut(&t, r, clip, room).filter(|_| splits) {
-                    y - clip
-                } else if !fresh && (rest <= page_h || images().into_iter().any(waits)) {
-                    0
+        let mut start = 0;
+        let mut breaks = TableBreaks::default();
+        while start < t.total_h_px - 1 {
+            let capacity = q(self.sheet_geom().content_h);
+            if breaks.capacity != capacity || breaks.edges.is_empty() {
+                breaks = TableBreaks::new(&t, src, capacity);
+            }
+            let avail = q(self.y + self.avail()) - q(self.y);
+            let mut repeat = if start >= head_h { head_h } else { 0 };
+            let mut limit = start + avail - repeat;
+            let (cut, notes) = loop {
+                let safe = breaks.edges.partition_point(|&e| e <= limit);
+                let edge = safe
+                    .checked_sub(1)
+                    .map_or(start, |i| breaks.edges[i].max(start));
+                let crossing = |&(a, b): &(i32, i32)| a < limit && limit < b;
+                let large =
+                    limit > start && breaks.tall.iter().any(|&i| crossing(&breaks.units[i]));
+                let mut cut = if large && !breaks.ties.iter().any(crossing) {
+                    limit
                 } else {
-                    // A row taller than a page is cut where the page ends.
-                    (q(self.y + self.avail()) - q(self.y)).clamp(0, rest)
+                    edge
                 };
-                if part > 0 {
-                    rows.push(TableRowSlice {
-                        row_idx: r,
-                        clip_y_start: clip,
-                        clip_y_end: clip + part,
-                        slice_y_offset: q(self.y) - q(top),
-                        continued_vmerges: std::mem::take(&mut merges),
-                    });
-                    self.y += f64::from(part);
-                    clip += part;
-                    self.place_notes(std::mem::take(&mut notes));
+                let forced = cut == start;
+                if forced {
+                    let next = breaks.edges.partition_point(|&e| e <= start);
+                    let first_safe = breaks.edges[next];
+                    let first = breaks
+                        .units
+                        .iter()
+                        .filter(|u| u.1 > start)
+                        .map(|u| u.1)
+                        .min()
+                        .unwrap_or(first_safe);
+                    if repeat > 0 && (first > limit || first_safe <= start + avail) {
+                        repeat = 0;
+                        limit = start + avail;
+                        continue;
+                    }
+                    if !self.fresh() {
+                        break (start, Vec::new());
+                    }
+                    // A single oversized text line still belongs on the fresh column.
+                    // If its note cannot fit, place_notes carries complete note lines forward.
+                    cut = if first_safe <= start + avail - repeat {
+                        first_safe
+                    } else {
+                        limit.max(first).min(first_safe)
+                    };
                 }
-                if clip >= h {
+                let refs = breaks
+                    .notes
+                    .iter()
+                    .filter(|(y, _)| (start..cut).contains(y));
+                let notes = self.pending(refs.clone().map(|&(_, a)| a));
+                let room = start + avail - repeat - self.notes_need(&notes);
+                if cut <= room || cut > limit {
+                    if forced && breaks.ties.iter().any(|&(a, b)| a < cut && cut < b) {
+                        t.stagger(src, cut, capacity);
+                        breaks = TableBreaks::new(&t, src, capacity);
+                        let refs = breaks
+                            .notes
+                            .iter()
+                            .filter(|(y, _)| (start..cut).contains(y));
+                        break (cut, self.pending(refs.map(|&(_, a)| a)));
+                    }
+                    break (cut, notes);
+                }
+                // Removing the last reference also releases its reserved note height.
+                let last = refs.map(|n| n.0).max().unwrap_or(start);
+                limit = room.max(last);
+            };
+            if cut == start {
+                self.advance();
+                continue;
+            }
+            let spans = |f: &&CellFootprint| {
+                f.row_span > 1
+                    && t.row_ys[f.row_start] < start
+                    && start < t.bottom(f.row_start + f.row_span)
+            };
+            let masters = t.footprints.iter().filter(spans);
+            let mut merges = masters.map(|f| (f.physical_col, f.physical_row)).collect();
+            let mut rows = Vec::new();
+            let first = visible.partition_point(|&r| t.bottom(r + 1) <= start);
+            for &r in &visible[first..] {
+                let y = t.row_ys[r];
+                if y >= cut {
                     break;
                 }
-                close(self, (left, top), &head, std::mem::take(&mut rows));
+                rows.push(TableRowSlice {
+                    row_idx: r,
+                    clip_y_start: (start - y).max(0),
+                    clip_y_end: (cut - y).min(t.row_hs[r]),
+                    slice_y_offset: repeat + (y - start).max(0),
+                    continued_vmerges: std::mem::take(&mut merges),
+                });
+            }
+            let top = self.y;
+            let last = cut == t.total_h_px - 1;
+            self.y += f64::from(repeat + cut - start + i32::from(last));
+            let head = if repeat > 0 { &headers[..] } else { &[] };
+            close(self, (self.cols[self.col].0, top), head, rows);
+            start = cut;
+            self.place_notes(notes);
+            if !last {
                 self.advance();
-                (left, top) = (self.cols[self.col].0, self.y);
-                head = if repeats(self) && r >= heads {
-                    headers.clone()
-                } else {
-                    Vec::new()
-                };
-                self.y += f64::from(head.iter().map(|&row| t.row_hs[row]).sum::<i32>());
-                let spans = |f: &&CellFootprint| f.row_start < r && r < f.row_start + f.row_span;
-                let masters = t.footprints.iter().filter(spans);
-                merges = masters.map(|f| (f.physical_col, f.physical_row)).collect();
             }
         }
-        // One more pixel for the bottom border.
-        self.y += 1.;
-        close(self, (left, top), &head, rows);
         self.out.tables.insert(idx, t);
     }
 
@@ -3559,6 +3928,20 @@ impl PageSheet {
 }
 
 impl PaginatedTable {
+    // A master crossing physical rows has one content band per page fragment.
+    fn content_bands(&self, heads: &[usize], rows: &[TableRowSlice]) -> Vec<(i32, i32, i32)> {
+        let mut bands: Vec<(i32, i32, i32)> = Vec::new();
+        for (r, from, to, offset) in self.row_bands(heads, rows) {
+            let y = self.row_ys[r];
+            if let Some(last) = bands.last_mut().filter(|last| last.1 == y + from) {
+                last.1 = y + to;
+            } else {
+                bands.push((y + from, y + to, offset));
+            }
+        }
+        bands
+    }
+
     /// Original row, clip start/end within that row and Y inside the slice.
     pub fn row_bands(
         &self,
@@ -3662,11 +4045,11 @@ impl PageLayout {
                             continue;
                         };
                         let t = &self.tables[block_idx];
-                        for (r, from, to, offset) in t.row_bands(repeated_header_rows, rows) {
+                        for (from, to, offset) in t.content_bands(repeated_header_rows, rows) {
                             let band = y + offset..y + offset + to - from;
                             t.visit_band(
                                 src,
-                                (x, y + offset - from - t.row_ys[r]),
+                                (x, y + offset - from),
                                 band,
                                 &mut |p, para, x, y, clip| {
                                     for (image, &(ix, iy, w, h)) in

@@ -348,7 +348,10 @@ fn album() -> Vec<u8> {
             cell(&para(&run("end"))),
         ]),
     ];
-    let body = [para(&run("intro")), table(2, &rows), para(&run("outro"))];
+    // Leave the two-pixel focus border outside the pictures even after a join or undo.
+    let margins = r#"<w:tblCellMar><w:top w:w="30" w:type="dxa"/><w:bottom w:w="30" w:type="dxa"/></w:tblCellMar>"#;
+    let album = table(2, &rows).replacen("</w:tblPr>", &format!("{margins}</w:tblPr>"), 1);
+    let body = [para(&run("intro")), album, para(&run("outro"))];
     let media = [plain(RED), plain(ORANGE), plain(BLUE), plain(GREEN)];
     package(&body.concat(), &media)
 }
@@ -779,13 +782,19 @@ fn a_row_breaks_before_a_cell_picture_that_is_then_whole_on_the_next_page() {
 
 /// A picture 100 x 1600 px, red over blue, alone in the one cell of a table, or of a table
 /// nested in that cell: taller than a page, it is cropped where each page ends.
-fn cropped(nested: bool) {
+fn cropped(nested: bool, padded: bool) {
     let inner = para(&picture(1, 100, 1600));
     let held = match nested {
         true => [table(1, &[row(&[cell(&inner)])]), para("")].concat(),
         false => inner,
     };
-    let body = table(1, &[row(&[cell(&held)])]);
+    let mut body = table(1, &[row(&[cell(&held)])]);
+    if padded {
+        body = body.replace(
+            "</w:tblPr>",
+            r#"<w:tblCellMar><w:bottom w:w="75" w:type="dxa"/></w:tblCellMar></w:tblPr>"#,
+        );
+    }
     let (layout, _, shots, draws) = printed(&package(&body, &[png(RED, BLUE)]));
     assert_eq!(layout.pages.len(), 2);
     let t = &layout.tables[&0];
@@ -809,29 +818,49 @@ fn cropped(nested: bool) {
     // The first page: all of the red half, then blue down to the end of the page. Scaled into
     // what the page holds of it, the picture would turn blue half way down instead.
     let y = first_top + top;
-    assert!(column(&shots[0], y, y + 800).iter().all(|c| *c == RED));
     let end = first_top + first_h;
-    assert!(column(&shots[0], y + 800, end).iter().all(|c| *c == BLUE));
+    // Bilinear upsampling blends the two source bands around their original midpoint.
+    for dx in 0..100 {
+        for dy in 0..end - y {
+            let [r, g, b, a] = pixel(&shots[0], x + dx, y + dy);
+            assert_eq!((g, a), (0, 255));
+            assert!(r.abs_diff(255 - b) <= 1);
+            assert!(if dy < 800 { r >= b } else { b >= r }, "{dx} {dy} {r} {b}");
+        }
+    }
+    assert_eq!(pixel(&shots[0], x, y), RED);
+    assert!(pixel(&shots[0], x, end - 1)[2] > 128);
     // Nothing of it is painted in the bottom margin.
     assert!(column(&shots[0], end + 1, end + 90)
         .iter()
         .all(|c| *c == PAPER));
-    assert_eq!(painted_on(&shots[0], RED), 100 * 800);
-    assert_eq!(
-        painted_on(&shots[0], BLUE),
-        100 * (first_h - top - 800) as usize
-    );
+    let painted = |shot: &RgbaImage| {
+        shot.pixels()
+            .filter(|p| p[1] == 0 && p[0].abs_diff(255 - p[2]) <= 1)
+            .count()
+    };
+    assert_eq!(painted(&shots[0]), 100 * (end - y) as usize);
     // The second page: the rest of the blue half from the top of the page, and no red.
     let rest = top + 1600 - from;
-    assert!(rest > 0 && rest < second_h, "{rest} {second_h}");
-    assert!(column(&shots[1], second_top, second_top + rest)
-        .iter()
-        .all(|c| *c == BLUE));
+    assert!(rest > 0);
+    if nested || padded {
+        assert!(rest < second_h, "{rest} {second_h}");
+    } else {
+        assert_eq!(rest, second_h);
+    }
+    for dx in 0..100 {
+        for dy in 0..rest {
+            let [r, g, b, a] = pixel(&shots[1], x + dx, second_top + dy);
+            assert_eq!((g, a), (0, 255));
+            assert!(b > r && r.abs_diff(255 - b) <= 1);
+        }
+    }
+    assert_eq!(pixel(&shots[1], x, second_top + rest - 1), BLUE);
     assert!(column(&shots[1], second_top - 90, second_top)
         .iter()
         .all(|c| *c == PAPER));
     assert_ne!(pixel(&shots[1], x + 50, second_top + rest), BLUE);
-    assert_eq!(painted_on(&shots[1], BLUE), 100 * rest as usize);
+    assert_eq!(painted(&shots[1]), 100 * rest as usize);
     assert_eq!(painted_on(&shots[1], RED), 0);
     // The PDF draws the picture once on each page, under the clip of that page's part.
     assert_eq!(draws, [1, 1]);
@@ -839,18 +868,24 @@ fn cropped(nested: bool) {
 
 #[test]
 fn a_cell_picture_taller_than_a_page_is_cropped_not_scaled_on_each_page() {
-    cropped(false);
+    cropped(false, true);
+    cropped(false, false);
 }
 
 #[test]
 fn a_picture_in_a_nested_table_is_cropped_by_the_part_of_the_row_that_holds_it() {
-    cropped(true);
+    cropped(true, false);
 }
 
 #[test]
 fn a_picture_in_a_repeated_header_row_is_drawn_with_every_repeat() {
     let head = header_row(&[cell(&para(&picture(1, 60, 40)))]);
-    let rows = (0..80).map(|i| row(&[cell(&para(&run(&format!("row {i}"))))]));
+    let rows = (0..80).map(|i| {
+        let cell = cell(&para(&run(&format!("row {i}"))));
+        format!(
+            r#"<w:tr><w:trPr><w:trHeight w:val="450" w:hRule="atLeast"/></w:trPr>{cell}</w:tr>"#
+        )
+    });
     let rows: Vec<String> = [head].into_iter().chain(rows).collect();
     let (layout, _, shots, draws) = printed(&package(&table(1, &rows), &[plain(GREEN)]));
     let pages = layout.pages.len();
