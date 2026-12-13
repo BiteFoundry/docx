@@ -353,12 +353,33 @@ fn page_clicks_distinguish_blank_paper_from_desk() {
     app.dispatch_command(docx_cli::canvas::chrome_contract::RibbonCommand::ScrollHome);
     assert_eq!(app.vt.scroll_y_px, 0);
     let cell = |x, y| app.vt.canvas_to_cell(x, y).unwrap();
-    let start = cell(275, 150);
-    let third_start = cell(275, 170);
-    let end = cell(315, 170);
-    let margin = cell(145, 150);
+    let p_mid_y = |idx: usize| {
+        let p = app.page_view().unwrap().0;
+        let page = &p.pages[0];
+        let s = page
+            .slices
+            .iter()
+            .find(|s| {
+                matches!(
+                    s.kind,
+                    docx_cli::canvas::paginate::PageSliceKind::Paragraph { block_idx, .. }
+                        if block_idx == idx
+                )
+            })
+            .unwrap();
+        let [_, cy] = app
+            .projection()
+            .screen([0.0, (page.sheet_y_px + s.y_px + s.h_px / 2) as f64]);
+        cy.round() as i32
+    };
+    let y1 = p_mid_y(1);
+    let y2 = p_mid_y(2);
+    let start = cell(275, y1);
+    let third_start = cell(275, y2);
+    let end = cell(315, y2);
+    let margin = cell(145, y1);
     let gap = cell(455, 10);
-    let desk = cell(25, 170);
+    let desk = cell(25, y2);
     let header = cell(365, 50);
     click(&mut app, start.0, start.1);
     let second = (app.focus(), app.caret());
