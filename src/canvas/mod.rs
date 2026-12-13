@@ -525,6 +525,8 @@ pub struct CanvasApp {
     baseline_arc: Option<Arc<SavedBaseline>>,
     working_epoch: u64,
     saved_epoch: u64,
+    next_epoch: u64,
+    saved_parent: Option<u64>,
     originally_signed: bool,
     pub path: Option<PathBuf>,
     /// Modification time and length of the file at `path` when it was last read or saved.
@@ -649,6 +651,11 @@ pub struct CanvasApp {
     show_mini_bar: bool,
     mini_rect: Rect,
     pub find_bar: Option<FindBar>,
+    find_focused: bool,
+    bookmark_focused: bool,
+    copy_toast: bool,
+    last_text_color: Option<String>,
+    focus_restore: Option<(bool, bool)>,
     find_rect: Rect,
     confirm_modal: Option<ConfirmModalLayout>,
     last_overlay_rects: Vec<Rect>,
@@ -771,6 +778,8 @@ impl CanvasApp {
             baseline_arc: None,
             working_epoch: u64::from(launch.dirty),
             saved_epoch: 0,
+            next_epoch: u64::from(launch.dirty) + 1,
+            saved_parent: None,
             originally_signed,
             disk_stamp,
             external_change,
@@ -866,6 +875,11 @@ impl CanvasApp {
             show_mini_bar: true,
             mini_rect: Rect::ZERO,
             find_bar: None,
+            find_focused: false,
+            bookmark_focused: false,
+            copy_toast: false,
+            last_text_color: None,
+            focus_restore: None,
             find_rect: Rect::ZERO,
             confirm_modal: None,
             last_overlay_rects: vec![],
@@ -1182,14 +1196,21 @@ impl CanvasApp {
     pub fn focus(&self) -> Focus {
         let block = self.active;
         match (self.doc.table(block), self.image) {
-            (Some(_), _) => Focus::Cell {
-                block,
-                row: self.cell.0,
-                col: self.cell.1,
-                para: self.cell.2,
-            },
+            (Some(t), _)
+                if t.rows
+                    .get(self.cell.0)
+                    .and_then(|r| r.cells.get(self.cell.1))
+                    .is_some() =>
+            {
+                Focus::Cell {
+                    block,
+                    row: self.cell.0,
+                    col: self.cell.1,
+                    para: self.cell.2,
+                }
+            }
             (None, Some(image_idx)) => Focus::Image { block, image_idx },
-            (None, None) => Focus::Paragraph(block),
+            _ => Focus::Paragraph(block),
         }
     }
 
@@ -1211,6 +1232,16 @@ impl CanvasApp {
         self.active = self.active.min(self.doc.blocks.len().saturating_sub(1));
         if let Some(table) = self.doc.table(self.active) {
             let row = self.cell.0.min(table.rows.len().saturating_sub(1));
+            let Some(row) = table
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !r.cells.is_empty())
+                .min_by_key(|(i, _)| i.abs_diff(row))
+                .map(|(i, _)| i)
+            else {
+                return;
+            };
             let cells = table.rows.get(row).map_or(0, |r| r.cells.len());
             let (row, col) = table.master(row, self.cell.1.min(cells.saturating_sub(1)));
             let paras = table.rows.get(row).and_then(|r| r.cells.get(col));
@@ -1301,7 +1332,11 @@ impl CanvasApp {
 
     // ---- undo -------------------------------------------------------------------------------
 
-    fn snapshot(&self) -> UndoSnapshot {
+    fn snapshot(&mut self) -> UndoSnapshot {
+        self.working_doc_bytes
+            .get_or_insert_with(|| Arc::new(self.docx.source_bytes().to_vec()));
+        self.baseline_arc
+            .get_or_insert_with(|| Arc::new(self.baseline.clone()));
         UndoSnapshot {
             blocks: self.doc.snapshot(),
             caret: (
@@ -1323,7 +1358,8 @@ impl CanvasApp {
     /// As [`Self::begin_edit`], deferring `paginated` invalidation to [`Self::finish_para_text_edit`].
     fn begin_text_edit(&mut self, typing: bool) {
         if !(typing && self.typing) {
-            self.undo.record(self.snapshot());
+            let before = self.snapshot();
+            self.undo.record(before);
         }
         if self.doc.markup == MarkupView::Original {
             self.doc.set_markup(MarkupView::Simple);
@@ -1366,6 +1402,7 @@ impl CanvasApp {
             matches!(
                 batch,
                 [DocEdit::ResizeImage { .. } | DocEdit::ReplaceImage { .. }]
+                    | [DocEdit::ReplaceImage { .. }, DocEdit::ResizeImage { .. }]
             )
         });
         let mut edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
@@ -1394,25 +1431,8 @@ impl CanvasApp {
         let new_docx = DocxDocument::from_bytes(new_bytes.clone(), OpcConfig::default())
             .map_err(|err| err.to_string())?;
 
-        let before_bytes = self
-            .working_doc_bytes
-            .get_or_insert_with(|| Arc::new(self.docx.source_bytes().to_vec()))
-            .clone();
-        let before_baseline = self
-            .baseline_arc
-            .get_or_insert_with(|| Arc::new(self.baseline.clone()))
-            .clone();
-        let before = UndoSnapshot {
-            blocks: self.doc.snapshot(),
-            caret: (
-                self.para().map_or(layout::BlockId(0), |p| p.id),
-                self.caret(),
-            ),
-            working_doc_bytes: Some(before_bytes),
-            working_epoch: self.working_epoch,
-            baseline: Some(before_baseline),
-        };
         if !self.story_typing {
+            let before = self.snapshot();
             self.undo.record(before);
         }
 
@@ -1434,13 +1454,24 @@ impl CanvasApp {
         self.object = None;
         self.docx = new_docx;
         self.working_doc_bytes = Some(Arc::new(new_bytes));
-        self.working_epoch += 1;
+        self.advance_epoch();
         self.touch();
         self.typing = false;
         self.doc_anchor = None;
         self.image = prev_image;
         self.clamp_focus();
         self.clamp_review();
+        self.place_scalar(scalar);
+        self.after_move();
+        Ok(())
+    }
+
+    fn advance_epoch(&mut self) {
+        self.working_epoch = self.next_epoch;
+        self.next_epoch += 1;
+    }
+
+    fn place_scalar(&mut self, scalar: usize) {
         if let Some(p) = self.para_mut() {
             // A refreshed field may replace ASCII cache text with multibyte text.
             let text = p.text();
@@ -1450,8 +1481,6 @@ impl CanvasApp {
                 .map_or(text.len(), |(i, _)| i);
             p.set_caret(caret);
         }
-        self.after_move();
-        Ok(())
     }
 
     /// Keeps the picked revision and comment inside their lists.
@@ -1463,29 +1492,33 @@ impl CanvasApp {
         self.comment_selected = self.comment_selected.min(last(self.docx.comments().len()));
     }
 
-    fn restore(&mut self, snapshot: &UndoSnapshot) {
+    fn restore(&mut self, snapshot: &UndoSnapshot) -> Result<(), String> {
+        if snapshot.working_epoch != self.working_epoch {
+            let bytes = snapshot
+                .working_doc_bytes
+                .as_ref()
+                .ok_or("Missing undo package")?;
+            let baseline = snapshot.baseline.as_ref().ok_or("Missing undo baseline")?;
+            let restored = DocxDocument::from_bytes((**bytes).clone(), OpcConfig::default())
+                .map_err(|e| e.to_string())?;
+            // Local undo after an ID-preserving save remains a delta against the saved file.
+            if self.working_epoch != self.saved_epoch
+                || self.saved_parent != Some(snapshot.working_epoch)
+            {
+                self.docx = restored;
+                self.working_doc_bytes = Some(Arc::clone(bytes));
+                self.working_epoch = snapshot.working_epoch;
+                self.baseline = (**baseline).clone();
+                self.baseline_arc = Some(Arc::clone(baseline));
+                self.doc.sync_saved(&self.docx, &self.baseline);
+            }
+        }
         self.cells = None;
         self.object = None;
         self.table_hover = None;
         self.story_typing = false;
         self.doc_anchor = None;
         self.touch();
-        if snapshot.working_epoch != self.working_epoch {
-            if let Some(bytes) = &snapshot.working_doc_bytes {
-                if let Ok(restored_doc) =
-                    DocxDocument::from_bytes((**bytes).clone(), OpcConfig::default())
-                {
-                    self.docx = restored_doc;
-                    self.working_doc_bytes = Some(Arc::clone(bytes));
-                    self.working_epoch = snapshot.working_epoch;
-                    if let Some(baseline) = &snapshot.baseline {
-                        self.baseline = (**baseline).clone();
-                        self.baseline_arc = Some(Arc::clone(baseline));
-                    }
-                    self.doc.sync_saved(&self.docx, &self.baseline);
-                }
-            }
-        }
         self.doc
             .restore(&snapshot.blocks, &self.baseline, &self.docx);
         let to = self.doc.focus_of(snapshot.caret.0);
@@ -1497,13 +1530,20 @@ impl CanvasApp {
         }
         self.typing = false;
         self.after_move();
+        if self.editing_story.is_some() {
+            self.story_status();
+        }
+        Ok(())
     }
 
     fn undo(&mut self) {
         self.end_composition();
         let current = self.snapshot();
         if let Some(previous) = self.undo.undo(current) {
-            self.restore(&previous);
+            if let Err(e) = self.restore(&previous) {
+                self.undo.redo(previous);
+                self.status = format!("Undo failed: {e}");
+            }
         }
     }
 
@@ -1511,7 +1551,10 @@ impl CanvasApp {
         self.end_composition();
         let current = self.snapshot();
         if let Some(next) = self.undo.redo(current) {
-            self.restore(&next);
+            if let Err(e) = self.restore(&next) {
+                self.undo.undo(next);
+                self.status = format!("Redo failed: {e}");
+            }
         }
     }
 
@@ -1530,19 +1573,30 @@ impl CanvasApp {
             return self.selected_cell_text();
         }
         let Some((lo, hi)) = self.multi_range() else {
-            let one = self.para().and_then(ParaBlock::selection);
-            return one.map(|(s, e)| (self.focus(), s, e)).into_iter().collect();
+            return self
+                .para()
+                .and_then(|p| {
+                    p.selection()
+                        .map(|(a, b)| Self::text_slice(self.focus(), p, a, b))
+                })
+                .into_iter()
+                .collect();
         };
-        let slice = |idx: usize| {
-            let len = self.doc.para(idx)?.text().len();
-            let start = if idx == lo.0 { lo.1 } else { 0 };
-            Some((
-                Focus::Paragraph(idx),
-                start,
-                if idx == hi.0 { hi.1 } else { len },
-            ))
-        };
-        (lo.0..=hi.0).filter_map(slice).collect()
+        (lo.0..=hi.0.min(self.doc.blocks.len().saturating_sub(1)))
+            .filter_map(|idx| {
+                let p = self.doc.para(idx)?;
+                Some(Self::text_slice(
+                    Focus::Paragraph(idx),
+                    p,
+                    if idx == lo.0 { lo.1 } else { 0 },
+                    if idx == hi.0 { hi.1 } else { usize::MAX },
+                ))
+            })
+            .collect()
+    }
+    fn text_slice(at: Focus, p: &ParaBlock, a: usize, b: usize) -> (Focus, usize, usize) {
+        let text = p.text();
+        (at, text.floor_char_boundary(a), text.floor_char_boundary(b))
     }
 
     fn has_selection(&self) -> bool {
@@ -1787,6 +1841,8 @@ impl CanvasApp {
         self.end_composition();
         self.begin_edit(false);
         self.doc.remove_image(block, image_idx);
+        self.clear_multi();
+        self.table_hover = None;
         self.place(Focus::Paragraph(block));
         self.status = "Image deleted".to_string();
         true
@@ -1924,8 +1980,8 @@ impl CanvasApp {
 
     /// Aligns every paragraph the selection touches, or else the active paragraph or cell.
     fn set_align(&mut self, align: ParagraphAlign) {
-        if self.editing_story.is_some() {
-            let mut edit = authoring::set_runs(self.story_position().0, self.active_run().1);
+        if let Some((path, runs, _)) = self.active_run() {
+            let mut edit = authoring::set_runs(path, runs);
             if let DocEdit::SetParagraph { align: a, .. } = &mut edit {
                 *a = Some(align);
             }
@@ -1964,6 +2020,7 @@ impl CanvasApp {
             .iter()
             .position(|c| c.eq_ignore_ascii_case(current))
             .map_or(0, |i| (i + 1) % PALETTE.len());
+        self.last_text_color = Some(PALETTE[next].into());
         self.apply_style(|run| run.color = Some(PALETTE[next].to_string()));
     }
 
@@ -2299,7 +2356,7 @@ impl CanvasApp {
 
     /// Accepts or rejects one revision, or `all` of them. The one is the revision picked in the
     /// open revisions panel, else the first in the active paragraph, else the first in the file.
-    fn review(&mut self, accept: bool, all: bool) {
+    fn review(&mut self, accept: bool, all: bool, advance: bool) {
         if self.locked(Change::Review) {
             return;
         }
@@ -2335,13 +2392,17 @@ impl CanvasApp {
             self.status = "No revisions".to_string();
             return;
         };
+        let next = revisions.iter().position(|r| r.id == id).unwrap_or(0);
         let done = format!("{past} revision #{id}");
         let edit = if accept {
             DocEdit::AcceptRevision { id }
         } else {
             DocEdit::RejectRevision { id }
         };
-        self.review_edit(edit, done, verb);
+        if self.review_edit(edit, done, verb).is_some() && advance && !self.revisions().is_empty() {
+            self.set_panel(Some(Panel::Revisions));
+            self.sidebar_click(next % self.revisions().len());
+        }
     }
 
     /// The comments in thread order: each top-level comment, then its replies.
@@ -2401,7 +2462,8 @@ impl CanvasApp {
         };
         let id = picked.id.clone();
         let root = picked.parent_id.clone().unwrap_or_else(|| id.clone());
-        let resolved = !threads.iter().any(|c| c.id == root && c.resolved);
+        let resolved = button == "[Resolve]"
+            || (button == "[Toggle]" && !threads.iter().any(|c| c.id == root && c.resolved));
         match button {
             "[Reply]" => {
                 self.end_composition();
@@ -2410,7 +2472,7 @@ impl CanvasApp {
                     text: String::new(),
                 });
             }
-            "[Resolve]" => {
+            "[Resolve]" | "[Reopen]" | "[Toggle]" => {
                 let done = if resolved { "resolved" } else { "reopened" };
                 let edit = DocEdit::ResolveComment { id: root, resolved };
                 self.review_edit(edit, format!("Comment {done}"), "Resolve");
@@ -2563,7 +2625,9 @@ impl CanvasApp {
                 };
                 match inside {
                     // A cell that continues a vertical merge is passed over.
-                    Some(at) if table.master(at.0, at.1) != at => (row, col) = at,
+                    Some(at) if cells(at.0) == 0 || table.master(at.0, at.1) != at => {
+                        (row, col) = at
+                    }
                     Some((row, col)) => return Some(enter(table, block, row, col)),
                     None => break,
                 }
@@ -2574,7 +2638,11 @@ impl CanvasApp {
             CanvasBlock::Paragraph(_) => Some(Focus::Paragraph(block)),
             // A table is entered at its first cell from above and at its last from below.
             CanvasBlock::Table(table) => {
-                let row = if step > 0 { 0 } else { last(table.rows.len()) };
+                let row = if step > 0 {
+                    table.rows.iter().position(|r| !r.cells.is_empty())?
+                } else {
+                    table.rows.iter().rposition(|r| !r.cells.is_empty())?
+                };
                 let cells = table.rows.get(row).map_or(0, |r| r.cells.len());
                 let col = if step > 0 { 0 } else { last(cells) };
                 let (row, col) = table.master(row, col);
@@ -2749,7 +2817,7 @@ impl CanvasApp {
         self.vt.scroll_y_px += by;
         self.clamp_scroll();
         let (x, y) = self.vt.canvas_to_doc(on_screen.0, on_screen.1);
-        self.point_at(x, y.clamp(0, self.doc.height - 1), true);
+        self.point_at(x, y.clamp(0, (self.doc.height - 1).max(0)), true);
     }
 
     /// Scrolls the paragraph at `to` to the top of the view and puts the caret at its start.
@@ -2840,7 +2908,12 @@ impl CanvasApp {
     fn horizontal_bar(&self) -> HorizontalScrollbarGeom {
         let w = self.vt.px_w as usize;
         HorizontalScrollbarGeom::new(
-            self.layout.h_scroll,
+            Rect {
+                width: self.layout.h_scroll.width.saturating_sub(u16::from(
+                    self.projection().limit[1] > 0. && !self.layout.corner.is_empty(),
+                )),
+                ..self.layout.h_scroll
+            },
             w + self.projection().limit[0].ceil() as usize,
             w,
             self.scroll_x_px as usize,
@@ -2850,7 +2923,12 @@ impl CanvasApp {
     fn vertical_bar(&self) -> ScrollbarGeom {
         let h = self.vt.px_h as usize;
         ScrollbarGeom::new(
-            self.layout.v_scroll,
+            Rect {
+                height: self.layout.v_scroll.height.saturating_sub(u16::from(
+                    self.projection().limit[0] > 0. && !self.layout.corner.is_empty(),
+                )),
+                ..self.layout.v_scroll
+            },
             h + self.projection().limit[1].ceil() as usize,
             h,
             self.vt.scroll_y_px as usize,
@@ -3177,7 +3255,9 @@ impl CanvasApp {
                 ("portrait" | "landscape", _) => landscape = word == "landscape",
                 ("margin" | "margins", _) => {}
                 // 1440 twips are one inch, 25.4 mm.
-                (_, Ok(mm)) if mm >= 0.0 => margin = Some((mm * 1440.0 / 25.4).round() as u32),
+                (_, Ok(mm)) if mm.is_finite() && mm >= 0.0 => {
+                    margin = Some((mm * 1440.0 / 25.4).round() as u32)
+                }
                 _ => {
                     self.status = format!("Page setup \"{word}\" is not such as a4 landscape 20mm");
                     return;
@@ -3582,6 +3662,10 @@ impl CanvasApp {
     }
 
     fn set_panel(&mut self, panel: Option<Panel>) {
+        self.bookmark_focused = panel == Some(Panel::Bookmarks);
+        if panel.is_some() {
+            self.find_focused = false;
+        }
         self.mini_bar.dismiss();
         self.cancel_pan();
         let was_open = self.has_drawer();
@@ -3624,6 +3708,11 @@ impl CanvasApp {
     }
 
     fn relayout(&mut self, term: (u16, u16)) {
+        self.anchor = Rect::ZERO;
+        self.hits.clear();
+        if let Some(pop) = &mut self.popover {
+            pop.anchor = Rect::ZERO;
+        }
         let scroll = self.vt.scroll_y_px;
         let old = self.layout.doc;
         self.layout = CanvasLayoutRects::compute_pixel(
@@ -4314,9 +4403,13 @@ impl CanvasApp {
             self.status = format!("Table size \"{size}\" is not rows x cols, such as 2x3");
             return;
         };
-        if self.editing_story.is_some() {
+        if cols > 63 || rows.saturating_mul(cols) > 50_000 {
+            self.status = "Table limit is 63 columns and 50,000 cells".into();
+            return;
+        }
+        if let Some((path, _)) = self.story_position() {
             let edit = DocEdit::InsertTable {
-                after_path: Some(self.story_position().0),
+                after_path: Some(path),
                 rows,
                 cols,
             };
@@ -4328,6 +4421,8 @@ impl CanvasApp {
         self.begin_edit(false);
         let at = (self.active + 1).min(self.doc.blocks.len());
         self.doc.insert_table(at, rows, cols);
+        self.clear_multi();
+        self.table_hover = None;
         self.place(Focus::Cell {
             block: at,
             row: 0,
@@ -4348,11 +4443,12 @@ impl CanvasApp {
         };
         let merged = self.doc.table(block).is_some_and(|t| t.has_merged_cells);
         match key {
-            'c' | 'x' if merged => {
-                return self.table_command(if key == 'c' {
-                    Cmd::ColumnRight
-                } else {
-                    Cmd::DeleteColumn
+            'c' | 'x' | 'r' | 'd' if merged || self.cells.is_some() => {
+                return self.table_command(match key {
+                    'c' => Cmd::ColumnRight,
+                    'x' => Cmd::DeleteColumn,
+                    'r' => Cmd::RowBelow,
+                    _ => Cmd::DeleteRow,
                 })
             }
             'n' => {
@@ -4381,6 +4477,8 @@ impl CanvasApp {
             }
             _ => self.doc.table_delete_col(block, col),
         }
+        self.clear_multi();
+        self.table_hover = None;
         self.clamp_focus();
         self.after_move();
     }
@@ -4603,6 +4701,8 @@ impl CanvasApp {
         let before = self.snapshot();
         let at = (self.active + 1).min(self.doc.blocks.len());
         self.doc.insert_image(at, bytes, name, size)?;
+        self.clear_multi();
+        self.table_hover = None;
         self.undo.record(before);
         self.touch();
         self.typing = false;
@@ -4644,6 +4744,7 @@ impl CanvasApp {
         match action {
             Close => {
                 self.find_bar = None;
+                self.find_focused = false;
                 return;
             }
             Pending => return,
@@ -4736,6 +4837,10 @@ impl CanvasApp {
                     .insert(at, start, replace, &style.unwrap_or_default());
             }
         }
+        if count > 0 {
+            self.clear_multi();
+            self.table_hover = None;
+        }
         self.status = match count {
             0 => format!("No match for \"{find}\""),
             n => format!("Replaced {n} occurrences"),
@@ -4780,7 +4885,7 @@ impl CanvasApp {
             Ok((outcome, reopened)) => {
                 let stripped = outcome.signature_stripped
                     || (self.originally_signed && !self.docx.outline().digitally_signed);
-                let caret = self.caret();
+                let scalar = self.at_char(self.focus(), self.caret());
                 let (baseline, ids_kept) = self.doc.rebase(&reopened);
                 if !ids_kept {
                     self.undo.clear();
@@ -4788,7 +4893,10 @@ impl CanvasApp {
                 self.baseline = baseline;
                 self.docx = reopened;
                 self.touch();
-                if self.working_doc_bytes.is_some() {
+                if !edits.is_empty() || outcome.signature_stripped {
+                    self.saved_parent =
+                        (ids_kept && !self.track_all_changes).then_some(self.working_epoch);
+                    self.advance_epoch();
                     self.working_doc_bytes = Some(Arc::new(self.docx.source_bytes().to_vec()));
                     self.baseline_arc = Some(Arc::new(self.baseline.clone()));
                 }
@@ -4801,9 +4909,10 @@ impl CanvasApp {
                 self.disk_stamp = self.path.as_deref().and_then(FileStamp::capture);
                 self.external_change = false;
                 self.clamp_focus();
-                if let Some(p) = self.para_mut() {
-                    p.set_caret(caret);
-                }
+                self.place_scalar(scalar);
+                self.clear_multi();
+                self.table_hover = None;
+                self.typing = false;
                 self.clamp_scroll();
                 self.status = if stripped {
                     "Saved (removed digital signature)".to_string()
@@ -4874,16 +4983,20 @@ impl CanvasApp {
                 return;
             }
         };
+        let scalar = self.at_char(self.focus(), self.caret());
         let view = CanvasViewState {
             disk_stamp: None,
             external_change: false,
             cursor_path: None,
+            caret: 0,
             selection_anchor: None,
             fit_page_anchor: 0,
             originally_signed: docx.outline().digitally_signed,
             ..self.view_state()
         };
         self.replace_document(docx, path, view, "Reloaded from disk".into());
+        self.place_scalar(scalar);
+        self.sync_style();
     }
 
     fn replace_document(
@@ -4919,11 +5032,14 @@ impl CanvasApp {
     /// Copies the selected text with its formatting, one clipboard paragraph per paragraph.
     fn copy(&mut self) {
         if self.editing_story.is_some() {
+            self.copy_toast = true;
+            self.status = "Copied story text".into();
             self.osc52 = self.clipboard.copy(RichClip::from_plain(&self.style.text));
             return;
         }
         let clip = self.selection_clip();
         if !clip.is_empty() {
+            self.copy_toast = true;
             self.status = format!("Copied {} characters", clip.to_plain().chars().count());
             self.osc52 = self.clipboard.copy(clip);
         }
@@ -4982,7 +5098,7 @@ impl CanvasApp {
         if let Some(pop) = &mut self.popover {
             return pop.handle_paste(text);
         }
-        if self.menu.is_none() && self.prompt.is_none() {
+        if self.find_focused && self.menu.is_none() && self.prompt.is_none() {
             if let Some(bar) = &mut self.find_bar {
                 let action = bar.handle_paste(text);
                 return self.find_action(action);
@@ -5043,6 +5159,7 @@ impl CanvasApp {
                 ),
                 (
                     app.sdt,
+                    app.find_focused,
                     app.editing_story,
                     app.story_highlight,
                     app.show_invisibles,
@@ -5073,6 +5190,7 @@ impl CanvasApp {
     }
 
     fn dispatch_key(&mut self, key: KeyEvent) {
+        self.anchor = Rect::ZERO;
         self.chrome_dirty = true;
         self.overlay_dirty = true;
         self.clicks.reset();
@@ -5119,10 +5237,26 @@ impl CanvasApp {
                 match key.code {
                     KeyCode::Char('f' | 'F') => return self.dispatch_command(Cmd::Find),
                     KeyCode::Char('h' | 'H') => return self.dispatch_command(Cmd::Replace),
+                    KeyCode::Char('v' | 'V') if self.find_focused => {
+                        if let Some(clip) = self.clipboard.paste(true) {
+                            self.paste(&clip.to_plain());
+                        }
+                        return;
+                    }
                     _ => {}
                 }
             }
-            if let Some(bar) = &mut self.find_bar {
+            let global = matches!(key.code, KeyCode::F(6 | 9))
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(
+                        key.code,
+                        KeyCode::Char('s' | 'S' | 'z' | 'Z' | 'y' | 'Y' | 'q' | 'Q')
+                    ));
+            if let Some(bar) = self
+                .find_bar
+                .as_mut()
+                .filter(|_| self.find_focused && !global)
+            {
                 let action = bar.handle_key(key);
                 self.hangul_mode = bar.editor.hangul;
                 return self.find_action(action);
@@ -5131,13 +5265,14 @@ impl CanvasApp {
                 use ribbon::KeyTipOutcome::*;
                 let outcome = self.ribbon.handle_keytip(key, &self.ribbon_snapshot());
                 return match outcome {
+                    Execute(cmd) if key.code == KeyCode::Down => self.split_arrow(cmd),
                     Execute(cmd) => self.dispatch_command(cmd),
                     OpenFileMenu => self.dispatch_command(Cmd::FileMenu),
                     OpenOverflow => self.dispatch_command(Cmd::Overflow),
                     _ => self.sync_ribbon(),
                 };
             }
-            if self.panel == Some(Panel::Bookmarks) {
+            if self.bookmark_focused && self.panel == Some(Panel::Bookmarks) {
                 match key.code {
                     KeyCode::Enter => return self.dispatch_command(Cmd::GoToBookmark),
                     KeyCode::Up | KeyCode::Down => {
@@ -5200,10 +5335,10 @@ impl CanvasApp {
             KeyCode::Char('o' | 'O') if alt => self.toggle_panel(Panel::Outline),
             KeyCode::Char('c' | 'C') if alt && shift => self.begin_comment(),
             KeyCode::Char('c' | 'C') if alt => self.toggle_panel(Panel::Comments),
-            KeyCode::Char('a' | 'A') if alt && shift => self.review(true, false),
-            KeyCode::Char('r' | 'R') if alt && shift => self.review(false, false),
-            KeyCode::Char('y' | 'Y') if alt && shift => self.review(true, true),
-            KeyCode::Char('x' | 'X') if alt && shift => self.review(false, true),
+            KeyCode::Char('a' | 'A') if alt && shift => self.review(true, false, false),
+            KeyCode::Char('r' | 'R') if alt && shift => self.review(false, false, false),
+            KeyCode::Char('y' | 'Y') if alt && shift => self.review(true, true, false),
+            KeyCode::Char('x' | 'X') if alt && shift => self.review(false, true, false),
             KeyCode::Char('r' | 'R') if alt => self.toggle_panel(Panel::Revisions),
             KeyCode::Char('m' | 'M') if alt => self.cycle_markup(),
             KeyCode::Char('v' | 'V') if alt => self.toggle_view(),
@@ -5290,6 +5425,9 @@ impl CanvasApp {
             KeyCode::F(9) => self.dispatch_command(Cmd::CommandPalette),
             KeyCode::F(10) => self.reload_from_disk(),
             KeyCode::F(6) => {
+                if self.editing_story.is_some() {
+                    self.close_story();
+                }
                 self.cancel_pan();
                 self.end_composition();
                 self.format_painter = None;
@@ -5309,6 +5447,7 @@ impl CanvasApp {
                 }
                 self.clear_multi();
                 self.image = None;
+                self.object = None;
             }
             KeyCode::Enter if ctrl => self.toggle_page_break(),
             KeyCode::Enter => {
@@ -5341,6 +5480,9 @@ impl CanvasApp {
             KeyCode::Tab => self.type_text("\t"),
             KeyCode::Backspace if ctrl => self.delete_word(Motion::PreviousWord),
             KeyCode::Delete if ctrl => self.delete_word(Motion::NextWord),
+            KeyCode::Delete | KeyCode::Backspace if self.object.is_some() => {
+                self.dispatch_command(Cmd::DeleteObject)
+            }
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete_forward(),
             KeyCode::Left | KeyCode::Right if ctrl && !shift && self.image.is_some() => {
@@ -5427,7 +5569,7 @@ impl CanvasApp {
                 self.prompt = Some(Prompt::ExportPdf(pdf));
             }
             ('k', _) => {
-                if self.locked(Change::Text) {
+                if self.locked(Change::Text) || self.locked(Change::Format) {
                     return;
                 }
                 self.end_composition();
@@ -5710,7 +5852,7 @@ impl CanvasApp {
                     }
                     "Reply" => self.dispatch_command(Cmd::ReplyComment),
                     "Edit comment" => self.dispatch_command(Cmd::EditComment),
-                    "Resolve / reopen" => self.dispatch_command(Cmd::ResolveComment),
+                    "Resolve / reopen" => self.comment_action("[Toggle]"),
                     "Delete comment" => self.dispatch_command(Cmd::DeleteComment),
                     "Edit note" => self.dispatch_command(Cmd::EditNote),
                     "Delete note" => self.dispatch_command(Cmd::DeleteNote),
@@ -5764,7 +5906,7 @@ impl CanvasApp {
             (_, "All✗") => RejectAll,
             (_, "+Add") => AddComment,
             (_, "Reply") => ReplyComment,
-            (_, "Resolve") => ResolveComment,
+            (_, "Resolve") => return self.comment_action("[Toggle]"),
             (_, "Edit") => EditComment,
             (_, "Del") => DeleteComment,
             _ => return,
@@ -5772,7 +5914,33 @@ impl CanvasApp {
         self.dispatch_command(cmd);
     }
 
+    fn split_arrow(&mut self, cmd: Cmd) {
+        use Cmd::*;
+        let (title, commands) = match cmd {
+            DeleteRow => ("Delete", [DeleteRow, DeleteColumn, DeleteTable]),
+            Accept => ("Accept", [Accept, AcceptNext, AcceptAll]),
+            Reject => ("Reject", [Reject, RejectNext, RejectAll]),
+            Underline => return self.dispatch_command(UnderlineStyle),
+            Bullets | Numbering => return self.dispatch_command(ListPicker),
+            Paste => return self.open_pop(popover::QuickMenu::PasteSpecial.menu()),
+            _ => return self.dispatch_command(cmd),
+        };
+        self.dialog_command = cmd;
+        let snap = self.ribbon_snapshot();
+        self.open_pop(PopoverKind::Menu {
+            title: title.into(),
+            entries: commands.map(|c| snap.entry(c)).into(),
+            selected: 0,
+            scroll: 0,
+        });
+    }
     fn open_pop(&mut self, kind: PopoverKind) {
+        if self.anchor.is_empty() {
+            self.anchor = self
+                .hits
+                .find_rect(|h| ribbon::hover_command(h) == Some(self.dialog_command))
+                .unwrap_or_default();
+        }
         let mut pop = Popover::new(self.anchor, kind);
         pop.editor.hangul = self.hangul_mode;
         self.popover = Some(pop);
@@ -5818,12 +5986,14 @@ impl CanvasApp {
             CommandPalette => self.toggle_palette(),
             OpenFile | Files => self.toggle_panel(Panel::Files),
             BrowseFiles | RecentFiles | SearchFiles | ParentFolder => {
-                self.set_panel(Some(Panel::Files));
+                if self.file_picker.is_none() {
+                    self.set_panel(Some(Panel::Files));
+                }
                 if let Some(p) = &mut self.file_picker {
                     if cmd == ParentFolder {
+                        p.mode = FilePickerMode::Browse;
                         p.up();
-                    }
-                    if cmd == SearchFiles && p.mode != FilePickerMode::Search {
+                    } else if (cmd == SearchFiles) != (p.mode == FilePickerMode::Search) {
                         p.toggle_mode();
                     }
                 }
@@ -5833,6 +6003,8 @@ impl CanvasApp {
                     self.osc52 = self
                         .clipboard
                         .copy(RichClip::from_plain(&path.display().to_string()));
+                    self.status = "Copied file path".into();
+                    self.copy_toast = true;
                 }
             }
             NewDocument if !self.dirty() => match DocxDocument::create_blank() {
@@ -5840,7 +6012,13 @@ impl CanvasApp {
                     self.replace_document(
                         doc,
                         PathBuf::new(),
-                        CanvasViewState::default(),
+                        CanvasViewState {
+                            theme_id: self.theme_id.clone(),
+                            dark_paper: self.dark_paper,
+                            zoom_mode: self.zoom_mode,
+                            show_ruler: self.show_ruler,
+                            ..Default::default()
+                        },
                         "New document".into(),
                     );
                     self.path = None;
@@ -5967,6 +6145,7 @@ impl CanvasApp {
                 if cmd == Replace && self.locked(Change::Text) {
                     return;
                 }
+                self.find_focused = true;
                 let bar = self.find_bar.get_or_insert_default();
                 bar.editor.hangul = self.hangul_mode;
                 bar.editor.flush();
@@ -6029,7 +6208,8 @@ impl CanvasApp {
             Comments => self.toggle_panel(Panel::Comments),
             ReplyComment => self.comment_action("[Reply]"),
             EditComment => self.comment_action("[Edit]"),
-            ResolveComment | ReopenComment => self.comment_action("[Resolve]"),
+            ResolveComment => self.comment_action("[Resolve]"),
+            ReopenComment => self.comment_action("[Reopen]"),
             DeleteComment => self.comment_action("[Del]"),
             NextComment | PreviousComment | PreviousRevision | NextRevision => {
                 let comment = matches!(cmd, NextComment | PreviousComment);
@@ -6063,6 +6243,7 @@ impl CanvasApp {
             Accept | AcceptNext | AcceptAll | Reject | RejectNext | RejectAll => self.review(
                 matches!(cmd, Accept | AcceptNext | AcceptAll),
                 matches!(cmd, AcceptAll | RejectAll),
+                matches!(cmd, AcceptNext | RejectNext),
             ),
             MarkupMenu => self.open_pop(P::MarkupMenu {
                 current: self.doc.markup,
@@ -6291,8 +6472,14 @@ impl CanvasApp {
             DocumentDesign => self.dispatch_command(StylePicker),
             ParagraphFlow => self.paragraph_props(None, None, true),
             FocusMode => {
-                self.set_panel(None);
-                self.ribbon.set_pinned(!self.ribbon.pinned);
+                let (pin, ruler) = self.focus_restore.take().unwrap_or_else(|| {
+                    self.focus_restore = Some((self.ribbon.pinned, self.show_ruler));
+                    self.set_panel(None);
+                    (false, false)
+                });
+                self.ribbon.set_pinned(pin);
+                self.show_ruler = ruler;
+                self.resize(self.vt.term_w, self.vt.term_h);
             }
             ReadMode => {
                 self.reading = !self.reading;
@@ -6360,7 +6547,9 @@ impl CanvasApp {
         if out == PopoverOutcome::Pending {
             return;
         }
-        self.popover = None;
+        if let Some(pop) = self.popover.take() {
+            self.hangul_mode = pop.editor.hangul;
+        }
         let PopoverOutcome::Selected(choice) = out else {
             return;
         };
@@ -6416,7 +6605,10 @@ impl CanvasApp {
                     _ => None,
                 };
                 match target {
-                    ColorTarget::Text => self.apply_style(|r| r.color.clone_from(&hex)),
+                    ColorTarget::Text => {
+                        self.last_text_color = hex.clone();
+                        self.apply_style(|r| r.color.clone_from(&hex));
+                    }
                     ColorTarget::Shading => self.apply_style(|r| r.shading.clone_from(&hex)),
                     ColorTarget::PageBg | ColorTarget::Border => {
                         if self.locked(Change::Structure) {
@@ -6521,9 +6713,12 @@ impl CanvasApp {
                 if self.editing_story.is_none() {
                     self.story_command(Cmd::Footer);
                 }
-                self.story_field("PAGE");
                 if style == PageNumberStyle::PageOfTotal {
-                    self.story_field("NUMPAGES");
+                    if let Err(e) = self.page_total() {
+                        self.status = e;
+                    }
+                } else {
+                    self.story_field("PAGE");
                 }
             }
             Slot(slot) => self.begin_story(
@@ -6567,7 +6762,7 @@ impl CanvasApp {
         if change.is_some_and(|c| self.locked(c)) {
             return;
         }
-        let mut d = FormDialog::new(kind);
+        let mut d = FormDialog::for_command(kind, self.dialog_command);
         let cmd = self.dialog_command;
         if let Some(o) = &self.object {
             self.status =
@@ -6666,7 +6861,7 @@ impl CanvasApp {
                     d.preset("LaTeX", &e.latex);
                 }
             }
-            ResizeImage => {
+            ResizeImage | InsertImage if matches!(cmd, Cmd::ImageSize | Cmd::ReplaceImage) => {
                 if let Some(img) = self
                     .doc
                     .para(self.active)
@@ -6674,7 +6869,9 @@ impl CanvasApp {
                 {
                     d.preset("Width", &format!("{:.2}", img.width_emu as f64 / 36000.));
                     d.preset("Height", &format!("{:.2}", img.height_emu as f64 / 36000.));
-                    d.preset("Alt text", img.name.as_deref().unwrap_or_default());
+                    if cmd == Cmd::ReplaceImage {
+                        d.preset("Alt text", img.name.as_deref().unwrap_or_default());
+                    }
                     d.field_mut("Lock aspect").kind = dialog::FieldKind::Checkbox(self.lock_aspect);
                 }
             }
@@ -6703,6 +6900,9 @@ impl CanvasApp {
                 }
             }
             InsertField | GoTo => {
+                if cmd == Cmd::PageJump {
+                    d.focus_field(1);
+                }
                 d.bookmarks(
                     self.docx
                         .bookmarks()
@@ -6736,7 +6936,9 @@ impl CanvasApp {
                 }
             }
         }
-        self.form_dialog = None;
+        if let Some(d) = self.form_dialog.take() {
+            self.hangul_mode = d.editor.hangul;
+        }
     }
 
     fn apply_form(&mut self, result: DialogResult) -> Result<(), String> {
@@ -6745,8 +6947,8 @@ impl CanvasApp {
         use PropChange::{Clear, Keep, Set};
         let mut opts = self.edit_options();
         let focus = self.focus();
-        let (path, at_char) = if self.editing_story.is_some() {
-            self.story_position()
+        let (path, at_char) = if let Some(position) = self.story_position() {
+            position
         } else {
             (
                 self.live_path(focus),
@@ -6759,6 +6961,27 @@ impl CanvasApp {
                 .ok_or("Select a table cell")
         };
         let emu = |mm: f64| (mm * 36000.).round() as u64;
+        let image_size =
+            |w: f64, h: f64, lock: bool, x: u64, y: u64| -> Result<(u64, u64), String> {
+                if !lock {
+                    return Ok((emu(w), emu(h)));
+                }
+                if x == 0 || y == 0 {
+                    return Err("Image has no usable aspect ratio".into());
+                }
+                let ratio = y as f64 / x as f64;
+                Ok(
+                    if self
+                        .form_dialog
+                        .as_ref()
+                        .is_some_and(FormDialog::height_drives)
+                    {
+                        (emu(h / ratio).max(1), emu(h))
+                    } else {
+                        (emu(w), emu(w * ratio).max(1))
+                    },
+                )
+            };
         let spacing = |line: Option<u32>| {
             line.map(|line| ParagraphSpacing {
                 line: Some(line),
@@ -6868,20 +7091,18 @@ impl CanvasApp {
                     ),
                 },
             },
-            Textbox { text, .. } if self.dialog_command == Cmd::EditTextbox => {
-                DocEdit::SetTextboxText {
-                    target: live(
-                        &self
-                            .docx
-                            .textboxes()
-                            .iter()
-                            .find(|c| chosen(&c.anchor_path, &c.target))
-                            .ok_or("Select text box")?
-                            .target,
-                    ),
-                    paragraphs: text.lines().map(String::from).collect(),
-                }
-            }
+            EditTextbox(text) => DocEdit::SetTextboxText {
+                target: live(
+                    &self
+                        .docx
+                        .textboxes()
+                        .iter()
+                        .find(|c| chosen(&c.anchor_path, &c.target))
+                        .ok_or("Select text box")?
+                        .target,
+                ),
+                paragraphs: text.lines().map(String::from).collect(),
+            },
             result @ (Story { .. } | Properties(_) | Protection { .. } | PageSetup { .. }) => {
                 let batch = document_edits(&self.docx, result, &mut opts)?;
                 self.apply_edits_with_options(&batch, opts)?;
@@ -6934,13 +7155,15 @@ impl CanvasApp {
                         return Err("Enter a column width".into());
                     };
                     let mut widths = self.widths(self.active);
-                    for (r, c) in self.cells() {
+                    for (r, c) in self.command_cells() {
                         let f = self.doc.table(self.active).unwrap().footprint(r, c);
-                        widths[f.col_start] = twips(mm);
+                        *widths.get_mut(f.col_start).ok_or("Column outside table")? = twips(mm);
                     }
                     batch.push(DocEdit::SetTableLayout {
                         table_path: table_path.clone(),
-                        width: Some(TableWidth::Dxa(widths.iter().sum())),
+                        width: Some(TableWidth::Dxa(
+                            widths.iter().copied().fold(0, u32::saturating_add),
+                        )),
                         col_widths_dxa: Some(widths),
                     });
                 } else if !width_mm.is_keep() {
@@ -7053,16 +7276,25 @@ impl CanvasApp {
                         ..Default::default()
                     })
                 }),
-                run_props: Some(Box::new(StyledRunInput {
-                    bold: bold.unwrap_or(false),
-                    italic: italic.unwrap_or(false),
-                    underline: underline.unwrap_or(false),
-                    font: v.font,
-                    east_asia_font: v.east_asia_font,
-                    font_size_half_pt: v.font_size_half_pt,
-                    color: v.color,
-                    ..Default::default()
-                })),
+                run_props: (bold.is_some()
+                    || italic.is_some()
+                    || underline.is_some()
+                    || v.font.is_some()
+                    || v.east_asia_font.is_some()
+                    || v.font_size_half_pt.is_some()
+                    || v.color.is_some())
+                .then(|| {
+                    Box::new(StyledRunInput {
+                        bold: bold.unwrap_or(false),
+                        italic: italic.unwrap_or(false),
+                        underline: underline.unwrap_or(false),
+                        font: v.font,
+                        east_asia_font: v.east_asia_font,
+                        font_size_half_pt: v.font_size_half_pt,
+                        color: v.color,
+                        ..Default::default()
+                    })
+                }),
             },
             SetDocDefaults(v) => DocEdit::SetDocDefaults {
                 font: v.font,
@@ -7105,14 +7337,12 @@ impl CanvasApp {
                     embedded_xlsx_bytes: bytes,
                 }
             }
-            Equation { latex, display } if self.dialog_command == Cmd::InsertEquation => {
-                DocEdit::InsertEquation {
-                    path,
-                    latex,
-                    display,
-                }
-            }
-            Equation { latex, .. } => DocEdit::SetEquation {
+            Equation { latex, display } => DocEdit::InsertEquation {
+                path,
+                latex,
+                display,
+            },
+            EditEquation(latex) => DocEdit::SetEquation {
                 target: live(
                     &self
                         .docx
@@ -7196,40 +7426,50 @@ impl CanvasApp {
             } => {
                 let (_, image_bytes, name) = Self::read_image(&file).map_err(|e| e.to_string())?;
                 let (img, ext) = image::decode(&image_bytes)?;
-                let height = if lock_aspect {
-                    width_mm * img.height as f64 / img.width as f64
-                } else {
-                    height_mm
-                };
+                let (width_emu, height_emu) = image_size(
+                    width_mm,
+                    height_mm,
+                    lock_aspect,
+                    img.width as u64,
+                    img.height as u64,
+                )?;
                 let alt_name = if alt.is_empty() { name } else { Some(alt) };
                 if self.dialog_command == Cmd::ReplaceImage {
                     let Focus::Image { block, image_idx } = focus else {
                         return Err("Select image".into());
                     };
-                    self.apply_semantic_edit(DocEdit::ReplaceImage {
-                        path,
-                        drawing_index: self.live_drawing(block, image_idx),
-                        image_bytes,
-                        extension: ext.into(),
-                        alt_name,
-                    })?;
+                    let drawing_index = self.live_drawing(block, image_idx);
+                    self.apply_edits_with_options(
+                        &[
+                            DocEdit::ReplaceImage {
+                                path: path.clone(),
+                                drawing_index,
+                                image_bytes,
+                                extension: ext.into(),
+                                alt_name,
+                            },
+                            DocEdit::ResizeImage {
+                                path,
+                                drawing_index,
+                                width_emu,
+                                height_emu,
+                            },
+                        ],
+                        opts,
+                    )?;
                     self.status = "Image replaced".into();
                     return Ok(());
                 }
                 if self.dialog_command == Cmd::InsertImage && self.editing_story.is_none() {
-                    return self.add_picture(
-                        image_bytes,
-                        alt_name,
-                        Some((emu(width_mm), emu(height))),
-                    );
+                    return self.add_picture(image_bytes, alt_name, Some((width_emu, height_emu)));
                 }
                 DocEdit::InsertInlineImage {
                     path,
                     at_char,
                     image_bytes,
                     extension: ext.into(),
-                    width_emu: Some(emu(width_mm)),
-                    height_emu: Some(emu(height)),
+                    width_emu: Some(width_emu),
+                    height_emu: Some(height_emu),
                     alt_name,
                 }
             }
@@ -7237,7 +7477,6 @@ impl CanvasApp {
                 width_mm,
                 height_mm,
                 lock_aspect,
-                ..
             } => {
                 let Focus::Image { block, image_idx } = focus else {
                     return Err("Select a picture".into());
@@ -7247,16 +7486,18 @@ impl CanvasApp {
                     .para(block)
                     .and_then(|p| p.images.get(image_idx))
                     .ok_or("Select a picture")?;
-                let height = if lock_aspect {
-                    width_mm * img.height_emu as f64 / img.width_emu as f64
-                } else {
-                    height_mm
-                };
+                let (width_emu, height_emu) = image_size(
+                    width_mm,
+                    height_mm,
+                    lock_aspect,
+                    img.width_emu,
+                    img.height_emu,
+                )?;
                 DocEdit::ResizeImage {
                     path,
                     drawing_index: self.live_drawing(block, image_idx),
-                    width_emu: emu(width_mm),
-                    height_emu: emu(height),
+                    width_emu,
+                    height_emu,
                 }
             }
             Comment { author, text } => {
@@ -7272,12 +7513,37 @@ impl CanvasApp {
                     text,
                 }
             }
-            Note { kind, text, .. } => DocEdit::AddNote {
+            Note {
                 kind,
-                path,
-                at_char,
                 text,
-            },
+                rich_story,
+            } => {
+                let old: Vec<_> = self
+                    .docx
+                    .notes()
+                    .iter()
+                    .filter(|n| n.kind == kind)
+                    .map(|n| n.id)
+                    .collect();
+                self.apply_semantic_edit(DocEdit::AddNote {
+                    kind,
+                    path,
+                    at_char,
+                    text,
+                })?;
+                self.status = format!("{kind:?} added");
+                if rich_story {
+                    if let Some(n) = self
+                        .docx
+                        .notes()
+                        .iter()
+                        .find(|n| n.kind == kind && !old.contains(&n.id))
+                    {
+                        self.rich_note(kind, n.id);
+                    }
+                }
+                return Ok(());
+            }
             InsertSdt {
                 kind,
                 alias,
@@ -7334,8 +7600,51 @@ impl CanvasApp {
                     _ => None,
                 }
                 .ok_or("Destination not found")?;
+                use paginate::PageSliceKind::*;
+                let target = page.slices.iter().find_map(|s| match &s.kind {
+                    Paragraph {
+                        block_idx,
+                        line_start,
+                        ..
+                    } => {
+                        let p = layout.paras.get(block_idx)?;
+                        Some((
+                            Focus::Paragraph(*block_idx),
+                            p.lines
+                                .get(*line_start)
+                                .map_or(0, |l| p.offsets.edited(l.byte_start)),
+                        ))
+                    }
+                    Table {
+                        block_idx, rows, ..
+                    } => {
+                        let t = self.doc.table(*block_idx)?;
+                        let row = rows
+                            .iter()
+                            .map(|r| r.row_idx)
+                            .find(|&r| !t.rows[r].cells.is_empty())?;
+                        let (row, col) = t.master(row, 0);
+                        Some((
+                            Focus::Cell {
+                                block: *block_idx,
+                                row,
+                                col,
+                                para: 0,
+                            },
+                            0,
+                        ))
+                    }
+                });
                 self.fit_page_anchor = page.page_index;
                 self.vt.scroll_y_px = (f64::from(page.sheet_y_px) * self.projection().scale) as i32;
+                if let Some((at, byte)) = target {
+                    self.set_focus(at);
+                    if let Some(p) = self.para_mut() {
+                        p.editor.set_selection(Selection::None);
+                        p.set_caret(byte);
+                    }
+                    self.sync_style();
+                }
                 self.clamp_scroll();
                 return Ok(());
             }
@@ -7363,8 +7672,6 @@ impl CanvasApp {
         self.apply_edits_with_options(&batch, opts)?;
         self.object = None;
         self.status = match self.dialog_command {
-            Cmd::Footnote => "Footnote added",
-            Cmd::Endnote => "Endnote added",
             Cmd::AddComment => "Comment added",
             _ => "Applied",
         }
@@ -7603,9 +7910,13 @@ impl CanvasApp {
             return;
         }
         if self.find_rect.contains(pos) {
+            if mouse.kind == Down(Left) {
+                self.find_focused = true;
+            }
             if let (Down(Left), Some(ChromeHit::FindControl(name)), Some(bar)) =
                 (mouse.kind, hit, &mut self.find_bar)
             {
+                bar.editor.hangul = self.hangul_mode;
                 let action = bar.click(name, mouse.column, mouse.row);
                 self.find_action(action);
             }
@@ -7664,12 +7975,29 @@ impl CanvasApp {
             if self.mini_rect.contains(pos) && !matches!(hit, Some(ChromeHit::MiniBar(_))) {
                 return;
             }
+            if in_sidebar && self.panel == Some(Panel::Bookmarks) {
+                self.bookmark_focused = true;
+            }
             if self.layout.drawer_overlay
                 && !in_sidebar
                 && self.layout.doc.contains(pos)
                 && !self.mini_rect.contains(pos)
             {
                 return self.set_panel(None);
+            }
+            if !in_sidebar
+                && self.layout.doc.contains(pos)
+                && !self.mini_rect.contains(pos)
+                && hit.is_none()
+            {
+                self.bookmark_focused = false;
+                self.find_focused = false;
+                if let Some(bar) = &mut self.find_bar {
+                    bar.editor.flush();
+                }
+                if self.picker_open() {
+                    self.set_panel(None);
+                }
             }
             if let Some(ref h) = hit {
                 if self.picker_open()
@@ -7757,8 +8085,9 @@ impl CanvasApp {
                             self.end_composition();
                             let choice = if cmd == Cmd::TextColor {
                                 let [r, g, b, _] = self.studio_palette().ink;
-                                let color = snap
-                                    .text_color
+                                let color = self
+                                    .last_text_color
+                                    .clone()
                                     .unwrap_or_else(|| format!("{r:02X}{g:02X}{b:02X}"));
                                 PopoverChoice::Color(
                                     popover::ColorTarget::Text,
@@ -7781,15 +8110,7 @@ impl CanvasApp {
                         Tab(_) if self.clicks.record(pos) == ClickKind::Double => {
                             return self.dispatch_command(Cmd::PinToggle)
                         }
-                        SplitArrow(Cmd::Underline) => {
-                            return self.dispatch_command(Cmd::UnderlineStyle)
-                        }
-                        SplitArrow(Cmd::Bullets | Cmd::Numbering) => {
-                            return self.dispatch_command(Cmd::ListPicker)
-                        }
-                        SplitArrow(Cmd::Paste) => {
-                            return self.open_pop(popover::QuickMenu::PasteSpecial.menu())
-                        }
+                        SplitArrow(cmd) => return self.split_arrow(*cmd),
                         _ => {
                             if let Some(cmd) = ribbon::hover_command(h) {
                                 return self.dispatch_command(cmd);
@@ -8022,7 +8343,7 @@ impl CanvasApp {
     // ---- frame --------------------------------------------------------------------------------
 
     pub fn status_text(&self) -> String {
-        if self.prompt.is_none() {
+        if self.prompt.is_none() && !self.external_change {
             if matches!(self.panel, Some(Panel::Palette(_))) {
                 return "Enter · Run    Esc · Close".into();
             }
@@ -8277,6 +8598,7 @@ impl CanvasApp {
                     InsertTable,
                     InsertImage,
                     DeleteImage,
+                    DeleteObject,
                     PageSetup,
                     DeleteColumn,
                     MergeCells,
@@ -8284,7 +8606,13 @@ impl CanvasApp {
             ),
             (
                 Change::Comment,
-                &[AddComment, ReplyComment, EditComment, ResolveComment],
+                &[
+                    AddComment,
+                    ReplyComment,
+                    EditComment,
+                    ResolveComment,
+                    ReopenComment,
+                ],
             ),
             (Change::Control, &[SetSdtValue]),
             (Change::Text, &[RowAbove, RowBelow, DeleteRow, DeleteTable]),
@@ -8374,6 +8702,10 @@ impl CanvasApp {
                     disabled_commands.push((cmd, "Close the header or footer first".into()));
                 }
             }
+        } else {
+            for cmd in [PageCount, StoryDate] {
+                disabled_commands.push((cmd, "Open a header or footer first".into()));
+            }
         }
         for &cmd in ribbon::CATALOG {
             let why = match cmd {
@@ -8413,6 +8745,8 @@ impl CanvasApp {
             printing: false,
             has_selection: self.has_selection(),
             in_table,
+            show_resolved: !self.hide_resolved,
+            focus_mode: self.focus_restore.is_some(),
             focus_context,
             active_style: p
                 .and_then(|p| p.style_id.clone())
@@ -8459,27 +8793,16 @@ impl CanvasApp {
             legacy_ctrl_equals_subscript: self.legacy_ctrl_equals_subscript,
             status_notice: if self.external_change
                 || self.editing_story.is_some()
-                || [
-                    "Signed",
-                    "Saved",
-                    "Protected",
-                    "Read mode",
-                    "Exported",
-                    "Table not",
-                    "Close the header",
-                ]
-                .iter()
-                .any(|s| self.status.starts_with(s))
-                || self.status.contains("failed")
-                || self
-                    .status
-                    .starts_with("Select a paragraph containing a chart")
+                || self.sdt.is_some()
             {
                 Some(self.status_text())
-            } else if self.format_painter.is_some() {
+            } else if self.format_painter.is_some() && self.status.starts_with("Format painter:") {
                 Some("PAINT".into())
             } else {
-                None
+                (!self.status.is_empty()
+                    && self.status != "F1 help"
+                    && !self.status.starts_with("Dark paper:"))
+                .then(|| sanitize_terminal_inline(&self.status).into_owned())
             },
             unread_comments: self.docx.comments().iter().filter(|c| !c.resolved).count(),
             unread_revisions: self.docx.revisions().len(),
@@ -8614,11 +8937,11 @@ impl CanvasApp {
 
         let composing = self.prompt_composer.is_composing();
         let show_caret =
-            !self.modal() && self.find_bar.is_none() && self.sdt.is_none() && self.image.is_none();
+            !self.modal() && !self.find_focused && self.sdt.is_none() && self.image.is_none();
         let caret = show_caret.then(|| self.caret_logical()).flatten();
         let mut cursor = show_caret.then(|| self.caret_cell()).flatten();
         let protocol = self.caps.protocol;
-        let toast = self.osc52.is_some() && !self.modal();
+        let toast = std::mem::take(&mut self.copy_toast) && !self.modal();
         let prompting = self.prompt.is_some();
         if !bars_only
             && !l.doc.is_empty()
@@ -8738,22 +9061,10 @@ impl CanvasApp {
         };
         let (v, h) = (v_geom.is_scrollable(), h_geom.is_scrollable());
         if v {
-            hits.push(
-                Rect {
-                    height: l.v_scroll.height - u16::from(h),
-                    ..l.v_scroll
-                },
-                ChromeHit::VScroll,
-            );
+            hits.push(v_geom.track, ChromeHit::VScroll);
         }
         if h {
-            hits.push(
-                Rect {
-                    width: l.h_scroll.width - u16::from(v),
-                    ..l.h_scroll
-                },
-                ChromeHit::HScroll,
-            );
+            hits.push(h_geom.track, ChromeHit::HScroll);
         }
         if v && h {
             hits.push(l.corner, ChromeHit::ScrollCorner);
@@ -8897,9 +9208,15 @@ impl CanvasApp {
             let origin = padded(cards::plan_find_bar_rect(l.doc, bar));
             paint_overlay(px, protocol, origin, |surface| {
                 let mut surf = surface;
-                let find = cards::paint_pixel_find_bar(ctx!(surf), origin, cell, l.doc, bar, hits);
+                let mut find =
+                    cards::paint_pixel_find_bar(ctx!(surf), origin, cell, l.doc, bar, hits);
                 self.find_rect = find.rect;
-                cursor = find.cursor;
+                if self.find_focused {
+                    cursor = find.cursor;
+                } else {
+                    bar.editor.cursor = None;
+                    find.cursor = None;
+                }
                 result.find = Some(find);
             });
         }
@@ -8917,6 +9234,11 @@ impl CanvasApp {
             cursor = None;
         }
         if let Some(pop) = &mut self.popover {
+            if pop.anchor.is_empty() {
+                pop.anchor = hits
+                    .find_rect(|h| ribbon::hover_command(h) == Some(self.dialog_command))
+                    .unwrap_or_default();
+            }
             let rect = cards::plan_popover_rect(area, cell, pop);
             let origin = padded(rect);
             paint_overlay(px, protocol, origin, |surface| {
@@ -9217,13 +9539,10 @@ pub(crate) fn draw_theme(
         let query = sanitize_terminal_inline(&t.query);
         let mut tail = query.as_ref();
         let room = row.width.saturating_sub(3) as usize;
-        let mut width = tail.width();
-        while width > room {
-            let ch = tail.chars().next().unwrap();
-            width = width
-                .saturating_sub(unicode_width::UnicodeWidthChar::width(ch).unwrap_or_default());
-            tail = &tail[ch.len_utf8()..];
+        while tail.width() > room {
+            tail = &tail[tail.chars().next().unwrap().len_utf8()..];
         }
+        let width = tail.width();
         buf.set_stringn(
             row.x,
             row.y,
@@ -9701,6 +10020,47 @@ mod shell_ux {
         let mut bytes = vec![];
         app.emit_frame(&mut bytes).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn invalid_undo_package_keeps_both_stacks_and_selection() {
+        let mut a = app();
+        a.paste("한글");
+        a.ctrl_key('a', false);
+        let original = a.snapshot();
+        let mut bad = original.clone();
+        bad.working_epoch = 100;
+        bad.working_doc_bytes = Some(Arc::new(vec![1]));
+        a.undo.record(bad.clone());
+        a.undo();
+        assert!(a.status.starts_with("Undo failed"));
+        assert_eq!((a.undo.len(), a.undo.redo_len()), (2, 0));
+        assert_eq!(a.snapshot(), original);
+        assert!(a.has_selection());
+        a.undo.undo(bad);
+        a.redo();
+        assert!(a.status.starts_with("Redo failed"));
+        assert_eq!((a.undo.len(), a.undo.redo_len()), (1, 1));
+        assert_eq!(a.snapshot(), original);
+        assert!(a.has_selection());
+    }
+
+    #[test]
+    fn save_only_advances_epoch_for_new_package() {
+        let mut a = app();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.docx");
+        a.paste("안녕");
+        let epoch = a.next_epoch;
+        a.save(dir.path().to_owned());
+        assert!(a.dirty());
+        assert_eq!(a.next_epoch, epoch);
+        a.save(path.clone());
+        a.save(path);
+        assert_eq!(
+            (a.saved_epoch, a.working_epoch, a.next_epoch),
+            (epoch, epoch, epoch + 1)
+        );
     }
 
     #[test]
@@ -10223,6 +10583,7 @@ enum DirectDrag {
     Ruler(ruler::RulerDragState),
     Picture(render::ImageResizeAnchor, render::ResizeHandle),
     Column(usize, usize, Vec<u32>),
+    Row(usize, usize, i32),
 }
 
 pub fn edge_speed(at: u16, start: u16, end: u16) -> i32 {
@@ -10374,7 +10735,23 @@ impl CanvasApp {
                     .map_or(0, |f| f.physical_col),
                 Cmd::SelectColumn,
             ),
-            _ => return false,
+            RowBorder {
+                block_idx: b,
+                orig_row: r,
+                y_px,
+            } => {
+                if let Some(&height) = self.doc.table(b).and_then(|t| t.row_hs.get(r)) {
+                    // A short row's text and border can occupy the same terminal cell.
+                    let half = self.vt.cell_h as f64 / (2. * view.scale);
+                    if self.format_painter.is_some()
+                        || (y != y_px && f64::from((y_px - height / 2 - y).abs()) <= half)
+                    {
+                        return false;
+                    }
+                    self.capture(DirectDrag::Row(b, r, height), m);
+                }
+                return true;
+            }
         };
         self.set_focus(Focus::Cell {
             block,
@@ -10390,7 +10767,10 @@ impl CanvasApp {
         if t.grid_cols_dxa.len() == t.col_ws.len() {
             t.grid_cols_dxa.clone()
         } else {
-            t.col_ws.iter().map(|&w| w.max(1) as u32 * 15).collect()
+            t.col_ws
+                .iter()
+                .map(|&w| (w.max(1) as u32).saturating_mul(15))
+                .collect()
         }
     }
     fn table_path(&self, b: usize) -> String {
@@ -10410,6 +10790,11 @@ impl CanvasApp {
         let delta = [end[0] - start[0], end[1] - start[1]];
         self.pointer_event = None;
         if start == end {
+            if matches!(drag, DirectDrag::Row(..)) {
+                if let Some((x, y)) = self.cell_point(m.column, m.row) {
+                    self.point_at(x, y, true);
+                }
+            }
             return;
         }
         match drag {
@@ -10455,6 +10840,20 @@ impl CanvasApp {
                 view.scale,
                 self.lock_aspect && !m.modifiers.contains(KeyModifiers::SHIFT),
             )),
+            DirectDrag::Row(b, r, h) => {
+                if delta[1] != 0. {
+                    self.table_batch(vec![DocEdit::SetTableRowProps {
+                        table_path: self.table_path(b),
+                        row: r + 1,
+                        height: Some(PropChange::Set(table::resized_row(
+                            f64::from(h),
+                            delta[1] / view.scale,
+                        ))),
+                        cant_split: None,
+                        tbl_header: None,
+                    }]);
+                }
+            }
             DirectDrag::Column(b, g, w) => {
                 self.column_widths(b, table::resized_columns(&w, g, delta[0] / view.scale))
             }
@@ -10488,7 +10887,9 @@ impl CanvasApp {
         self.review_edit(
             DocEdit::SetTableLayout {
                 table_path: self.table_path(b),
-                width: Some(bitefoundry_docx::TableWidth::Dxa(widths.iter().sum())),
+                width: Some(bitefoundry_docx::TableWidth::Dxa(
+                    widths.iter().copied().fold(0, u32::saturating_add),
+                )),
                 col_widths_dxa: Some(widths),
             },
             "Column widths changed".into(),
@@ -10560,6 +10961,7 @@ impl CanvasApp {
                     .0,
                 ),
                 DirectDrag::Column(..) => overlay.guide(true, x),
+                DirectDrag::Row(..) => overlay.guide(false, y),
                 DirectDrag::Picture(a, h) => {
                     let size = render::compute_resized_emu(
                         a,
@@ -10623,12 +11025,23 @@ struct CellRange {
 }
 
 impl CanvasApp {
+    // Cell commands expand an endpoint rectangle. Text copy/cut follows reading order.
+    fn command_cells(&self) -> Vec<CellPos> {
+        match (self.doc.table(self.active), self.cells) {
+            (Some(t), Some(s)) => t.selection_masters(s.from, s.to),
+            _ => self.cells(),
+        }
+    }
     fn cells(&self) -> Vec<CellPos> {
         let Some(t) = self.doc.table(self.active) else {
             return vec![];
         };
         let Some(sel) = self.cells else {
-            return vec![(self.cell.0, self.cell.1)];
+            return self
+                .para()
+                .map(|_| (self.cell.0, self.cell.1))
+                .into_iter()
+                .collect();
         };
         if sel.rect {
             return t.selection_masters(sel.from, sel.to);
@@ -10646,7 +11059,10 @@ impl CanvasApp {
         };
         let mut ranges = vec![];
         for (row, col) in self.cells() {
-            for (para, p) in table.rows[row].cells[col].paras.iter().enumerate() {
+            let Some(cell) = table.rows.get(row).and_then(|r| r.cells.get(col)) else {
+                continue;
+            };
+            for (para, p) in cell.paras.iter().enumerate() {
                 let at = Focus::Cell {
                     block: self.active,
                     row,
@@ -10669,7 +11085,7 @@ impl CanvasApp {
                         b = hi.2;
                     }
                 }
-                ranges.push((at, a, b));
+                ranges.push(Self::text_slice(at, p, a, b));
             }
         }
         ranges
@@ -10761,10 +11177,10 @@ impl CanvasApp {
         };
     }
     fn expand_cells(&self, edit: DocEdit) -> Vec<DocEdit> {
-        if !matches!(edit, DocEdit::TableStyleCell { .. }) || !self.cells.is_some_and(|s| s.rect) {
+        if !matches!(edit, DocEdit::TableStyleCell { .. }) || self.cells.is_none() {
             return vec![edit];
         }
-        self.cells()
+        self.command_cells()
             .into_iter()
             .map(|(row, col)| {
                 let mut edit = edit.clone();
@@ -10798,11 +11214,7 @@ impl CanvasApp {
         let n = t.col_ws.len();
         let rows = t.rows.len();
         let table_path = self.table_path(b);
-        let selected = if self.cells.is_some_and(|s| s.rect) {
-            self.cells()
-        } else {
-            vec![(r, c)]
-        };
+        let selected = self.command_cells();
         let feet = selected
             .iter()
             .map(|&(r, c)| t.footprint(r, c))
@@ -10839,7 +11251,7 @@ impl CanvasApp {
                     };
                     let col = if all_cols {
                         if last {
-                            t.rows[row].cells.len() - 1
+                            t.rows[row].cells.len().saturating_sub(1)
                         } else {
                             0
                         }
@@ -10853,6 +11265,9 @@ impl CanvasApp {
                             })
                             .map_or(0, |p| p.physical_col)
                     };
+                    if t.rows[row].cells.is_empty() {
+                        return (r, c);
+                    }
                     t.master(row, col)
                 };
                 self.cells = Some(CellRange {
@@ -10931,9 +11346,11 @@ impl CanvasApp {
                     c,
                 )
             }
-            DistributeColumns => {
-                return self
-                    .column_widths(b, vec![self.widths(b).iter().sum::<u32>() / n as u32; n])
+            DistributeColumns if n > 0 => {
+                return self.column_widths(
+                    b,
+                    vec![self.widths(b).iter().copied().fold(0, u32::saturating_add) / n as u32; n],
+                )
             }
             DistributeRows => {
                 let h = t.row_hs.iter().sum::<i32>() as f64 / rows as f64;
