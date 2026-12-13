@@ -629,6 +629,10 @@ impl App {
     ) {
         self.path = path;
         if let Some(view) = view {
+            if let Some(tokens) = builtin_theme(&view.theme_id) {
+                self.theme_id.clone_from(&view.theme_id);
+                self.styles = SemanticStyles::new(tokens);
+            }
             if let Some(cp) = view.cursor_path.as_deref() {
                 self.select_at(cp);
             }
@@ -2343,6 +2347,10 @@ pub fn apply_text_return_to_view_state(
         return;
     }
     let vs = view_state.get_or_insert_with(canvas::CanvasViewState::default);
+    if vs.theme_id != app.theme_id {
+        vs.theme_id.clone_from(&app.theme_id);
+        vs.dark_paper = !app.styles.tokens().is_light;
+    }
     if app.doc_replaced {
         vs.focus = canvas::Focus::Paragraph(0);
         vs.caret = 0;

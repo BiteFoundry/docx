@@ -168,7 +168,8 @@ fn canvas_search_refresh_open_save_and_reload_share_the_index() {
         .contains(tmp.path().file_name().unwrap().to_str().unwrap()));
     let mut output = Vec::new();
     app.emit_frame(&mut output).unwrap();
-    assert!(String::from_utf8_lossy(&output).contains("Open [Tab:Search]"));
+    assert!(!output.is_empty());
+    assert_eq!(app.chrome_summary().drawer_title, "Open [Tab:Search]");
     app.handle_key(key(KeyCode::Tab));
     app.handle_key(key(KeyCode::Backspace));
     app.handle_key(key(KeyCode::Char('q')));

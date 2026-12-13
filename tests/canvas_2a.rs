@@ -436,7 +436,7 @@ fn click_and_ime_cursor_agree_with_sidebar_open_and_scrolled() {
     }
     press(&mut app, KeyCode::Char('o'), ALT);
     assert_eq!(app.panel, Some(Panel::Outline));
-    assert_eq!(app.vt.sidebar_w, 28);
+    assert_eq!(app.vt.sidebar_w, 24);
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 60,
@@ -474,11 +474,18 @@ fn click_and_ime_cursor_agree_with_sidebar_open_and_scrolled() {
         caret_col + 1
     )));
 
-    // A prompt is a modal: the hardware cursor is hidden.
+    // Find owns the final hardware cursor.
     press(&mut app, KeyCode::Char('f'), CTRL);
     let mut frame = Vec::new();
     app.emit_frame(&mut frame).unwrap();
-    assert!(String::from_utf8_lossy(&frame).ends_with("\x1b[?25l"));
+    let find = app.chrome_summary().find.as_ref().unwrap();
+    let (x, y) = find.cursor.unwrap();
+    assert!(find.rect.contains((x, y).into()));
+    assert!(String::from_utf8_lossy(&frame).ends_with(&format!(
+        "\x1b[{};{}H\x1b[?25h",
+        y + 1,
+        x + 1
+    )));
 }
 
 #[test]
@@ -494,10 +501,17 @@ fn sidebar_click_jumps_to_the_heading() {
         .filter(|&i| app.doc.para(i).is_some_and(|p| p.heading_level.is_some()))
         .count();
     press(&mut app, KeyCode::Char('o'), ALT);
+    app.chrome();
+    let heading_row = app
+        .hits
+        .find_rect(|h| {
+            *h == docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(headings_before)
+        })
+        .unwrap();
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: 7,
-        row: 3 + headings_before as u16,
+        column: heading_row.x,
+        row: heading_row.y,
         modifiers: NONE,
     });
     assert_eq!(app.active, heading);
@@ -779,7 +793,11 @@ fn sixel_dirty_strip_is_band_aligned_and_valid() {
         let bytes = emit_sixel_strip(&mut out, &cur, &mut prev, vt.band_geom(), strip).unwrap();
         let sixel_ms = started.elapsed().as_secs_f32() * 1000.0;
         let text = String::from_utf8(out.clone()).unwrap();
-        let at = format!("\x1b[{};{}H\x1bP", strip.row0 + 4, vt.canvas_col0 + 1);
+        let at = format!(
+            "\x1b[{};{}H\x1bP",
+            strip.row0 + vt.band_geom().origin_row + 1,
+            vt.canvas_col0 + 1
+        );
         assert!(
             text.starts_with(&at) && text.ends_with("\x1b\\"),
             "{:?}",
@@ -805,16 +823,16 @@ fn sixel_frame_through_the_app_repaints_only_after_a_change() {
     let mut app = contract();
     let mut first = Vec::new();
     app.emit_frame(&mut first).unwrap();
-    assert!(String::from_utf8_lossy(&first).contains("\x1b[4;5H\x1bP"));
+    assert!(String::from_utf8_lossy(&first).contains("\x1b[7;6H\x1bP"));
     let mut idle = Vec::new();
     app.emit_frame(&mut idle).unwrap();
     assert!(!String::from_utf8_lossy(&idle).contains("\x1bP"));
-    // Opening the sidebar moves the canvas: everything is cleared and repainted at column 34.
+    // Opening the sidebar moves the canvas: the old region is cleared before repaint at column 30.
     press(&mut app, KeyCode::Char('c'), ALT);
     let mut moved = Vec::new();
     app.emit_frame(&mut moved).unwrap();
     let moved = String::from_utf8_lossy(&moved);
-    assert!(moved.contains("\x1b[2J") && moved.contains("\x1b[4;34H\x1bP"));
+    assert!(moved.contains("\x1b[7;6H\x1b[105X") && moved.contains("\x1b[7;30H\x1bP"));
 }
 
 #[test]
@@ -858,7 +876,7 @@ fn kitty_and_iterm2_emit_a_full_png_frame() {
         app.emit_frame(&mut frame).unwrap();
         let frame = String::from_utf8_lossy(&frame);
         assert!(
-            frame.contains(&format!("\x1b[4;5H{marker}")),
+            frame.contains(&format!("\x1b[7;6H{marker}")),
             "{protocol:?}"
         );
         let mut idle = Vec::new();
@@ -906,13 +924,13 @@ fn pixel_frames_start_below_the_toolbar_and_after_the_sidebar() {
         press(&mut app, KeyCode::Char('c'), CTRL);
         press(&mut app, KeyCode::Char('o'), ALT);
         let geom = app.vt.band_geom();
-        assert!(geom.origin_col > 0);
-        assert_eq!(geom.origin_row, 3);
+        assert_eq!(geom.origin_col, 29);
+        assert_eq!(geom.origin_row, 6);
         let mut out = Vec::new();
         app.emit_frame(&mut out).unwrap();
         let frame = String::from_utf8_lossy(&out);
         assert!(
-            frame.contains(&format!("\x1b[4;{}H{marker}", geom.origin_col + 1)),
+            frame.contains(&format!("\x1b[7;{}H{marker}", geom.origin_col + 1)),
             "{protocol:?}"
         );
         let osc = bitefoundry_tui_mouse::encode_osc52("copy me");

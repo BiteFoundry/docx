@@ -298,6 +298,27 @@ fn the_toolbar_list_badges_are_clickable_and_a_selection_lists_every_paragraph()
     enter(&mut app);
     type_str(&mut app, "two");
     app.resize(650, 32);
+    for cmd in [Cmd::Bullets, Cmd::Numbering] {
+        app.chrome();
+        let i = app
+            .ribbon
+            .overflow
+            .iter()
+            .position(|e| e.command == cmd)
+            .unwrap();
+        let overflow = app.hits.find_rect(|h| *h == ChromeHit::Overflow).unwrap();
+        click_cell(&mut app, overflow.x as usize, overflow.y);
+        for _ in 0..i {
+            press(&mut app, KeyCode::Down, NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        assert_eq!(
+            markers(&app),
+            ["", if cmd == Cmd::Bullets { "•" } else { "1." }]
+        );
+        ctrl(&mut app, 'z');
+    }
+    app.dispatch_command(Cmd::CompactToolbar);
     let snap = app.ribbon_snapshot();
     assert_eq!(snap.align, Some(bitefoundry_docx::ParagraphAlign::Left));
     assert_eq!(
@@ -825,8 +846,13 @@ fn a_bookmark_link_jumps_to_its_paragraph_and_the_outline_lists_bookmarks() {
         .count();
     let mut frame = Vec::new();
     app.emit_frame(&mut frame).unwrap();
-    assert!(String::from_utf8_lossy(&frame).contains("#bm_client"));
-    click_cell(&mut app, 7, 3 + headings as u16);
+    assert!(!frame.is_empty());
+    assert!(app.chrome_summary().drawer.visible_items[headings].contains("#bm_client"));
+    let r = app
+        .hits
+        .find_rect(|h| *h == ChromeHit::DrawerItem(headings))
+        .unwrap();
+    click_cell(&mut app, r.x as usize, r.y);
     assert_eq!(app.active, 0);
 
     app.save(path.clone());
@@ -856,7 +882,10 @@ fn alt_p_and_ctrl_enter_toggle_a_page_break_that_is_painted_and_saved() {
         let (vt, y_top) = (app.vt, app.doc.para(1).unwrap().y_top);
         let (_, py) = vt.doc_to_canvas(0, y_top - PAGE_BREAK_H / 2);
         let row = (py as usize * vt.px_w as usize) * 4;
-        let px = |x: i32| rgba[row + x as usize * 4..][..4] == BORDER;
+        let px = |x: i32| {
+            rgba[row + x as usize * 4..][..4]
+                == docx_cli::canvas::render::PaperPalette::LIGHT.border
+        };
         // Dashes 5 pixels long, 8 apart, from 8 pixels inside the paper.
         (px(vt.paper_x + 8), px(vt.paper_x + 12), px(vt.paper_x + 14))
     };

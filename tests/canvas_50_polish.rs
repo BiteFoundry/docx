@@ -298,7 +298,7 @@ fn alt_d_paints_dark_paper_in_both_views_and_keeps_the_colours_of_the_document()
     // The whole canvas is sent once, and an idle frame after it sends nothing.
     let repainted = frame(&mut app);
     assert!(
-        repainted.contains("\x1b[4;5H\x1bP"),
+        repainted.contains("\x1b[7;6H\x1bP"),
         "the canvas is repainted from its top"
     );
     assert!(
@@ -386,7 +386,7 @@ fn f8_marks_spaces_tabs_breaks_and_paragraph_ends_without_moving_the_text() {
     assert!(app.show_invisibles);
     assert_eq!(app.status, "Invisibles: on");
     assert!(
-        frame(&mut app).contains("\x1b[4;5H\x1bP"),
+        frame(&mut app).contains("\x1b[7;6H\x1bP"),
         "the canvas is repainted"
     );
     assert!(
@@ -801,7 +801,7 @@ fn a_click_on_a_header_of_the_print_view_edits_the_header_of_that_section() {
     let mut app = launch(two_sections(), None);
     assert_eq!(headers(app.docx()), ["Chapter one", "Chapter two"]);
     press(&mut app, KeyCode::Char('v'), ALT);
-    click(&mut app, (109, 30));
+    app.dispatch_command(docx_cli::canvas::chrome_contract::RibbonCommand::ScrollHome);
     let cells = page_cells(&mut app);
     let (layout, _) = app.page_view().unwrap();
     assert_eq!(layout.pages.len(), 2);

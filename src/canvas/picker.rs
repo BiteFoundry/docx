@@ -712,6 +712,7 @@ pub fn palette_matches(query: &str) -> Vec<PaletteEntry> {
         }
         let meta = ribbon::command_meta(command, false);
         let korean = match command {
+            CompactToolbar => "간편 도구 모음 리본",
             Theme => "테마",
             ShowRuler | RulerUnit => "눈금자",
             GoTo | PageJump => "이동",

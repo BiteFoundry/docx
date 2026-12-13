@@ -555,25 +555,27 @@ fn png_size(b64: &str) -> (u32, u32) {
 }
 
 fn check_iterm(frame: &str, rects: &[Rect], (cw, ch): (u16, u16)) {
-    assert_eq!(frame.matches(OSC).count(), rects.len());
+    let mut images = 0;
     for r in rects {
-        let head = format!(
-            "\x1b[{};{}H{OSC}width={};height={};",
-            r.y + 1,
-            r.x + 1,
-            r.width,
-            r.height
-        );
-        let (_, rest) = frame.split_once(&head).unwrap();
-        let (_, png) = rest.split_once(':').unwrap();
-        assert_eq!(
-            png_size(png),
-            (
-                u32::from(r.width) * u32::from(cw),
-                u32::from(r.height) * u32::from(ch)
-            )
-        );
+        let mut y = r.y;
+        while y < r.bottom() {
+            let head = format!("\x1b[{};{}H{OSC}width={};height=", y + 1, r.x + 1, r.width);
+            let (_, rest) = frame.split_once(&head).unwrap();
+            let rows = rest.split_once(';').unwrap().0.parse::<u16>().unwrap();
+            assert!(rows > 0 && rows <= r.bottom() - y);
+            let (_, png) = rest.split_once(':').unwrap();
+            assert_eq!(
+                png_size(png),
+                (
+                    u32::from(r.width) * u32::from(cw),
+                    u32::from(rows) * u32::from(ch)
+                )
+            );
+            y += rows;
+            images += 1;
+        }
     }
+    assert_eq!(frame.matches(OSC).count(), images);
 }
 
 #[test]

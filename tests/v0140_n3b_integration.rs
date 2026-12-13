@@ -420,20 +420,8 @@ fn tsv_html_roundtrip_and_table_grid() {
 fn ruler_guide_focus_loss_and_one_step_undo() {
     let mut a = app(&[]);
     a.chrome();
-    let y = a.layout.ruler.y;
-    let x = |a: &CanvasApp| {
-        a.layout.ruler.x
-            + a.ruler_hits
-                .as_ref()
-                .unwrap()
-                .markers
-                .iter()
-                .find(|m| m.1 == RulerMarker::FirstLineIndent)
-                .unwrap()
-                .0 as u16
-    };
-    let at = (x(&a), y);
-    let to = (at.0 + 6, y);
+    let at = marker(&mut a, RulerMarker::FirstLineIndent);
+    let to = (at.0 + 6, at.1);
     mouse(&mut a, Press(L), at);
     mouse(&mut a, Drag(L), to);
     assert!(!a.dirty());
@@ -604,13 +592,15 @@ fn drag(a: &mut CanvasApp, at: (u16, u16), to: (u16, u16)) {
 }
 fn marker(a: &mut CanvasApp, m: RulerMarker) -> (u16, u16) {
     a.chrome();
-    let hits = &a.ruler_hits.as_ref().unwrap().markers;
-    let offset = hits
-        .iter()
-        .find(|h| h.1 == m)
-        .unwrap_or_else(|| panic!("{m:?} {hits:?}"))
-        .0;
-    (a.layout.ruler.x + offset as u16, a.layout.ruler.y)
+    let hits = a.ruler_hits.as_ref().unwrap();
+    let pt = a
+        .layout
+        .ruler
+        .positions()
+        .find(|p| matches!(hits.hit(p.x,p.y),Some((_,Some(found))) if found==m))
+        .unwrap_or_else(|| panic!("missing {m:?}"));
+    assert_eq!(hits.hit(pt.x, pt.y).unwrap().1, Some(m));
+    (pt.x, pt.y)
 }
 
 #[test]
@@ -652,11 +642,12 @@ fn ruler_margins_indents_and_tab_lifecycle() {
     let first = a.doc.para(0).unwrap().tabs.clone();
     assert_eq!(first.len(), 1, "{}", a.status);
     let pt = marker(&mut a, TabStop(0));
-    drag(&mut a, pt, (pt.0 + 4, pt.1));
+    let bottom = a.layout.ruler.bottom();
+    drag(&mut a, pt, (pt.0 + 4, bottom - 1));
     let moved = a.doc.para(0).unwrap().tabs.clone();
     assert_ne!(first, moved);
     let pt = marker(&mut a, TabStop(0));
-    drag(&mut a, pt, (pt.0, pt.1 + 2));
+    drag(&mut a, pt, (pt.0, bottom));
     assert!(a.doc.para(0).unwrap().tabs.is_empty(), "{}", a.status);
     a.dispatch_command(Cmd::Undo);
     assert_eq!(a.doc.para(0).unwrap().tabs, moved);

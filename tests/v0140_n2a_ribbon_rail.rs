@@ -327,7 +327,7 @@ fn all_commands_are_reachable_at_each_width() {
             }
         }
         // All fieldless N1 variants. The ten SelectTab payloads are checked above.
-        assert_eq!(distinct.len(), 295, "{size:?}");
+        assert_eq!(distinct.len(), 296, "{size:?}");
     }
 }
 

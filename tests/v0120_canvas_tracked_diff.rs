@@ -417,7 +417,8 @@ fn threads_show_replies_of_replies_and_keep_a_reply_without_its_parent() {
     assert_eq!(app.panel, Some(Panel::Comments));
     let mut out = Vec::new();
     app.emit_frame(&mut out).unwrap();
-    let shown = String::from_utf8_lossy(&out).into_owned();
+    assert!(!out.is_empty());
+    let shown = app.chrome_summary().drawer.visible_items.join("\n");
     let rows: Vec<Option<usize>> = threaded
         .iter()
         .map(|t| shown.find(&format!(": {t}")))
@@ -452,7 +453,11 @@ fn the_revisions_panel_jumps_from_a_deleted_row_to_its_first_cell_paragraph() {
     assert_eq!(app.focus(), Focus::Paragraph(0));
     press(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
     assert_eq!(app.panel, Some(Panel::Revisions));
-    // Row 2 holds the buttons; the first revision is below it.
-    click(&mut app, 9, 4);
+    app.chrome();
+    let r = app
+        .hits
+        .find_rect(|h| *h == docx_cli::canvas::chrome_contract::ChromeHit::DrawerItem(0))
+        .unwrap();
+    click(&mut app, r.x, r.y);
     assert_eq!(app.focus(), cell(1, 1, 0));
 }

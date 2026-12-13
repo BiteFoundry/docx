@@ -109,6 +109,13 @@ impl PixelRegion {
             &self.present_rgba
         }
     }
+    /// Start a region-local overlay without a second, card-sized temporary.
+    pub(super) fn overlay_rgba(&mut self) -> &mut [u8] {
+        if self.present_rgba.is_empty() {
+            self.present_rgba.clone_from(&self.base_rgba);
+        }
+        &mut self.present_rgba
+    }
     pub fn placed_bands(&self) -> u16 {
         self.bands
     }
@@ -240,17 +247,9 @@ impl PixelCompositor {
             if clip.is_empty() {
                 continue;
             }
-            if region.present_rgba.is_empty() {
-                region.present_rgba.clone_from(&region.base_rgba);
-            }
-            copy_rows(
-                &region.present_rgba,
-                region.rect,
-                &mut card,
-                area,
-                clip,
-                region.cell,
-            );
+            let rect = region.rect;
+            let cell = region.cell;
+            copy_rows(region.overlay_rgba(), rect, &mut card, area, clip, cell);
         }
         draw(PixelSurface::new(&mut card, w, h));
         for region in &mut self.regions {
@@ -390,7 +389,28 @@ fn image(
         tracker.mark_kitty_used();
         encode_kitty_band_rgba(rgba, w, h, r.width, r.height, id)?
     } else {
-        encode_iterm2_rgba(rgba, w, h, r.width, r.height)?
+        let osc = encode_iterm2_rgba(rgba, w, h, r.width, r.height)?;
+        // Keep a single image for ordinary regions. An oversized OSC needs
+        // independent, cell-aligned PNGs, each with its own absolute CUP.
+        if osc.len() > 1024 * 1024 && r.height > 1 {
+            let rows = r.height / 2;
+            let (top, bottom) =
+                rgba.split_at(rgba.len() / usize::from(r.height) * usize::from(rows));
+            image(out, Rect { height: rows, ..r }, cell, top, None, tracker)?;
+            return image(
+                out,
+                Rect {
+                    y: r.y + rows,
+                    height: r.height - rows,
+                    ..r
+                },
+                cell,
+                bottom,
+                None,
+                tracker,
+            );
+        }
+        osc
     };
     for chunk in payload.split_inclusive("\x1b\\") {
         write!(out, "\x1b[{};{}H{chunk}", r.y + 1, r.x + 1)?;

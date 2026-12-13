@@ -95,6 +95,7 @@ pub struct RibbonSnapshot {
     pub chars: usize,
     pub show_ruler: bool,
     pub show_invisibles: bool,
+    pub compact_toolbar: bool,
     pub dark_paper: bool,
     pub lock_badge: Option<String>,
     pub disabled_commands: Vec<(RibbonCommand, String)>,
@@ -147,6 +148,7 @@ impl Default for RibbonSnapshot {
             chars: 0,
             show_ruler: true,
             show_invisibles: false,
+            compact_toolbar: true,
             dark_paper: false,
             lock_badge: None,
             disabled_commands: vec![],
@@ -437,6 +439,7 @@ catalog! {
         ShowRuler: "V07", "Show", "Ruler", "Ruler", "", false, "Toggle the ruler";
         RulerUnit: "V07", "Show", "Units", "Unit", "", true, "Choose centimeters or inches";
         MiniBar: "V07", "Show", "Mini Bar", "Mini", "", false, "Toggle selection tools";
+        CompactToolbar: "V07", "Show", "Compact Toolbar", "Compact", "", false, "Switch between compact toolbar and full ribbon";
         DarkPaper: "V08", "Display", "Dark Paper", "Dark", "Alt+D", false, "Toggle dark paper";
         Theme: "V08", "Display", "Theme", "Theme", "", true, "Choose an application theme";
         KeyTips: "V09", "Help", "KeyTips", "Tips", "F12", false, "Navigate the ribbon by keyboard";
@@ -652,6 +655,7 @@ impl RibbonSnapshot {
             ViewContinuous => !self.paginated,
             ShowRuler => self.show_ruler,
             ShowInvisibles => self.show_invisibles,
+            CompactToolbar => self.compact_toolbar,
             DarkPaper => self.dark_paper,
             FitWidth => self.zoom_mode == ZoomMode::FitWidth,
             FitPage => self.zoom_mode == ZoomMode::FitPage,

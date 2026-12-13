@@ -157,8 +157,8 @@ fn cell_centres_fit_and_pointer_projection() {
     assert_eq!(a.projection().scale, 576. / 794.);
     assert_eq!(a.zoom_pct(), 72);
     a.set_zoom_mode(ZoomMode::FitPage);
-    assert_eq!(a.projection().scale, 272. / 1123.);
-    assert_eq!(a.zoom_pct(), 24);
+    assert_eq!(a.projection().scale, 256. / 1123.);
+    assert_eq!(a.zoom_pct(), 22);
     key(&mut a, '-', Mods::CONTROL);
     assert_eq!(a.zoom_mode, ZoomMode::Manual(50));
 }
@@ -188,14 +188,14 @@ fn zoom_and_scroll_inputs_preserve_document_layout() {
         assert_eq!(a.style.vert_align, None);
         mouse(&mut a, ScrollDown, (61, 15), Mods::NONE);
         let p = a.projection();
-        let doc = p.doc([460., 200.]);
+        let doc = p.doc([452., 152.]);
         mouse(&mut a, ScrollUp, (61, 15), Mods::CONTROL);
         assert_eq!(a.zoom_pct(), 125);
         let [x, y] = a.projection().screen(doc);
-        assert!((x - 460.).abs() <= 0.5 && (y - 200.).abs() <= 0.5);
+        assert!((x - 452.).abs() <= 0.5 && (y - 152.).abs() <= 0.5);
         assert_ne!(a.paint(), pixels);
         assert_eq!(before, shape(&a));
-        mouse(&mut a, Down(MouseButton::Left), (119, 34), Mods::NONE);
+        mouse(&mut a, Down(MouseButton::Left), (119, 33), Mods::NONE);
         assert_eq!((a.scroll_x_px, a.vt.scroll_y_px), (0, 0));
         mouse(&mut a, ScrollDown, (61, 15), Mods::SHIFT);
         assert_eq!(a.scroll_x_px, 24);
@@ -218,7 +218,7 @@ fn full_viewport_steps_and_corner() {
     click(&mut a, (79, 21));
     click(&mut a, (78, 22));
     a.paint();
-    assert_eq!((a.scroll_x_px, a.vt.scroll_y_px), (608, 304));
+    assert_eq!((a.scroll_x_px, a.vt.scroll_y_px), (608, 288));
     click(&mut a, (79, 22));
     assert_eq!((a.scroll_x_px, a.vt.scroll_y_px), (0, 0));
     key(&mut a, 'o', Mods::ALT);
@@ -229,14 +229,14 @@ fn full_viewport_steps_and_corner() {
 }
 
 #[test]
-fn identical_target_is_silent_and_changed_target_only_sends_cells() {
+fn identical_target_is_silent_and_changed_target_only_sends_chrome() {
     for (protocol, sig) in [(Kitty, "\x1b_G"), (Sixel, "\x1bP"), (ITerm2, "\x1b]1337;")] {
         let mut a = CanvasApp::new(
             DocxDocument::create_blank().unwrap(),
             launch(protocol),
             (120, 36),
         );
-        assert!(frame(&mut a).contains(&format!("\x1b[4;5H{sig}")));
+        assert!(frame(&mut a).contains(&format!("\x1b[7;6H{sig}")));
         for (pos, changed) in [
             ((1, 0), true),
             ((2, 0), false),
@@ -245,9 +245,9 @@ fn identical_target_is_silent_and_changed_target_only_sends_cells() {
         ] {
             mouse(&mut a, Moved, pos, Mods::NONE);
             let out = frame(&mut a);
-            assert!(!out.contains(sig));
+            assert!(!out.contains(&format!("\x1b[7;6H{sig}")));
             if changed {
-                assert!(out.contains("\x1b[0m") && out.ends_with("\x1b[?25h"));
+                assert!(out.contains(sig) && out.ends_with("\x1b[?25h"));
             } else {
                 assert_eq!(out.len(), 0);
             }
@@ -376,13 +376,13 @@ fn page_fit_survives_resize_and_web_paper_extends_to_bottom() {
     l.caps.cell_px = (9, 19);
     let mut a = CanvasApp::new(DocxDocument::create_blank().unwrap(), l, (80, 24));
     a.set_zoom_mode(ZoomMode::FitPage);
-    assert_eq!(a.projection().scale, 329. / 1123.);
-    assert_eq!(a.paint().len(), 684 * 361 * 4);
+    assert_eq!(a.projection().scale, 310. / 1123.);
+    assert_eq!(a.paint().len(), 684 * 342 * 4);
     a.resize(120, 5);
-    assert_eq!(a.paint().len(), 115 * 9 * 19 * 4);
+    assert_eq!(a.paint().len(), 115 * 9 * 19 * 2 * 4);
     a.resize(120, 12);
     assert_eq!(a.zoom_mode, ZoomMode::FitPage);
-    assert_eq!(a.projection().scale, 120. / 1123.);
+    assert_eq!(a.projection().scale, 139. / 1123.);
     key(&mut a, 'v', Mods::ALT);
     key(&mut a, '0', Mods::ALT);
     a.paste("small");
@@ -400,7 +400,7 @@ fn blank_sheet_moves_to_the_nearest_boundary_without_an_edit() {
     a.paste("first\nlast");
     let before = a.doc.para(1).unwrap().text();
     let click = |a: &mut CanvasApp, at| mouse(a, Down(MouseButton::Left), at, Mods::CONTROL);
-    click(&mut a, (50, 5));
+    click(&mut a, (50, 7));
     assert_eq!((a.active, a.caret()), (0, 0));
     click(&mut a, (50, 30));
     assert_eq!((a.active, a.caret()), (1, before.len()));

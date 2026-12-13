@@ -139,10 +139,10 @@ fn bookmarks_and_drawer_resize_use_live_targets() {
     mouse(&mut a, Press(Button), r.x, r.y);
     mouse(&mut a, Drag(Button), r.x + 8, r.y);
     mouse(&mut a, Release(Button), r.x + 8, r.y);
-    assert_eq!(a.layout.drawer.width, 40);
+    assert_eq!(a.layout.drawer.width, 36);
     click(&mut a, Hit::DrawerDivider);
     click(&mut a, Hit::DrawerDivider);
-    assert_eq!(a.layout.drawer.width, 32);
+    assert_eq!(a.layout.drawer.width, 28);
     click(&mut a, Hit::DrawerAction("+Add".into()));
     a.paste("Second");
     key(&mut a, Enter);
@@ -191,7 +191,7 @@ const PROTOCOLS: [(TerminalImageProtocol, &str); 3] = [
     (ITerm2, "\x1b]1337;File="),
 ];
 #[test]
-fn chrome_hover_is_cell_only_and_coalesces() {
+fn chrome_hover_is_pixel_only_and_coalesces() {
     for (protocol, sig) in PROTOCOLS {
         let mut a = app(protocol, (160, 45));
         frame(&mut a);
@@ -204,7 +204,7 @@ fn chrome_hover_is_cell_only_and_coalesces() {
             let r = rect(&mut a, hit);
             mouse(&mut a, Moved, r.x, r.y);
             let out = frame(&mut a);
-            assert!(out.contains("\x1b[0m") && !out.contains(sig));
+            assert!(out.contains(sig) && !out.contains("\x1b[7;6H"));
             assert_eq!(a.paint_count(), paints);
             mouse(&mut a, Moved, r.right() - 1, r.y);
             assert!(frame(&mut a).is_empty());
@@ -233,11 +233,13 @@ fn overlays_cut_restore_and_consume_clicks_on_every_protocol() {
             a.dispatch_command(cmd);
             let open = frame(&mut a);
             assert!(open.contains(sig), "{protocol:?} {cmd:?}");
+            let heavy = a.form_dialog.is_some() || cmd == Cmd::Theme;
             if protocol == Kitty {
-                assert!(open.contains("i=14300,") && !open.contains("i=4300,"));
+                assert_eq!(open.contains("i=14300,"), heavy);
+                assert_eq!(open.contains("i=4300,c="), !heavy);
             }
             if protocol == Sixel {
-                assert!(open.contains("76X"));
+                assert_eq!(open.contains("\x1b[6;5H\x1b[76X"), heavy);
             }
             if cmd == Cmd::FontPicker {
                 a.paste("font");
@@ -254,10 +256,11 @@ fn overlays_cut_restore_and_consume_clicks_on_every_protocol() {
             let restored = frame(&mut a);
             assert!(restored.contains(sig), "{protocol:?} {cmd:?}");
             if protocol == Kitty {
-                assert!(restored.contains("d=I,i=14300") && restored.contains("i=4300,"));
+                assert_eq!(restored.contains("d=I,i=14300,q=2"), heavy);
+                assert!(restored.contains("i=4300,"));
             }
             if protocol == ITerm2 {
-                assert_eq!(restored.matches(sig).count(), 1);
+                assert!((1..=5).contains(&restored.matches(sig).count()));
             }
             assert_eq!((a.focus(), a.caret()), before);
         }
@@ -392,15 +395,21 @@ fn find_replace_minibar_and_theme_preview() {
         key(&mut a, Esc);
         assert!(frame(&mut a).contains(sig));
         a.dispatch_command(Cmd::Theme);
-        let old = a.theme_id.clone();
-        key(&mut a, Down);
-        assert_ne!(a.theme_id, old);
+        let old = (a.theme_id.clone(), a.studio_palette(), a.dark_paper);
+        assert_eq!(old.0, "editorial-light");
+        key(&mut a, Up);
+        let preview = (a.theme_id.clone(), a.studio_palette(), a.dark_paper);
+        assert_ne!(preview.0, old.0);
+        assert_ne!(preview.1.chrome_bg, old.1.chrome_bg);
         key(&mut a, Esc);
-        assert_eq!(a.theme_id, old);
+        assert_eq!((a.theme_id.clone(), a.studio_palette(), a.dark_paper), old);
         a.dispatch_command(Cmd::Theme);
-        key(&mut a, Down);
+        key(&mut a, Up);
         key(&mut a, Enter);
-        assert_ne!(a.theme_id, old);
+        assert_eq!(
+            (a.theme_id.clone(), a.studio_palette(), a.dark_paper),
+            preview
+        );
     }
 }
 

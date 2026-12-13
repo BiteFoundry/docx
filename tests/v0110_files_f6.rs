@@ -171,12 +171,21 @@ fn canvas_open_entry_points_share_the_picker_and_keep_paste_and_formatting_modal
     let mut output = Vec::new();
     app.emit_frame(&mut output).unwrap();
     let screen = String::from_utf8_lossy(&output);
-    assert!(screen.contains("beta.docm") && screen.contains("Files: b_"));
+    assert!(!screen.is_empty());
+    let summary = app.chrome_summary();
+    assert_eq!(summary.drawer_title, "Files");
+    assert_eq!(summary.drawer_query.as_deref(), Some("b"));
+    assert_eq!(summary.drawer.visible_items[0], "beta.docm");
+    assert!(summary.drawer.cursor.is_some());
     assert!(!screen.contains('\u{202e}') && !screen.contains("unwanted"));
     assert_eq!(app.doc.para(0).unwrap().text(), "original");
     assert_eq!(app.focus(), Focus::Paragraph(0));
     assert!(!app.dirty());
-    app.handle_mouse(click(app.layout.drawer.x + 2, app.layout.drawer.y + 1));
+    let r = app
+        .hits
+        .find_rect(|h| *h == ChromeHit::DrawerItem(0))
+        .unwrap();
+    app.handle_mouse(click(r.x, r.y));
     assert_eq!(app.path.as_deref(), Some(b.as_path()));
     assert!(
         app.status_text().contains("beta.docm")
