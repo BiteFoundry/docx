@@ -10017,12 +10017,17 @@ pub fn run_canvas_with_guard(
             }
             for ev in batch.drain(..) {
                 if matches!(ev, Event::Resize(..)) {
-                    guard.set_mouse_capture(false)?;
+                    let had_mouse = guard.mouse_capture_enabled();
+                    if had_mouse {
+                        guard.set_mouse_capture(false)?;
+                    }
                     bitefoundry_media::refresh_cell_pixel_size_with_passthrough(
                         &mut app.caps,
                         tmux_passthrough,
                     );
-                    guard.set_mouse_capture(true)?;
+                    if had_mouse {
+                        guard.set_mouse_capture(true)?;
+                    }
                 }
                 app.handle_event(ev);
             }
