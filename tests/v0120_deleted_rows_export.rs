@@ -10,6 +10,7 @@ use cosmic_text::{FontSystem, SwashCache};
 use docx_cli::{
     canvas::{
         layout::{CanvasDoc, MarkupView},
+        paginate::paginate,
         render::{paint_canvas, ViewportTransform},
     },
     ops,
@@ -609,7 +610,11 @@ fn simple_markup_draws_a_bar_beside_a_deleted_row_and_all_markup_a_wash_over_it(
         print(&live, MarkupView::Simple),
     );
     let bar = count_of(&simple.pages[0], REVISION_BAR);
-    assert!(bar >= 3 * 28 && bar.is_multiple_of(3), "{bar}");
+    let docx = ops::open(&with).unwrap();
+    let (mut canvas, _) = CanvasDoc::from_docx(FontSystem::new(), &docx, 602.);
+    let pages = paginate(&mut canvas.fonts, &canvas.blocks, &docx, MarkupView::Simple);
+    let row_h = pages.tables[&1].row_hs[1] as usize;
+    assert_eq!(bar, 3 * row_h);
     assert_eq!(changed(&simple.pages[0], &plain.pages[0]), bar);
     assert!(simple.text.contains("DOOMED"));
     assert_eq!(simple.pdf.matches(CRIMSON).count(), 1);
@@ -618,7 +623,7 @@ fn simple_markup_draws_a_bar_beside_a_deleted_row_and_all_markup_a_wash_over_it(
     // All: the same bar, and the wash over the whole row.
     let all = print(&with, MarkupView::All);
     assert_eq!(count_of(&all.pages[0], REVISION_BAR), bar);
-    assert!(count_of(&all.pages[0], WASH) > 28 * 400);
+    assert!(count_of(&all.pages[0], WASH) > row_h * 400);
     assert!(all.text.contains("DOOMED"));
     assert_eq!(all.pdf.matches(CRIMSON).count(), 2);
     assert!(all.pdf.contains(&format!("gs {CRIMSON}")));
@@ -626,7 +631,6 @@ fn simple_markup_draws_a_bar_beside_a_deleted_row_and_all_markup_a_wash_over_it(
     // The canvas keeps the row in every view, and marks it in the views that show markup.
     let painted = |markup: MarkupView| {
         let vt = ViewportTransform::new((110, 40), (10, 20), false, 0);
-        let docx = ops::open(&with).unwrap();
         let (mut canvas, _) = CanvasDoc::from_docx(FontSystem::new(), &docx, vt.text_w);
         canvas.markup = markup;
         canvas.layout();
@@ -640,11 +644,13 @@ fn simple_markup_draws_a_bar_beside_a_deleted_row_and_all_markup_a_wash_over_it(
             false,
             &mut rgba,
         );
-        (count_of(&rgba, REVISION_BAR), count_of(&rgba, WASH))
+        let h = canvas.table(1).unwrap().row_hs[1] as usize;
+        (count_of(&rgba, REVISION_BAR), count_of(&rgba, WASH), h)
     };
-    assert_eq!(painted(MarkupView::NoMarkup), (0, 0));
-    let (bar, wash) = painted(MarkupView::Simple);
-    assert!(bar >= 3 * 28 && wash == 0, "{bar} {wash}");
-    let (bar_all, wash) = painted(MarkupView::All);
-    assert!(bar_all == bar && wash > 28 * 400, "{bar_all} {wash}");
+    assert_eq!(painted(MarkupView::NoMarkup), (0, 0, 0));
+    let (bar, wash, h) = painted(MarkupView::Simple);
+    assert_eq!((bar, wash), (3 * h, 0));
+    let (bar_all, wash, h_all) = painted(MarkupView::All);
+    assert_eq!((bar_all, h_all), (bar, h));
+    assert!(wash > h_all * 400, "{bar_all} {wash}");
 }
