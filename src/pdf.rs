@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 use bitefoundry_docx::{
-    BorderSpec, CellBorders, DocxDocument, NoteKind, StyledRunInput, WatermarkSpec,
+    BorderSpec, CellBorders, DocxDocument, NoteKind, RowHeightRule, StyledRunInput, WatermarkSpec,
 };
 use bitefoundry_runtime::canonicalize_existing_ancestor;
 use cosmic_text::{fontdb, Attrs, Buffer, Color, FontSystem, LayoutRun, Metrics, Shaping};
@@ -31,9 +31,9 @@ use serde::Serialize;
 
 use crate::canvas::image::ImageItem;
 use crate::canvas::layout::{
-    decorations, glyph_highlight, glyph_shading, line_bytes, line_offset, run_leaders,
+    decorations, glyph_highlight, glyph_shading, line_bytes, line_offset, run_leaders, visual_runs,
     watermark_buffer, BoxPaint, CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind,
-    InstalledFonts, MarkupView, OffsetMap, ParaBlock, DELETED_COLOR, INK,
+    InstalledFonts, MarkupView, OffsetMap, ParaBlock, VisualLineMetric, DELETED_COLOR, INK,
 };
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
@@ -447,7 +447,7 @@ impl Painter<'_> {
         surface.push_transform(&centre);
         surface.push_transform(&Transform::from_rotate(turn));
         let mut drawn = Ok(());
-        for run in buffer.layout_runs() {
+        for run in visual_runs(&buffer, &[]) {
             let at = (-w / 2.0, -h / 2.0);
             drawn = drawn.and(draw_run(surface, self.fonts, self.cache, &run, at, ink));
         }
@@ -470,7 +470,7 @@ impl Painter<'_> {
         let attrs = Attrs::new().family(InstalledFonts::of(self.fonts).family(font));
         label.set_text(text, &attrs, Shaping::Advanced, None);
         label.shape_until_scroll(self.fonts, false);
-        for run in label.layout_runs() {
+        for run in visual_runs(&label, &[]) {
             let x = if right { x - run.line_w } else { x };
             draw_layout_run(surface, self.fonts, self.cache, &run, x, y, self.ink)?;
         }
@@ -484,7 +484,7 @@ impl Painter<'_> {
     fn text(
         &mut self,
         surface: &mut Surface<'_>,
-        buffer: &Buffer,
+        (buffer, visual_lines): (&Buffer, &[VisualLineMetric]),
         (runs, anchors, own): TextSource<'_>,
         lines: Range<usize>,
         (ox, oy): (f32, f32),
@@ -514,7 +514,7 @@ impl Painter<'_> {
         });
         let marks: Vec<(usize, (&str, Option<&str>))> = marks.collect();
         let small = buffer.metrics().font_size * 0.65;
-        for (i, run) in buffer.layout_runs().enumerate() {
+        for (i, run) in visual_runs(buffer, visual_lines).enumerate() {
             if !lines.contains(&i) {
                 continue;
             }
@@ -591,7 +591,8 @@ impl Painter<'_> {
         for para in paras {
             let at = (x as f32, (y + para.y_offset_px) as f32);
             let src = (&para.runs[..], &[][..], None);
-            self.text(surface, &para.buffer, src, 0..usize::MAX, at)?;
+            let shaped = (&para.buffer, para.visual_lines.as_slice());
+            self.text(surface, shaped, src, 0..usize::MAX, at)?;
             for image in &para.images {
                 draw_image_item(surface, image, image.rect, at);
             }
@@ -646,13 +647,25 @@ impl Painter<'_> {
                     self.ink = PaperPalette::LIGHT.ink_on(Some([r, g, b, 255]));
                     fill_rect_pt(surface, x0, y0, x1 - x0, y1 - y0, [r, g, b, 0xFF]);
                 }
+                let exact_bottom = row + 1 == bottom
+                    && src.rows[row]
+                        .height
+                        .is_some_and(|h| h.rule == RowHeightRule::Exact);
                 let paras = t.cells[f.physical_row][f.physical_col].iter();
                 for (para, p) in paras.zip(&cell.paras) {
                     // Only the lines on this part of the row: a clip hides glyphs but leaves their
                     // text in the page.
                     let boxes = || para.lines(t.row_ys[row]);
-                    let first = boxes().take_while(|line| line.1 <= clip.0).count();
-                    let lines = first..boxes().take_while(|line| line.0 < clip.1).count();
+                    // lines() already skips hidden lines. Restore the buffer's visual indices.
+                    let start = para.visible_lines.start;
+                    let first = start + boxes().take_while(|line| line.1 <= clip.0).count();
+                    let visible = &para.visual_lines[para.visible_lines.clone()];
+                    let limit = (t.row_ys[row] + t.row_hs[row] - para.y_offset_px) as f32;
+                    let shown = boxes().zip(visible).take_while(|((top, _), m)| {
+                        let ink_bottom = m.top_px + m.baseline_px + m.ink_bottom_px;
+                        *top < clip.1 && (!exact_bottom || ink_bottom <= limit)
+                    });
+                    let lines = first..start + shown.count();
                     let (x, y) = (
                         edge(f.col_start) + pad_l + para.left_indent_px,
                         table_top + para.y_offset_px,
@@ -677,7 +690,8 @@ impl Painter<'_> {
                             )?;
                         }
                         let src = (&p.runs[..], &p.inline_anchors[..], Some((p, &para.offsets)));
-                        self.text(surface, &para.buffer, src, lines, (x, y))?;
+                        let shaped = (&para.buffer, para.visual_lines.as_slice());
+                        self.text(surface, shaped, src, lines, (x, y))?;
                         self.ink = cell_ink;
                     }
                     // The images on this part of the row, each drawn whole: the clip crops it.
@@ -905,7 +919,8 @@ impl Painter<'_> {
                         &src.inline_anchors[..],
                         Some((src, &para.offsets)),
                     );
-                    self.text(surface, &para.buffer, text, *line_start..*line_end, (x, y))?;
+                    let shaped = (&para.buffer, para.visual_lines.as_slice());
+                    self.text(surface, shaped, text, *line_start..*line_end, (x, y))?;
                     self.ink = ink;
                     let images = src.images.iter().zip(&para.image_rects);
                     // A floating drawing is drawn with the floats of its page.
@@ -1265,4 +1280,69 @@ fn export_draft(
         pages: layout.pages.len(),
         bytes_written: bytes.len(),
     })
+}
+
+#[test]
+fn pdf_cell_emits_only_visible_lines_at_their_visual_baselines() {
+    use crate::canvas::layout::Focus;
+
+    let doc = DocxDocument::create_blank().unwrap();
+    let (mut canvas, _) = CanvasDoc::from_docx(FontSystem::new(), &doc, 600.);
+    canvas.insert_table(0, 1, 1);
+    let cell = Focus::Cell {
+        block: 0,
+        row: 0,
+        col: 0,
+        para: 0,
+    };
+    canvas.insert(cell, 0, "A\nB\nC", &StyledRunInput::default());
+    let markup = MarkupView::NoMarkup;
+    let mut layout = paginate(&mut canvas.fonts, &canvas.blocks, &doc, markup);
+    let table = layout.tables.get_mut(&0).unwrap();
+    let para = &mut table.cells[0][0][0];
+    para.visible_lines = 1..2;
+    let line = &mut para.visual_lines[1];
+    line.baseline_px -= 5.;
+    let expected = para.y_offset_px as f32 + line.top_px + line.baseline_px;
+
+    let mut pdf = Document::new_with(krilla::SerializeSettings {
+        compress_content_streams: false,
+        ..Default::default()
+    });
+    let mut page = start_page(&mut pdf, 612., 792.).unwrap();
+    let mut painter = Painter {
+        fonts: &mut canvas.fonts,
+        cache: &mut PdfFontCache::default(),
+        links: Vec::new(),
+        watermark: None,
+        ink: INK,
+        markup,
+    };
+    let CanvasBlock::Table(src) = &canvas.blocks[0] else {
+        unreachable!()
+    };
+    painter
+        .table_row(
+            &mut page.surface(),
+            (table, src),
+            0,
+            (0, table.row_hs[0]),
+            (0, 0),
+        )
+        .unwrap();
+    page.finish();
+
+    // The final operand of each PDF text matrix is the baseline in points.
+    let bytes = pdf.finish().unwrap();
+    let stream = String::from_utf8_lossy(&bytes);
+    let mut matrices = stream.match_indices(" Tm");
+    let (pos, _) = matrices.next().unwrap();
+    let y: f32 = stream[..pos]
+        .split_whitespace()
+        .next_back()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((y / PX_TO_PT - expected).abs() <= 1.);
+    assert!(matrices.next().is_none());
 }
