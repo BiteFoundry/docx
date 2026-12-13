@@ -12,7 +12,8 @@ use bitefoundry_docx::{
     ProtectionKind, RevisionKind, StyledRunInput,
 };
 use bitefoundry_media::{
-    detect_graphics_caps_auto, probe_terminal_graphics_caps, ImageProtocolPreference,
+    detect_graphics_caps, probe_terminal_graphics_caps_with_passthrough,
+    refresh_cell_pixel_size_with_passthrough, ImageProtocolPreference, TerminalImageProtocol,
 };
 use bitefoundry_runtime::{desktop, sanitize_terminal_inline, watch::FileStamp};
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
@@ -492,7 +493,7 @@ pub struct App {
     drawer_hits: HitMap<usize>,
     styles: SemanticStyles,
     pub quit: bool,
-    /// `F6` returns to the WYSIWYG canvas; false on terminals without pixel graphics.
+    /// F6 can retry pixel detection unless text mode was explicitly requested.
     can_switch_canvas: bool,
     /// Set by `F6`; the shell then hands the document back to the canvas.
     pub switch_to_canvas: bool,
@@ -653,6 +654,27 @@ impl App {
             self.disk_stamp = self.path.as_deref().and_then(FileStamp::capture);
             self.external_change = false;
         }
+    }
+
+    fn pixel_notice(&mut self) {
+        let hint = if std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
+            "enable tmux allow-passthrough"
+        } else {
+            "try --protocol"
+        };
+        self.status = Some(format!(
+            "No pixel graphics detected. F6 to retry or {hint}."
+        ));
+    }
+
+    /// Consume an F6 request without rebuilding the text editor on probe failure.
+    pub fn retry_canvas(&mut self, probe: impl FnOnce() -> TerminalImageProtocol) -> bool {
+        self.switch_to_canvas = false;
+        let available = probe().is_pixel();
+        if !available {
+            self.pixel_notice();
+        }
+        available
     }
 
     pub fn cursor_path(&self) -> Option<&str> {
@@ -2446,9 +2468,9 @@ impl App {
 }
 
 /// Runs the text editor until quit or `F6`.
-fn run_text(app: &mut App) -> Result<()> {
-    let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
+fn run_text(app: &mut App, _guard: &TerminalGuard) -> Result<()> {
     let mut terminal = open_resilient_stdout()?;
+    terminal.clear()?;
     let mut burst = PasteBurstDetector::new();
     let mut needs_draw = true;
     while !app.quit && !app.switch_to_canvas {
@@ -2517,7 +2539,17 @@ pub fn run_interactive(
     path: Option<&Path>,
     force_text_ui: bool,
     author: String,
+    hangul_mode: bool,
+) -> Result<()> {
+    run_interactive_with_protocol(path, force_text_ui, author, hangul_mode, Default::default())
+}
+
+pub fn run_interactive_with_protocol(
+    path: Option<&Path>,
+    force_text_ui: bool,
+    author: String,
     mut hangul_mode: bool,
+    protocol: ImageProtocolPreference,
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(
@@ -2535,22 +2567,22 @@ pub fn run_interactive(
     }
     let mut path = path.map(Path::to_path_buf);
     // Terminal replies need raw mode and no mouse reports.
-    let probe_guard = || {
-        TerminalGuard::enter_with_options(TerminalOptions {
-            mouse: false,
-            ..TerminalOptions::default()
-        })
-    };
-    let mut caps = if force_text_ui {
-        detect_graphics_caps_auto()
+    let guard = TerminalGuard::enter_with_options(TerminalOptions {
+        mouse: false,
+        focus_change: true,
+        ..TerminalOptions::default()
+    })?;
+    let can_canvas = !force_text_ui && protocol != ImageProtocolPreference::Halfblock;
+    let (mut caps, mut tmux) = if can_canvas {
+        guard.set_mouse_capture(false)?;
+        probe_terminal_graphics_caps_with_passthrough(protocol)
     } else {
-        let _guard = probe_guard()?;
-        probe_terminal_graphics_caps(ImageProtocolPreference::Auto)
+        (detect_graphics_caps(protocol), false)
     };
-    let can_canvas = !force_text_ui && caps.protocol.is_pixel();
+    guard.set_mouse_capture(true)?;
     let theme = builtin_theme("editorial-auto").unwrap_or_else(editorial_dark);
 
-    let mut in_canvas = can_canvas;
+    let mut in_canvas = can_canvas && caps.protocol.is_pixel();
     let mut pending_edits = Vec::new();
     let mut dirty = false;
     let mut view_state: Option<canvas::CanvasViewState> = None;
@@ -2567,7 +2599,7 @@ pub fn run_interactive(
                 dirty,
                 view_state: view_state.take(),
             };
-            match canvas::run_canvas_with_index(doc, launch, index.clone())? {
+            match canvas::run_canvas_with_guard(doc, launch, index.clone(), &guard, tmux)? {
                 CanvasExit::Quit => return Ok(()),
                 CanvasExit::SwitchToText {
                     doc: returned,
@@ -2608,12 +2640,29 @@ pub fn run_interactive(
             if let Some(err) = text_refused.take() {
                 app.set_read_only(&err);
             }
-            run_text(&mut app)?;
-            if !app.switch_to_canvas {
-                return Ok(());
+            if can_canvas && protocol == ImageProtocolPreference::Auto && !caps.protocol.is_pixel()
+            {
+                app.pixel_notice();
             }
-            let _guard = probe_guard()?;
-            bitefoundry_media::refresh_cell_pixel_size(&mut caps);
+            loop {
+                run_text(&mut app, &guard)?;
+                if !app.switch_to_canvas {
+                    return Ok(());
+                }
+                guard.set_mouse_capture(false)?;
+                let ready = app.retry_canvas(|| {
+                    if caps.protocol.is_pixel() {
+                        refresh_cell_pixel_size_with_passthrough(&mut caps, tmux);
+                    } else {
+                        (caps, tmux) = probe_terminal_graphics_caps_with_passthrough(protocol);
+                    }
+                    caps.protocol
+                });
+                guard.set_mouse_capture(true)?;
+                if ready {
+                    break;
+                }
+            }
             apply_text_return_to_view_state(&mut view_state, &app);
             (doc, path, dirty, hangul_mode) = (app.doc, app.path, app.dirty, app.hangul_mode);
             in_canvas = true;

@@ -6597,6 +6597,22 @@ impl CanvasApp {
                     d.preset("ID", &entry.id);
                     d.preset("Name", &entry.name);
                     select_field(d, "Kind", entry.character as usize);
+                    if let Some(p) = self.docx.style_own_run_props(&entry.id, entry.character) {
+                        let mut tri = |label, value| {
+                            if let Some(on) = value {
+                                select_field(d, label, if on { 1 } else { 2 });
+                            }
+                        };
+                        tri("Bold", p.bold);
+                        tri("Italic", p.italic);
+                        tri("Underline", p.underline);
+                        d.preset("Font", p.font.as_deref().unwrap_or_default());
+                        d.preset("East Asia", p.east_asia_font.as_deref().unwrap_or_default());
+                        d.preset("Color", p.color.as_deref().unwrap_or_default());
+                        if let Some(size) = p.font_size_half_pt {
+                            d.preset("Size", &(f32::from(size) / 2.).to_string());
+                        }
+                    }
                 }
             }
             Color(target, ink) => {
@@ -6942,7 +6958,9 @@ impl CanvasApp {
     }
 
     fn apply_form(&mut self, result: DialogResult) -> Result<(), String> {
-        use bitefoundry_docx::{ParagraphSpacing, RowHeight, StyleParaProps, TableWidth};
+        use bitefoundry_docx::{
+            ParagraphSpacing, RowHeight, StyleParaProps, StyleRunPatch, TableWidth,
+        };
         use DialogResult::*;
         use PropChange::{Clear, Keep, Set};
         let mut opts = self.edit_options();
@@ -7000,6 +7018,7 @@ impl CanvasApp {
         };
         let live = |target: &str| target.replacen(original, &path, 1);
         let mut batch = Vec::new();
+        let global_style = matches!(result, UpsertStyle { .. });
         let edit = match result {
             Indents(i) => {
                 self.paragraph_props(Some(i), None, false);
@@ -7261,41 +7280,53 @@ impl CanvasApp {
                 italic,
                 underline,
                 settings: v,
-            } => DocEdit::UpsertStyle {
-                style_id,
-                name,
-                is_character,
-                based_on,
-                next,
-                is_default,
-                quick_format,
-                para_props: (!is_character).then(|| {
-                    Box::new(StyleParaProps {
-                        align: v.align,
-                        spacing: spacing(v.line),
-                        ..Default::default()
-                    })
-                }),
-                run_props: (bold.is_some()
-                    || italic.is_some()
-                    || underline.is_some()
-                    || v.font.is_some()
-                    || v.east_asia_font.is_some()
-                    || v.font_size_half_pt.is_some()
-                    || v.color.is_some())
-                .then(|| {
-                    Box::new(StyledRunInput {
-                        bold: bold.unwrap_or(false),
-                        italic: italic.unwrap_or(false),
-                        underline: underline.unwrap_or(false),
-                        font: v.font,
-                        east_asia_font: v.east_asia_font,
-                        font_size_half_pt: v.font_size_half_pt,
-                        color: v.color,
-                        ..Default::default()
-                    })
-                }),
-            },
+            } => {
+                let upsert = DocEdit::UpsertStyle {
+                    style_id: style_id.clone(),
+                    name,
+                    is_character,
+                    based_on,
+                    next,
+                    is_default,
+                    quick_format,
+                    para_props: (!is_character).then(|| {
+                        Box::new(StyleParaProps {
+                            align: v.align,
+                            spacing: spacing(v.line),
+                            ..Default::default()
+                        })
+                    }),
+                    run_props: None,
+                };
+                // Presets can be lossy (for example, double underline is shown as Yes).
+                fn changed<T: PartialEq>(value: Option<T>, old: Option<T>) -> Option<T> {
+                    value.filter(|v| Some(v) != old.as_ref())
+                }
+                let old = self
+                    .docx
+                    .style_own_run_props(&style_id, is_character)
+                    .unwrap_or_default();
+                let patch = StyleRunPatch {
+                    bold: changed(bold, old.bold),
+                    italic: changed(italic, old.italic),
+                    underline: changed(underline, old.underline),
+                    font: changed(v.font, old.font),
+                    east_asia_font: changed(v.east_asia_font, old.east_asia_font),
+                    font_size_half_pt: changed(v.font_size_half_pt, old.font_size_half_pt),
+                    color: changed(v.color, old.color),
+                    ..Default::default()
+                };
+                if patch == StyleRunPatch::default() {
+                    upsert
+                } else {
+                    batch.push(upsert);
+                    DocEdit::PatchStyleRun {
+                        style_id,
+                        is_character,
+                        props: Box::new(patch),
+                    }
+                }
+            }
             SetDocDefaults(v) => DocEdit::SetDocDefaults {
                 font: v.font,
                 east_asia_font: v.east_asia_font,
@@ -7665,7 +7696,7 @@ impl CanvasApp {
                 return Ok(());
             }
         };
-        if self.editing_story.is_some() {
+        if self.editing_story.is_some() && !global_style {
             return self.story_apply(vec![edit]);
         }
         batch.extend(self.expand_cells(edit));
@@ -8856,6 +8887,10 @@ impl CanvasApp {
         &self.summary
     }
 
+    pub fn set_tmux_passthrough(&mut self, enabled: bool) {
+        self.pixels.set_tmux_passthrough(enabled);
+    }
+
     pub fn pixels(&self) -> &PixelCompositor {
         &self.pixels
     }
@@ -8885,8 +8920,8 @@ impl CanvasApp {
             && !self.doc_dirty
             && !self.force_full
             && self.osc52.is_none();
-        if !bars_only {
-            self.pixels.layout(&l, cell, &palette);
+        if !bars_only && !self.pixels.layout(&l, cell, &palette) {
+            return (buf, cuts);
         }
         let hover = self
             .hover
@@ -9298,14 +9333,22 @@ impl CanvasApp {
         }
         if self.force_full {
             if self.tracker.was_kitty_used() {
-                out.write_all(kitty_cleanup_sequence())?;
+                if self.pixels.tmux_passthrough {
+                    self.pixels.delete_all_kitty(out)?;
+                } else {
+                    out.write_all(kitty_cleanup_sequence())?;
+                }
             }
             out.write_all(b"\x1b[2J")?;
         }
         if self.doc_dirty || self.force_full {
             let started = Instant::now();
-            self.pixels
-                .layout(&self.layout, self.cell_px(), &self.studio_palette());
+            if !self
+                .pixels
+                .layout(&self.layout, self.cell_px(), &self.studio_palette())
+            {
+                return Ok(());
+            }
             self.paint();
             self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.;
         }
@@ -9344,6 +9387,12 @@ impl CanvasApp {
 
     /// Removes Kitty image placements before the terminal goes back to the shell or text viewer.
     pub fn leave<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if self.pixels.tmux_passthrough {
+            if self.tracker.was_kitty_used() {
+                self.pixels.delete_all_kitty(out)?;
+            }
+            return bitefoundry_media::cleanup_kitty_graphics_with_passthrough(out, true);
+        }
         flush_kitty_cleanup_if_used(out, self.tracker.was_kitty_used())?;
         out.flush()
     }
@@ -9899,11 +9948,22 @@ pub fn run_canvas_with_index(
     launch: CanvasLaunch,
     index: Option<DocIndex>,
 ) -> Result<CanvasExit> {
-    let _guard = TerminalGuard::enter_with_options(TerminalOptions {
+    let guard = TerminalGuard::enter_with_options(TerminalOptions {
         focus_change: true,
         ..Default::default()
     })?;
+    run_canvas_with_guard(doc, launch, index, &guard, false)
+}
+
+pub fn run_canvas_with_guard(
+    doc: DocxDocument,
+    launch: CanvasLaunch,
+    index: Option<DocIndex>,
+    guard: &TerminalGuard,
+    tmux_passthrough: bool,
+) -> Result<CanvasExit> {
     let mut app = CanvasApp::new(doc, launch, crossterm::terminal::size()?);
+    app.set_tmux_passthrough(tmux_passthrough);
     app.set_index(index);
     app.desktop_enabled = true;
     app.enable_os_clipboard();
@@ -9957,7 +10017,12 @@ pub fn run_canvas_with_index(
             }
             for ev in batch.drain(..) {
                 if matches!(ev, Event::Resize(..)) {
-                    bitefoundry_media::refresh_cell_pixel_size(&mut app.caps);
+                    guard.set_mouse_capture(false)?;
+                    bitefoundry_media::refresh_cell_pixel_size_with_passthrough(
+                        &mut app.caps,
+                        tmux_passthrough,
+                    );
+                    guard.set_mouse_capture(true)?;
                 }
                 app.handle_event(ev);
             }

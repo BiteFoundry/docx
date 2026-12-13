@@ -8,11 +8,16 @@ use bitefoundry_docx::{
     MarkdownRevisionView, NoteKind, PageNumberStyle, ParagraphAlign, RevisionKind, SdtKind,
     SdtOption, TabAlign, TabLeader, TabStop, VertAlign,
 };
+use bitefoundry_media::ImageProtocolPreference;
 use bitefoundry_runtime::sanitize_terminal_inline;
 use clap::{Args, Parser, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
 
-use crate::{mcp, merge_cli::MergeParams, ops, serve, tui};
+use crate::{
+    mcp, merge_cli::MergeParams, ops, serve, tui::run_interactive_with_protocol as open_editor,
+};
+
+const PROTOCOLS: &str = "auto|kitty|sixel|iterm2|halfblock";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -27,6 +32,8 @@ pub struct Cli {
     /// Use the text viewer even when the terminal can draw the WYSIWYG canvas
     #[arg(long)]
     pub text_ui: bool,
+    #[arg(long, default_value_t, value_name = PROTOCOLS)]
+    pub protocol: ImageProtocolPreference,
     /// Author name recorded on tracked changes (default: OS user name)
     #[arg(long)]
     pub author: Option<String>,
@@ -987,6 +994,8 @@ pub struct NewArgs {
     /// Use the text viewer even when the terminal can draw the WYSIWYG canvas
     #[arg(long)]
     pub text_ui: bool,
+    #[arg(long, default_value_t, value_name = PROTOCOLS)]
+    pub protocol: ImageProtocolPreference,
     /// Author name recorded on tracked changes (default: OS user name)
     #[arg(long)]
     pub author: Option<String>,
@@ -1707,6 +1716,8 @@ pub enum Command {
         /// Use the text viewer even when the terminal can draw the WYSIWYG canvas
         #[arg(long)]
         text_ui: bool,
+        #[arg(long, default_value_t, value_name = PROTOCOLS)]
+        protocol: ImageProtocolPreference,
         /// Author name recorded on tracked changes (default: OS user name)
         #[arg(long)]
         author: Option<String>,
@@ -1972,7 +1983,8 @@ impl Cli {
 pub async fn run(cli: Cli) -> Result<()> {
     let author = |name: Option<String>| name.unwrap_or_else(ops::default_author);
     let Some(command) = cli.command else {
-        return tui::run_interactive(cli.file.as_deref(), cli.text_ui, author(cli.author), cli.ko);
+        let file = cli.file.as_deref();
+        return open_editor(file, cli.text_ui, author(cli.author), cli.ko, cli.protocol);
     };
     match command {
         Command::Index(a) => {
@@ -2036,15 +2048,17 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Open {
             file,
             text_ui,
+            protocol,
             author: name,
             ko,
-        } => tui::run_interactive(Some(&file), text_ui, author(name), ko),
+        } => open_editor(Some(&file), text_ui, author(name), ko, protocol),
         Command::New(args) => {
             let NewArgs {
                 file,
                 from,
                 no_open,
                 text_ui,
+                protocol,
                 author: name,
                 ko,
                 strip_signatures,
@@ -2066,7 +2080,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     None if from.is_some() => bail!("`docx new --from` needs an output file"),
                     _ => {}
                 }
-                return tui::run_interactive(file.as_deref(), text_ui, author(name), ko);
+                return open_editor(file.as_deref(), text_ui, author(name), ko, protocol);
             }
             let Some(file) = file else {
                 bail!("`docx new --no-open` and `docx new --json` need an output file");
