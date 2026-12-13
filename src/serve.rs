@@ -221,7 +221,7 @@ struct TocUpdateBody {
     strip_signatures: bool,
 }
 
-fn forbidden(err: OutsideRoot) -> ApiError {
+fn forbidden(err: impl std::fmt::Display) -> ApiError {
     ApiError::forbidden(err.to_string())
 }
 
@@ -238,9 +238,13 @@ fn document(state: &AppState, raw: &str) -> Result<PathBuf, ApiError> {
     existing(state, raw, "document")
 }
 
-fn output(state: &AppState, raw: Option<&str>) -> Result<Option<PathBuf>, ApiError> {
-    raw.map(|raw| state.scope.resolve(raw).map_err(forbidden))
-        .transpose()
+fn write_path(state: &AppState, raw: &str) -> Result<PathBuf, ApiError> {
+    state.scope.resolve_write(raw).map_err(forbidden)
+}
+
+fn output(state: &AppState, input: &str, raw: Option<&str>) -> Result<Option<PathBuf>, ApiError> {
+    let dst = write_path(state, raw.unwrap_or(input))?;
+    Ok(raw.map(|_| dst))
 }
 
 /// `404` for a missing target, `400` for everything else the caller sent.
@@ -435,7 +439,7 @@ async fn http_fill(
     }
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let path = document(&state, &body.path)?;
-    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let output = write_path(&state, &body.output_path)?;
     Ok(Json(
         ops::fill_with_options(&path, &output, &body.vars, body.force_unprotect)
             .map_err(op_error)?,
@@ -450,7 +454,7 @@ async fn http_new(
         return Err(ApiError::forbidden("server is running with --read-only"));
     }
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let output = write_path(&state, &body.output_path)?;
     let result = match &body.from_template {
         Some(raw) => ops::create_from_template(
             &existing(&state, raw, "template")?,
@@ -472,10 +476,7 @@ async fn http_set(
     }
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let path = document(&state, &body.path)?;
-    let output = match &body.output_path {
-        Some(raw) => Some(state.scope.resolve(raw).map_err(forbidden)?),
-        None => None,
-    };
+    let output = output(&state, &body.path, body.output_path.as_deref())?;
     Ok(Json(
         ops::set_paragraph(&path, output.as_deref(), body.params).map_err(op_error)?,
     ))
@@ -513,7 +514,7 @@ async fn http_table(
     }
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let path = document(&state, &body.path)?;
-    let output = output(&state, body.output_path.as_deref())?;
+    let output = output(&state, &body.path, body.output_path.as_deref())?;
     Ok(Json(
         ops::table_edit(&path, output.as_deref(), body.params).map_err(op_error)?,
     ))
@@ -528,7 +529,7 @@ async fn http_image(
     }
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let path = document(&state, &body.path)?;
-    let output = output(&state, body.output_path.as_deref())?;
+    let output = output(&state, &body.path, body.output_path.as_deref())?;
     let output = output.as_deref();
     fn params<P: DeserializeOwned>(raw: Value) -> Result<P, ApiError> {
         serde_json::from_value(raw).map_err(|e| ApiError::bad_request(e.to_string()))
@@ -567,7 +568,7 @@ async fn http_compare(
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let old = document(&state, &body.old_path)?;
     let new = document(&state, &body.new_path)?;
-    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let output = write_path(&state, &body.output_path)?;
     let (strip, force) = (body.strip_signatures, body.force_unprotect);
     Ok(Json(
         ops::compare(&old, &new, &output, body.author, strip, force).map_err(op_error)?,
@@ -583,7 +584,7 @@ async fn http_review(
     }
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let path = document(&state, &body.path)?;
-    let output = output(&state, body.output_path.as_deref())?;
+    let output = output(&state, &body.path, body.output_path.as_deref())?;
     Ok(Json(
         ops::review_revisions(&path, output.as_deref(), body.params).map_err(op_error)?,
     ))
@@ -598,7 +599,7 @@ async fn http_comment(
     }
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let path = document(&state, &body.path)?;
-    let output = output(&state, body.output_path.as_deref())?;
+    let output = output(&state, &body.path, body.output_path.as_deref())?;
     Ok(Json(
         ops::edit_comments(&path, output.as_deref(), body.params).map_err(op_error)?,
     ))
@@ -627,7 +628,7 @@ fn http_edit<P, T>(
 ) -> Result<Json<T>, ApiError> {
     let body = writable(state, body)?;
     let path = document(state, &body.path)?;
-    let output = output(state, body.output_path.as_deref())?;
+    let output = output(state, &body.path, body.output_path.as_deref())?;
     Ok(Json(
         edit(&path, output.as_deref(), body.params).map_err(op_error)?,
     ))
@@ -763,7 +764,7 @@ async fn http_export_pdf(
 ) -> Result<Json<PdfExportOutcome>, ApiError> {
     let body = writable(&state, body)?;
     let path = document(&state, &body.path)?;
-    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let output = write_path(&state, &body.output_path)?;
     let markup = ops::markup_view(body.markup.as_deref()).map_err(op_error)?;
     Ok(Json(
         ops::export_pdf_as(&path, &output, markup).map_err(op_error)?,
@@ -776,7 +777,10 @@ async fn http_render_png(
 ) -> Result<Json<RenderPagesOutcome>, ApiError> {
     let body = writable(&state, body)?;
     let path = document(&state, &body.path)?;
-    let out_dir = state.scope.resolve(&body.out_dir).map_err(forbidden)?;
+    let out_dir = state
+        .scope
+        .resolve_write_dir(&body.out_dir)
+        .map_err(forbidden)?;
     let markup = ops::markup_view(body.markup.as_deref()).map_err(op_error)?;
     let pages = body.pages.as_deref();
     Ok(Json(
@@ -801,7 +805,7 @@ async fn http_sanitize(
 ) -> Result<Json<SanitizeResult>, ApiError> {
     let body = writable(&state, body)?;
     let path = document(&state, &body.path)?;
-    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let output = write_path(&state, &body.output_path)?;
     Ok(Json(
         ops::sanitize(&path, &output, body.params).map_err(op_error)?,
     ))
@@ -812,7 +816,7 @@ async fn http_import_md(
     body: Result<Json<ImportMdBody>, JsonRejection>,
 ) -> Result<Json<ImportMdResult>, ApiError> {
     let body = writable(&state, body)?;
-    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let output = write_path(&state, &body.output_path)?;
     let source = match &body.markdown_path {
         Some(raw) => Some(existing(&state, raw, "Markdown file")?),
         None => None,
@@ -838,7 +842,7 @@ async fn http_export_md_file(
 ) -> Result<Json<ExportTextResult>, ApiError> {
     let body = writable(&state, body)?;
     let path = document(&state, &body.path)?;
-    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let output = write_path(&state, &body.output_path)?;
     Ok(Json(
         ops::export_md(&path, body.revisions, Some(&output)).map_err(op_error)?,
     ))
@@ -859,7 +863,7 @@ async fn http_export_rtf_file(
 ) -> Result<Json<ExportTextResult>, ApiError> {
     let body = writable(&state, body)?;
     let path = document(&state, &body.path)?;
-    let output = state.scope.resolve(&body.output_path).map_err(forbidden)?;
+    let output = write_path(&state, &body.output_path)?;
     Ok(Json(
         ops::export_rtf(&path, Some(&output)).map_err(op_error)?,
     ))
@@ -879,7 +883,10 @@ async fn http_merge(
 ) -> Result<Json<MergeBatchResult>, ApiError> {
     let body = writable(&state, body)?;
     let path = existing(&state, &body.path, "template")?;
-    let out_dir = state.scope.resolve(&body.out_dir).map_err(forbidden)?;
+    let out_dir = state
+        .scope
+        .resolve_write_dir(&body.out_dir)
+        .map_err(forbidden)?;
     let data = match &body.data_path {
         Some(raw) => Some(existing(&state, raw, "data file")?),
         None => None,
@@ -896,7 +903,7 @@ async fn http_toc_update(
 ) -> Result<Json<TocUpdateResult>, ApiError> {
     let body = writable(&state, body)?;
     let path = document(&state, &body.path)?;
-    let output = output(&state, body.output_path.as_deref())?;
+    let output = output(&state, &body.path, body.output_path.as_deref())?;
     let (force, strip) = (body.force_unprotect, body.strip_signatures);
     Ok(Json(
         ops::toc_update(&path, output.as_deref(), force, strip).map_err(op_error)?,
@@ -909,7 +916,7 @@ async fn http_toc_insert(
 ) -> Result<Json<TocInsertResult>, ApiError> {
     let body = writable(&state, body)?;
     let path = document(&state, &body.path)?;
-    let output = output(&state, body.output_path.as_deref())?;
+    let output = output(&state, &body.path, body.output_path.as_deref())?;
     Ok(Json(
         ops::toc_insert(&path, output.as_deref(), body.params).map_err(op_error)?,
     ))

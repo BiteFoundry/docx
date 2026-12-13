@@ -1179,10 +1179,17 @@ impl DocxMcp {
             .map_err(|e| McpError::invalid_params(e.to_string()))
     }
 
+    fn write_path(&self, raw: &str) -> Result<PathBuf, McpError> {
+        self.scope.resolve_write(raw).map_err(op_error)
+    }
+
     fn output(&self, args: &Args) -> Result<Option<PathBuf>, McpError> {
         match args.optional_str("output_path")? {
-            Some(raw) => Ok(Some(self.path(&raw)?)),
-            None => Ok(None),
+            Some(raw) => Ok(Some(self.write_path(&raw)?)),
+            None => {
+                self.write_path(&args.required_str("path")?)?;
+                Ok(None)
+            }
         }
     }
 }
@@ -1379,7 +1386,7 @@ impl McpHandler for DocxMcp {
                 "docx_compare" => {
                     let old = self.path(&args.required_str("old_path")?)?;
                     let new = self.path(&args.required_str("new_path")?)?;
-                    let output = self.path(&args.required_str("output_path")?)?;
+                    let output = self.write_path(&args.required_str("output_path")?)?;
                     let author = args.optional_str("author")?;
                     let strip = args.optional_bool("strip_signatures")?.unwrap_or(false);
                     let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
@@ -1409,7 +1416,7 @@ impl McpHandler for DocxMcp {
                 }
                 "docx_fill" => {
                     let path = self.path(&args.required_str("path")?)?;
-                    let output = self.path(&args.required_str("output_path")?)?;
+                    let output = self.write_path(&args.required_str("output_path")?)?;
                     let vars = args.get("vars").ok_or_else(|| {
                         McpError::invalid_params("missing required argument: 'vars'")
                     })?;
@@ -1420,7 +1427,7 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_new" => {
-                    let output = self.path(&args.required_str("output_path")?)?;
+                    let output = self.write_path(&args.required_str("output_path")?)?;
                     let result = match args.optional_str("from_template")? {
                         Some(template) => ops::create_from_template(
                             &self.path(&template)?,
@@ -1434,10 +1441,7 @@ impl McpHandler for DocxMcp {
                 }
                 "docx_set_paragraph" => {
                     let path = self.path(&args.required_str("path")?)?;
-                    let output = match args.optional_str("output_path")? {
-                        Some(raw) => Some(self.path(&raw)?),
-                        None => None,
-                    };
+                    let output = self.output(&args)?;
                     let params: SetParagraphParams = edit_params(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::set_paragraph(&path, output.as_deref(), params).map_err(op_error)?,
@@ -1529,7 +1533,7 @@ impl McpHandler for DocxMcp {
                 }
                 "docx_export_pdf" => {
                     let path = self.path(&args.required_str("path")?)?;
-                    let output = self.path(&args.required_str("output_path")?)?;
+                    let output = self.write_path(&args.required_str("output_path")?)?;
                     let markup = args.optional_str("markup")?;
                     let markup = ops::markup_view(markup.as_deref()).map_err(op_error)?;
                     ToolCallOutput::json_structured(
@@ -1538,7 +1542,10 @@ impl McpHandler for DocxMcp {
                 }
                 "docx_render_pages" => {
                     let path = self.path(&args.required_str("path")?)?;
-                    let out_dir = self.path(&args.required_str("out_dir")?)?;
+                    let out_dir = self
+                        .scope
+                        .resolve_write_dir(&args.required_str("out_dir")?)
+                        .map_err(op_error)?;
                     let pages = args.optional_str("pages")?;
                     let markup = args.optional_str("markup")?;
                     let markup = ops::markup_view(markup.as_deref()).map_err(op_error)?;
@@ -1549,7 +1556,7 @@ impl McpHandler for DocxMcp {
                 }
                 "docx_sanitize" => {
                     let path = self.path(&args.required_str("path")?)?;
-                    let output = self.path(&args.required_str("output_path")?)?;
+                    let output = self.write_path(&args.required_str("output_path")?)?;
                     let params = params::<SanitizeParams>(&raw)?;
                     ToolCallOutput::json_structured(
                         &ops::sanitize(&path, &output, params).map_err(op_error)?,
@@ -1563,7 +1570,7 @@ impl McpHandler for DocxMcp {
 
                     let path = self.path(&args.required_str("path")?)?;
                     let output = match to_file {
-                        true => Some(self.path(&args.required_str("output_path")?)?),
+                        true => Some(self.write_path(&args.required_str("output_path")?)?),
                         false => None,
                     };
                     let output = output.as_deref();
@@ -1649,7 +1656,10 @@ impl McpHandler for DocxMcp {
                 }
                 "docx_merge" => {
                     let path = self.path(&args.required_str("path")?)?;
-                    let out_dir = self.path(&args.required_str("out_dir")?)?;
+                    let out_dir = self
+                        .scope
+                        .resolve_write_dir(&args.required_str("out_dir")?)
+                        .map_err(op_error)?;
                     let data = match args.optional_str("data_path")? {
                         Some(raw) => Some(self.path(&raw)?),
                         None => None,
@@ -1672,7 +1682,7 @@ impl McpHandler for DocxMcp {
                     )
                 }
                 "docx_import_md" => {
-                    let output = self.path(&args.required_str("output_path")?)?;
+                    let output = self.write_path(&args.required_str("output_path")?)?;
                     let source = match args.optional_str("markdown_path")? {
                         Some(raw) => Some(self.path(&raw)?),
                         None => None,

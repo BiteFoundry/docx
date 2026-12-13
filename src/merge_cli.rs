@@ -3,7 +3,6 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -74,7 +73,7 @@ pub struct MergeBatchResult {
 /// Reads the records of `path`: a JSON array of objects when it ends in `.json`, otherwise CSV
 /// (RFC 4180, UTF-8 with or without a byte order mark) whose first row names the columns.
 pub fn load_records(path: &Path) -> Result<Vec<Record>> {
-    let raw = fs::read(path).with_context(|| format!("cannot read {}", shown(path)))?;
+    let raw = ops::read_bounded(path, ops::MAX_TEXT_BYTES)?;
     let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
     let is_json = path
         .extension()
@@ -271,7 +270,6 @@ pub(crate) fn merge_draft(
         targets.push(dst);
     }
 
-    fs::create_dir_all(out_dir).with_context(|| format!("cannot create {}", shown(out_dir)))?;
     let mut result = MergeBatchResult {
         out_dir: shown(out_dir),
         outputs: Vec::with_capacity(targets.len()),

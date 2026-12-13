@@ -607,6 +607,8 @@ impl DocIndex {
         let mut args = dir.to_vec();
         let mut filter = DIRECTORY.to_owned();
         let mut order = RECENT.to_owned();
+        let mut extra_rank = String::new();
+        let mut remaining = Vec::new();
         if !tokens.is_empty() {
             if self.tokenizer == FtsTokenizer::Trigram
                 && !should_use_like_fallback(&q, self.tokenizer)
@@ -617,7 +619,8 @@ impl DocIndex {
                     "bm25(docs_fts,10,2,8,5,1), last_opened_ms DESC, open_count DESC, path".into();
             } else {
                 let mut field_ranks = Vec::new();
-                for token in q.split_whitespace() {
+                let mut terms = q.split_whitespace();
+                for token in terms.by_ref().take(16) {
                     args.push(Some(format!("%{}%", escape_like(token))));
                     let fields: Vec<_> = MATCH_PRIORITY
                         .iter()
@@ -632,28 +635,50 @@ impl DocIndex {
                         .collect::<String>();
                     field_ranks.push(format!("(CASE{rank} END)"));
                 }
-                order = format!(
-                    "{}, last_opened_ms DESC, open_count DESC, path",
-                    field_ranks.join("+")
-                );
+                // SQLite LIKE folds ASCII only. Keep duplicates as separate ranking terms.
+                remaining.extend(terms.map(str::to_ascii_lowercase));
+                let rank = field_ranks.join("+");
+                let ties = "last_opened_ms DESC, open_count DESC, path";
+                if remaining.is_empty() {
+                    order = format!("{rank}, {ties}");
+                } else {
+                    extra_rank = format!(", {rank}");
+                    order = ties.to_owned();
+                }
             }
         }
         let conn = self.pool.read_conn()?;
         let source = if tokens.is_empty() {
-            "SELECT d.path,d.file_name,d.title FROM docs d"
+            "SELECT d.path,d.file_name,d.title FROM docs d".to_owned()
         } else {
-            "SELECT d.path,d.file_name,d.title,f.file_name,f.dir_path,f.title,f.headings,f.body_text
-             FROM docs d JOIN docs_fts f ON f.rowid=d.id"
+            format!("SELECT d.path,d.file_name,d.title,f.file_name,f.dir_path,f.title,f.headings,f.body_text{extra_rank}
+             FROM docs d JOIN docs_fts f ON f.rowid=d.id")
         };
         let sql = format!("{source} WHERE {filter} ORDER BY {order}");
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(args))?;
         let mut hits = Vec::new();
+        let mut ranked = Vec::new();
         let mut seen = HashSet::new();
         while let Some(row) = rows.next()? {
             let path = stored_path(row)?;
             if !area.accepts(&path) {
                 continue;
+            }
+            let mut score = 0;
+            if !remaining.is_empty() {
+                let fields = MATCH_PRIORITY
+                    .iter()
+                    .map(|&(i, _)| Ok(row.get_ref(i + 3)?.as_str()?.to_ascii_lowercase()))
+                    .collect::<Result<Vec<_>>>()?;
+                let Some(rest) = remaining
+                    .iter()
+                    .map(|t| fields.iter().position(|s| s.contains(t)))
+                    .sum::<Option<usize>>()
+                else {
+                    continue;
+                };
+                score = row.get::<_, u32>(8)? as usize + rest;
             }
             let file_name: String = row.get(1)?;
             let title: String = row.get(2)?;
@@ -671,17 +696,26 @@ impl DocIndex {
                     break;
                 }
             }
-            seen.insert(path.clone());
-            hits.push(SearchHit {
+            let hit = SearchHit {
                 path,
                 file_name,
                 title,
                 snippet,
                 match_kind: kind,
-            });
+            };
+            if !remaining.is_empty() {
+                ranked.push((score, hit));
+                continue;
+            }
+            seen.insert(hit.path.clone());
+            hits.push(hit);
             if hits.len() == limit {
                 return Ok(hits);
             }
+        }
+        if !remaining.is_empty() {
+            ranked.sort_by_key(|&(score, _)| score);
+            return Ok(ranked.into_iter().take(limit).map(|(_, hit)| hit).collect());
         }
         if !q.is_empty() {
             let mut stmt = conn.prepare(&format!(
