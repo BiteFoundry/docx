@@ -155,9 +155,13 @@ fn click_button(app: &mut CanvasApp, button: &str) {
 }
 
 fn visible(app: &mut CanvasApp) -> String {
-    let mut bytes = vec![];
-    docx_cli::canvas::write_chrome(&mut bytes, &app.chrome(), None).unwrap();
-    String::from_utf8(bytes).unwrap()
+    app.chrome();
+    let summary = app.chrome_summary();
+    format!(
+        "{}\n{}",
+        summary.drawer_title,
+        summary.drawer.visible_items.join("\n")
+    )
 }
 
 fn frame(app: &mut CanvasApp) -> String {
@@ -334,7 +338,11 @@ fn comments_anchor_to_the_selection_and_threads_reply_resolve_delete_undo_and_sa
         shown.contains(" Comments (4)")
             && ["+Add", "Reply", "Resolve", "Del", "Edit"]
                 .iter()
-                .all(|x| shown.contains(&format!("[{x}]"))),
+                .all(|x| app
+                    .hits
+                    .find_rect(|h| *h
+                        == docx_cli::canvas::chrome_contract::ChromeHit::DrawerAction((*x).into()))
+                    .is_some()),
         "{shown}"
     );
     let order: Vec<String> = comment_texts(app.docx())
@@ -534,9 +542,11 @@ fn revisions_panel_accepts_rejects_one_or_all_with_undo_and_redo() {
     let shown = visible(&mut app);
     assert!(
         shown.contains(" Revisions (3)")
-            && ["Acc", "Rej", "All✓", "All✗"]
-                .iter()
-                .all(|x| shown.contains(&format!("[{x}]"))),
+            && ["Acc", "Rej", "All✓", "All✗"].iter().all(|x| app
+                .hits
+                .find_rect(|h| *h
+                    == docx_cli::canvas::chrome_contract::ChromeHit::DrawerAction((*x).into()))
+                .is_some()),
         "{shown}"
     );
     assert!(

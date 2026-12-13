@@ -42,20 +42,17 @@ use bitefoundry_docx::{
     WatermarkSpec,
 };
 use bitefoundry_media::{
-    compute_dirty_sixel_strip, emit_kitty_dirty_bands, emit_sixel_strip, encode_iterm2_rgba,
-    encode_kitty_band_rgba, encode_sixel_rgba, flush_kitty_cleanup_if_used, kitty_cleanup_sequence,
-    ActivePixelGraphic, PixelLayerTracker, TerminalGraphicsCaps, TerminalImageProtocol,
-    KITTY_BAND_ID_BASE,
+    flush_kitty_cleanup_if_used, kitty_cleanup_sequence, PixelLayerTracker, TerminalGraphicsCaps,
 };
 use bitefoundry_runtime::{sanitize_terminal_inline, watch::FileStamp};
-use bitefoundry_theme::{editorial_dark, SemanticStyles};
+use bitefoundry_theme::{editorial_light, SemanticStyles};
 use bitefoundry_tui_chrome::{
-    edit_line, is_actionable_key, printable_text_char, render_context_menu, ContextMenuItem,
-    ContextMenuOutcome, HangulComposer, SyncGuard, TerminalGuard, TerminalOptions,
+    edit_line, is_actionable_key, printable_text_char, ContextMenuItem, ContextMenuOutcome,
+    HangulComposer, SyncGuard, TerminalGuard, TerminalOptions,
 };
 use bitefoundry_tui_mouse::{
-    render_horizontal_scrollbar, render_scrollbar, ClickKind, ClickTracker, HitMap,
-    HorizontalScrollbarGeom, HoverState, ScrollbarDrag, ScrollbarGeom, ScrollbarStyle,
+    ClickKind, ClickTracker, HitMap, HorizontalScrollbarGeom, HoverState, ScrollbarDrag,
+    ScrollbarGeom,
 };
 use cosmic_text::{Action, Edit, FontSystem, Motion, Selection, SwashCache};
 use crossterm::event::{
@@ -65,12 +62,12 @@ use ratatui::{buffer::Buffer, layout::Rect};
 use unicode_width::UnicodeWidthStr;
 
 use crate::index::DocIndex;
-use bitefoundry_theme::{TerminalColorTier, ThemePickerOutcome, ThemePickerState};
+use bitefoundry_theme::{ThemePickerOutcome, ThemePickerState};
 use bitefoundry_tui_chrome::{
     frame, render_confirm_modal_with_layout, ConfirmModalLayout, ConfirmSpec,
 };
 use bitefoundry_tui_mouse::PaneDividerDrag;
-pub use chrome_contract::{CanvasLayoutRects, CanvasProjection, ZoomMode};
+pub use chrome_contract::{CanvasLayoutRects, CanvasProjection, ToolbarMode, ZoomMode};
 use chrome_contract::{ChromeHit, RailItem, RibbonCommand as Cmd, RulerUnit};
 use clipboard::{RichClip, RichClipboard};
 use dialog::{DialogKind, DialogOutcome, DialogResult, FormDialog};
@@ -84,6 +81,11 @@ use picker::{
     filter_families, font_families, palette_matches, FilePicker, FilePickerMode, FontPicker,
     PalettePicker, StylePicker,
 };
+use pixel_compositor::{PixelCompositor, RegionId};
+use pixel_popovers as cards;
+use pixel_rail_ruler as side;
+use pixel_top_status as bars;
+use pixel_ui::{DrawCtx, StudioPalette};
 use popover::{
     FindAction, FindBar, Popover, PopoverChoice, PopoverKind, PopoverOutcome, SelectionMiniBar,
 };
@@ -121,6 +123,8 @@ pub struct CanvasViewState {
     pub hangul_mode: bool,
     pub originally_signed: bool,
     /// `Alt+D` and `F8`.
+    pub theme_id: String,
+    pub toolbar_mode: ToolbarMode,
     pub dark_paper: bool,
     pub show_invisibles: bool,
     /// `Alt+T` in the canvas, `t` in the text editor.
@@ -151,6 +155,8 @@ impl Default for CanvasViewState {
             drawer: None,
             hangul_mode: false,
             originally_signed: false,
+            theme_id: "editorial-light".into(),
+            toolbar_mode: ToolbarMode::Compact,
             dark_paper: false,
             show_invisibles: false,
             track_all_changes: false,
@@ -296,7 +302,7 @@ const KEYMAP: [&str; 65] = [
 ];
 
 const TOOLBAR: ((u8, u8, u8), (u8, u8, u8)) = ((15, 23, 42), (241, 245, 249));
-const KITTY_OVERLAY_ID_BASE: u32 = KITTY_BAND_ID_BASE + 10_000;
+const KITTY_OVERLAY_ID_BASE: u32 = bitefoundry_media::KITTY_BAND_ID_BASE + 10_000;
 
 /// Docked left panel. Searchable pickers take over the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,6 +381,34 @@ pub enum Prompt {
 }
 
 impl Prompt {
+    fn field_label(&self) -> String {
+        match self {
+            Self::Run(p) => {
+                let mut hint = p.clone();
+                hint.text.clear();
+                return hint.label();
+            }
+            Self::SaveAs(_) => "Save as",
+            Self::Table(_) => "Table (rows x cols, default 2x3)",
+            Self::Image(_) => "Insert image path",
+            Self::Hyperlink(_) => "Link (URL or #bookmark; empty removes)",
+            Self::Comment(_) => "Comment",
+            Self::EditComment { .. } => "Edit comment",
+            Self::CommentReply { .. } => "Reply",
+            Self::PageSetup(_) => "Page setup (a4 landscape 20mm)",
+            Self::Footnote(_) => "Footnote",
+            Self::Endnote(_) => "Endnote",
+            Self::EditNote { .. } => "Note",
+            Self::ExportPdf(_) => "Export PDF to",
+            Self::ParagraphBox(_) => "Box (box / shade / tab / clear)",
+            Self::Watermark(_) => "Watermark (text / image / clear)",
+            Self::Equation(_) => "Equation ([display] LaTeX)",
+            Self::SdtValue { .. } => "Control value",
+            _ => "",
+        }
+        .into()
+    }
+
     /// The line of text that typing and pasting change; `None` for a one-key menu.
     fn field(&mut self) -> Option<&mut String> {
         match self {
@@ -458,7 +492,21 @@ struct SidebarItem {
 struct FrameStats {
     render_ms: f32,
     encode_ms: f32,
-    dirty_rows: u16,
+}
+
+/// Layout and labels from the last pixel pass, in absolute terminal cells.
+#[derive(Default)]
+pub struct ChromeSummary {
+    pub bars: bars::TopStatusSummary,
+    pub drawer: side::DrawerPaintResult,
+    pub drawer_title: String,
+    pub drawer_query: Option<String>,
+    pub popover: Option<cards::PopoverPaintResult>,
+    pub palette: Option<cards::CommandPalettePaintResult>,
+    pub menu: Option<cards::ContextMenuPaintResult>,
+    pub find: Option<cards::FindBarPaintResult>,
+    pub cursor: Option<(u16, u16)>,
+    pub toast: Option<String>,
 }
 
 /// The canvas editor without a terminal attached: events in, frames out.
@@ -542,6 +590,8 @@ pub struct CanvasApp {
     dirty_cache: Cell<Option<bool>>,
     stats_cache: Cell<Option<DocStats>>,
     pub panel: Option<Panel>,
+    // The centered palette temporarily owns input without displacing a docked panel.
+    palette_backdrop: Option<Panel>,
     file_picker: Option<FilePicker>,
     index: Option<DocIndex>,
     /// First row shown of a panel that has no picked row, which the wheel and `PageUp` and
@@ -564,8 +614,11 @@ pub struct CanvasApp {
     clipboard: RichClipboard,
     osc52: Option<String>,
     pub status: String,
-    cur_rgba: Vec<u8>,
-    prev_rgba: Vec<u8>,
+    pixels: PixelCompositor,
+    summary: ChromeSummary,
+    pub toolbar_mode: ToolbarMode,
+    theme_entry_dark: bool,
+    zoom_drag: Option<Rect>,
     force_full: bool,
     tracker: PixelLayerTracker,
     stats: FrameStats,
@@ -592,10 +645,10 @@ pub struct CanvasApp {
     find_rect: Rect,
     confirm_modal: Option<ConfirmModalLayout>,
     last_overlay_rects: Vec<Rect>,
-    kitty_overlay_count: usize,
+    overlay_dirty: bool,
     anchor: Rect,
     chrome_dirty: bool,
-    pixel_dirty: bool,
+    doc_dirty: bool,
     paint_count: u64,
     chrome: Buffer,
 
@@ -611,7 +664,7 @@ pub struct CanvasApp {
 
 impl CanvasApp {
     pub fn new(docx: DocxDocument, launch: CanvasLaunch, term: (u16, u16)) -> Self {
-        let layout = CanvasLayoutRects::compute(term.0, term.1, true, true, false, None);
+        let layout = CanvasLayoutRects::compute_pixel(term.0, term.1, true, true, false, None);
         let vt = ViewportTransform::from_rect(term, launch.caps.cell_px, layout.doc, 0);
         let (mut doc, baseline) = CanvasDoc::from_docx(FontSystem::new(), &docx, vt.text_w);
         doc.apply_edits(&launch.pending_edits);
@@ -685,6 +738,7 @@ impl CanvasApp {
             dirty_cache: Cell::new(None),
             stats_cache: Cell::new(None),
             panel: None,
+            palette_backdrop: None,
             file_picker: None,
             index: None,
             sidebar_scroll: 0,
@@ -700,8 +754,11 @@ impl CanvasApp {
             clipboard: RichClipboard::new_headless(),
             osc52: None,
             status: "F1 help".to_string(),
-            cur_rgba: Vec::new(),
-            prev_rgba: Vec::new(),
+            pixels: PixelCompositor::default(),
+            summary: ChromeSummary::default(),
+            toolbar_mode: ToolbarMode::Compact,
+            theme_entry_dark: false,
+            zoom_drag: None,
             force_full: true,
             tracker: PixelLayerTracker::new(),
             stats: FrameStats::default(),
@@ -714,8 +771,8 @@ impl CanvasApp {
             ruler_hits: None,
             divider: PaneDividerDrag::new(),
             bookmark_selected: 0,
-            theme: SemanticStyles::new(editorial_dark()),
-            theme_id: "editorial-dark".into(),
+            theme: Self::modal_theme("editorial-light", editorial_light()),
+            theme_id: "editorial-light".into(),
             theme_picker: None,
             theme_rect: Rect::ZERO,
             popover: None,
@@ -728,10 +785,10 @@ impl CanvasApp {
             find_rect: Rect::ZERO,
             confirm_modal: None,
             last_overlay_rects: vec![],
-            kitty_overlay_count: 0,
+            overlay_dirty: true,
             anchor: Rect::ZERO,
             chrome_dirty: true,
-            pixel_dirty: true,
+            doc_dirty: true,
             paint_count: 0,
             chrome: Buffer::empty(Rect::ZERO),
 
@@ -748,6 +805,8 @@ impl CanvasApp {
         let mut track_carried = false;
         if let Some(vs) = launch.view_state {
             track_carried = vs.track_all_changes;
+            app.toolbar_mode = vs.toolbar_mode;
+            app.apply_theme(vs.theme_id, Some(vs.dark_paper));
             app.view_mode = vs.view_mode;
             app.zoom_mode = vs.zoom_mode;
             app.legacy_ctrl_equals_subscript = vs.legacy_ctrl_equals_subscript;
@@ -765,7 +824,7 @@ impl CanvasApp {
             }
             app.relayout(term);
             app.scroll_x_px = vs.scroll_x_px.max(0);
-            (app.dark_paper, app.show_invisibles) = (vs.dark_paper, vs.show_invisibles);
+            app.show_invisibles = vs.show_invisibles;
             app.place(vs.focus);
             app.clamp_focus();
             if let Some(p) = app.para_mut() {
@@ -899,7 +958,12 @@ impl CanvasApp {
             drawer_width: self.drawer_width,
             hangul_mode: self.hangul_mode,
             legacy_ctrl_equals_subscript: self.legacy_ctrl_equals_subscript,
-            drawer: self.panel.clone(),
+            drawer: self
+                .panel
+                .clone()
+                .filter(|p| !matches!(p, Panel::Palette(_))),
+            toolbar_mode: self.toolbar_mode,
+            theme_id: self.theme_id.clone(),
             markup: self.doc.markup,
             fit_page_anchor: self.fit_page_anchor,
             originally_signed: self.originally_signed,
@@ -976,7 +1040,7 @@ impl CanvasApp {
     /// The draft or the file under it is about to change or just did: the pages of the print
     /// view, the dirty flag and the counts are worked out again when next asked for.
     fn touch(&mut self) {
-        self.pixel_dirty = true;
+        self.doc_dirty = true;
         self.paginated = None;
         self.dirty_cache.set(None);
         self.stats_cache.set(None);
@@ -985,7 +1049,7 @@ impl CanvasApp {
     /// As [`Self::touch`], keeping `self.paginated` until [`Self::finish_para_text_edit`] checks
     /// whether the edited paragraph stayed the same height and line count.
     fn touch_text(&mut self) {
-        self.pixel_dirty = true;
+        self.doc_dirty = true;
         self.dirty_cache.set(None);
         self.stats_cache.set(None);
     }
@@ -2693,7 +2757,8 @@ impl CanvasApp {
         self.scroll_drag.cancel();
         self.dragging = false;
         self.clicks.reset();
-        self.force_full = true;
+        self.zoom_drag = None;
+        self.overlay_dirty = true;
     }
 
     pub fn page_view(&self) -> Option<(&PageLayout, PageView)> {
@@ -2898,6 +2963,7 @@ impl CanvasApp {
     }
 
     fn zoom_at(&mut self, mode: ZoomMode, anchor: [f64; 2]) {
+        self.doc_dirty |= self.zoom_mode != mode;
         let old = self.projection();
         self.cancel_pan();
         self.zoom_mode = match mode {
@@ -3348,7 +3414,7 @@ impl CanvasApp {
             },
         );
         if self.menu.is_some() {
-            self.force_full = true;
+            self.overlay_dirty = true;
         }
     }
 
@@ -3391,13 +3457,23 @@ impl CanvasApp {
     fn set_panel(&mut self, panel: Option<Panel>) {
         self.mini_bar.dismiss();
         self.cancel_pan();
-        let was_open = self.panel.is_some();
+        let was_open = self.has_drawer();
         self.prompt_composer.flush();
+        if matches!(panel, Some(Panel::Palette(_))) && !self.picker_open() {
+            self.palette_backdrop = self.panel.take();
+            self.panel = panel;
+            return;
+        }
+        if matches!(self.panel, Some(Panel::Palette(_))) && panel.is_none() {
+            self.panel = self.palette_backdrop.take();
+            return;
+        }
+        self.palette_backdrop = None;
         self.file_picker = (panel == Some(Panel::Files))
             .then(|| FilePicker::for_path_with_index(self.path.as_deref(), self.index.clone()));
         self.panel = panel;
         self.sidebar_scroll = 0;
-        if was_open != self.panel.is_some() {
+        if was_open != self.has_drawer() {
             self.relayout((self.vt.term_w, self.vt.term_h));
         }
     }
@@ -3409,18 +3485,37 @@ impl CanvasApp {
         self.set_panel((!same).then_some(panel));
     }
 
-    /// Recomputes the geometry for a terminal size or sidebar change and repaints from scratch.
+    fn drawer(&self) -> Option<&Panel> {
+        match self.panel.as_ref() {
+            Some(Panel::Palette(_)) => self.palette_backdrop.as_ref(),
+            other => other,
+        }
+    }
+
+    fn has_drawer(&self) -> bool {
+        self.drawer().is_some()
+    }
+
     fn relayout(&mut self, term: (u16, u16)) {
         let scroll = self.vt.scroll_y_px;
-        self.layout = CanvasLayoutRects::compute(
+        let old = self.layout.doc;
+        self.layout = CanvasLayoutRects::compute_pixel(
             term.0,
             term.1,
             self.ribbon_expanded,
             self.show_ruler,
-            self.panel.is_some(),
+            self.has_drawer(),
             self.drawer_width,
         );
-        self.vt = ViewportTransform::from_rect(term, self.caps.cell_px, self.layout.doc, scroll);
+        self.chrome_dirty = true;
+        self.overlay_dirty = true;
+        let vt = ViewportTransform::from_rect(term, self.caps.cell_px, self.layout.doc, scroll);
+        if old == self.layout.doc && (vt.cell_w, vt.cell_h) == (self.vt.cell_w, self.vt.cell_h) {
+            self.vt.sidebar_w = self.layout.drawer.width;
+            return;
+        }
+        self.doc_dirty = true;
+        self.vt = vt;
         self.vt.sidebar_w = self.layout.drawer.width;
         self.doc.set_width(self.vt.text_w);
         self.clamp_scroll();
@@ -3440,7 +3535,7 @@ impl CanvasApp {
     // ---- sidebar ------------------------------------------------------------------------------
 
     fn sidebar(&self) -> (String, Vec<SidebarItem>, Option<usize>) {
-        match &self.panel {
+        match self.drawer() {
             Some(Panel::Files) => {
                 let Some(picker) = &self.file_picker else {
                     return Default::default();
@@ -3453,26 +3548,12 @@ impl CanvasApp {
                         target: None,
                     })
                     .collect();
-                let query = sanitize_terminal_inline(&picker.query);
                 let title = match picker.mode {
-                    FilePickerMode::Search => format!(" Search [Tab:Dir]: {query}_"),
-                    FilePickerMode::Browse if self.index.is_some() => {
-                        let prefix = " Open [Tab:Search]: ";
-                        let dir = picker
-                            .dir
-                            .file_name()
-                            .unwrap_or(picker.dir.as_os_str())
-                            .to_string_lossy();
-                        let room = usize::from(self.vt.sidebar_w)
-                            .saturating_sub(prefix.len() + query.width() + 2);
-                        let dir = bitefoundry_tui_chrome::truncate_width(
-                            &sanitize_terminal_inline(&dir),
-                            room,
-                        );
-                        format!("{prefix}{dir} {query}_")
-                    }
-                    FilePickerMode::Browse => format!(" Files: {query}_"),
-                };
+                    FilePickerMode::Search => "Search [Tab:Dir]",
+                    FilePickerMode::Browse if self.index.is_some() => "Open [Tab:Search]",
+                    FilePickerMode::Browse => "Files",
+                }
+                .into();
                 (title, items, Some(picker.selected))
             }
             Some(Panel::Bookmarks) => {
@@ -3614,11 +3695,7 @@ impl CanvasApp {
                         target: None,
                     })
                     .collect();
-                (
-                    format!(" Font: {}_", picker.query),
-                    items,
-                    Some(picker.selected),
-                )
+                ("Font".into(), items, Some(picker.selected))
             }
             Some(Panel::Styles(picker)) => {
                 let items = picker
@@ -3629,26 +3706,9 @@ impl CanvasApp {
                         target: None,
                     })
                     .collect();
-                (
-                    format!(" Style: {}_", picker.query),
-                    items,
-                    Some(picker.selected),
-                )
+                ("Style".into(), items, Some(picker.selected))
             }
-            Some(Panel::Palette(picker)) => {
-                let items = palette_matches(&picker.query)
-                    .into_iter()
-                    .map(|entry| SidebarItem {
-                        label: format!("{}  {}", entry.title, entry.shortcut),
-                        target: None,
-                    })
-                    .collect();
-                (
-                    format!(" Command: {}_", picker.query),
-                    items,
-                    Some(picker.selected),
-                )
-            }
+            Some(Panel::Palette(_)) => Default::default(),
             Some(Panel::Help) => {
                 let items = KEYMAP
                     .iter()
@@ -3688,6 +3748,13 @@ impl CanvasApp {
     /// The wheel over the panel, `Alt+PageUp` or `Alt+PageDown`: moves the picked row of a
     /// panel that has one by `by` rows and scrolls the rows of the others.
     fn sidebar_move(&mut self, by: isize) {
+        if let Some(Panel::Palette(p)) = &mut self.panel {
+            p.selected = p
+                .selected
+                .saturating_add_signed(by)
+                .min(palette_matches(&p.query).len().saturating_sub(1));
+            return;
+        }
         let (_, items, _) = self.sidebar();
         let visible = usize::from(self.layout.drawer.height.saturating_sub(1));
         let last = items.len().saturating_sub(1);
@@ -3695,8 +3762,7 @@ impl CanvasApp {
         let (row, max) = match &mut self.panel {
             Some(
                 Panel::Fonts(FontPicker { selected, .. })
-                | Panel::Styles(StylePicker { selected, .. })
-                | Panel::Palette(PalettePicker { selected, .. }),
+                | Panel::Styles(StylePicker { selected, .. }),
             ) => (selected, last),
             Some(Panel::Files) => match &mut self.file_picker {
                 Some(picker) => (&mut picker.selected, last),
@@ -3771,6 +3837,8 @@ impl CanvasApp {
                     drawer_width: self.drawer_width,
                     hangul_mode: self.hangul_mode,
                     legacy_ctrl_equals_subscript: self.legacy_ctrl_equals_subscript,
+                    theme_id: self.theme_id.clone(),
+                    toolbar_mode: self.toolbar_mode,
                     dark_paper: self.dark_paper,
                     show_invisibles: self.show_invisibles,
                     track_all_changes: self.track_all_changes,
@@ -4698,8 +4766,6 @@ impl CanvasApp {
         };
         let mut app = Self::new(docx, launch, (self.vt.term_w, self.vt.term_h));
         app.desktop_enabled = self.desktop_enabled;
-        app.theme.clone_from(&self.theme);
-        app.theme_id.clone_from(&self.theme_id);
         app.show_mini_bar = self.show_mini_bar;
         app.ruler_unit = self.ruler_unit;
         app.index = self.index.take();
@@ -4755,7 +4821,7 @@ impl CanvasApp {
     /// or picker, else all of it into the text. A content control that has the keyboard takes
     /// none of it.
     pub fn paste(&mut self, text: &str) {
-        self.pixel_dirty = true;
+        self.overlay_dirty = true;
         if self.confirm_spec().is_some() {
             return;
         }
@@ -4809,8 +4875,40 @@ impl CanvasApp {
         }
     }
 
+    // Compare document-visible input effects, including clamped scrolling. Edits
+    // independently invalidate the raster through touch / touch_text.
+    fn input(&mut self, event: impl FnOnce(&mut Self)) {
+        let visible = |app: &Self| {
+            (
+                (
+                    app.focus(),
+                    app.caret(),
+                    app.para().and_then(|p| p.selection()),
+                    app.doc_anchor,
+                    app.cells,
+                ),
+                (
+                    app.scroll_x_px,
+                    app.vt.scroll_y_px,
+                    app.view_mode,
+                    app.doc.markup,
+                    app.gridlines,
+                ),
+                (
+                    app.sdt,
+                    app.editing_story,
+                    app.story_highlight,
+                    app.show_invisibles,
+                ),
+            )
+        };
+        let before = visible(self);
+        event(self);
+        self.doc_dirty |= before != visible(self);
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
-        self.dispatch_key(key);
+        self.input(|app| app.dispatch_key(key));
         self.ensure_paginated();
         if key.modifiers.contains(KeyModifiers::SHIFT)
             && matches!(
@@ -4828,12 +4926,14 @@ impl CanvasApp {
     }
 
     fn dispatch_key(&mut self, key: KeyEvent) {
-        self.pixel_dirty = true;
+        self.chrome_dirty = true;
+        self.overlay_dirty = true;
         self.clicks.reset();
         if printable_text_char(key).is_none() {
             self.story_typing = false;
         }
         if key.code == KeyCode::Esc {
+            self.zoom_drag = None;
             self.direct = None;
             self.pointer_event = None;
             self.dragging = false;
@@ -4981,7 +5081,7 @@ impl CanvasApp {
                 self.dispatch_command(Cmd::SwitchStory);
             }
             KeyCode::Char('d' | 'D') if alt => {
-                self.dark_paper = !self.dark_paper;
+                self.apply_theme(self.theme_id.clone(), Some(!self.dark_paper));
                 self.repaint_all();
                 self.status = format!("Dark paper: {}", on_off(self.dark_paper));
             }
@@ -5401,7 +5501,7 @@ impl CanvasApp {
         if outcome == ContextMenuOutcome::Handled {
             return;
         }
-        self.force_full = true;
+        self.overlay_dirty = true;
         let (ContextMenuOutcome::Selected(i), Some(menu)) = (outcome, self.menu.take()) else {
             return;
         };
@@ -5532,11 +5632,16 @@ impl CanvasApp {
     }
 
     pub fn dispatch_command(&mut self, cmd: Cmd) {
+        self.input(|app| app.run_command(cmd));
+    }
+
+    fn run_command(&mut self, cmd: Cmd) {
         self.story_typing = false;
         use dialog::DialogKind as D;
         use popover::{ColorTarget, FontTarget, PopoverKind as P, QuickMenu as Q};
         use Cmd::*;
-        self.pixel_dirty = true;
+        self.chrome_dirty = true;
+        self.overlay_dirty = true;
         self.end_composition();
         let snap = self.ribbon_snapshot();
         if let Some(reason) = snap.disabled_reason(cmd) {
@@ -5862,7 +5967,14 @@ impl CanvasApp {
             }
             ShowInvisibles => self.dispatch_key(KeyEvent::from(KeyCode::F(8))),
             DarkPaper => self.dispatch_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT)),
+            CompactToolbar => {
+                self.toolbar_mode = match self.toolbar_mode {
+                    ToolbarMode::Compact => ToolbarMode::FullRibbon,
+                    ToolbarMode::FullRibbon => ToolbarMode::Compact,
+                }
+            }
             Theme => {
+                self.theme_entry_dark = self.dark_paper;
                 self.theme_picker = Some(ThemePickerState::new(
                     bitefoundry_theme::ThemeCatalog {
                         entries: bitefoundry_theme::builtin_entries(),
@@ -5898,7 +6010,7 @@ impl CanvasApp {
             }
             DeleteBookmark => self.set_panel(Some(Panel::Bookmarks)),
             DrawerWidth => {
-                self.drawer_width = Some(rail::default_drawer_width(self.vt.term_w));
+                self.drawer_width = Some(chrome_contract::default_drawer_width(self.vt.term_w));
                 self.resize(self.vt.term_w, self.vt.term_h);
             }
             DrawerClose => self.set_panel(None),
@@ -7087,11 +7199,9 @@ impl CanvasApp {
                 show_mini_bar,
                 legacy_ctrl_equals_subscript,
             } => {
-                let tokens =
-                    bitefoundry_theme::builtin_theme(&theme_id).ok_or("Unknown theme ID")?;
-                self.theme = SemanticStyles::new(tokens);
-                self.theme_id = theme_id;
-                self.dark_paper = dark_paper;
+                if !self.apply_theme(theme_id, Some(dark_paper)) {
+                    return Err("Unknown theme ID".into());
+                }
                 self.ruler_unit = ruler_unit;
                 self.show_mini_bar = show_mini_bar;
                 self.legacy_ctrl_equals_subscript = legacy_ctrl_equals_subscript;
@@ -7140,40 +7250,107 @@ impl CanvasApp {
         }
     }
 
-    fn theme_result(&mut self, out: ThemePickerOutcome) {
-        use ThemePickerOutcome::*;
-        let id = match out {
-            Confirmed(id) => {
-                self.theme_picker = Option::None;
-                id
-            }
-            Cancelled { revert_to } => {
-                self.theme_picker = Option::None;
-                revert_to
-            }
-            PreviewChanged(id) => id,
-            _ => return,
-        };
-        if let Some(tokens) = bitefoundry_theme::builtin_theme(&id) {
-            self.theme = SemanticStyles::new(tokens);
-            self.theme_id = id;
+    pub fn studio_palette(&self) -> StudioPalette {
+        match self.theme_id.as_str() {
+            "editorial-light" => StudioPalette::LIGHT,
+            "editorial-dark" => StudioPalette::DARK,
+            _ => StudioPalette::from_semantic(&self.theme, self.dark_paper),
         }
     }
 
+    // Use the same opaque Studio tokens in the few remaining cell dialogs.
+    fn modal_theme(id: &str, mut tokens: bitefoundry_theme::ThemeTokens) -> SemanticStyles {
+        let palette = match id {
+            "editorial-light" => StudioPalette::LIGHT,
+            "editorial-dark" => StudioPalette::DARK,
+            _ => return SemanticStyles::new(tokens),
+        };
+        let rgb = |[r, g, b, _]: pixel_ui::Rgba| ratatui::style::Color::Rgb(r, g, b);
+        tokens.bg_canvas = rgb(palette.chrome_bg);
+        tokens.bg_header = rgb(palette.chrome_bar);
+        tokens.bg_elevated = rgb(palette.surface_elevated);
+        tokens.bg_card = rgb(palette.surface_elevated);
+        tokens.fg_primary = rgb(palette.ink);
+        tokens.fg_secondary = rgb(palette.ink_soft);
+        tokens.fg_muted = rgb(palette.muted);
+        tokens.border = rgb(palette.border);
+        tokens.border_focus = rgb(palette.border_strong);
+        tokens.accent = rgb(palette.accent);
+        SemanticStyles::new(tokens)
+    }
+
+    fn apply_theme(&mut self, mut id: String, paper: Option<bool>) -> bool {
+        if let Some(dark) = paper {
+            if matches!(id.as_str(), "editorial-light" | "editorial-dark") {
+                id = if dark {
+                    "editorial-dark"
+                } else {
+                    "editorial-light"
+                }
+                .into();
+            }
+        }
+        let Some(tokens) = bitefoundry_theme::builtin_theme(&id) else {
+            return false;
+        };
+        let dark = paper.unwrap_or(!tokens.is_light);
+        self.doc_dirty |= self.theme_id != id || self.dark_paper != dark;
+        self.dark_paper = dark;
+        self.theme = Self::modal_theme(&id, tokens);
+        self.theme_id = id;
+        true
+    }
+
+    fn theme_result(&mut self, out: ThemePickerOutcome) {
+        use ThemePickerOutcome::*;
+        let (id, paper) = match out {
+            Confirmed(id) => {
+                self.theme_picker = Option::None;
+                (id, Option::None)
+            }
+            Cancelled { revert_to } => {
+                self.theme_picker = Option::None;
+                (revert_to, Some(self.theme_entry_dark))
+            }
+            PreviewChanged(id) => (id, Option::None),
+            _ => return,
+        };
+        self.apply_theme(id, paper);
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        self.input(|app| app.dispatch_mouse(mouse));
+    }
+
+    fn dispatch_mouse(&mut self, mouse: MouseEvent) {
         use MouseButton::{Left, Right};
         use MouseEventKind::*;
         let pos = (mouse.column, mouse.row).into();
         if self.direct.is_some() && matches!(mouse.kind, Drag(Left) | Up(Left)) {
-            self.pixel_dirty = true;
+            self.overlay_dirty = true;
             self.pointer_event = Some(mouse);
             if mouse.kind == Up(Left) {
                 self.finish_direct(mouse);
             }
             return;
         }
+        if let Some(track) = self.zoom_drag {
+            if matches!(mouse.kind, Drag(Left) | Up(Left)) {
+                self.overlay_dirty = true;
+                self.set_zoom_mode(ZoomMode::Manual(bars::zoom_at(track, mouse.column)));
+                self.zoom_drag = (mouse.kind == Drag(Left)).then_some(track);
+                return;
+            }
+        }
         if mouse.kind == Moved {
-            let hover = if self.layout.doc.contains(pos) && !self.modal() {
+            let hover = if self.layout.doc.contains(pos)
+                && !self.modal()
+                && !self.layout.drawer.contains(pos)
+                && !self.mini_rect.contains(pos)
+                && !self.find_rect.contains(pos)
+                && !(self.layout.v_scroll.contains(pos) && self.vertical_bar().is_scrollable())
+                && !(self.layout.h_scroll.contains(pos) && self.horizontal_bar().is_scrollable())
+            {
                 self.cell_point(mouse.column, mouse.row)
                     .and_then(|(x, y)| self.table_hit(x, y))
             } else {
@@ -7181,23 +7358,36 @@ impl CanvasApp {
             };
             if hover != self.table_hover {
                 self.table_hover = hover;
-                self.pixel_dirty = true;
+                self.overlay_dirty = true;
             }
+            let in_bar = |p| {
+                self.layout.tab_bar.contains(p)
+                    || self.layout.ribbon.contains(p)
+                    || self.layout.status.contains(p)
+            };
+            let bars_only = in_bar(pos)
+                && self.hover.pos.is_none_or(in_bar)
+                && !self.modal()
+                && self.find_bar.is_none()
+                && !self.layout.drawer_overlay
+                && self.mini_rect.is_empty()
+                && self.summary.toast.is_none();
             if self
                 .hover
                 .set_pos_changed_target(Some((mouse.column, mouse.row)), &self.hits)
             {
                 self.chrome_dirty = true;
+                self.overlay_dirty |= !bars_only;
                 if let Some(pop) = &mut self.popover {
                     pop.handle_mouse(mouse);
                 }
             }
             return;
         }
-        if matches!(mouse.kind, Down(_)) && (self.pixel_dirty || self.force_full) {
+        if matches!(mouse.kind, Down(_)) && self.needs_frame() {
             self.build_chrome();
         }
-        self.pixel_dirty = true;
+        self.overlay_dirty = true;
         let hit = self.hits.hit_ref(mouse.column, mouse.row).cloned();
         if let Some(c) = &self.confirm_modal {
             if mouse.kind == Down(Left) {
@@ -7235,10 +7425,34 @@ impl CanvasApp {
             let out = pop.handle_mouse(mouse);
             return self.popover_result(out);
         }
-        if let Some(menu) = &self.menu {
-            return self.menu_result(menu.mouse(self.menu_area(), mouse));
+        if self.menu.is_some() {
+            if let Some(menu) = &self.summary.menu {
+                if matches!(mouse.kind, Down(_)) && !menu.rect.contains(pos) {
+                    self.menu_result(ContextMenuOutcome::Closed);
+                } else if mouse.kind == Down(Left) {
+                    if let Some(&(_, i)) = menu.item_hits.iter().find(|(r, _)| r.contains(pos)) {
+                        self.menu_result(ContextMenuOutcome::Selected(i));
+                    }
+                }
+            }
+            return;
         }
         if self.prompt.is_some() {
+            return;
+        }
+        if let Some(Panel::Palette(picker)) = &mut self.panel {
+            if let Some(card) = &self.summary.palette {
+                if matches!(mouse.kind, Down(_)) && card.dismisses(mouse.column, mouse.row) {
+                    self.set_panel(None);
+                } else if mouse.kind == Down(Left) {
+                    if let Some(&(_, i)) = card.item_hits.iter().find(|(r, _)| r.contains(pos)) {
+                        picker.selected = i;
+                        self.pick_command();
+                    }
+                } else if matches!(mouse.kind, ScrollUp | ScrollDown) {
+                    self.sidebar_move(if mouse.kind == ScrollUp { -1 } else { 1 });
+                }
+            }
             return;
         }
         if self.find_rect.contains(pos) {
@@ -7261,7 +7475,7 @@ impl CanvasApp {
                         16,
                         self.vt
                             .term_w
-                            .saturating_sub(self.layout.rail.width + 54)
+                            .saturating_sub(self.layout.rail.width + 53)
                             .max(16),
                     );
                     self.resize(self.vt.term_w, self.vt.term_h);
@@ -7375,6 +7589,47 @@ impl CanvasApp {
                             };
                             return;
                         }
+                        ToolbarModeToggle => return self.dispatch_command(Cmd::CompactToolbar),
+                        Status(chrome_contract::StatusControl::ZoomSlider) => {
+                            if let Some(track) = self.summary.bars.status.zoom_slider_rect {
+                                self.set_zoom_mode(ZoomMode::Manual(bars::zoom_at(
+                                    track,
+                                    mouse.column,
+                                )));
+                                self.zoom_drag = Some(track);
+                            }
+                            return;
+                        }
+                        Button(Cmd::TextColor | Cmd::Highlight) => {
+                            let cmd = ribbon::hover_command(h).unwrap();
+                            let snap = self.ribbon_snapshot();
+                            if let Some(reason) = snap.disabled_reason(cmd) {
+                                self.status = reason.into();
+                                return;
+                            }
+                            self.end_composition();
+                            let choice = if cmd == Cmd::TextColor {
+                                let [r, g, b, _] = self.studio_palette().ink;
+                                let color = snap
+                                    .text_color
+                                    .unwrap_or_else(|| format!("{r:02X}{g:02X}{b:02X}"));
+                                PopoverChoice::Color(
+                                    popover::ColorTarget::Text,
+                                    popover::Ink::Rgb(color),
+                                )
+                            } else {
+                                let active = snap.highlight.as_deref().is_some_and(|v| v != "none");
+                                PopoverChoice::Highlight(
+                                    if active {
+                                        "none"
+                                    } else {
+                                        layout::HIGHLIGHTS[0].0
+                                    }
+                                    .into(),
+                                )
+                            };
+                            return self.popover_result(PopoverOutcome::Selected(choice));
+                        }
                         ScrollCorner => return self.dispatch_command(Cmd::ScrollHome),
                         Tab(_) if self.clicks.record(pos) == ClickKind::Double => {
                             return self.dispatch_command(Cmd::PinToggle)
@@ -7410,8 +7665,11 @@ impl CanvasApp {
                 return self.context_menu(mouse, in_sidebar);
             }
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                let vertical = self.layout.v_scroll.contains(pos);
-                if vertical || self.layout.h_scroll.contains(pos) {
+                let vertical =
+                    self.layout.v_scroll.contains(pos) && self.vertical_bar().is_scrollable();
+                if vertical
+                    || (self.layout.h_scroll.contains(pos) && self.horizontal_bar().is_scrollable())
+                {
                     self.dragging = false;
                     let (geom, at) = if vertical {
                         (self.vertical_bar(), mouse.row)
@@ -7462,16 +7720,21 @@ impl CanvasApp {
                     if mouse.modifiers.contains(KeyModifiers::CONTROL) && !horizontal {
                         return self.zoom_at(ZoomMode::Manual(self.next_zoom(-direction)), [x, y]);
                     }
-                } else if !self.layout.v_scroll.contains(pos) && !self.layout.h_scroll.contains(pos)
-                {
+                } else {
                     return;
                 }
                 if horizontal
                     || mouse.modifiers.contains(KeyModifiers::SHIFT)
-                    || self.layout.h_scroll.contains(pos)
+                    || (self.layout.h_scroll.contains(pos) && self.horizontal_bar().is_scrollable())
                 {
+                    if !self.horizontal_bar().is_scrollable() {
+                        return;
+                    }
                     self.scroll_x_px += direction as i32 * 3 * self.vt.cell_w as i32;
                 } else {
+                    if !self.vertical_bar().is_scrollable() {
+                        return;
+                    }
                     self.vt.scroll_y_px += direction as i32 * 3 * self.vt.cell_h as i32;
                 }
                 self.clamp_scroll();
@@ -7695,9 +7958,9 @@ impl CanvasApp {
         }
     }
 
-    /// Forgets the pixels the terminal shows, so that the next frame sends the whole canvas.
+    /// Re-rasterize the page when the paper or formatting marks change.
     fn repaint_all(&mut self) {
-        self.prev_rgba.clear();
+        self.doc_dirty = true;
     }
 
     /// Paints the canvas as it is now, in the view and on the paper that are on, and returns
@@ -7705,13 +7968,12 @@ impl CanvasApp {
     pub fn paint(&mut self) -> &[u8] {
         self.paint_count += 1;
         if self.layout.doc.is_empty() {
-            self.cur_rgba.clear();
-            return &self.cur_rgba;
+            self.pixels.region_mut(RegionId::Doc).base_rgba.clear();
+            return &self.pixels.region(RegionId::Doc).base_rgba;
         }
         self.clamp_scroll();
         let view = self.print_view();
         let vt = self.vt;
-        let show_caret = !self.modal() && self.find_bar.is_none();
         let focus = self.focus();
         let look = CanvasLook {
             editing_story: self.editing_story.or(self.story_highlight),
@@ -7723,14 +7985,14 @@ impl CanvasApp {
         let control = self
             .sdt
             .is_some_and(|idx| self.sdt_host(idx).is_none_or(|host| host == focus));
-        let caret = show_caret && self.sdt.is_none() && self.editing_story.is_none();
+
         match (view, &self.paginated) {
             (Some(view), Some(layout)) => render::paint_paginated_canvas(
                 layout,
                 &mut self.doc,
                 &mut self.swash,
                 &view,
-                (focus, caret || control),
+                (focus, control),
                 (
                     look,
                     PageMarks {
@@ -7738,16 +8000,16 @@ impl CanvasApp {
                         control,
                     },
                 ),
-                &mut self.cur_rgba,
+                &mut self.pixels.region_mut(RegionId::Doc).base_rgba,
             ),
             _ => {
-                let rgba = &mut self.cur_rgba;
+                let rgba = &mut self.pixels.region_mut(RegionId::Doc).base_rgba;
                 render::paint_canvas_as(
                     &mut self.doc,
                     &mut self.swash,
                     &vt,
                     focus,
-                    caret,
+                    false,
                     look,
                     rgba,
                 );
@@ -7756,73 +8018,15 @@ impl CanvasApp {
                 }
             }
         }
-        self.direct_overlay();
-        &self.cur_rgba
-    }
-
-    fn emit_pieces(&mut self, out: &mut impl Write, overlays: &[Rect]) -> Result<()> {
-        let vt = self.vt;
-        let canvas = self.layout.doc;
-        let mut pieces = vec![canvas];
-        for &overlay in overlays {
-            pieces = pieces
-                .into_iter()
-                .flat_map(|piece| outside_popup(piece, overlay))
-                .filter(|r| !r.is_empty())
-                .collect();
-        }
-        let (cw, ch) = (vt.cell_w as usize, vt.cell_h as usize);
-        for (i, r) in pieces.into_iter().enumerate() {
-            let x = usize::from(r.x - canvas.x) * cw;
-            let y = usize::from(r.y - canvas.y) * ch;
-            let w = usize::from(r.width) * cw;
-            let h = usize::from(r.height) * ch;
-            let mut rgba = Vec::with_capacity(w * h * 4);
-            for row in y..y + h {
-                let start = (row * vt.px_w as usize + x) * 4;
-                rgba.extend_from_slice(&self.cur_rgba[start..start + w * 4]);
-            }
-            let (w, h) = (w as u32, h as u32);
-            let payload = match self.caps.protocol {
-                TerminalImageProtocol::Kitty => {
-                    self.tracker.mark_kitty_used();
-                    self.kitty_overlay_count = i + 1;
-                    encode_kitty_band_rgba(
-                        &rgba,
-                        w,
-                        h,
-                        r.width,
-                        r.height,
-                        KITTY_OVERLAY_ID_BASE + i as u32,
-                    )?
-                }
-                TerminalImageProtocol::Sixel => {
-                    let safe_h =
-                        bitefoundry_media::compute_sixel_safe_pixel_height(r.height, ch as u16);
-                    // Erase the final partial cell *before* the aligned strip covers it.
-                    for row in safe_h / ch as u32..r.height.into() {
-                        write!(
-                            out,
-                            "\x1b[{};{}H\x1b[{}X",
-                            r.y as u32 + row + 1,
-                            r.x + 1,
-                            r.width
-                        )?;
-                    }
-                    if safe_h == 0 {
-                        continue;
-                    }
-                    encode_sixel_rgba(&rgba[..safe_h as usize * w as usize * 4], w, safe_h)
-                }
-                _ => encode_iterm2_rgba(&rgba, w, h, r.width, r.height)?,
-            };
-            write!(out, "\x1b[{};{}H{payload}", r.y + 1, r.x + 1)?;
-        }
-        Ok(())
+        &self.pixels.region(RegionId::Doc).base_rgba
     }
 
     fn needs_frame(&self) -> bool {
-        self.chrome_dirty || self.pixel_dirty || self.force_full || self.osc52.is_some()
+        self.chrome_dirty
+            || self.overlay_dirty
+            || self.doc_dirty
+            || self.force_full
+            || self.osc52.is_some()
     }
 
     pub fn ribbon_snapshot(&self) -> RibbonSnapshot {
@@ -7874,7 +8078,7 @@ impl CanvasApp {
         } else {
             FocusContext::Body
         };
-        let active_rail = match self.panel {
+        let active_rail = match self.drawer() {
             Some(Panel::Files) => Some(RailItem::Files),
             Some(Panel::Outline) => Some(RailItem::Outline),
             Some(Panel::Notes) => Some(RailItem::Notes),
@@ -8093,6 +8297,7 @@ impl CanvasApp {
             chars: stats.chars_with_spaces,
             show_ruler: self.show_ruler,
             show_invisibles: self.show_invisibles,
+            compact_toolbar: self.toolbar_mode == ToolbarMode::Compact,
             dark_paper: self.dark_paper,
             lock_badge: self.lock().map(|(_, badge, _)| badge.into()),
             disabled_commands,
@@ -8170,165 +8375,425 @@ impl CanvasApp {
         Some(ConfirmSpec::standard(title, self.status_text()))
     }
 
-    /// Rebuild the cell layer and return the opaque cuts in paint order.
+    pub fn chrome_summary(&self) -> &ChromeSummary {
+        &self.summary
+    }
+
+    pub fn pixels(&self) -> &PixelCompositor {
+        &self.pixels
+    }
+
     fn build_chrome(&mut self) -> (Buffer, Vec<Rect>) {
+        use RegionId::*;
         let l = self.layout;
         let area = self.menu_area();
         let mut buf = Buffer::empty(area);
-        let mut cuts = vec![];
+        let mut cuts = Vec::new();
+        let cell = (self.vt.cell_w as u16, self.vt.cell_h as u16);
+        let palette = self.studio_palette();
+        // Hovering between the bars cannot change the page, ruler, rail or
+        // drawer. Keep their composed surfaces and their hit targets intact.
+        let bars_only = self.chrome_dirty
+            && !self.overlay_dirty
+            && !self.doc_dirty
+            && !self.force_full
+            && self.osc52.is_none();
+        if !bars_only {
+            self.pixels.layout(&l, cell, &palette);
+        }
         let hover = self
             .hover
             .pos
             .and_then(|p| self.hits.hit_ref(p.x, p.y))
             .cloned();
-        self.hits.clear();
+        let hover = hover.as_ref();
+        if bars_only {
+            let old = std::mem::take(&mut self.hits);
+            for (r, h) in old.entries() {
+                if !l.tab_bar.intersects(*r) && !l.ribbon.intersects(*r) && !l.status.intersects(*r)
+                {
+                    self.hits.push(*r, h.clone());
+                }
+            }
+        } else {
+            self.hits.clear();
+            self.summary = ChromeSummary::default();
+        }
         if area.is_empty() {
             return (buf, cuts);
         }
         let snap = self.ribbon_snapshot();
+        self.ribbon.sync_focus_context(snap.focus_context, false);
         if !snap.has_selection {
             self.mini_bar.dismiss();
         }
         let ruler = self.ruler_snapshot(snap.page_cur - 1);
         let proj = self.projection();
-        let sidebar = self.sidebar();
-        let (h, v) = (self.horizontal_bar(), self.vertical_bar());
+        let preview = match (&self.direct, self.pointer_event) {
+            (Some((DirectDrag::Ruler(d), _)), Some(m)) => Some(side::RulerDragPreview {
+                marker: d.marker,
+                screen_x: d
+                    .preview(
+                        &proj,
+                        self.pointer(m)[0],
+                        m.modifiers.contains(KeyModifiers::ALT),
+                        m.row >= l.ruler.bottom(),
+                    )
+                    .0,
+            }),
+            _ => None,
+        };
+        let (h_geom, v_geom) = (self.horizontal_bar(), self.vertical_bar());
         let confirm = self.confirm_spec();
         let notice = self.status_text();
-        let mut ctx = ribbon::ChromeRenderCtx::new(
-            &mut buf,
-            &mut self.hits,
-            l,
-            &self.theme,
-            TerminalColorTier::TrueColor,
-            hover.as_ref(),
-        );
-        self.ribbon.sync_focus_context(snap.focus_context, false);
-        ribbon::render_top_chrome(&mut ctx, &mut self.ribbon, &snap);
-        self.ruler_hits = Some(ruler.paint(ctx.buf, l.ruler, &proj, self.vt.cell_w.into()));
-        for x in l.ruler.x..l.ruler.right() {
-            if let Some((hit, _)) = self.ruler_hits.as_ref().unwrap().hit(x, l.ruler.y) {
-                ctx.hits.add_line(x, l.ruler.y, 1, hit);
-            }
-        }
-        rail::render_rail(&mut ctx, &snap);
-        let track = ctx.frame.bar;
-        let thumb = ctx.frame.active_pill;
-        for (rect, symbol, hit) in [
-            (l.v_scroll, "│", ChromeHit::VScroll),
-            (l.h_scroll, "─", ChromeHit::HScroll),
-            (l.corner, "┘", ChromeHit::ScrollCorner),
-        ] {
-            for row in rect.rows() {
-                ctx.buf
-                    .set_string(row.x, row.y, symbol.repeat(row.width.into()), track);
-            }
-            ctx.hits.push(rect, hit);
-        }
-        render_horizontal_scrollbar(ctx.buf, h, thumb, track, ScrollbarStyle::TrackAndThumb);
-        render_scrollbar(ctx.buf, v, thumb, track, ScrollbarStyle::TrackAndThumb);
-        ribbon::render_status_bar(&mut ctx, &snap);
-        let hint = hover
-            .as_ref()
-            .and_then(ribbon::hover_command)
-            .map(|cmd| snap.tooltip(cmd));
-        if self.prompt.is_some()
-            || self.file_picker.is_some()
-            || matches!(self.panel, Some(Panel::Palette(_)))
+        let sidebar = self.sidebar();
+
+        let composing = self.prompt_composer.is_composing();
+        let show_caret =
+            !self.modal() && self.find_bar.is_none() && self.sdt.is_none() && self.image.is_none();
+        let caret = show_caret.then(|| self.caret_logical()).flatten();
+        let mut cursor = show_caret.then(|| self.caret_cell()).flatten();
+        let protocol = self.caps.protocol;
+        let toast = self.osc52.is_some() && !self.modal();
+        let prompting = self.prompt.is_some();
+        if !bars_only
+            && !l.doc.is_empty()
+            && (self.gridlines
+                || self.cells.is_some()
+                || self.table_hover.is_some()
+                || self.direct.is_some())
         {
-            frame::fill_surface(ctx.buf, l.status, track);
-            ctx.buf
-                .set_stringn(0, l.status.y, notice, area.width as usize, track);
-        } else {
-            let left = ctx
-                .hits
-                .find_rect(|h| {
-                    matches!(
-                        h,
-                        ChromeHit::Status(chrome_contract::StatusControl::ViewContinuous)
-                    )
-                })
-                .map_or(0, |r| r.right());
-            let right = ctx
-                .hits
-                .find_rect(|h| {
-                    matches!(
-                        h,
-                        ChromeHit::Status(chrome_contract::StatusControl::ZoomOut)
-                    )
-                })
-                .map_or(0, |r| r.x);
-            if left > 0 && left < right {
-                ctx.buf.set_stringn(
-                    left,
-                    l.status.y,
-                    hint.as_ref().unwrap_or(&notice),
-                    (right - left) as usize,
-                    track,
-                );
+            self.direct_overlay();
+        }
+        let px = &mut self.pixels;
+        let hits = &mut self.hits;
+        let result = &mut self.summary;
+        // DrawCtx borrows its surface and font caches only for this paint call.
+        macro_rules! ctx {
+            ($surface:expr) => {
+                &mut DrawCtx {
+                    surf: &mut $surface,
+                    palette: &palette,
+                    fonts: &mut self.doc.fonts,
+                    swash: &mut self.swash,
+                }
+            };
+        }
+        let safe_height = px.region(Top).safe_height(protocol);
+        if !l.tab_bar.is_empty() {
+            result.bars.top = bars::paint_top(
+                ctx!(px.region_mut(Top).surface()),
+                hits,
+                bars::TopChromeInput {
+                    layout: l,
+                    cell,
+                    safe_height,
+                    snapshot: &snap,
+                    state: &self.ribbon,
+                    mode: self.toolbar_mode,
+                    hover,
+                },
+            );
+            self.ribbon.overflow.clone_from(&result.bars.top.overflow);
+        }
+        let safe_height = px.region(Status).safe_height(protocol);
+        if !l.status.is_empty() {
+            let mut editor = dialog::Editor::default();
+            let label = self
+                .prompt
+                .as_ref()
+                .map(Prompt::field_label)
+                .unwrap_or_default();
+            let text = self
+                .prompt
+                .as_mut()
+                .and_then(Prompt::field)
+                .map(|s| sanitize_terminal_inline(s));
+            let prompt = text.as_deref().map(|text| {
+                editor.caret = text.len();
+                bars::StatusPrompt {
+                    label: &label,
+                    text,
+                    editor: &mut editor,
+                }
+            });
+            let alert = (text.is_none()
+                && (prompting || self.file_picker.is_some() || self.external_change))
+                .then_some(notice.as_str());
+            result.bars.status = bars::paint_status(
+                ctx!(px.region_mut(Status).surface()),
+                hits,
+                bars::StatusBarInput {
+                    area: l.status,
+                    cell,
+                    safe_height,
+                    snapshot: &snap,
+                    hover,
+                    prompt,
+                    alert,
+                },
+            );
+            if self.prompt.is_some() {
+                cursor = result.bars.status.prompt_cursor;
             }
+        }
+        if bars_only {
+            return (buf, cuts);
+        }
+        let safe_height = px.region(Ruler).safe_height(protocol);
+        self.ruler_hits = (!l.ruler.is_empty()).then(|| {
+            side::paint_pixel_ruler(
+                ctx!(px.region_mut(Ruler).surface()),
+                side::RulerInput {
+                    area: l.ruler,
+                    cell,
+                    safe_height,
+                    snapshot: &ruler,
+                    view: &proj,
+                    preview,
+                    hover,
+                },
+                hits,
+            )
+        });
+        let safe_height = px.region(Left).safe_height(protocol);
+        let tooltip = if !l.rail.is_empty() {
+            side::paint_pixel_rail(
+                ctx!(px.region_mut(Left).surface()),
+                side::RailInput {
+                    layout: &l,
+                    cell,
+                    safe_height,
+                    snapshot: &snap,
+                    hover,
+                },
+                hits,
+            )
+        } else {
+            None
+        };
+        let (v, h) = (v_geom.is_scrollable(), h_geom.is_scrollable());
+        if v {
+            hits.push(
+                Rect {
+                    height: l.v_scroll.height - u16::from(h),
+                    ..l.v_scroll
+                },
+                ChromeHit::VScroll,
+            );
+        }
+        if h {
+            hits.push(
+                Rect {
+                    width: l.h_scroll.width - u16::from(v),
+                    ..l.h_scroll
+                },
+                ChromeHit::HScroll,
+            );
+        }
+        if v && h {
+            hits.push(l.corner, ChromeHit::ScrollCorner);
+        }
+        let drag = self.scroll_drag.active_id().map(|id| {
+            if id == 1 {
+                ChromeHit::VScroll
+            } else {
+                ChromeHit::HScroll
+            }
+        });
+        if !l.doc.is_empty() && (v || h || caret.is_some()) {
+            let safe_height = px.region(Doc).safe_height(protocol);
+            let mut surf = pixel_ui::PixelSurface::new(
+                px.region_mut(Doc).overlay_rgba(),
+                self.vt.px_w,
+                self.vt.px_h,
+            );
+            if let Some((point, height)) = caret {
+                render::live_caret(&mut surf, proj, point, height, self.dark_paper);
+            }
+            side::paint_overlay_scrollbars(
+                ctx!(surf),
+                side::OverlayScrollInput {
+                    doc: l.doc,
+                    cell,
+                    safe_height,
+                    v_geom,
+                    h_geom,
+                    hover,
+                    drag: drag.as_ref(),
+                },
+            );
         }
         if !l.drawer.is_empty() {
-            let actions: &[&str] = match self.panel {
+            let drawer = self.palette_backdrop.as_ref().or(self.panel.as_ref());
+            let actions: &[&str] = match drawer {
                 Some(Panel::Bookmarks) => &["Jump", "+Add", "Del"],
                 Some(Panel::Comments) => &["+Add", "Reply", "Resolve", "Del", "Edit"],
                 Some(Panel::Notes) => &["+Fn", "+En", "Edit", "Del", "Rich"],
                 Some(Panel::Revisions) => &["Acc", "Rej", "All✓", "All✗"],
                 _ => &[],
             };
-            self.sidebar_scroll = rail::render_drawer(
-                &mut ctx,
-                &rail::DrawerView {
-                    title: &sidebar.0,
-                    actions,
-                    items: &sidebar.1.into_iter().map(|i| i.label).collect::<Vec<_>>(),
-                    selected: sidebar.2,
-                    offset: self.sidebar_scroll,
-                    empty_message: "No items",
-                    dragging: self.divider.is_dragging(),
-                    ..Default::default()
-                },
-            );
+            let files = self
+                .file_picker
+                .as_ref()
+                .map(|p| p.matches())
+                .unwrap_or_default();
+            result.drawer_title = sidebar.0;
+            result.drawer_query = match drawer {
+                Some(Panel::Files) => self.file_picker.as_ref().map(|p| &p.query),
+                Some(Panel::Fonts(p)) => Some(&p.query),
+                Some(Panel::Styles(p)) => Some(&p.query),
+                _ => None,
+            }
+            .map(|q| sanitize_terminal_inline(q).into_owned());
+            let view = rail::DrawerView {
+                title: &result.drawer_title,
+                query: result.drawer_query.as_deref(),
+                actions,
+                items: &sidebar.1.into_iter().map(|i| i.label).collect::<Vec<_>>(),
+                selected: sidebar.2,
+                offset: self.sidebar_scroll,
+                empty_message: "No items",
+                dragging: self.divider.is_dragging(),
+                ..Default::default()
+            };
+            let input = side::DrawerPaintInput {
+                layout: &l,
+                cell,
+                safe_height,
+                view: &view,
+                files: &files,
+                composing,
+                hover,
+            };
             if l.drawer_overlay {
-                cuts.push(l.drawer);
+                px.composite_overlay(input.surface_area(), |surface| {
+                    let mut surf = surface;
+                    result.drawer = side::paint_pixel_drawer(ctx!(surf), input, hits);
+                });
+            } else {
+                result.drawer =
+                    side::paint_pixel_drawer(ctx!(px.region_mut(Left).surface()), input, hits);
+            }
+            self.sidebar_scroll = result.drawer.offset;
+            if view.query.is_some() {
+                cursor = result.drawer.cursor;
+            } else if cursor.is_some_and(|p| l.drawer.contains(p.into())) {
+                cursor = None;
             }
         }
-        let styles = &ctx.frame;
-        self.mini_rect = self
-            .mini_bar
-            .render(ctx.buf, l.doc, styles, ctx.hits, &cuts);
-        cuts.push(self.mini_rect);
-        self.find_rect = self
-            .find_bar
-            .as_mut()
-            .map_or(Rect::ZERO, |b| b.render(ctx.buf, l.doc, styles, ctx.hits));
-        cuts.push(self.find_rect);
-        if let Some(menu) = &self.menu {
-            render_context_menu(ctx.buf, area, &menu.state, &self.theme);
-            cuts.push(menu.state.popup_rect(area));
-            for (i, (rect, _)) in menu.state.item_hit_rects(area).into_iter().enumerate() {
-                ctx.hits.push(rect, ChromeHit::PopoverItem(i));
+        if let Some(t) = tooltip {
+            px.composite_overlay(t.area, |surface| {
+                let mut surf = surface;
+                side::paint_rail_tooltip(ctx!(surf), &t)
+            });
+            if cursor.is_some_and(|p| t.area.contains(p.into())) {
+                cursor = None;
             }
+        }
+        // Shadows extend beyond the hit rect. Never allocate a zero-sized surface.
+        let padded = |r: Rect| {
+            if r.is_empty() {
+                return Rect::ZERO;
+            }
+            let x = r.x.saturating_sub(3);
+            let y = r.y.saturating_sub(2);
+            Rect::new(
+                x,
+                y,
+                r.right().saturating_add(3) - x,
+                r.bottom().saturating_add(2) - y,
+            )
+            .intersection(area)
+        };
+        if toast {
+            let rect = cards::plan_toast_rect(l.doc, &notice);
+            let origin = padded(rect);
+            px.composite_overlay(origin, |surface| {
+                let mut surf = surface;
+                cards::paint_pixel_toast(ctx!(surf), origin, cell, l.doc, &notice);
+            });
+            result.toast = Some(notice);
+            if cursor.is_some_and(|p| rect.contains(p.into())) {
+                cursor = None;
+            }
+        }
+        self.mini_rect = cards::plan_minibar_rect(l.doc, &self.mini_bar, &[l.drawer]);
+        let origin = padded(self.mini_rect);
+        px.composite_overlay(origin, |surface| {
+            let mut surf = surface;
+            cards::paint_pixel_minibar(ctx!(surf), origin, cell, self.mini_rect, hits);
+        });
+        if cursor.is_some_and(|p| self.mini_rect.contains(p.into())) {
+            cursor = None;
+        }
+        self.find_rect = Rect::ZERO;
+        if let Some(bar) = &mut self.find_bar {
+            let origin = padded(cards::plan_find_bar_rect(l.doc, bar));
+            px.composite_overlay(origin, |surface| {
+                let mut surf = surface;
+                let find = cards::paint_pixel_find_bar(ctx!(surf), origin, cell, l.doc, bar, hits);
+                self.find_rect = find.rect;
+                cursor = find.cursor;
+                result.find = Some(find);
+            });
+        }
+        if let Some(menu) = &self.menu {
+            let origin = padded(cards::plan_context_menu_rect(area, &menu.state));
+            px.composite_overlay(origin, |surface| {
+                let mut surf = surface;
+                let menu =
+                    cards::paint_pixel_context_menu(ctx!(surf), origin, cell, area, &menu.state);
+                for &(r, i) in &menu.item_hits {
+                    hits.push(r, ChromeHit::PopoverItem(i));
+                }
+                result.menu = Some(menu);
+            });
+            cursor = None;
         }
         if let Some(pop) = &mut self.popover {
-            cuts.push(pop.render(ctx.buf, area, styles, ctx.hits));
+            let rect = cards::plan_popover_rect(area, cell, pop);
+            let origin = padded(rect);
+            px.composite_overlay(origin, |surface| {
+                let mut surf = surface;
+                let card = cards::paint_pixel_popover(ctx!(surf), origin, cell, rect, pop, hits);
+                cursor = card.cursor;
+                result.popover = Some(card);
+            });
         }
+        if let Some(Panel::Palette(picker)) = &self.panel {
+            px.composite_overlay(area, |surface| {
+                let mut surf = surface;
+                let card =
+                    cards::paint_pixel_command_palette(ctx!(surf), area, cell, picker, composing);
+                for &(r, i) in &card.item_hits {
+                    hits.push(r, ChromeHit::PopoverItem(i));
+                }
+                cursor = Some(card.cursor);
+                result.palette = Some(card);
+            });
+        }
+        let styles = &frame::FrameStyles::from_semantic(&self.theme);
         if let Some(t) = &mut self.theme_picker {
-            let r = draw_theme(t, area, ctx.buf, styles, |row, i| {
-                ctx.hits.push(row, ChromeHit::PopoverItem(i))
+            let (r, filter) = draw_theme(t, area, &mut buf, styles, |row, i| {
+                hits.push(row, ChromeHit::PopoverItem(i))
             });
             self.theme_rect = r;
             cuts.push(r);
+            cursor = filter;
         }
         if let Some(d) = &mut self.form_dialog {
-            cuts.push(d.render(ctx.buf, area, styles));
+            cuts.push(d.render(&mut buf, area, styles));
+            cursor = d.editor.cursor;
         }
-        self.confirm_modal =
-            confirm.map(|spec| render_confirm_modal_with_layout(ctx.buf, area, &spec, &self.theme));
+        self.confirm_modal = confirm
+            .map(|spec| render_confirm_modal_with_layout(&mut buf, area, &spec, &self.theme));
         if let Some(c) = &self.confirm_modal {
             cuts.push(c.modal);
+            cursor = None;
         }
-        cuts.retain(|r| r.intersects(l.doc) && !r.is_empty());
+        result.cursor = cursor.filter(|p| area.contains((*p).into()));
+        cuts.retain(|r| !r.is_empty());
         (buf, cuts)
     }
 
@@ -8344,119 +8809,52 @@ impl CanvasApp {
         if !self.needs_frame() {
             return Ok(());
         }
-        let show_caret = !self.modal() && self.find_bar.is_none();
-        let repaint = self.force_full;
-        let pixels = repaint || self.pixel_dirty;
-        if pixels {
-            let started = Instant::now();
-            self.paint();
-            self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.;
-        }
-        let (buf, cuts) = self.build_chrome();
-        let moved = cuts != self.last_overlay_rects;
-        let vt = self.vt;
-        if repaint {
-            // Old pixels sit at a stale position or size: drop them and repaint everything.
+        if self.force_full {
             if self.tracker.was_kitty_used() {
                 out.write_all(kitty_cleanup_sequence())?;
             }
             out.write_all(b"\x1b[2J")?;
-            self.prev_rgba.clear();
         }
-        if moved && !repaint {
-            if self.caps.protocol == TerminalImageProtocol::Kitty {
-                if self.last_overlay_rects.is_empty() {
-                    out.write_all(kitty_cleanup_sequence())?;
-                } else {
-                    for id in 0..self.kitty_overlay_count {
-                        write!(
-                            out,
-                            "\x1b_Ga=d,d=I,i={}\x1b\\",
-                            KITTY_OVERLAY_ID_BASE + id as u32
-                        )?;
-                    }
-                }
-            } else {
-                for row in self.layout.doc.rows() {
+        if self.doc_dirty || self.force_full {
+            let started = Instant::now();
+            self.pixels.layout(
+                &self.layout,
+                (self.vt.cell_w as u16, self.vt.cell_h as u16),
+                &self.studio_palette(),
+            );
+            self.paint();
+            self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.;
+        }
+        let (buf, cuts) = self.build_chrome();
+        let moved = cuts != self.last_overlay_rects || self.chrome.area != buf.area;
+        if moved {
+            for rect in &self.last_overlay_rects {
+                for row in rect.intersection(buf.area).rows() {
                     write!(out, "\x1b[{};{}H\x1b[{}X", row.y + 1, row.x + 1, row.width)?;
                 }
             }
-            self.prev_rgba.clear();
         }
-        write_chrome(out, &buf, (!(repaint || moved)).then_some(&self.chrome))?;
-        if (pixels || moved) && !self.layout.doc.is_empty() {
-            let started = Instant::now();
-            let geom = vt.band_geom();
-            if !cuts.is_empty() {
-                if self.cur_rgba != self.prev_rgba {
-                    self.emit_pieces(out, &cuts)?;
-                    self.prev_rgba.clone_from(&self.cur_rgba);
-                }
-            } else if self.caps.protocol == TerminalImageProtocol::Sixel {
-                let strip = compute_dirty_sixel_strip(&self.cur_rgba, &self.prev_rgba, geom)?;
-                self.stats.dirty_rows = strip.map_or(0, |s| s.rows);
-                if let Some(strip) = strip {
-                    emit_sixel_strip(out, &self.cur_rgba, &mut self.prev_rgba, geom, strip)?;
-                }
-            } else if self.caps.protocol == TerminalImageProtocol::Kitty {
-                let (rows, bytes) =
-                    emit_kitty_dirty_bands(out, &self.cur_rgba, &mut self.prev_rgba, geom)?;
-                self.stats.dirty_rows = rows;
-                if rows > 0 {
-                    // The tracker remembers that Kitty images are up, so they are deleted on a
-                    // resize and on leaving.
-                    let placed = ActivePixelGraphic::new(
-                        "canvas",
-                        self.layout.doc,
-                        self.caps.protocol,
-                        bytes,
-                    );
-                    self.tracker.commit(vec![placed], (vt.term_w, vt.term_h));
-                }
-            } else if self.cur_rgba != self.prev_rgba {
-                let payload = encode_iterm2_rgba(
-                    &self.cur_rgba,
-                    vt.px_w,
-                    vt.px_h,
-                    vt.canvas_cols,
-                    vt.canvas_rows,
-                )?;
-                write!(
-                    out,
-                    "\x1b[{};{}H{payload}",
-                    vt.origin_row + 1,
-                    vt.canvas_col0 + 1
-                )?;
-                self.prev_rgba.clone_from(&self.cur_rgba);
-                self.stats.dirty_rows = vt.canvas_rows;
-                let placed = ActivePixelGraphic::new(
-                    "canvas",
-                    self.layout.doc,
-                    self.caps.protocol,
-                    payload.len(),
-                );
-                self.tracker.commit(vec![placed], (vt.term_w, vt.term_h));
-            } else {
-                self.stats.dirty_rows = 0;
-            }
-            self.stats.encode_ms = started.elapsed().as_secs_f32() * 1000.0;
-        }
-        match self
-            .caret_cell()
-            .filter(|&(x, y)| show_caret && !cuts.iter().any(|r| r.contains((x, y).into())))
-        {
-            Some((col, row)) => write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1)?,
-            None => out.write_all(b"\x1b[?25l")?,
+        let started = Instant::now();
+        self.pixels
+            .emit(out, self.caps.protocol, &mut self.tracker, &cuts)?;
+        self.stats.encode_ms = started.elapsed().as_secs_f32() * 1000.;
+        if !cuts.is_empty() {
+            write_chrome(out, &buf, (!moved).then_some(&self.chrome))?;
         }
         if let Some(text) = &self.osc52 {
             out.write_all(bitefoundry_tui_mouse::encode_osc52(text).as_bytes())?;
             self.osc52 = None;
         }
+        match self.summary.cursor {
+            Some((col, row)) => write!(out, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1)?,
+            None => out.write_all(b"\x1b[?25l")?,
+        }
+        self.overlay_dirty = false;
         self.last_overlay_rects = cuts;
         self.chrome = buf;
         self.force_full = false;
         self.chrome_dirty = false;
-        self.pixel_dirty = false;
+        self.doc_dirty = false;
         Ok(())
     }
 
@@ -8645,21 +9043,35 @@ pub(crate) fn draw_theme(
     buf: &mut Buffer,
     styles: &bitefoundry_tui_chrome::FrameStyles,
     mut hit: impl FnMut(Rect, usize),
-) -> Rect {
+) -> (Rect, Option<(u16, u16)>) {
     let w = area.width.min(44);
     let h = area.height.min(20);
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
 
     let inner = frame::draw_elevated_card(buf, r, "Theme", None, styles);
     let mut rows = inner.rows();
+    let mut cursor = None;
     if let Some(row) = rows.next() {
+        let query = sanitize_terminal_inline(&t.query);
+        let mut tail = query.as_ref();
+        let room = row.width.saturating_sub(3) as usize;
+        let mut width = tail.width();
+        while width > room {
+            let ch = tail.chars().next().unwrap();
+            width = width
+                .saturating_sub(unicode_width::UnicodeWidthChar::width(ch).unwrap_or_default());
+            tail = &tail[ch.len_utf8()..];
+        }
         buf.set_stringn(
             row.x,
             row.y,
-            format!("/ {}", sanitize_terminal_inline(&t.query)),
+            format!("/ {tail}"),
             row.width as usize,
             styles.pill,
         );
+        if t.filter_active {
+            cursor = Some(((row.x + 2 + width as u16).min(row.right() - 1), row.y));
+        }
     }
     t.scroll = bitefoundry_tui_chrome::selection_offset(
         t.selected,
@@ -8683,7 +9095,7 @@ pub(crate) fn draw_theme(
         );
         hit(row, i);
     }
-    r
+    (r, cursor)
 }
 pub(crate) fn preset_page(d: &mut FormDialog, doc: &DocxDocument, section: usize) {
     let now = doc
@@ -9042,7 +9454,7 @@ pub fn run_canvas_with_index(
             }
         };
         if changed {
-            app.pixel_dirty = true;
+            app.overlay_dirty = true;
             continue;
         }
         let started = Instant::now();
@@ -9080,9 +9492,9 @@ pub fn run_canvas_with_index(
 #[cfg(test)]
 mod shell_ux {
     use super::*;
+    use bitefoundry_media::TerminalImageProtocol::{ITerm2, Kitty, Sixel};
     use MouseButton::{Left, Right};
     use MouseEventKind::{Down, Drag, Up};
-    use TerminalImageProtocol::{ITerm2, Kitty, Sixel};
 
     fn app() -> CanvasApp {
         CanvasApp::new(
@@ -9221,25 +9633,42 @@ mod shell_ux {
             right.modifiers = KeyModifiers::CONTROL;
             a.handle_mouse(right);
             assert!(
-                a.force_full && !a.dragging && a.clicks.record(point.into()) == ClickKind::Single
+                !a.force_full && !a.dragging && a.clicks.record(point.into()) == ClickKind::Single
             );
             assert_eq!(a.selected_slices(), ranges);
             let popup = a.menu.as_ref().unwrap().state.popup_rect(a.menu_area());
-            let canvas = Rect::new(3, 3, 76, 23);
+            let canvas = a.layout.doc;
+            assert_eq!(canvas, Rect::new(4, 5, 76, 22));
             let pieces = outside_popup(canvas, popup);
             assert!(pieces.iter().all(|r| r.intersection(popup).is_empty()));
             assert_eq!(
                 pieces.iter().map(|r| r.area()).sum::<u32>() + popup.intersection(canvas).area(),
                 canvas.area()
             );
+            let paints = a.paint_count();
             let open = frame(&mut a);
-            assert!(open.contains("Copy") && open.contains(OPEN_APP) && open.contains("\x1b[2J"));
-            assert_eq!(
-                open.matches(signature).count(),
-                pieces.iter().filter(|r| !r.is_empty()).count()
+            assert!(open.contains(signature) && !open.contains("\x1b[2J"));
+            assert_eq!(a.paint_count(), paints);
+            assert!(
+                !open.contains("i=14300,")
+                    && !open
+                        .as_bytes()
+                        .windows(kitty_cleanup_sequence().len())
+                        .any(|s| s == kitty_cleanup_sequence())
             );
-            if protocol == Kitty {
-                assert!(open.as_bytes().starts_with(kitty_cleanup_sequence()));
+            let displayed = a.chrome_summary().menu.as_ref().unwrap();
+            assert_eq!(displayed.rect, popup);
+            let state = &a.menu.as_ref().unwrap().state;
+            for label in ["Copy", OPEN_APP] {
+                let idx = state.items.iter().position(|i| i.label == label).unwrap();
+                assert!(state
+                    .item_hit_rects(a.menu_area())
+                    .iter()
+                    .any(|(r, i)| *i == idx && popup.contains((r.x, r.y).into())));
+                assert_eq!(
+                    displayed.item_hits.iter().any(|(_, i)| *i == idx),
+                    state.items[idx].enabled
+                );
             }
             a.handle_event(Event::Paste("ignored".into()));
             a.handle_key(KeyEvent::from(KeyCode::F(6)));
@@ -9249,19 +9678,20 @@ mod shell_ux {
             assert!(a.exit.is_none() && a.menu.is_some());
             assert!(!frame(&mut a).contains(signature));
             a.resize(45, 16);
-            assert!(a.force_full);
-            assert!(frame(&mut a).contains("Copy"));
+            assert!(a.doc_dirty);
+            assert!(frame(&mut a).contains(signature));
+            assert!(a.chrome_summary().menu.is_some());
             a.handle_key(KeyEvent::from(KeyCode::Esc));
-            assert!(a.force_full && a.menu.is_none());
+            assert!(!a.force_full && a.menu.is_none());
             let restored = frame(&mut a);
             assert!(
                 restored.contains(signature)
-                    && restored.contains("\x1b[2J")
+                    && !restored.contains("\x1b[2J")
                     && !restored.contains(OPEN_APP)
             );
             a.handle_mouse(right);
             a.handle_mouse(mouse(Down(Left), (0, 0)));
-            assert!(a.menu.is_none() && a.force_full && a.panel.is_none());
+            assert!(a.menu.is_none() && !a.force_full && a.panel.is_none());
             a.handle_mouse(right);
             choose(&mut a, "Copy");
             assert!(a.status.starts_with("Copied"));
@@ -9376,6 +9806,12 @@ mod shell_ux {
             a.caps.protocol = protocol;
             frame(&mut a);
             let paints = a.paint_count;
+            assert_eq!(a.hits.hit_ref(1, 0).cloned(), Some(ChromeHit::FileMenu));
+            assert_eq!(a.hits.hit_ref(2, 0).cloned(), Some(ChromeHit::FileMenu));
+            assert!(matches!(
+                a.hits.hit_ref(2, 27).cloned(),
+                Some(ChromeHit::Status(_))
+            ));
             for pos in [(1, 0), (2, 0), (2, 27)] {
                 a.handle_mouse(mouse(MouseEventKind::Moved, pos));
                 assert_eq!(frame(&mut a).is_empty(), pos == (2, 0));
@@ -9400,27 +9836,40 @@ mod shell_ux {
     }
 
     #[test]
-    fn paginated_bar_reserves_one_row_and_cancels_on_geometry_or_shell_changes() {
+    fn paginated_bar_overlays_last_row_and_cancels_on_geometry_or_shell_changes() {
         let mut a = app();
         let full = a.vt;
         assert!(!a.horizontal_bar().is_scrollable());
         a.set_zoom(100);
         assert!(a.page_view().unwrap().1.max_scroll_x > 0);
-        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (23, 368));
+        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (22, 352));
         assert!(a.horizontal_bar().is_scrollable());
         a.set_zoom(150);
         let bar = a.horizontal_bar();
-        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (23, 368));
+        assert_eq!((a.vt.canvas_rows, a.vt.px_h), (22, 352));
         assert_eq!(a.page_view().unwrap().1.vt, a.vt);
-        assert_eq!(a.paint().len(), 608 * 368 * 4);
-        assert!(frame(&mut a).contains('━'));
-        assert!(a.vt.cell_to_canvas(0, bar.track.y).is_none());
+        assert_eq!(a.paint().len(), 608 * 352 * 4);
+        frame(&mut a);
+        let doc = a.pixels().region(RegionId::Doc);
+        assert_ne!(
+            doc.present_rgba()[doc.base_rgba.len() - 608 * 16 * 4..],
+            doc.base_rgba[doc.base_rgba.len() - 608 * 16 * 4..]
+        );
+        assert!(a.vt.cell_to_canvas(bar.track.x, bar.track.y).is_some());
+        assert_eq!(
+            a.hits.hit_ref(bar.track.x, bar.track.y).cloned(),
+            Some(ChromeHit::HScroll)
+        );
+        assert_eq!(
+            a.hits.hit_ref(79, bar.track.y).cloned(),
+            Some(ChromeHit::ScrollCorner)
+        );
         a.handle_mouse(mouse(Down(Left), (78, bar.track.y)));
         let moved = a.scroll_x_px;
         assert!(moved > 0 && !a.dragging);
-        a.handle_mouse(mouse(MouseEventKind::ScrollLeft, (6, 4)));
+        a.handle_mouse(mouse(MouseEventKind::ScrollLeft, (6, 6)));
         assert!(a.scroll_x_px < moved);
-        a.handle_mouse(mouse(MouseEventKind::ScrollRight, (6, 4)));
+        a.handle_mouse(mouse(MouseEventKind::ScrollRight, (6, 6)));
         assert_eq!(a.scroll_x_px, moved);
         grab(&mut a);
         a.handle_mouse(mouse(Drag(Left), (0, bar.track.y)));
@@ -9429,7 +9878,7 @@ mod shell_ux {
         assert!(!a.scroll_drag.is_dragging());
         grab(&mut a);
         a.set_zoom(125);
-        assert!(!a.scroll_drag.is_dragging() && a.force_full);
+        assert!(!a.scroll_drag.is_dragging() && a.needs_frame());
         grab(&mut a);
         a.resize(200, 28);
         assert!(!a.scroll_drag.is_dragging() && !a.horizontal_bar().is_scrollable());
@@ -9446,7 +9895,7 @@ mod shell_ux {
         a.toggle_view();
         grab(&mut a);
         a.handle_key(KeyEvent::from(KeyCode::F(6)));
-        assert!(!a.scroll_drag.is_dragging() && a.force_full);
+        assert!(!a.scroll_drag.is_dragging() && a.needs_frame());
     }
 }
 
@@ -9643,7 +10092,7 @@ impl CanvasApp {
                     &view,
                     end[0],
                     m.modifiers.contains(KeyModifiers::ALT),
-                    m.row != self.layout.ruler.y,
+                    m.row >= self.layout.ruler.bottom(),
                 );
                 match edit {
                     Margins {
@@ -9739,19 +10188,12 @@ impl CanvasApp {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let story = self
-            .editing_story
-            .filter(|_| !self.modal())
-            .and_then(|_| self.caret_logical());
         let mut overlay = render::DirectOverlay {
-            rgba: &mut self.cur_rgba,
+            rgba: self.pixels.region_mut(RegionId::Doc).overlay_rgba(),
             fonts: &mut self.doc.fonts,
             swash: &mut self.swash,
             view,
         };
-        if let Some((pt, h)) = story {
-            overlay.story_caret(pt, h);
-        }
         for grid in grids {
             use Affordance::*;
             let hover = self.table_hover.filter(|v| match v {
@@ -9787,7 +10229,7 @@ impl CanvasApp {
                         &ruler_view,
                         x,
                         m.modifiers.contains(KeyModifiers::ALT),
-                        false,
+                        m.row >= self.layout.ruler.bottom(),
                     )
                     .0,
                 ),
@@ -9825,7 +10267,7 @@ impl CanvasApp {
         if self.dragging {
             self.drag_text(m);
         }
-        self.pixel_dirty = true;
+        self.doc_dirty = true;
         true
     }
     fn drag_text(&mut self, m: MouseEvent) {
@@ -9843,7 +10285,7 @@ impl CanvasApp {
 }
 
 type CellPos = (usize, usize);
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct CellRange {
     first_para: usize,
     last_para: usize,

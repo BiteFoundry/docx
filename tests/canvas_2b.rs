@@ -23,7 +23,7 @@ use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
-const BORDER: [u8; 4] = [0x94, 0xA3, 0xB8, 0xFF];
+const BORDER: [u8; 4] = [0xD8, 0xDF, 0xE8, 0xFF];
 const HEADER: [u8; 4] = [0xF8, 0xFA, 0xFC, 0xFF];
 const FOCUS_BLUE: [u8; 4] = [0x25, 0x63, 0xEB, 0xFF];
 

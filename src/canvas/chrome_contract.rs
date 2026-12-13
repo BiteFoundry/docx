@@ -472,6 +472,7 @@ pub enum RibbonCommand {
     ShowRuler,
     RulerUnit,
     MiniBar,
+    CompactToolbar,
     DarkPaper,
     Theme,
     KeyTips,

@@ -160,13 +160,16 @@ fn a_picked_command_replays_its_shortcut() {
     press(&mut app, KeyCode::Enter, NONE);
     assert_eq!(app.status, "Zoom: 100%", "the third zoom command");
 
-    // A click on a row picks it: the first row is two below the top of the terminal.
+    // Pick the first filtered command from the centered palette.
     press(&mut app, KeyCode::F(9), NONE);
     type_str(&mut app, "invis");
+    app.chrome();
+    let (r, index) = app.chrome_summary().palette.as_ref().unwrap().item_hits[0];
+    assert_eq!(index, 0);
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: app.layout.drawer.x + 2,
-        row: app.layout.drawer.y + 1,
+        column: r.x,
+        row: r.y,
         modifiers: NONE,
     });
     assert_eq!(app.panel, None);

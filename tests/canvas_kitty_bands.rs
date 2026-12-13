@@ -150,21 +150,42 @@ fn the_app_sends_changed_bands_and_deletes_them_on_resize_and_on_leaving() {
         String::from_utf8_lossy(&out).into_owned()
     };
     let first = frame(&mut app);
-    assert_eq!(first.matches(HEAD).count(), 10);
+    assert_eq!(first.matches(HEAD).count(), 22);
+    for (base, count, last) in [
+        (4300, 9, 3),
+        (15000, 1, 4),
+        (15200, 10, 1),
+        (15400, 1, 2),
+        (15600, 1, 2),
+    ] {
+        for i in 0..count {
+            let band = first
+                .split_once(&format!("{HEAD}i={},", base + i))
+                .unwrap()
+                .1;
+            assert!(band
+                .split_once(';')
+                .unwrap()
+                .0
+                .contains(&format!(",r={},", if i + 1 == count { last } else { 4 })));
+        }
+    }
     assert!(!first.contains(DELETE_ALL), "nothing to delete yet");
-    assert!(!frame(&mut app).contains("\x1b_G"), "an idle frame");
+    assert!(frame(&mut app).is_empty(), "an idle frame");
 
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-    let typed = frame(&mut app).matches(HEAD).count();
-    assert!((1..10).contains(&typed), "typing sent {typed} bands");
+    let typed = frame(&mut app).matches(&format!("{HEAD}i=43")).count();
+    assert!((1..9).contains(&typed), "typing sent {typed} bands");
 
-    // A resize moves every band: the old images are deleted, then all of them are sent again.
+    // A width-only resize keeps the ten unchanged rail bands.
     app.resize(100, 43);
     let resized = frame(&mut app);
-    let deleted = resized.find(DELETE_ALL).expect("the bands are deleted");
+    let deleted = resized
+        .find("d=I,i=4300,q=2")
+        .expect("the bands are deleted");
     assert!(deleted < resized.find(HEAD).unwrap());
-    assert_eq!(resized.matches(HEAD).count(), 10);
-    assert!(resized.contains("i=4309,c=95,r=2,C=1,"));
+    assert_eq!(resized.matches(HEAD).count(), 12);
+    assert!(resized.contains("i=4308,c=95,r=3,C=1,"));
 
     let mut bye = Vec::new();
     app.leave(&mut bye).unwrap();

@@ -131,7 +131,8 @@ fn help_sidebar_scrolls_and_narrow_80x24_shows_status_prompt_and_paint_badge() {
 
     let mut frame_top = Vec::new();
     app.emit_frame(&mut frame_top).unwrap();
-    let top_text = String::from_utf8_lossy(&frame_top).into_owned();
+    assert!(!frame_top.is_empty());
+    let top_text = app.chrome_summary().drawer.visible_items.join("\n");
     assert!(top_text.contains("Ctrl+S"), "top help lines should appear");
 
     // Scroll Help sidebar to the bottom via Alt+PageDown twice and mouse wheel over sidebar.
@@ -145,7 +146,8 @@ fn help_sidebar_scrolls_and_narrow_80x24_shows_status_prompt_and_paint_badge() {
     });
     let mut frame_scrolled = Vec::new();
     app.emit_frame(&mut frame_scrolled).unwrap();
-    let scrolled_text = String::from_utf8_lossy(&frame_scrolled).into_owned();
+    assert!(!frame_scrolled.is_empty());
+    let scrolled_text = app.chrome_summary().drawer.visible_items.join("\n");
     assert_ne!(top_text, scrolled_text, "Help panel must scroll");
     assert!(
         scrolled_text.contains("Alt+Q")
@@ -155,14 +157,19 @@ fn help_sidebar_scrolls_and_narrow_80x24_shows_status_prompt_and_paint_badge() {
     );
     press(&mut app, KeyCode::Esc, NONE);
 
-    // Narrow 80x24 status places app.status ahead of perf timings, and PAINT sits near filename.
+    // The narrow pixel status gives the active format painter priority.
     press(&mut app, KeyCode::Char('f'), ALT);
-    let buf = app.chrome();
-    let title = app.hits.find_rect(|h| *h == ChromeHit::Title).unwrap();
-    let text = (title.x..title.right())
-        .map(|x| buf[(x, 0)].symbol())
-        .collect::<String>();
-    assert!(text.starts_with("PAINT") && app.ribbon_snapshot().format_painter);
+    app.chrome();
+    assert!(app.hits.find_rect(|h| *h == ChromeHit::Title).is_some());
+    assert!(
+        app.chrome_summary()
+            .bars
+            .status
+            .visible_labels
+            .iter()
+            .any(|s| s == "PAINT")
+            && app.ribbon_snapshot().format_painter
+    );
     let status = app.status_text();
     let msg_pos = status
         .find("Format painter")
@@ -199,7 +206,7 @@ fn mouse_click_on_canvas_is_ignored_while_prompt_is_open() {
     app.handle_mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 30,
-        row: 5,
+        row: app.layout.doc.y + 1,
         modifiers: NONE,
     });
     assert_eq!(app.prompt, Some(Prompt::Watermark("X".to_string())));

@@ -350,42 +350,63 @@ fn page_clicks_distinguish_blank_paper_from_desk() {
         "an unchanged view sends no pixels"
     );
 
-    click(&mut app, 109, 30);
+    app.dispatch_command(docx_cli::canvas::chrome_contract::RibbonCommand::ScrollHome);
     assert_eq!(app.vt.scroll_y_px, 0);
-    // The sheet is 794 px wide, centred in the 1050 px canvas, 16 px down: its body text starts
-    // 96 px in, at column 26, and after an empty paragraph the second one is on row 10.
-    click(&mut app, 31, 10);
+    let cell = |x, y| app.vt.canvas_to_cell(x, y).unwrap();
+    let start = cell(275, 150);
+    let third_start = cell(275, 170);
+    let end = cell(315, 170);
+    let margin = cell(145, 150);
+    let gap = cell(455, 10);
+    let desk = cell(25, 170);
+    let header = cell(365, 50);
+    click(&mut app, start.0, start.1);
     let second = (app.focus(), app.caret());
     assert_eq!(second.0, Focus::Paragraph(1));
     assert!(second.1 > 0, "the click put the caret in the text");
-    click(&mut app, 31, 11);
+    click(&mut app, third_start.0, third_start.1);
     let third = (app.focus(), app.caret());
     assert_eq!(third.0, Focus::Paragraph(2));
 
     // The gap above the page, the desk beside it, the header and the left margin.
-    for (column, row) in [(50, 3), (6, 11)] {
+    for (column, row) in [gap, desk] {
         click(&mut app, column, row);
         assert_eq!((app.focus(), app.caret()), third, "click at {column},{row}");
     }
 
     let unchanged = texts(&app);
-    click(&mut app, 40, 5);
+    click(&mut app, header.0, header.1);
     assert_eq!((app.focus(), app.caret()), third);
     assert_eq!(app.editing_story, None);
-    click(&mut app, 18, 10);
+    click(&mut app, margin.0, margin.1);
     assert_eq!((app.focus(), app.caret()), (Focus::Paragraph(1), 0));
     assert_eq!(texts(&app), unchanged);
     // A drag from the second paragraph into the third selects across them.
-    click(&mut app, 35, 11);
+    click(&mut app, end.0, end.1);
     assert_eq!(app.focus(), Focus::Paragraph(2));
     let end_offset = app.caret();
     let before = texts(&app);
     assert!(second.1 > 0 && second.1 < before[1].len());
     assert!(end_offset > 0 && end_offset < before[2].len());
     let expected = format!("{}x{}", &before[1][..second.1], &before[2][end_offset..]);
-    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 31, 10);
-    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 35, 11);
-    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 35, 11);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        start.0,
+        start.1,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        end.0,
+        end.1,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        end.0,
+        end.1,
+    );
     press(&mut app, KeyCode::Char('x'), NONE);
     let joined = texts(&app);
     assert_eq!(joined.len(), 3, "{joined:?}");
@@ -490,13 +511,25 @@ fn page_setup_headers_and_notes_are_set_undone_redone_and_saved() {
 
     press(&mut app, KeyCode::Char('N'), ALT | SHIFT);
     assert_eq!(app.panel, Some(Panel::Notes));
-    assert!(frame(&mut app).contains("[fn1] 한"));
+    assert!(!frame(&mut app).is_empty());
+    assert!(app
+        .chrome_summary()
+        .drawer
+        .visible_items
+        .iter()
+        .any(|s| s.contains("[fn1] 한")));
     click_button(&mut app, "[+En]");
     app.paste("At the end");
     press(&mut app, KeyCode::Enter, CTRL);
     assert_eq!(app.status, "Endnote added");
     assert_eq!(app.docx().notes().len(), 2);
-    assert!(frame(&mut app).contains("[en1] At the end"));
+    assert!(!frame(&mut app).is_empty());
+    assert!(app
+        .chrome_summary()
+        .drawer
+        .visible_items
+        .iter()
+        .any(|s| s.contains("[en1] At the end")));
 
     // The second row of the list is the endnote: edit it, then delete it.
     app.chrome();

@@ -59,10 +59,10 @@ pub struct PaperPalette {
 
 impl PaperPalette {
     pub const LIGHT: Self = Self {
-        desk: [0xE2, 0xE8, 0xF0, 0xFF],
+        desk: super::pixel_ui::StudioPalette::LIGHT.desk_bg,
         shadow: [0xCB, 0xD5, 0xE1, 0xFF],
-        paper: [0xFF, 0xFF, 0xFF, 0xFF],
-        border: [0x94, 0xA3, 0xB8, 0xFF],
+        paper: super::pixel_ui::StudioPalette::LIGHT.paper_bg,
+        border: super::pixel_ui::StudioPalette::LIGHT.paper_border,
         header: [0xF8, 0xFA, 0xFC, 0xFF],
         placeholder: [0xF1, 0xF5, 0xF9, 0xFF],
         ink: INK,
@@ -75,10 +75,10 @@ impl PaperPalette {
     };
     /// `Alt+D`: light ink on dark paper.
     pub const DARK: Self = Self {
-        desk: [0x0F, 0x17, 0x2A, 0xFF],
+        desk: super::pixel_ui::StudioPalette::DARK.desk_bg,
         shadow: [0x33, 0x41, 0x55, 0xFF],
-        paper: [0x1E, 0x29, 0x3B, 0xFF],
-        border: [0x47, 0x55, 0x69, 0xFF],
+        paper: super::pixel_ui::StudioPalette::DARK.paper_bg,
+        border: super::pixel_ui::StudioPalette::DARK.paper_border,
         header: [0x33, 0x41, 0x55, 0xFF],
         placeholder: [0x33, 0x41, 0x55, 0xFF],
         ink: Color::rgb(0xE2, 0xE8, 0xF0),
@@ -2062,6 +2062,21 @@ fn paint_pages(
             pal.cursor,
         );
     }
+}
+
+/// Live caret on the composed surface, independent of document rasterization.
+pub(super) fn live_caret(
+    surf: &mut super::pixel_ui::PixelSurface<'_>,
+    view: CanvasProjection,
+    point: [f64; 2],
+    height: f64,
+    dark: bool,
+) {
+    let [x, y] = view.screen(point).map(|v| v.round() as f32);
+    surf.fill_rect(
+        [x, y, 2., (height * view.scale).round().max(1.) as f32],
+        PaperPalette::of(dark).cursor.as_rgba(),
+    );
 }
 
 fn paint_cursor(

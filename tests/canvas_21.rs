@@ -125,9 +125,20 @@ fn hangul_toggles_everywhere_and_composes_in_prompts_and_the_font_picker() {
         (&*bar.query, &*bar.replacement, bar.in_replace),
         ("gks", "글", true)
     );
-    let cells = app.chrome();
-    let text = cells.content.iter().map(|c| c.symbol()).collect::<String>();
-    assert!(text.contains("gks") && text.contains("글"));
+    app.chrome();
+    let find = app.chrome_summary().find.as_ref().unwrap();
+    let (x, y) = find.cursor.unwrap();
+    assert_eq!(y, find.rect.y + 1);
+    assert_eq!(app.find_bar.as_ref().unwrap().editor.cursor, Some((x, y)));
+    assert!(find.rect.contains((x, y).into()));
+    let doc = app
+        .pixels()
+        .region(docx_cli::canvas::pixel_compositor::RegionId::Doc);
+    let pitch = app.vt.px_w as usize * app.vt.cell_h as usize * 4;
+    for row in 0..2 {
+        let band = row * pitch..(row + 1) * pitch;
+        assert!(doc.present_rgba()[band.clone()] != doc.base_rgba[band]);
+    }
     press(&mut app, KeyCode::Esc, NONE);
 
     press(&mut app, KeyCode::F(5), NONE);
@@ -143,15 +154,28 @@ fn hangul_toggles_everywhere_and_composes_in_prompts_and_the_font_picker() {
     assert_eq!(query(&app), "한a");
     press(&mut app, KeyCode::Esc, NONE);
 
-    let cells = app.chrome();
+    app.chrome();
     let r = app
         .hits
         .find_rect(|h| *h == ChromeHit::Status(StatusControl::HangulToggle))
         .unwrap();
-    assert_eq!(cells[(r.x + 1, r.y)].symbol(), "E");
+    assert!(app
+        .chrome_summary()
+        .bars
+        .status
+        .visible_labels
+        .iter()
+        .any(|s| s == "EN"));
     click_cell(&mut app, r.x as usize, r.y);
     assert!(app.hangul_mode);
-    assert_eq!(app.chrome()[(r.x + 1, r.y)].symbol(), "한");
+    app.chrome();
+    assert!(app
+        .chrome_summary()
+        .bars
+        .status
+        .visible_labels
+        .iter()
+        .any(|s| s == "한"));
     click_cell(&mut app, (r.right() - 1) as usize, r.y);
     assert!(!app.hangul_mode);
 
@@ -225,15 +249,18 @@ fn stats_count_body_and_cells_live_in_the_status_bar_and_the_panel() {
         (10, 8)
     );
     assert_eq!(stats.hangul_chars, 3);
-    let cells = app.chrome();
+    app.chrome();
     let stats_hit = app
         .hits
         .find_rect(|h| *h == ChromeHit::Status(StatusControl::Stats))
         .unwrap();
-    let text = (stats_hit.x..stats_hit.right())
-        .map(|x| cells[(x, stats_hit.y)].symbol())
-        .collect::<String>();
-    assert!(text.contains("5 words / 10 chars") || text.contains("5w/10c"));
+    assert!(app
+        .chrome_summary()
+        .bars
+        .status
+        .visible_labels
+        .iter()
+        .any(|s| s == "5 words · 10 chars"));
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("stats.docx");
@@ -245,7 +272,8 @@ fn stats_count_body_and_cells_live_in_the_status_bar_and_the_panel() {
     assert_eq!(app.panel, Some(Panel::Stats));
     let mut frame = Vec::new();
     app.emit_frame(&mut frame).unwrap();
-    let frame = String::from_utf8_lossy(&frame);
+    assert!(!frame.is_empty());
+    let frame = app.chrome_summary().drawer.visible_items.join("\n");
     for line in [
         "Chars (incl. spaces): 10",
         "Chars (no spaces):    8",
