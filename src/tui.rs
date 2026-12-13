@@ -2566,7 +2566,7 @@ pub fn run_interactive_with_protocol(
         let _ = index.record_open(path);
     }
     let mut path = path.map(Path::to_path_buf);
-    // Terminal replies need raw mode and no mouse reports.
+    // Terminal replies need raw mode and no mouse reports (mouse starts off until after probe).
     let guard = TerminalGuard::enter_with_options(TerminalOptions {
         mouse: false,
         focus_change: true,
@@ -2574,7 +2574,6 @@ pub fn run_interactive_with_protocol(
     })?;
     let can_canvas = !force_text_ui && protocol != ImageProtocolPreference::Halfblock;
     let (mut caps, mut tmux) = if can_canvas {
-        guard.set_mouse_capture(false)?;
         probe_terminal_graphics_caps_with_passthrough(protocol)
     } else {
         (detect_graphics_caps(protocol), false)
@@ -2649,7 +2648,10 @@ pub fn run_interactive_with_protocol(
                 if !app.switch_to_canvas {
                     return Ok(());
                 }
-                guard.set_mouse_capture(false)?;
+                let had_mouse = guard.mouse_capture_enabled();
+                if had_mouse {
+                    guard.set_mouse_capture(false)?;
+                }
                 let ready = app.retry_canvas(|| {
                     if caps.protocol.is_pixel() {
                         refresh_cell_pixel_size_with_passthrough(&mut caps, tmux);
@@ -2658,7 +2660,9 @@ pub fn run_interactive_with_protocol(
                     }
                     caps.protocol
                 });
-                guard.set_mouse_capture(true)?;
+                if had_mouse {
+                    guard.set_mouse_capture(true)?;
+                }
                 if ready {
                     break;
                 }
