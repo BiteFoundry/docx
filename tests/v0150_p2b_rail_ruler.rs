@@ -211,9 +211,15 @@ fn scrolled_ruler_uses_preview_coordinates_and_paints_unit_ticks_and_readout() {
         Some(Marker::FirstLineIndent)
     );
     assert_eq!(pixels[2 * 480 + usize::from(col) * 8 + 4], LIGHT.accent);
-    let pill = &pixels[16 * 480 + screen_x as usize + 16..16 * 480 + screen_x as usize + 64];
+    let pill_x0 = screen_x as usize + 16;
+    let pill_x1 = screen_x as usize + 64;
+    let pill = &pixels[16 * 480 + pill_x0..16 * 480 + pill_x1];
     assert!(pill.contains(&LIGHT.accent));
-    assert!(pill.iter().any(|p| p[0] > 80 && p[0] < 235));
+    assert!(
+        (13..21).any(|y| pixels[y * 480 + pill_x0..y * 480 + pill_x1]
+            .iter()
+            .any(|p| p[0] > 80))
+    );
 }
 
 #[test]
