@@ -1207,7 +1207,9 @@ fn copy_para(
             }
         }
     }
-    p.rebuild(fonts);
+    if !breaks {
+        p.rebuild(fonts);
+    }
     p
 }
 
@@ -1220,6 +1222,7 @@ fn shape_para(
     width: i32,
     floating: &[usize],
     section: Option<&SectionSetup>,
+    mut prefix: Option<(&mut PaginatedPara, usize)>,
 ) -> PaginatedPara {
     let mut p = copy_para(fonts, src, markup, true);
     if let Some(sec) = section {
@@ -1230,6 +1233,39 @@ fn shape_para(
         nth += 1;
         !floating.contains(&(nth - 1))
     });
+    if let Some((old, i)) = prefix.as_mut() {
+        let b = &mut old.buffer;
+        let at = old.lines[*i].byte_start;
+        let cut = cursor_at(b, at);
+        if cut.index > 0 {
+            let keep = *i - b.layout_runs().take_while(|r| r.line_i < cut.line).count();
+            let mut line = b.lines.remove(cut.line);
+            let (size, w, wrap) = (b.metrics().font_size, b.size().0, b.wrap());
+            let (ell, mono, tab) = (b.ellipsize(), b.monospace_width(), b.tab_width());
+            let tail = super::layout::preserve_split_prefix_justify(&mut line, keep, |l| {
+                l.layout(fonts, size, w, wrap, ell, mono, tab, b.hinting());
+            })
+            .unwrap();
+            b.lines.splice(cut.line..cut.line, [line, tail]);
+        }
+        let rest = b.lines.split_off(cut.line + usize::from(cut.index > 0));
+        let indent = p.indent.get_or_insert_default();
+        (indent.first_line_twips, indent.hanging_twips) = (Some(0), None);
+        if p.runs.iter().any(|r| r.text.contains('\t')) && p.revision_segments.is_empty() {
+            p.runs = p.runs_in(at, old.text.len());
+            p.rebuild(fonts);
+        } else {
+            p.revision_segments.clear();
+            p.runs.retain(|r| !r.text.contains('\t'));
+            p.editor.with_buffer_mut(|buf| {
+                buf.set_metrics(b.metrics());
+                buf.lines = rest;
+                buf.set_size(None, None);
+            });
+        }
+    } else {
+        p.rebuild(fonts);
+    }
     p.layout(fonts, 0, 0, width);
     p.project(fonts, markup);
     let mut offsets = offsets(&p);
@@ -1238,13 +1274,18 @@ fn shape_para(
     }
     let old_height = p.text_height();
     let projected = p.markup.is_some();
-    let buffer = take_buffer(&mut p);
-    let text = buffer_text(&buffer);
+    let mut buffer = take_buffer(&mut p);
     let mut visual_lines = if projected {
         compute_visual_lines(&buffer, fonts, p.spacing.as_ref(), p.grid_pitch_twips)
     } else {
         p.visual_lines
     };
+    if let Some((old, i)) = prefix {
+        buffer.lines.splice(..0, old.buffer.lines.drain(..));
+        visual_lines.splice(..0, old.visual_lines.drain(..i));
+        offsets = std::mem::take(&mut old.offsets);
+    }
+    let text = buffer_text(&buffer);
     // Keep LF indices for editing. Only runs between page anchors and the
     // outer edges of the paragraph are synthetic.
     let split = section.is_some_and(|s| s.split_pg_break_and_para_mark);
@@ -1318,7 +1359,7 @@ impl PageLayout {
         if found != 1 {
             return false;
         }
-        let fresh = shape_para(fonts, markup, src, old.shaped_width_px, &[], None);
+        let fresh = shape_para(fonts, markup, src, old.shaped_width_px, &[], None, None);
         if fresh.total_h_px != old.total_h_px
             || fresh.text_h_px != old.text_h_px
             || fresh.left_indent_px != old.left_indent_px
@@ -1902,15 +1943,26 @@ pub(super) fn story_para(
     width: i32,
 ) -> ResolvedStoryPara {
     let mut p = ParaBlock::new(fonts, BlockId(0), runs, align, None, width as f32);
+    resolve_story_para(fonts, &mut p, width)
+}
+
+fn resolve_story_para(fonts: &mut FontSystem, p: &mut ParaBlock, width: i32) -> ResolvedStoryPara {
     p.layout(fonts, 0, 0, width);
+    p.layout_cell_images();
+    let first = p.first_line_offset() + p.x_left;
+    let mut buffer = take_buffer(p);
+    buffer.lines[0].set_metadata(first as usize);
+    for image in &mut p.images {
+        image.rect.0 += p.x_left;
+    }
     ResolvedStoryPara {
-        align,
+        align: p.align,
         runs: std::mem::take(&mut p.runs),
         visual_lines: std::mem::take(&mut p.visual_lines),
-        buffer: take_buffer(&mut p),
+        buffer,
         y_offset_px: 0,
         height_px: p.height,
-        images: Vec::new(),
+        images: std::mem::take(&mut p.images),
     }
 }
 
@@ -1967,6 +2019,38 @@ fn story_content(
     (runs, images)
 }
 
+fn story_block_para(
+    fonts: &mut FontSystem,
+    p: &ParagraphData,
+    field: &dyn Fn(PageFieldKind) -> String,
+    (docx, cache): (&DocxDocument, &mut ImageCache),
+) -> ParaBlock {
+    let (runs, images) = story_content(p, Vec::new(), field, &mut Some((docx, cache)));
+    let mut para = ParaBlock::new(fonts, BlockId(0), runs, p.align, None, 100.);
+    para.indent.clone_from(&p.indent);
+    para.spacing.clone_from(&p.spacing);
+    para.tabs.clone_from(&p.tabs);
+    para.tab_px = docx.default_tab_stop_twips() as f32 / 15.;
+    para.borders.clone_from(&p.borders);
+    para.shading.clone_from(&p.shading);
+    para.style_id.clone_from(&p.style);
+    para.contextual_spacing = p.contextual_spacing;
+    (para.before_lines, para.after_lines) = (p.before_lines, p.after_lines);
+    para.look = StyleLook::File;
+    para.list = p.list.as_ref().map(Into::into);
+    para.images = images;
+    if let Some(m) = p.para_mark_style.as_ref().filter(|_| para.runs.is_empty()) {
+        let style = &mut para.empty_style;
+        style.font.clone_from(&m.font);
+        style.east_asia_font.clone_from(&m.east_asia_font);
+        style.font_size_half_pt = m.size_half_pt;
+        (style.bold, style.italic) = (m.bold, m.italic);
+        style.color.clone_from(&m.color);
+        para.rebuild(fonts);
+    }
+    para
+}
+
 /// The block that draws table `data` of a header or footer, the tables nested in it too:
 /// what the file gives its rows and cells, with the page fields of every cell paragraph as the
 /// text `field` gives them and its inline images read from the part of the story.
@@ -1974,38 +2058,31 @@ fn build_story_table(
     fonts: &mut FontSystem,
     docx: &DocxDocument,
     cache: &mut ImageCache,
+    story: &HeaderFooterRef,
     data: &TableData,
     field: &dyn Fn(PageFieldKind) -> String,
 ) -> TableBlock {
+    let formats = &story.table_formats;
+    let format = formats.get(&data.path).cloned().unwrap_or_default();
     let mut rows = Vec::with_capacity(data.rows.len());
     let mut cols = data.grid_cols_dxa.len();
-    for row in &data.rows {
+    for (r, row) in data.rows.iter().enumerate() {
+        let row_format = format.rows.get(r);
         let mut cells = Vec::with_capacity(row.cells.len());
         let mut span = usize::from(row.grid_before);
-        for cell in &row.cells {
+        for (c, cell) in row.cells.iter().enumerate() {
             span += usize::from(cell.grid_span.max(1));
             let (mut paras, mut nested_tables, mut order) = (Vec::new(), Vec::new(), Vec::new());
             for block in &cell.blocks {
                 match block {
                     BodyBlock::Paragraph(p) => {
-                        let mut media = Some((docx, &mut *cache));
-                        let (runs, images) = story_content(p, Vec::new(), field, &mut media);
-                        let mut para =
-                            ParaBlock::new(fonts, BlockId(0), runs, p.align, None, 100.0);
-                        para.indent.clone_from(&p.indent);
-                        para.spacing.clone_from(&p.spacing);
-                        para.tabs.clone_from(&p.tabs);
-                        para.borders.clone_from(&p.borders);
-                        para.shading.clone_from(&p.shading);
-                        para.look = StyleLook::File;
-                        para.list = p.list.as_ref().map(Into::into);
-                        para.images = images;
+                        let para = story_block_para(fonts, p, field, (docx, cache));
                         order.push(CellChild::Para(paras.len()));
                         paras.push(para);
                     }
                     BodyBlock::Table(t) => {
                         order.push(CellChild::Table(nested_tables.len()));
-                        nested_tables.push(build_story_table(fonts, docx, cache, t, field));
+                        nested_tables.push(build_story_table(fonts, docx, cache, story, t, field));
                     }
                 }
             }
@@ -2020,8 +2097,9 @@ fn build_story_table(
                     100.0,
                 ));
             }
+            let format = row_format.and_then(|f| f.cells.get(c)).cloned();
             cells.push(TableCellBlock {
-                format: Default::default(),
+                format: format.unwrap_or_default(),
                 id: BlockId(0),
                 grid_span: cell.grid_span,
                 v_merge: cell.v_merge,
@@ -2038,7 +2116,7 @@ fn build_story_table(
         rows.push(TableRowBlock {
             id: BlockId(0),
             inserted: false,
-            height: None,
+            height: row_format.and_then(|f| f.height),
             grid_before: row.grid_before,
             tbl_header: row.tbl_header,
             cant_split: row.cant_split,
@@ -2047,7 +2125,7 @@ fn build_story_table(
         });
     }
     TableBlock {
-        format: Default::default(),
+        format: format.into(),
         id: BlockId(0),
         orig_path: None,
         grid_cols_dxa: data.grid_cols_dxa.clone(),
@@ -2070,27 +2148,30 @@ fn build_story_table(
 /// shaped `width` px wide and stacked.
 fn story_blocks(
     fonts: &mut FontSystem,
-    blocks: &[BodyBlock],
+    story: &HeaderFooterRef,
+    sec: &SectionSetup,
     width: i32,
     field: &dyn Fn(PageFieldKind) -> String,
     (docx, cache): (&DocxDocument, &mut ImageCache),
 ) -> Vec<StoryBlock> {
-    let (mut out, mut y) = (Vec::new(), 0);
-    for block in blocks {
+    let (mut out, mut y, mut prev) = (Vec::new(), 0., None);
+    for block in &story.blocks {
         match block {
-            BodyBlock::Paragraph(_) => {
-                let (one, media) = (std::slice::from_ref(block), Some((docx, &mut *cache)));
-                for mut para in story(fonts, one, width, field, None, media) {
-                    para.y_offset_px = y;
-                    y += para.height_px;
-                    out.push(StoryBlock::Paragraph(para));
-                }
+            BodyBlock::Paragraph(p) => {
+                let mut src = story_block_para(fonts, p, field, (docx, cache));
+                let mut para = resolve_story_para(fonts, &mut src, width);
+                y += Flow::paragraph_gap(sec, prev.as_ref(), Some(&src));
+                para.y_offset_px = q(y);
+                y += f64::from(para.height_px);
+                prev = Some(src);
+                out.push(StoryBlock::Paragraph(para));
             }
             BodyBlock::Table(data) => {
-                let source = build_story_table(fonts, docx, cache, data, field);
+                y += Flow::paragraph_gap(sec, prev.take().as_ref(), None);
+                let source = build_story_table(fonts, docx, cache, story, data, field);
                 let shaped = shape_table(fonts, &source, width, MarkupView::NoMarkup, &[]);
-                let y_offset_px = y;
-                y += shaped.total_h_px;
+                let y_offset_px = q(y);
+                y += f64::from(shaped.total_h_px);
                 out.push(StoryBlock::Table {
                     y_offset_px,
                     shaped,
@@ -2099,15 +2180,25 @@ fn story_blocks(
             }
         }
     }
+    if let Some(StoryBlock::Paragraph(last)) = out.last_mut() {
+        if story.blocks.len() == 1 && last.runs.is_empty() && last.images.is_empty() {
+            return Vec::new();
+        }
+        last.height_px += q(y + Flow::paragraph_gap(sec, prev.as_ref(), None)) - q(y);
+    }
     out
 }
 
 fn story_blocks_height(blocks: &[StoryBlock]) -> i32 {
-    let height = |block: &StoryBlock| match block {
-        StoryBlock::Paragraph(para) => para.height_px,
-        StoryBlock::Table { shaped, .. } => shaped.total_h_px,
+    let bottom = |block: &StoryBlock| match block {
+        StoryBlock::Paragraph(para) => para.y_offset_px + para.height_px,
+        StoryBlock::Table {
+            y_offset_px,
+            shaped,
+            ..
+        } => y_offset_px + shaped.total_h_px,
     };
-    blocks.iter().map(height).sum()
+    blocks.iter().map(bottom).max().unwrap_or(0)
 }
 
 /// The paragraphs of a header, footer or note shaped `width` px wide and stacked. `field` gives
@@ -2366,7 +2457,7 @@ fn sheet_stories(
     };
     let mut shape = |found: Option<&HeaderFooterRef>| {
         let media = (docx, &mut *images);
-        found.map(|found| story_blocks(fonts, &found.blocks, g.content_w, &field, media))
+        found.map(|found| story_blocks(fonts, found, sec, g.content_w, &field, media))
     };
     let (header, footer) = (shape(header), shape(footer));
     let (head_h, foot_h) = (
@@ -2603,8 +2694,6 @@ struct Flow<'a> {
     sec_from: usize,
     /// What the floating drawings of the last page keep text out of.
     excl: Vec<Excl>,
-    /// Targets of the floating drawings that are on a page.
-    placed: Vec<String>,
     images: &'a mut ImageCache,
     /// The page counts an earlier run of the flow ended with; without them a header or footer
     /// is measured with the pages there are so far.
@@ -2972,6 +3061,7 @@ impl Flow<'_> {
             width,
             floating,
             Some(&self.secs[self.sec]),
+            None,
         )
     }
 
@@ -3145,9 +3235,11 @@ impl Flow<'_> {
     }
 
     fn gap(&self, prev: Option<&ParaBlock>, cur: Option<&ParaBlock>) -> f64 {
-        let pitch = |p: &ParaBlock| {
-            active_grid_pitch(self.secs[self.sec].doc_grid.as_ref(), p.snap_to_grid)
-        };
+        Self::paragraph_gap(&self.secs[self.sec], prev, cur)
+    }
+
+    fn paragraph_gap(sec: &SectionSetup, prev: Option<&ParaBlock>, cur: Option<&ParaBlock>) -> f64 {
+        let pitch = |p: &ParaBlock| active_grid_pitch(sec.doc_grid.as_ref(), p.snap_to_grid);
         let after = prev.map_or(0., |p| {
             lines_or_twips_px(
                 p.after_lines,
@@ -3237,6 +3329,29 @@ impl Flow<'_> {
             .find(|need| *need <= page)
     }
 
+    fn line_room(&self, h: f64) -> (i32, i32, f64) {
+        let (left, width) = self.cols[self.col];
+        let mut y = self.y;
+        for e in &self.excl {
+            if e.y0 >= q(y + h) || q(y) >= e.y1 || e.x0 >= left + width || left >= e.x1 {
+                continue;
+            }
+            let (l, r) = (e.x0 - left, left + width - e.x1);
+            let right = match e.side {
+                Some(WrapSide::Left) => false,
+                Some(WrapSide::Right) => true,
+                _ => r > l,
+            };
+            let (x, w) = if right { (e.x1, r) } else { (left, l) };
+            if e.side.is_none() || w < MIN_WRAP_W_PX {
+                y = f64::from(e.y1);
+                continue;
+            }
+            return (x, w, y);
+        }
+        (left, width, y)
+    }
+
     fn paragraph(&mut self, idx: usize, src: &ParaBlock) {
         let docx = self.docx;
         let path = src.orig_path.as_deref();
@@ -3289,37 +3404,15 @@ impl Flow<'_> {
             let g = self.sheet_geom();
             let (float, excl) = page_float(self.fonts, docx, a, (idx, &src.images), &g, at.0, at.1);
             self.excl.extend(excl);
-            self.placed.push(a.target.clone());
             self.page().floats.push(float);
         }
-        // Beside a drawing that text flows around, the paragraph takes the side the drawing
-        // leaves it; with no room there it starts below the drawing.
-        let (top, bottom) = (q(self.y), q(self.y) + para.total_h_px);
-        let beside = |e: &&Excl| {
-            e.side.is_some()
-                && (e.y0 < bottom && top < e.y1)
-                && (e.x0 < left + width && left < e.x1)
-        };
-        if let Some(e) = self.excl.iter().find(beside).copied() {
-            let (l, r) = ((e.x0 - left).max(0), (left + width - e.x1).max(0));
-            let right = match e.side {
-                Some(WrapSide::Left) => false,
-                Some(WrapSide::Right) => true,
-                _ => r > l,
-            };
-            let (x, w) = if right { (e.x1, r) } else { (left, l) };
-            if w >= MIN_WRAP_W_PX {
-                (left, width) = (x, w);
-                para = self.shape(src, width, &floating);
-            } else {
-                self.y = self.y.max(f64::from(e.y1));
-            }
-        }
-        let units = para_units(&para);
-        let (lines, indent) = (para.lines.len(), para.left_indent_px);
+        let mut units = para_units(&para);
+        let mut lines = para.lines.len();
         // Pushes units `from.0..to`, whose first is at sheet height `from.1`, as one slice of
         // the column whose left edge is `left`.
-        let close = |flow: &mut Self, from: (usize, f64), to: usize, left: i32| {
+        type Band<'a> = (i32, &'a PaginatedPara, &'a [(i32, f64)]);
+        let close = |flow: &mut Self, from: (usize, f64), to: usize, (left, p, units): Band| {
+            let (lines, indent, width) = (p.lines.len(), p.left_indent_px, p.shaped_width_px);
             if to == from.0 || flow.y == from.1 {
                 return;
             }
@@ -3343,16 +3436,13 @@ impl Flow<'_> {
             });
         };
         let mut open = (0, self.y);
-        for (i, &(_, h)) in units.iter().enumerate() {
+        let (mut i, mut attempted) = (0, None);
+        while i < units.len() {
+            let h = units[i].1;
+            let first = attempted.replace(i) != Some(i) && i > 0;
             let line = para.lines.get(i);
-            let on_line = |a: &&super::layout::InlineAnchor| {
-                let at = extra.shown(a.byte_offset);
-                line.is_some_and(|l| l.byte_start <= at && (at < l.byte_end || i + 1 == lines))
-            };
-            let refs = src.inline_anchors.iter().filter(on_line).map(|a| &a.kind);
-            let notes = self.pending(refs);
-            if i > 0 && line.is_some_and(|l| col_breaks.contains(&l.byte_start)) {
-                close(self, open, i, left);
+            if first && line.is_some_and(|l| col_breaks.contains(&l.byte_start)) {
+                close(self, open, i, (left, &para, &units));
                 self.advance();
                 self.col_break = self.col > 0;
                 left = self.cols[self.col].0;
@@ -3360,8 +3450,8 @@ impl Flow<'_> {
             }
             // A trailing anchor waits for the next block. A second anchor
             // or a real paragraph mark is already content on the next page.
-            if i > 0 && line.is_some_and(|l| breaks.binary_search(&l.byte_start).is_ok()) {
-                close(self, open, i, left);
+            if first && line.is_some_and(|l| breaks.binary_search(&l.byte_start).is_ok()) {
+                close(self, open, i, (left, &para, &units));
                 self.pending_break = h == 0. && i + 1 == units.len();
                 if !self.pending_break {
                     self.new_page();
@@ -3370,35 +3460,54 @@ impl Flow<'_> {
                 open = (i, self.y);
             }
             if h == 0. && line.is_some() {
-                open = (i + 1, self.y);
+                i += 1;
+                open = (i, self.y);
                 continue;
             }
-            while let Some(below) = self.band_end(h) {
-                close(self, open, i, left);
-                self.y = f64::from(below);
+            let room = self.line_room(h);
+            if room != (left, width, self.y) {
+                close(self, open, i, (left, &para, &units));
+                (left, width, self.y) = room;
                 open = (i, self.y);
+                if i < lines && width != para.shaped_width_px {
+                    let prefix = (i > 0).then_some((&mut para, i));
+                    let sec = Some(&self.secs[self.sec]);
+                    para = shape_para(self.fonts, self.markup, src, width, &floating, sec, prefix);
+                    units = para_units(&para);
+                    lines = para.lines.len();
+                }
             }
+            let line = para.lines.get(i);
+            let h = units[i].1;
+            let on_line = |a: &&super::layout::InlineAnchor| {
+                let at = extra.shown(a.byte_offset);
+                line.is_some_and(|l| l.byte_start <= at && (at < l.byte_end || i + 1 == lines))
+            };
+            let refs = src.inline_anchors.iter().filter(on_line).map(|a| &a.kind);
+            let notes = self.pending(refs);
             // Widow control: the line before the last goes on with it when the last does not
             // fit, while a line of the paragraph stays behind.
-            let mut widow = src.flow.widow_control
+            let widow = src.flow.widow_control
                 && (breaks.is_empty() && col_breaks.is_empty())
                 && (i + 2 == lines && i > open.0)
                 && h + units[i + 1].1 + f64::from(self.notes_need(&notes)) > self.avail();
-            while widow
+            if widow
                 || (h + f64::from(self.notes_need(&notes)) > self.avail()
                     && !(self.fresh() && open.0 == i))
             {
-                close(self, open, i, left);
+                close(self, open, i, (left, &para, &units));
                 self.advance();
                 left = self.cols[self.col].0;
                 open = (i, self.y);
-                widow = false;
+                continue;
             }
+            i += 1;
             self.y += h;
             self.place_notes(notes);
         }
         // The equations of the paragraph go below its text, each on a line of its own; one alone
         // in a paragraph with no text takes the line of the paragraph.
+        let indent = para.left_indent_px;
         let equations = docx.equations().iter();
         let equations = equations.filter(|e| Some(e.para_path.as_str()) == path);
         let size = para.buffer.metrics().font_size;
@@ -3413,7 +3522,7 @@ impl Flow<'_> {
             if on_line {
                 self.y -= line_h;
             } else if f64::from(h) > self.avail() && !self.fresh() {
-                close(self, open, units.len(), left);
+                close(self, open, units.len(), (left, &para, &units));
                 self.advance();
                 left = self.cols[self.col].0;
                 (open, floor) = ((units.len(), self.y), self.y);
@@ -3443,13 +3552,26 @@ impl Flow<'_> {
         // Below them, a summary card for each chart of the paragraph.
         let charts = docx.charts().iter();
         for chart in charts.filter(|c| Some(c.para_path.as_str()) == path) {
-            let px = |emu: i64| (emu / EMU_PER_PX as i64) as i32;
-            let w = chart
-                .width_emu
-                .map_or(width, |emu| px(emu).min(width).max(24));
-            let (paras, h) = card_paras(self.fonts, &chart_lines(chart), w, true);
+            let px = |emu: i64| emu as f64 / EMU_PER_PX as f64;
+            let natural = chart.width_emu.map_or(f64::from(width), px).max(1.);
+            let scale = (f64::from(width) / natural).min(1.);
+            let w = q(natural * scale);
+            let (mut paras, card_h) = card_paras(self.fonts, &chart_lines(chart), w, true);
+            let h = chart.height_emu.map_or(card_h, |v| q(px(v) * scale).max(1));
+            let (mut size, mut used) = (super::layout::DEFAULT_HALF_PT, card_h);
+            while used > h && size > 1 {
+                size -= 1;
+                used = 2 * FLOAT_PAD_PX;
+                for p in &mut paras {
+                    let mut runs = std::mem::take(&mut p.runs);
+                    runs[0].font_size_half_pt = Some(size);
+                    *p = story_para(self.fonts, runs, p.align, w - 2 * FLOAT_PAD_PX);
+                    p.y_offset_px = used - 2 * FLOAT_PAD_PX;
+                    used += p.height_px;
+                }
+            }
             if f64::from(h) > self.avail() && !self.fresh() {
-                close(self, open, units.len(), left);
+                close(self, open, units.len(), (left, &para, &units));
                 self.advance();
                 left = self.cols[self.col].0;
                 open = (units.len(), self.y);
@@ -3468,9 +3590,9 @@ impl Flow<'_> {
                 rect_px,
                 paras,
             });
-            self.y += f64::from(h + FLOAT_PAD_PX);
+            self.y += f64::from(h);
         }
-        close(self, open, units.len(), left);
+        close(self, open, units.len(), (left, &para, &units));
         self.out.paras.insert(idx, para);
     }
 
@@ -3703,38 +3825,6 @@ impl Flow<'_> {
             }
         }
         self.endnotes();
-        // A drawing anchored to no body paragraph, as in a table cell, lies on the first page.
-        let first = Geom::of(&self.secs[self.out.pages[0].section_index]);
-        let column = (first.left, first.content_w);
-        for a in self.docx.floating_anchors() {
-            if !self.placed.contains(&a.target) {
-                fn host<'a>(t: &'a TableBlock, path: &str) -> Option<&'a ParaBlock> {
-                    for cell in t.rows.iter().flat_map(|r| &r.cells) {
-                        if let Some(p) = cell
-                            .paras
-                            .iter()
-                            .find(|p| p.orig_path.as_deref() == Some(path))
-                        {
-                            return Some(p);
-                        }
-                        if let Some(p) = cell.nested_tables.iter().find_map(|n| host(n, path)) {
-                            return Some(p);
-                        }
-                    }
-                    None
-                }
-                let Some(source) = self.blocks.iter().enumerate().find_map(|(idx, b)| {
-                    let CanvasBlock::Table(t) = b else {
-                        return None;
-                    };
-                    host(t, &a.anchor_path).map(|p| (idx, p.images.as_slice()))
-                }) else {
-                    continue;
-                };
-                let float = page_float(self.fonts, self.docx, a, source, &first, column, first.top);
-                self.out.pages[0].floats.push(float.0);
-            }
-        }
         let Self {
             fonts,
             docx,
@@ -3765,6 +3855,48 @@ impl Flow<'_> {
             (page.header, page.footer) = (header, footer);
         }
         out.decorate(secs, self.blocks);
+        // Balancing and vertical alignment may both move the host row.
+        let mut placed = std::collections::HashSet::new();
+        let anchors = docx.floating_anchors();
+        for page in out.pages.iter_mut().filter(|_| !anchors.is_empty()) {
+            for section in &page.sections {
+                let mut g = Geom::of(&secs[section.index]);
+                (g.top, g.content_h) = (page.content_rect_px.1, page.content_rect_px.3.into());
+                for s in &page.slices[section.slices.clone()] {
+                    let (i, rows) = match &s.kind {
+                        PageSliceKind::Table {
+                            block_idx, rows, ..
+                        } => (*block_idx, rows),
+                        _ => continue,
+                    };
+                    let CanvasBlock::Table(src) = &self.blocks[i] else {
+                        continue;
+                    };
+                    let t = &out.tables[&i];
+                    let col = section.columns.iter().find(|c| c.0 == s.x_px).unwrap();
+                    let row = &rows[0];
+                    let y = s.y_px + row.slice_y_offset;
+                    let origin = (s.x_px, y - t.row_ys[row.row_idx] - row.clip_y_start);
+                    let band = y..s.y_px + s.h_px;
+                    t.visit_band(src, origin, band, &mut |p, para, _, y, clip| {
+                        let path = p.orig_path.as_deref();
+                        let here = |a: &&FloatingAnchor| Some(a.anchor_path.as_str()) == path;
+                        let mut lines = para.lines(para.y_offset_px - y);
+                        let visible = |&(a, b): &(i32, i32)| a < clip.end && b > clip.start;
+                        let Some((y, _)) = lines.find(visible) else {
+                            return;
+                        };
+                        for a in anchors.iter().filter(here) {
+                            if placed.insert((&a.anchor_path, a.drawing_index)) {
+                                let host = (i, p.images.as_slice());
+                                let (float, _) = page_float(fonts, docx, a, host, &g, *col, y);
+                                page.floats.push(float);
+                            }
+                        }
+                    });
+                }
+            }
+        }
         let last = out.pages.last();
         out.total_height_px = last.map_or(0, |p| p.sheet_y_px + p.height_px);
         out.max_page_w_px = out.pages.iter().map(|p| p.width_px).max().unwrap_or(0);
@@ -3832,7 +3964,6 @@ fn flow_pages(
         col_break: false,
         sec_from: 0,
         excl: Vec::new(),
-        placed: Vec::new(),
         images,
         totals,
     };
