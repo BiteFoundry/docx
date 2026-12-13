@@ -162,9 +162,19 @@ pub struct CanvasProjection {
 
 impl CanvasProjection {
     const PAD: f64 = 16.;
+    pub fn density(cell: (u16, u16)) -> f64 {
+        (f64::from(cell.0) / 10.0)
+            .min(f64::from(cell.1) / 20.0)
+            .max(1.0)
+    }
+    pub fn manual_scale(pct: u16, cell: (u16, u16)) -> f64 {
+        Self::density(cell) * f64::from(pct.clamp(50, 200)) / 100.0
+    }
     pub fn new(viewport_px: [f64; 2], doc_size: [f64; 2], scale: f64, scroll: [f64; 2]) -> Self {
         let origin = [
-            Self::PAD.max((viewport_px[0] - scale * doc_size[0]) / 2.),
+            ((viewport_px[0] - scale * doc_size[0]) / 2.0)
+                .max(Self::PAD)
+                .round(),
             Self::PAD,
         ];
         let limit = std::array::from_fn(|i| {
@@ -182,6 +192,14 @@ impl CanvasProjection {
     }
     pub fn screen(&self, doc: [f64; 2]) -> [f64; 2] {
         std::array::from_fn(|i| self.origin[i] + self.scale * doc[i] - self.scroll[i])
+    }
+    /// Round shared edges so adjacent rectangles meet at the same pixel.
+    pub fn project_rect(&self, rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let (x, y, w, h) = rect;
+        let [x, y, w, h] = [x, y, w, h].map(f64::from);
+        let [x0, y0] = self.screen([x, y]).map(|v| v.round() as i32);
+        let [x1, y1] = self.screen([x + w, y + h]).map(|v| v.round() as i32);
+        (x0, y0, x1 - x0, y1 - y0)
     }
     pub fn doc(&self, screen: [f64; 2]) -> [f64; 2] {
         std::array::from_fn(|i| (screen[i] + self.scroll[i] - self.origin[i]) / self.scale)
@@ -605,4 +623,51 @@ pub enum ChromeHit {
     PopoverItem(usize),
     MiniBar(RibbonCommand),
     FindControl(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CanvasProjection;
+
+    #[test]
+    fn density_uses_the_smaller_cell_ratio_with_a_floor_of_one() {
+        for cell in [(8, 16), (9, 19), (10, 20)] {
+            assert_eq!(CanvasProjection::density(cell), 1.0);
+        }
+        for cell in [(15, 30), (15, 40), (20, 30)] {
+            assert_eq!(CanvasProjection::density(cell), 1.5);
+        }
+    }
+
+    #[test]
+    fn manual_scale_clamps_the_percentage_before_applying_density() {
+        for (pct, expected) in [(25, 0.75), (100, 1.5), (125, 1.875), (250, 3.0)] {
+            assert_eq!(CanvasProjection::manual_scale(pct, (15, 30)), expected);
+        }
+    }
+
+    #[test]
+    fn odd_document_width_centres_on_a_whole_pixel() {
+        let p = CanvasProjection::new([1000., 600.], [795., 900.], 1., [0.; 2]);
+        assert_eq!(p.origin, [103., 16.]);
+    }
+
+    #[test]
+    fn projected_rectangles_share_horizontal_and_vertical_edges() {
+        let p = CanvasProjection::new([400.; 2], [800.; 2], 1.25, [0.25; 2]);
+        let (x, y, w, h) = p.project_rect((3, 3, 2, 2));
+        assert_eq!((x, y, w, h), (20, 20, 2, 2));
+        assert_eq!(x + w, p.project_rect((5, 3, 2, 2)).0);
+        assert_eq!(y + h, p.project_rect((3, 5, 2, 2)).1);
+    }
+
+    #[test]
+    fn fractional_coordinates_round_trip_at_the_scroll_limit() {
+        let p = CanvasProjection::new([608., 304.], [794., 1123.], 1.25, [2000.; 2]);
+        assert_eq!(p.scroll, [416.5, 1131.75]);
+        let doc = [400.25, 925.5];
+        let screen = [99.8125, 41.125];
+        assert_eq!(p.screen(doc), screen);
+        assert_eq!(p.doc(screen), doc);
+    }
 }
