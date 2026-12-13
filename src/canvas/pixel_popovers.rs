@@ -5,7 +5,7 @@ use super::{
     dialog::Editor,
     picker::{palette_matches, PalettePicker},
     pixel_icons::{draw_icon, IconId},
-    pixel_ui::{cell_pixels, DrawCtx, PixelOverlayRect, PxRect, Rgba},
+    pixel_ui::{cell_pixels, ui_font_px, DrawCtx, PixelOverlayRect, PxRect, Rgba, UiFontRole},
     popover::{
         row, take, Action, FindBar, FontTarget, Popover, PopoverChoice as Pick, PopoverKind,
         PopoverKind::*, SelectionMiniBar, Tile,
@@ -81,9 +81,23 @@ struct Painter<'a, 'b> {
     ctx: &'a mut DrawCtx<'b>,
     origin: Rect,
     cell: Cell,
+    primary: f32,
+    secondary: f32,
 }
 
-impl Painter<'_, '_> {
+impl<'a, 'b> Painter<'a, 'b> {
+    fn new(ctx: &'a mut DrawCtx<'b>, origin: Rect, cell: Cell) -> Self {
+        // DrawCtx adjusts the baseline and clip for tail bands, including input_strip.
+        let px = |role| ui_font_px(cell, role, cell.1.into()) as f32;
+        Self {
+            ctx,
+            origin,
+            cell,
+            primary: px(UiFontRole::Primary),
+            secondary: px(UiFontRole::Secondary),
+        }
+    }
+
     fn px(&self, r: Rect) -> PxRect {
         cell_pixels(r, self.origin, self.cell)
     }
@@ -113,14 +127,14 @@ impl Painter<'_, '_> {
 
     fn text(&mut self, r: Rect, text: &str, color: Rgba) {
         self.ctx
-            .draw_text(text, self.px(r), self.dp(13.), color, Attrs::new());
+            .draw_text(text, self.px(r), self.primary, color, Attrs::new());
     }
 
     fn title(&mut self, r: Rect, text: &str) {
         self.ctx.draw_text(
             text,
             self.px(r),
-            self.dp(12.),
+            self.primary,
             self.ctx.palette.ink_soft,
             Attrs::new().weight(Weight::BOLD),
         );
@@ -128,7 +142,7 @@ impl Painter<'_, '_> {
 
     fn center(&mut self, r: Rect, text: &str, color: Rgba) {
         let [x, y, w, h] = self.px(r);
-        let size = self.dp(12.);
+        let size = self.secondary;
         let dx = ((w - self.ctx.measure_text(text, size, Attrs::new())) / 2.).max(0.);
         self.ctx
             .draw_text(text, [x + dx, y, w - dx, h], size, color, Attrs::new());
@@ -459,7 +473,7 @@ impl Painter<'_, '_> {
                 self.ctx.draw_text(
                     e.group,
                     self.px(group),
-                    self.dp(10.),
+                    self.secondary,
                     p.muted,
                     Attrs::new().weight(Weight::BOLD),
                 );
@@ -546,19 +560,21 @@ impl Painter<'_, '_> {
                 self.ctx.draw_text(
                     &format!("가나다 Aa 09   {name}"),
                     self.px(r),
-                    self.dp(15.),
+                    self.primary,
                     fg,
                     Attrs::new().family(Family::Name(name)),
                 );
             }
             Pick::Style(style) => {
-                let (size, weight) = style.heading_level.map_or((13., Weight::NORMAL), |n| {
-                    (21. - f32::from(n.min(7)), Weight::BOLD)
-                });
+                let weight = if style.heading_level.is_some() {
+                    Weight::BOLD
+                } else {
+                    Weight::NORMAL
+                };
                 self.ctx.draw_text(
                     &t.label,
                     self.px(r),
-                    self.dp(size),
+                    self.primary,
                     fg,
                     Attrs::new().weight(weight),
                 );
@@ -581,7 +597,7 @@ pub fn paint_pixel_popover(
     canvas_hits: &mut HitMap<ChromeHit>,
 ) -> PopoverPaintResult {
     let p = ctx.palette;
-    let mut painter = Painter { ctx, origin, cell };
+    let mut painter = Painter::new(ctx, origin, cell);
     painter.card(rect, 10., p.popover_bg);
     let mut hits = HitMap::new();
     pop.editor.cursor = None;
@@ -642,7 +658,7 @@ pub fn paint_pixel_minibar(
         return rect;
     }
     let p = ctx.palette;
-    let mut painter = Painter { ctx, origin, cell };
+    let mut painter = Painter::new(ctx, origin, cell);
     painter.card(rect, 9., p.popover_bg);
     let mut line = inner(rect);
     for (cmd, id) in [
@@ -697,7 +713,7 @@ pub fn paint_pixel_context_menu(
 ) -> ContextMenuPaintResult {
     let rect = plan_context_menu_rect(area, menu);
     let p = ctx.palette;
-    let mut painter = Painter { ctx, origin, cell };
+    let mut painter = Painter::new(ctx, origin, cell);
     painter.card(rect, 10., p.popover_bg);
     painter.title(inner(row(rect, rect.y)), &menu.title);
     let mut item_hits = menu.item_hit_rects(area);
@@ -744,7 +760,7 @@ pub fn paint_pixel_find_bar(
 ) -> FindBarPaintResult {
     let rect = plan_find_bar_rect(doc, bar);
     let p = ctx.palette;
-    let mut painter = Painter { ctx, origin, cell };
+    let mut painter = Painter::new(ctx, origin, cell);
     painter.card(rect, 10., p.popover_bg);
     bar.editor.cursor = None;
     bar.set_input_rect(false, Rect::ZERO);
@@ -829,11 +845,7 @@ pub fn paint_pixel_command_palette(
     let p = ctx.palette;
     ctx.surf
         .fill_rect(cell_pixels(area, area, cell), [15, 23, 42, 61]);
-    let mut painter = Painter {
-        ctx,
-        origin: area,
-        cell,
-    };
+    let mut painter = Painter::new(ctx, area, cell);
     painter.card(card_rect, 10., p.popover_bg);
     let r = inner(card_rect);
     let mut field = row(r, r.y);
@@ -895,8 +907,47 @@ pub fn paint_pixel_toast(
 ) -> Rect {
     let r = plan_toast_rect(area, message);
     let p = ctx.palette;
-    let mut painter = Painter { ctx, origin, cell };
+    let mut painter = Painter::new(ctx, origin, cell);
     painter.card(r, 18., p.ink);
     painter.center(inner(r), message, p.chrome_bg);
     r
+}
+
+#[test]
+fn card_rows_keep_the_same_font_across_a_sixel_tail() {
+    use super::pixel_ui::{PixelSurface, StudioPalette};
+    use cosmic_text::{FontSystem, SwashCache};
+
+    let mut fonts = FontSystem::new();
+    for (cell, primary, secondary) in [((10, 20), 16., 14.), ((15, 30), 24., 21.)] {
+        let h = i32::from(cell.1);
+        let mut pixels = vec![[0; 4]; 240 * 2 * h as usize];
+        let mut surf = PixelSurface::new(pixels.as_flattened_mut(), 240, 2 * h as u32);
+        surf.set_tail_bands(vec![(0, 120, 2 * h - 4, 2 * h)]);
+        let mut ctx = DrawCtx {
+            surf: &mut surf,
+            palette: &StudioPalette::LIGHT,
+            fonts: &mut fonts,
+            swash: &mut SwashCache::new(),
+        };
+        let mut card = Painter::new(&mut ctx, Rect::ZERO, cell);
+        assert_eq!((card.primary, card.secondary), (primary, secondary));
+        for i in 0..2 {
+            card.text(Rect::new(0, i, 8, 1), "Ag 한", [255; 4]);
+            let height = if i == 0 { h } else { h - 4 };
+            card.ctx.draw_text(
+                "Ag 한",
+                [120., f32::from(i * cell.1), 120., height as f32],
+                primary,
+                [255; 4],
+                Attrs::new(),
+            );
+        }
+        assert!(pixels.iter().any(|c| c[3] != 0));
+        assert!(pixels
+            .as_chunks::<240>()
+            .0
+            .iter()
+            .all(|r| r[..120] == r[120..]));
+    }
 }
