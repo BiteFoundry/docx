@@ -274,7 +274,14 @@ fn table_columns_follow_the_saved_grid_and_a_click_puts_the_caret_in_the_cell() 
     assert_eq!(table.col_xs, [0, text_w / 3]);
     assert_eq!(table.col_ws, [text_w / 3, text_w - text_w / 3]);
     assert_eq!((table.row_ys.as_slice(), table.rows.len()), (&[0][..], 1));
-    assert!(table.row_hs[0] >= 28 && table.height == table.row_hs[0] + 1);
+    let tallest = table.rows[0]
+        .cells
+        .iter()
+        .map(|c| c.paras[0].height)
+        .max()
+        .unwrap();
+    assert_eq!(table.row_hs[0], tallest);
+    assert_eq!(table.height, tallest + 1);
     let (top, second, row_h) = (table.y_top, table.col_xs[1], table.row_hs[0]);
     assert_eq!(cell_text(&app, block, 0, 0), "대표자");
 

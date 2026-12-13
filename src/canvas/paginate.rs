@@ -30,9 +30,9 @@ use super::table::{CellChild, TableBlock, TableCellBlock, TableRowBlock};
 pub const PAGE_GAP_PX: i32 = 24;
 /// Room between the footnote separator rule and the first footnote below it.
 pub const FOOTNOTE_RULE_GAP_PX: i32 = 14;
-pub const CELL_PAD_X_PX: i32 = 8;
-pub const CELL_PAD_Y_PX: i32 = 5;
-pub const CELL_PARA_GAP_PX: i32 = 4;
+pub const CELL_PAD_X_PX: i32 = super::table::CELL_PAD_X;
+pub const CELL_PAD_Y_PX: i32 = super::table::CELL_PAD_Y;
+pub const CELL_PARA_GAP_PX: i32 = super::table::CELL_PARA_GAP;
 /// Room between the edge of a floating text box and its text.
 pub const FLOAT_PAD_PX: i32 = 6;
 /// Room above and below an equation.

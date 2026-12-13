@@ -412,13 +412,14 @@ fn a_cell_stacks_paragraph_nested_table_and_paragraph_in_order_at_each_alignment
         assert_eq!(nested.rows[0].cells[1].paras[0].text(), "in-b");
 
         // One below the other, the nested table as wide as the text of the cell.
-        assert!(above.y_top + above.height <= nested.y_top, "{align}");
-        assert!(nested.y_top + nested.height <= below.y_top, "{align}");
+        assert_eq!(above.y_top + above.height, nested.y_top, "{align}");
+        assert_eq!(nested.y_top + nested.height, below.y_top, "{align}");
         let (x, width) = t.cell_span(0, 0);
-        assert_eq!(nested.col_ws.iter().sum::<i32>(), width - 2 * CELL_PAD_X);
+        assert_eq!(nested.col_ws.iter().sum::<i32>(), width - 230 / 15);
         assert_eq!(nested.rows[0].cells[0].paras[0].x_left, x + 2 * CELL_PAD_X);
         let stack = below.y_top + below.height - above.y_top;
-        assert!(stack >= above.height + nested.height + below.height);
+        assert_eq!(stack, above.height + nested.height + below.height);
+        assert_eq!(CELL_PAD_Y, 0);
         let free = t.row_hs[0] - stack - 2 * CELL_PAD_Y;
         assert!(free > 20, "{free}");
         let down = above.y_top - t.y_top - CELL_PAD_Y;
@@ -428,8 +429,8 @@ fn a_cell_stacks_paragraph_nested_table_and_paragraph_in_order_at_each_alignment
         let shaped = &layout.tables[&0];
         let (top, shaped_nested) = &shaped.nested_tables[0][0][0];
         let paras = &shaped.cells[0][0];
-        assert!(paras[0].y_offset_px + paras[0].height_px <= *top);
-        assert!(top + shaped_nested.total_h_px <= paras[1].y_offset_px);
+        assert_eq!(paras[0].y_offset_px + paras[0].height_px, *top);
+        assert_eq!(top + shaped_nested.total_h_px, paras[1].y_offset_px);
     }
 
     // Alone on its row, the cell is as tall as its three parts.
@@ -439,7 +440,10 @@ fn a_cell_stacks_paragraph_nested_table_and_paragraph_in_order_at_each_alignment
     let (above, below) = (&held.paras[0], &held.paras[1]);
     let stack = below.y_top + below.height - above.y_top;
     assert_eq!(t.row_hs[0], stack + 2 * CELL_PAD_Y);
-    assert!(t.row_hs[0] > held.nested_tables[0].height + above.height + below.height);
+    assert_eq!(
+        t.row_hs[0],
+        held.nested_tables[0].height + above.height + below.height
+    );
 }
 
 // ------------------------------------------------------------------ painters
@@ -584,6 +588,10 @@ fn a_row_never_splits_through_a_nested_line_and_each_line_is_in_the_pdf_once() {
     assert_eq!((from, end), (cut, t.row_hs[0]));
     // Every line of the nested cell is whole in one of the two parts, some in each.
     let (top, shaped) = &t.nested_tables[0][0][0];
+    assert_eq!(*top, 0);
+    let below_para = &t.cells[0][0][0];
+    assert_eq!(below_para.y_offset_px, shaped.total_h_px);
+    assert_eq!(end, shaped.total_h_px + below_para.height_px);
     let boxes: Vec<(i32, i32)> = shaped.cells[0][0][0].lines(-top).collect();
     assert_eq!(boxes.len(), 12);
     let above = boxes.iter().filter(|b| b.1 <= cut).count();

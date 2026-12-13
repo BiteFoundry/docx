@@ -8,14 +8,14 @@ use bitefoundry_docx::{
 use cosmic_text::{Edit, FontSystem};
 
 use super::layout::{
-    join_boxes, twips_to_px, BlockId, CanvasBlock, CanvasDoc, MarkupView, ParaBlock,
+    join_boxes, lines_or_twips_px, para_boundary_gap_px, twips_to_px, BlockId, CanvasBlock,
+    CanvasDoc, MarkupView, ParaBlock,
 };
 
 pub const CELL_PAD_X: i32 = 8;
-pub const CELL_PAD_Y: i32 = 5;
-/// Vertical gap between the paragraphs of one cell.
-pub const CELL_PARA_GAP: i32 = 4;
-const MIN_ROW_H: i32 = 28;
+pub const CELL_PAD_Y: i32 = 0;
+/// Extra gap beyond the paragraphs' own spacing.
+pub const CELL_PARA_GAP: i32 = 0;
 
 /// One thing stacked in a cell: paragraph or nested table, by its index among its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,12 +48,21 @@ impl TableCellBlock {
     pub(crate) fn padding(&self, format: &TableFormat) -> (i32, i32, i32, i32) {
         let own = self.format.margins.unwrap_or_default();
         let table = format.cell_margins.unwrap_or_default();
-        let px = |v: Option<u32>, d| v.map_or(d, |t| twips_to_px(t as i32));
+        let style = self
+            .resolved_style
+            .as_ref()
+            .and_then(|s| s.cell_margins)
+            .unwrap_or_default();
+        let left = own.left.or(table.left).or(style.left).unwrap_or(115);
+        let right = own.right.or(table.right).or(style.right).unwrap_or(115);
+        let x = twips_to_px(left as i32);
+        let vertical = |v: Option<u32>| v.map_or(CELL_PAD_Y, |t| twips_to_px(t as i32));
         (
-            px(own.left.or(table.left), CELL_PAD_X),
-            px(own.top.or(table.top), CELL_PAD_Y),
-            px(own.right.or(table.right), CELL_PAD_X),
-            px(own.bottom.or(table.bottom), CELL_PAD_Y),
+            x,
+            vertical(own.top.or(table.top).or(style.top)),
+            // Round the combined inset once so both 115-twip sides cost 15px in total.
+            twips_to_px((left + right) as i32) - x,
+            vertical(own.bottom.or(table.bottom).or(style.bottom)),
         )
     }
 
@@ -83,11 +92,68 @@ impl TableCellBlock {
             || nested.flat_map(|row| &row.cells).any(Self::has_images)
     }
 
-    /// Height of the paragraphs and nested tables stacked with their gaps.
-    fn content_height(&self) -> i32 {
-        let gaps = CELL_PARA_GAP * ((self.paras.len() + self.nested_tables.len()) as i32 - 1);
-        let tables = self.nested_tables.iter().map(|t| t.height).sum::<i32>();
-        self.paras.iter().map(|p| p.height).sum::<i32>() + tables + gaps
+    /// Place children relative to the content origin, carrying the previous after-space
+    /// until we know whether the next child is a paragraph.
+    fn layout_stack(&mut self) -> i32 {
+        let stack = self.stack();
+        let style = self.resolved_style.as_ref();
+        let spacing = style.and_then(|s| s.spacing.as_ref());
+        let ctx = style.and_then(|s| s.contextual_spacing).unwrap_or(false);
+        let (mut y, mut after, mut prev) = (0.0_f64, 0.0, None::<usize>);
+        for &child in &stack {
+            match child {
+                CellChild::Para(i) => {
+                    let p = &self.paras[i];
+                    let direct = p.spacing.as_ref();
+                    let gap = |twips: Option<u32>, lines, fallback| {
+                        let lines = if twips.is_some() { None } else { lines };
+                        lines_or_twips_px(
+                            lines,
+                            twips.or(fallback).map(|t| t as i32),
+                            p.grid_pitch_twips,
+                        )
+                    };
+                    let before = gap(
+                        direct.and_then(|s| s.before_twips),
+                        style.and_then(|s| s.before_lines),
+                        spacing.and_then(|s| s.before_twips),
+                    );
+                    y += match prev {
+                        Some(j) => para_boundary_gap_px(
+                            after,
+                            ctx,
+                            self.paras[j].style_id.as_deref(),
+                            before,
+                            ctx,
+                            p.style_id.as_deref(),
+                        ),
+                        None => before,
+                    };
+                    after = gap(
+                        direct.and_then(|s| s.after_twips),
+                        style.and_then(|s| s.after_lines),
+                        spacing.and_then(|s| s.after_twips),
+                    );
+                    self.paras[i].y_top = y.round() as i32;
+                    y += f64::from(self.paras[i].height);
+                    prev = Some(i);
+                }
+                CellChild::Table(i) => {
+                    y += after;
+                    let nested = &mut self.nested_tables[i];
+                    nested.shift(0, y.round() as i32);
+                    y += f64::from(nested.height);
+                    after = 0.;
+                    prev = None;
+                }
+            }
+        }
+        let mut paras = self.paras.iter_mut();
+        join_boxes(stack.iter().map(|child| match child {
+            CellChild::Para(_) => paras.next(),
+            CellChild::Table(_) => None,
+        }));
+        (y + after).round() as i32
     }
 }
 
@@ -146,15 +212,9 @@ impl TableRowBlock {
     }
 
     fn minimum(&self) -> i32 {
-        let Some(h) = self.height else {
-            return MIN_ROW_H;
-        };
-        let px = twips_to_px(h.val_twips as i32);
-        match h.rule {
-            RowHeightRule::Auto => MIN_ROW_H,
-            RowHeightRule::AtLeast => MIN_ROW_H.max(px),
-            RowHeightRule::Exact => px,
-        }
+        self.height
+            .filter(|h| h.rule != RowHeightRule::Auto)
+            .map_or(0, |h| twips_to_px(h.val_twips as i32))
     }
 }
 
@@ -247,9 +307,8 @@ impl TableBlock {
     pub fn hit_test(&self, x: i32, y: i32) -> Option<(usize, usize, usize)> {
         let (row, col) = self.cell_at(x, y)?;
         let paras = &self.rows[row].cells[col].paras;
-        let below = |p: &ParaBlock| p.y_top + p.height + CELL_PARA_GAP <= self.y_top + y;
-        let para = paras.iter().take_while(|p| below(p)).count();
-        Some((row, col, para.min(paras.len() - 1)))
+        let next = paras.partition_point(|p| p.y_top <= self.y_top + y);
+        Some((row, col, next.saturating_sub(1)))
     }
 
     /// Moves the table, laid out at the origin, with all it holds by `(dx, dy)`.
@@ -285,6 +344,51 @@ impl TableBlock {
         );
     }
 
+    /// Grid and preferred cell widths in twips, used as weights for the final edges.
+    fn column_widths(&self, table_dxa: f64) -> Vec<f64> {
+        let mut widths: Vec<_> = self.grid_cols_dxa.iter().copied().map(f64::from).collect();
+        widths.resize(self.col_ids.len(), 0.);
+        if !widths.contains(&0.) {
+            return widths;
+        }
+        let mut spans = Vec::new();
+        for row in &self.rows {
+            let mut end = usize::from(row.grid_before);
+            for cell in &row.cells {
+                let start = end;
+                end += usize::from(cell.grid_span.max(1));
+                let width = match cell.format.width {
+                    Some(TableWidth::Dxa(w)) => f64::from(w),
+                    Some(TableWidth::Pct(p)) => table_dxa * f64::from(p) / 5000.,
+                    None => continue,
+                };
+                if end > start + 1 {
+                    spans.push((start..end, width));
+                } else if self.grid_cols_dxa.get(start).copied().unwrap_or(0) == 0 {
+                    widths[start] = widths[start].max(width);
+                }
+            }
+        }
+        let distribute = |cols: &mut [f64], target: f64| {
+            let remaining = target - cols.iter().sum::<f64>();
+            let missing = cols.iter().filter(|&&w| w == 0.).count();
+            if remaining > 0. && missing > 0 {
+                for w in cols.iter_mut().filter(|w| **w == 0.) {
+                    *w = remaining / missing as f64;
+                }
+            }
+        };
+        for (range, width) in spans {
+            distribute(&mut widths[range], width);
+        }
+        if widths.iter().all(|&w| w == 0.) {
+            widths.fill(1.);
+        } else {
+            distribute(&mut widths, table_dxa);
+        }
+        widths
+    }
+
     pub(super) fn layout_with_objects(
         &mut self,
         fonts: &mut FontSystem,
@@ -309,21 +413,17 @@ impl TableBlock {
             Some(ParagraphAlign::Center) => (available - table_w) / 2,
             _ => indent,
         };
-        let table_w = table_w.min(available - left).max(1) as u64;
+        let table_w = f64::from(table_w.min(available - left).max(1));
         let n = self.col_ids.len();
-        // Saved widths that do not describe these columns give way to equal widths.
-        let dxa: Vec<u64> = if self.grid_cols_dxa.len() == n && !self.grid_cols_dxa.contains(&0) {
-            self.grid_cols_dxa.iter().map(|&w| u64::from(w)).collect()
-        } else {
-            vec![1; n]
-        };
-        let total: u64 = dxa.iter().sum::<u64>().max(1);
-        let mut acc = 0;
-        let mut edges = vec![left];
-        edges.extend(dxa.iter().map(|w| {
+        let dxa = self.column_widths(table_w * 15.);
+        let total = dxa.iter().sum::<f64>();
+        let mut acc = 0.;
+        let mut edges = Vec::with_capacity(n + 1);
+        for w in dxa {
+            edges.push(left + (acc * table_w / total) as i32);
             acc += w;
-            left + (acc * table_w / total) as i32
-        }));
+        }
+        edges.push(left + table_w as i32);
         self.col_xs = edges[..n].to_vec();
         self.col_ws = edges.windows(2).map(|e| e[1] - e[0]).collect();
 
@@ -394,29 +494,57 @@ impl TableBlock {
         }
         // Cells merged down, with the height each needs.
         let mut tall = Vec::new();
-        for f in self.footprints.clone() {
+        let mut needs = Vec::with_capacity(self.footprints.len());
+        for &f in &self.footprints {
             let x = self.edge(f.col_start);
             let w = self.edge(f.col_start + f.col_span) - x;
             let cell = &mut self.rows[f.physical_row].cells[f.physical_col];
             let (l, t, r, b) = cell.padding(&self.format);
             let text_w = (w - l - r).max(1);
-            for para in &mut cell.paras {
-                // The table style's text defaults reach a paragraph here, wherever it came from.
-                if para.cell_style != cell.resolved_style {
-                    para.cell_style.clone_from(&cell.resolved_style);
-                    para.rebuild(fonts);
+            for p in &mut cell.paras {
+                // Shape with the table defaults, keeping direct properties for edits and saves.
+                let direct = (p.align, p.spacing.clone(), p.indent.clone());
+                if let Some(style) = &cell.resolved_style {
+                    if p.align == ParagraphAlign::Left {
+                        p.align = style.align.unwrap_or(p.align);
+                    }
+                    if let Some(s) = &style.spacing {
+                        let dest = p.spacing.get_or_insert_default();
+                        if dest.line.is_none() {
+                            dest.line = s.line;
+                            dest.line_rule.clone_from(&s.line_rule);
+                        }
+                    }
+                    if let Some(i) = &style.indent {
+                        let dest = p.indent.get_or_insert_default();
+                        dest.left_twips = dest.left_twips.or(i.left_twips);
+                        dest.right_twips = dest.right_twips.or(i.right_twips);
+                        if dest.first_line_twips.is_none() && dest.hanging_twips.is_none() {
+                            dest.first_line_twips = i.first_line_twips;
+                            dest.hanging_twips = i.hanging_twips;
+                        }
+                    }
                 }
-                para.markup = None;
-                para.layout(fonts, x + l, 0, text_w);
-                para.layout_cell_images();
-                para.project(fonts, markup);
-                para.place_objects(fonts, objects);
+                if p.cell_style != cell.resolved_style || p.align != direct.0 {
+                    let (cursor, selection) = (p.editor.cursor(), p.editor.selection());
+                    p.cell_style.clone_from(&cell.resolved_style);
+                    p.rebuild(fonts);
+                    p.editor.set_cursor(cursor);
+                    p.editor.set_selection(selection);
+                }
+                p.markup = None;
+                p.layout(fonts, x + l, 0, text_w);
+                p.layout_cell_images();
+                p.project(fonts, markup);
+                p.place_objects(fonts, objects);
+                (p.align, p.spacing, p.indent) = direct;
             }
             // A nested table is as wide as the cell's text; it is moved to its place below.
             for nested in &mut cell.nested_tables {
                 nested.layout_with_objects(fonts, text_w as f32, text_w, 0, markup, objects);
             }
-            let need = cell.content_height() + t + b;
+            let need = cell.layout_stack() + t + b;
+            needs.push(need);
             if f.row_span == 1 && !self.rows[f.row_start].exact() {
                 self.row_hs[f.row_start] = self.row_hs[f.row_start].max(need);
             } else {
@@ -440,11 +568,11 @@ impl TableBlock {
             self.row_ys.push(y);
             y += row_h;
         }
-        for f in self.footprints.clone() {
-            let (x, top, _, height) = self.cell_rect(&f);
+        for (f, need) in self.footprints.iter().zip(needs) {
+            let (x, top, _, height) = self.cell_rect(f);
             let cell = &mut self.rows[f.physical_row].cells[f.physical_col];
-            let (l, t, _, b) = cell.padding(&self.format);
-            let free = (height - cell.content_height() - t - b).max(0);
+            let (l, t, _, _) = cell.padding(&self.format);
+            let free = (height - need).max(0);
             let styled = cell.resolved_style.as_ref().and_then(|s| s.v_align);
             let down = match cell.v_align.or(styled) {
                 Some(CellVAlign::Center) => free / 2,
@@ -452,27 +580,13 @@ impl TableBlock {
                 _ => 0,
             };
             // The paragraphs and nested tables move together, one below the other.
-            let mut y = y_top + top + t + down;
-            let stack = cell.stack();
-            for child in &stack {
-                let height = match *child {
-                    CellChild::Para(i) => {
-                        cell.paras[i].y_top = y;
-                        cell.paras[i].height
-                    }
-                    CellChild::Table(i) => {
-                        cell.nested_tables[i].shift(x + l, y);
-                        cell.nested_tables[i].height
-                    }
-                };
-                y += height + CELL_PARA_GAP;
+            let y = y_top + top + t + down;
+            for p in &mut cell.paras {
+                p.y_top += y;
             }
-            // Paragraphs with a nested table between them keep their own boxes.
-            let mut paras = cell.paras.iter_mut();
-            join_boxes(stack.iter().map(|child| match child {
-                CellChild::Para(_) => paras.next(),
-                CellChild::Table(_) => None,
-            }));
+            for nested in &mut cell.nested_tables {
+                nested.shift(x + l, y);
+            }
         }
         // One more pixel for the bottom border; a table with no row takes no room.
         self.height = if y == 0 { 0 } else { y + 1 };

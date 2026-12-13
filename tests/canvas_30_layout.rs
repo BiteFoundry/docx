@@ -508,7 +508,8 @@ fn a_loaded_table_paints_shading_and_merged_cells_and_aligns_text_vertically() {
     assert_eq!(m.y_top - t.y_top - y, (h - m.height) / 2);
     let b1 = &t.rows[0].cells[1].paras[0];
     assert!(t.row_hs[0] > b1.height + 20, "c1 makes the first row tall");
-    assert_eq!(b1.y_top + b1.height + 5, t.y_top + t.row_hs[0]);
+    assert_eq!(t.row_hs[0], t.rows[0].cells[2].paras[0].height);
+    assert_eq!(b1.y_top + b1.height, t.y_top + t.row_hs[0]);
     let (bx, bw) = t.cell_span(0, 1);
     assert_eq!(
         pixel(&app, &rgba, bx + bw - 6, t.y_top + 4),
