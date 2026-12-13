@@ -2941,11 +2941,12 @@ impl CanvasApp {
         let p = self.doc.para_at(focus)?;
         let (x, y) = (x - p.x_left, y - p.y_top);
         match p.shown_markup() {
-            Some(shown) => Some(
-                shown
-                    .offsets
-                    .edited(layout::glyph_at_band(&shown.buffer, x, y, band)?),
-            ),
+            Some(shown) => Some(shown.offsets.edited(layout::glyph_at_band(
+                &shown.buffer,
+                x,
+                y,
+                band,
+            )?)),
             None => p
                 .editor
                 .with_buffer(|b| layout::glyph_at_band(b, x, y, band)),
@@ -10304,10 +10305,8 @@ impl CanvasApp {
         let Some(hit) = self.table_hit(x, y) else {
             return false;
         };
-        if matches!(
-            hit,
-            SelectCol { .. } | AddCol { .. } | SelectTable { .. }
-        ) && self.glyph_at(x, y).is_some()
+        if matches!(hit, SelectCol { .. } | AddCol { .. } | SelectTable { .. })
+            && self.glyph_at(x, y).is_some()
         {
             return false;
         }
