@@ -2351,6 +2351,9 @@ pub fn apply_text_return_to_view_state(
         vs.theme_id.clone_from(&app.theme_id);
         vs.dark_paper = !app.styles.tokens().is_light;
     }
+    if app.doc_replaced || !app.undo.is_empty() || vs.disk_stamp != app.disk_stamp {
+        vs.selection_anchor = None;
+    }
     if app.doc_replaced {
         vs.focus = canvas::Focus::Paragraph(0);
         vs.caret = 0;
@@ -2390,14 +2393,17 @@ pub fn run_interactive(
         let _ = index.record_open(path);
     }
     let mut path = path.map(Path::to_path_buf);
-    let caps = if force_text_ui {
-        detect_graphics_caps_auto()
-    } else {
-        // The probe reads terminal replies, which needs raw mode and no mouse reports.
-        let _guard = TerminalGuard::enter_with_options(TerminalOptions {
+    // Terminal replies need raw mode and no mouse reports.
+    let probe_guard = || {
+        TerminalGuard::enter_with_options(TerminalOptions {
             mouse: false,
             ..TerminalOptions::default()
-        })?;
+        })
+    };
+    let mut caps = if force_text_ui {
+        detect_graphics_caps_auto()
+    } else {
+        let _guard = probe_guard()?;
         probe_terminal_graphics_caps(ImageProtocolPreference::Auto)
     };
     let can_canvas = !force_text_ui && caps.protocol.is_pixel();
@@ -2465,6 +2471,8 @@ pub fn run_interactive(
             if !app.switch_to_canvas {
                 return Ok(());
             }
+            let _guard = probe_guard()?;
+            bitefoundry_media::refresh_cell_pixel_size(&mut caps);
             apply_text_return_to_view_state(&mut view_state, &app);
             (doc, path, dirty, hangul_mode) = (app.doc, app.path, app.dirty, app.hangul_mode);
             in_canvas = true;
