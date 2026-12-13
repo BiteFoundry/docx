@@ -358,12 +358,12 @@ const LISTS: [(&str, ListKind); 10] = [
     ("①  ②", ListKind::DecimalEnclosedCircle),
 ];
 
-struct Tile {
-    label: String,
-    pick: Pick,
-    active: bool,
-    enabled: bool,
-    color: Option<Color>,
+pub(super) struct Tile {
+    pub(super) label: String,
+    pub(super) pick: Pick,
+    pub(super) active: bool,
+    pub(super) enabled: bool,
+    pub(super) color: Option<Color>,
 }
 impl Tile {
     fn new(label: impl Into<String>, pick: Pick, active: bool) -> Self {
@@ -387,7 +387,7 @@ impl PopoverKind {
             editing_custom: false,
         }
     }
-    fn columns(&self) -> usize {
+    pub(super) fn columns(&self) -> usize {
         match self {
             TableGrid { .. } => 10,
             ColorSwatch { .. } => 8,
@@ -412,7 +412,7 @@ impl PopoverKind {
             TableGrid { .. } => unreachable!("table uses two coordinates"),
         }
     }
-    fn input(&mut self, second: bool) -> Option<&mut String> {
+    pub(super) fn input(&mut self, second: bool) -> Option<&mut String> {
         match self {
             Font { query, .. } | Styles { query, .. } => Some(query),
             FontSize { custom, .. }
@@ -428,7 +428,7 @@ impl PopoverKind {
             _ => None,
         }
     }
-    fn tiles(&self) -> Vec<Tile> {
+    pub(super) fn tiles(&self) -> Vec<Tile> {
         match self {
             Menu { entries, .. } => entries
                 .iter()
@@ -631,7 +631,7 @@ impl PopoverKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Action {
+pub(super) enum Action {
     Item(usize),
     Input(bool),
     Tab(usize),
@@ -700,7 +700,42 @@ impl Popover {
         }
     }
 
-    fn selected(&mut self) -> usize {
+    pub(super) fn set_pixel_layout(&mut self, rect: Rect, hits: HitMap<Action>) {
+        self.rect = rect;
+        self.hits = hits;
+    }
+
+    pub(super) fn input_mode(&self) -> (bool, bool) {
+        (self.custom, self.second)
+    }
+
+    /// Keep the selection in the filtered list. The grid stores coordinates instead.
+    pub(super) fn tiles_and_selection(&mut self) -> (Vec<Tile>, usize) {
+        let tiles = self.kind.tiles();
+        if !matches!(self.kind, TableGrid { .. }) {
+            let selected = self.kind.index();
+            *selected = (*selected).min(tiles.len().saturating_sub(1));
+        }
+        (tiles, self.selected())
+    }
+
+    pub(super) fn scroll_start(&mut self, i: usize, rows: usize, visible: usize) -> usize {
+        let lanes = self.kind.columns();
+        let scroll = match &mut self.kind {
+            Menu { scroll, .. }
+            | SimpleChoices { scroll, .. }
+            | Font { scroll, .. }
+            | Styles { scroll, .. } => scroll,
+            _ => &mut self.scroll,
+        };
+        *scroll = (*scroll)
+            .min(i / lanes)
+            .max((i / lanes + 1).saturating_sub(visible))
+            .min(rows.saturating_sub(visible));
+        *scroll * lanes
+    }
+
+    pub(super) fn selected(&mut self) -> usize {
         if let TableGrid {
             hover_cols,
             hover_rows,
@@ -1002,8 +1037,8 @@ impl Popover {
             Down(Left) => {
                 if let Some(a) = hit {
                     let old_caret = self.editor.caret;
-                    let editing = self.custom || matches!(self.kind, Font { .. } | Styles { .. });
-                    let old_second = self.second;
+                    let (custom, old_second) = self.input_mode();
+                    let editing = custom || matches!(self.kind, Font { .. } | Styles { .. });
                     let result = self.activate(a);
                     if let Action::Input(second) = a {
                         self.editor.caret = if editing && second == old_second {
@@ -1046,16 +1081,12 @@ impl Popover {
         s: &FrameStyles,
         hits: &mut HitMap<ChromeHit>,
     ) -> Rect {
-        self.hits.clear();
+        let mut targets = std::mem::take(&mut self.hits);
+        targets.clear();
         self.editor.cursor = None;
-        let tiles = self.kind.tiles();
+        let (tiles, i) = self.tiles_and_selection();
         let lanes = self.kind.columns();
         let table = matches!(self.kind, TableGrid { .. });
-        if !table {
-            let selected = self.kind.index();
-            *selected = (*selected).min(tiles.len().saturating_sub(1));
-        }
-        let i = self.selected();
         let rows = if table {
             8
         } else {
@@ -1156,8 +1187,8 @@ impl Popover {
             }
         };
         let h = rows.min(u16::MAX as usize - 6) as u16 + 2 + header + footer;
-        self.rect = place_popover(area.intersection(buf.area), self.anchor, width, h);
-        let r = self.rect;
+        let r = place_popover(area.intersection(buf.area), self.anchor, width, h);
+        self.set_pixel_layout(r, targets);
         let body = draw_elevated_card(
             buf,
             r,
@@ -1195,18 +1226,7 @@ impl Popover {
             }
         }
         let visible = usize::from(body.height.saturating_sub(header + footer));
-        let scroll = match &mut self.kind {
-            Menu { scroll, .. }
-            | SimpleChoices { scroll, .. }
-            | Font { scroll, .. }
-            | Styles { scroll, .. } => scroll,
-            _ => &mut self.scroll,
-        };
-        *scroll = (*scroll)
-            .min(i / lanes)
-            .max((i / lanes + 1).saturating_sub(visible))
-            .min(rows.saturating_sub(visible));
-        let start = *scroll * lanes;
+        let start = self.scroll_start(i, rows, visible);
         let cell_w = if table { 3 } else { body.width / lanes as u16 };
         for n in start..(start + visible * lanes).min(if table { 80 } else { tiles.len() }) {
             let (dx, dy) = ((n % lanes) as u16 * cell_w, ((n - start) / lanes) as u16);
@@ -1314,6 +1334,26 @@ pub struct SelectionMiniBar {
     selection: Option<Rect>,
 }
 impl SelectionMiniBar {
+    pub(super) fn selection(&self) -> Option<Rect> {
+        self.selection
+    }
+
+    pub(super) fn placement(&self, area: Rect, w: u16, h: u16, overlays: &[Rect]) -> Rect {
+        let Some(sel) = self.selection() else {
+            return Rect::ZERO;
+        };
+        let y = if sel.y.saturating_sub(area.y) >= h {
+            sel.y - h
+        } else {
+            sel.bottom()
+        };
+        let r = anchored_popup_rect(area, (sel.x, y), w, h);
+        if r.width < w || r.y != y || overlays.iter().any(|o| r.intersects(*o)) {
+            return Rect::ZERO;
+        }
+        r
+    }
+
     pub fn show(&mut self, selection: Rect) {
         self.selection = (!selection.is_empty()).then_some(selection)
     }
@@ -1339,9 +1379,6 @@ impl SelectionMiniBar {
         overlays: &[Rect],
     ) -> Rect {
         use RibbonCommand::*;
-        let Some(sel) = self.selection else {
-            return Rect::ZERO;
-        };
         let buttons = [
             ("[B]", Bold),
             ("[I]", Italic),
@@ -1358,14 +1395,8 @@ impl SelectionMiniBar {
             .map(|(label, _)| label.width() as u16 + 1)
             .sum::<u16>()
             - 1;
-        let area = area.intersection(buf.area);
-        let y = if sel.y > area.y {
-            sel.y - 1
-        } else {
-            sel.bottom()
-        };
-        let r = anchored_popup_rect(area, (sel.x, y), w, 1);
-        if r.width < w || r.y != y || overlays.iter().any(|o| r.intersects(*o)) {
+        let r = self.placement(area.intersection(buf.area), w, 1, overlays);
+        if r.is_empty() {
             return Rect::ZERO;
         }
         fill_surface(buf, r, s.elevated);
@@ -1404,6 +1435,13 @@ pub struct FindBar {
     inputs: [Rect; 2],
 }
 impl FindBar {
+    pub(super) fn input_rect(&self, replace: bool) -> Rect {
+        self.inputs[replace as usize]
+    }
+    pub(super) fn set_input_rect(&mut self, replace: bool, rect: Rect) {
+        self.inputs[replace as usize] = rect;
+    }
+
     fn focus(&mut self, replace: bool) {
         self.editor.flush();
         self.in_replace = replace;
@@ -1484,7 +1522,7 @@ impl FindBar {
                     } else {
                         &self.query
                     },
-                    self.inputs[replace as usize],
+                    self.input_rect(replace),
                     x,
                     y,
                     false,
@@ -1556,7 +1594,7 @@ impl FindBar {
                 s.accent,
             );
             let field = take(&mut line, field_w);
-            self.inputs[n as usize] = field;
+            self.set_input_rect(second, field);
             hits.push(
                 field,
                 ChromeHit::FindControl(if second { "with" } else { "find" }),

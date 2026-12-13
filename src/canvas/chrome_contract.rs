@@ -2,6 +2,25 @@
 use ratatui::layout::Rect;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolbarMode {
+    #[default]
+    Compact,
+    FullRibbon,
+}
+
+pub(super) fn default_drawer_width(w: u16) -> u16 {
+    match w {
+        80..100 => 26,
+        144.. => 28,
+        _ => 24,
+    }
+}
+
+pub fn is_drawer_overlay(w: u16, h: u16, rail_w: u16, drawer_w: u16) -> bool {
+    w < 100 || h < 18 || w.saturating_sub(rail_w) < drawer_w.saturating_add(53)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CanvasLayoutRects {
     pub tab_bar: Rect,
     pub ribbon: Rect,
@@ -18,6 +37,55 @@ pub struct CanvasLayoutRects {
 }
 
 impl CanvasLayoutRects {
+    /// All scroll controls and the docked divider lie inside their owning region.
+    pub fn compute_pixel(
+        w: u16,
+        h: u16,
+        ribbon_expanded: bool,
+        show_ruler: bool,
+        drawer_open: bool,
+        drawer_width: Option<u16>,
+    ) -> Self {
+        let bar = 1 + u16::from(h >= 22);
+        let status = (1 + u16::from(h >= 30)).min(h);
+        let bottom = h - status;
+        let top = (bar * (1 + u16::from(ribbon_expanded))).min(bottom);
+        let rail_w = (4 + u16::from(w >= 100)).min(w.saturating_sub(1));
+        let mut layout = Self {
+            tab_bar: Rect::new(0, 0, w, bar.min(top)),
+            rail: Rect::new(0, top, rail_w, bottom - top),
+            status: Rect::new(0, bottom, w, status),
+            ..Self::default()
+        };
+        if top > bar {
+            layout.ribbon = Rect::new(0, bar, w, top - bar);
+        }
+        let mut left = rail_w;
+        if drawer_open {
+            let width = drawer_width
+                .unwrap_or_else(|| default_drawer_width(w))
+                .min(w - left);
+            layout.drawer = Rect::new(left, top, width, bottom - top);
+            layout.drawer_overlay = is_drawer_overlay(w, h, rail_w, width);
+            if !layout.drawer_overlay && width > 0 {
+                left += width;
+                layout.drawer_divider = Rect::new(left - 1, top, 1, bottom - top);
+            }
+        }
+        let mut y = top;
+        if show_ruler && h >= 18 {
+            layout.ruler = Rect::new(left, y, w - left, 1 + u16::from(h >= 30));
+            y = layout.ruler.bottom();
+        }
+        layout.doc = Rect::new(left, y, w - left, bottom - y);
+        if !layout.doc.is_empty() {
+            layout.v_scroll = Rect::new(w - 1, y, 1, bottom - y);
+            layout.h_scroll = Rect::new(left, bottom - 1, w - left, 1);
+            layout.corner = Rect::new(w - 1, bottom - 1, 1, 1);
+        }
+        layout
+    }
+
     pub fn compute(
         w: u16,
         h: u16,
@@ -177,6 +245,7 @@ pub enum StatusControl {
     ViewPaginated,
     ViewContinuous,
     ZoomOut,
+    ZoomSlider,
     ZoomMenu,
     ZoomIn,
     FitWidth,
@@ -519,6 +588,7 @@ pub enum ChromeHit {
     Overflow,
     CollapseToggle,
     PinToggle,
+    ToolbarModeToggle,
     Status(StatusControl),
     Rail(RailItem),
     DrawerClose,

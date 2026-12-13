@@ -35,7 +35,7 @@ pub enum FocusContext {
 }
 
 impl FocusContext {
-    fn tabs(self) -> &'static [Tab] {
+    pub(super) fn tabs(self) -> &'static [Tab] {
         match self {
             Self::Body => &[],
             Self::Table => &[Tab::TableLayout, Tab::TableDesign],
@@ -170,9 +170,9 @@ pub struct CommandMeta {
     pub description: &'static str,
 }
 
-const PRIMARY: &[Tab] = &[Tab::Home, Tab::Insert, Tab::Layout, Tab::Review, Tab::View];
+pub(super) const PRIMARY: &[Tab] = &[Tab::Home, Tab::Insert, Tab::Layout, Tab::Review, Tab::View];
 
-fn tab_label(tab: Tab, compact: bool) -> &'static str {
+pub(super) fn tab_label(tab: Tab, compact: bool) -> &'static str {
     match tab {
         Tab::Home => "Home",
         Tab::Insert => "Insert",
@@ -554,7 +554,7 @@ fn primary_commands(tab: Tab) -> &'static [RibbonCommand] {
     }
 }
 
-fn tab_commands(tab: Tab) -> impl Iterator<Item = RibbonCommand> {
+pub(super) fn tab_commands(tab: Tab) -> impl Iterator<Item = RibbonCommand> {
     let shared = match tab {
         Tab::Insert => &["I16"][..],
         Tab::Layout => &["L09"],
@@ -576,7 +576,7 @@ fn tab_commands(tab: Tab) -> impl Iterator<Item = RibbonCommand> {
 }
 
 impl RibbonSnapshot {
-    fn context(&self) -> FocusContext {
+    pub(super) fn context(&self) -> FocusContext {
         if self.focus_context == FocusContext::Body && self.in_table {
             FocusContext::Table
         } else {
@@ -623,7 +623,7 @@ impl RibbonSnapshot {
         }
     }
 
-    fn checked(&self, cmd: RibbonCommand) -> TriState {
+    pub(super) fn checked(&self, cmd: RibbonCommand) -> TriState {
         let on = match cmd {
             Bold => return self.bold,
             Italic => return self.italic,
@@ -672,11 +672,11 @@ impl RibbonSnapshot {
         }
     }
 
-    fn meta(&self, cmd: RibbonCommand) -> CommandMeta {
+    pub(super) fn meta(&self, cmd: RibbonCommand) -> CommandMeta {
         command_meta(cmd, self.legacy_ctrl_equals_subscript)
     }
 
-    fn entry(&self, command: RibbonCommand) -> OverflowEntry {
+    pub(super) fn entry(&self, command: RibbonCommand) -> OverflowEntry {
         let m = self.meta(command);
         OverflowEntry {
             command,
@@ -817,6 +817,12 @@ pub struct KeyTipState {
     pub focused: RibbonCommand,
     pub prefix: String,
     choices: Vec<RibbonCommand>,
+}
+
+impl KeyTipState {
+    pub(super) fn choices(&self) -> &[RibbonCommand] {
+        &self.choices
+    }
 }
 
 // Additional rows that point at controls shared with other tabs.
@@ -1090,7 +1096,7 @@ fn status_command(control: StatusControl) -> RibbonCommand {
         StatusControl::ViewPaginated => ViewPaginated,
         StatusControl::ViewContinuous => ViewContinuous,
         StatusControl::ZoomOut => ZoomOut,
-        StatusControl::ZoomMenu => ZoomMenu,
+        StatusControl::ZoomMenu | StatusControl::ZoomSlider => ZoomMenu,
         StatusControl::ZoomIn => ZoomIn,
         StatusControl::FitWidth => FitWidth,
         StatusControl::FitPage => FitPage,
@@ -1232,7 +1238,11 @@ fn render_tabs(ctx: &mut ChromeRenderCtx<'_>, state: &mut RibbonState, snap: &Ri
         } else {
             snap.tooltip(tips.focused)
         };
-        let arrows = if tips.choices.is_empty() { "" } else { "↔ " };
+        let arrows = if tips.choices().is_empty() {
+            ""
+        } else {
+            "↔ "
+        };
         Some(format!("{code} {arrows}{hint}"))
     } else {
         ctx.hover
