@@ -521,7 +521,7 @@ fn a_table_that_docx_inserted_fills_the_canvas_at_any_width_and_the_page() {
 fn filler(room: i32) -> String {
     let before = (931 - room - 40) * 15;
     format!(
-        r#"<w:p><w:pPr><w:spacing w:before="{before}" w:after="0"/></w:pPr><w:r><w:t>top</w:t></w:r></w:p>"#
+        r#"<w:p><w:pPr><w:spacing w:before="{before}" w:after="0" w:line="600" w:lineRule="exact"/></w:pPr><w:r><w:t>top</w:t></w:r></w:p>"#
     )
 }
 
@@ -578,7 +578,11 @@ fn a_row_splits_between_lines_and_each_line_is_in_the_pdf_once() {
     // With room for every line but not for the padding below them, the last line still goes
     // over: no part of a row is left without a line.
     let room = 120 + boxes[11].1 + 2 - (bottom - slice.y_px);
-    let body = filler(room) + &table("", 2, &row("", &cells));
+    let fits = filler(room) + &table("", 2, &row("", &cells));
+    let (_, full) = paged(&docx_bytes(&fits, &[]), 600.0);
+    assert_eq!(parts(&full, 0), [(0, 0, boxes[11].1)]);
+    let margin = r#"<w:tblCellMar><w:bottom w:w="75" w:type="dxa"/></w:tblCellMar>"#;
+    let body = filler(room) + &table(margin, 2, &row("", &cells));
     let (_, tight) = paged(&docx_bytes(&body, &[]), 600.0);
     let [(0, 0, cut), (1, ..)] = parts(&tight, 0)[..] else {
         panic!("{:?}", parts(&tight, 0));

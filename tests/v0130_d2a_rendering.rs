@@ -494,7 +494,11 @@ fn table_nowrap_redistributes_only_the_available_width_and_exact_height_clips() 
     };
     let (a, b) = (build("HIDDEN"), build("DIFFERENT"));
     let view = MarkupView::NoMarkup;
-    assert!(continuous(&mut pages(&a, view).0) == continuous(&mut pages(&b, view).0));
+    let (mut canvas, layout) = pages(&a, view);
+    let visible = &layout.tables[&1].cells[0][0][0];
+    assert_eq!(visible.lines(0).count(), 1);
+    assert_eq!(visible.buffer.layout_runs().count(), 2);
+    assert!(continuous(&mut canvas) == continuous(&mut pages(&b, view).0));
     let (png, pdf) = print(&a, view);
     let (expected, reference) = print(&b, view);
     assert!(png == expected);
