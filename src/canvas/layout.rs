@@ -1137,10 +1137,37 @@ pub(super) fn hit_point(buffer: &Buffer, x: i32, y: i32) -> (i32, i32) {
 /// Exact displayed glyph byte for link and word hits. Unlike a caret hit,
 /// whitespace outside a run never selects its closest character.
 pub fn glyph_at(buffer: &Buffer, x: i32, y: i32) -> Option<usize> {
+    glyph_at_band(buffer, x, y, 0)
+}
+
+/// Like [`glyph_at`], allowing a vertical terminal-cell half-height `band` so a line shorter than
+/// one terminal cell row (e.g. 18 px line inside a 20 px cell) remains clickable when the cell
+/// physically overlaps the line even though its center falls 1–2 px outside `[line_top, bottom)`.
+pub(crate) fn glyph_at_band(buffer: &Buffer, x: i32, y: i32, band: i32) -> Option<usize> {
     let (x, y) = hit_point(buffer, x, y);
+    let yf = y as f32;
     let run = buffer
         .layout_runs()
-        .find(|r| (r.line_top..r.line_top + r.line_height).contains(&(y as f32)))?;
+        .find(|r| (r.line_top..r.line_top + r.line_height).contains(&yf))
+        .or_else(|| {
+            if band <= 0 {
+                return None;
+            }
+            let (lo, hi) = (yf - band as f32, yf + band as f32);
+            buffer
+                .layout_runs()
+                .filter(|r| r.line_top + r.line_height > lo && r.line_top < hi)
+                .min_by(|a, b| {
+                    let dist = |r: &cosmic_text::LayoutRun<'_>| {
+                        if yf < r.line_top {
+                            r.line_top - yf
+                        } else {
+                            yf - (r.line_top + r.line_height)
+                        }
+                    };
+                    dist(a).total_cmp(&dist(b))
+                })
+        })?;
     let g = run
         .glyphs
         .iter()

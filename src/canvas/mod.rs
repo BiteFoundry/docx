@@ -2901,15 +2901,16 @@ impl CanvasApp {
 
     /// A nearest-slice result alone never authorizes a link or word hit.
     fn glyph_at(&self, x: i32, y: i32) -> Option<usize> {
-        use layout::glyph_at as glyph;
+        let band = ((f64::from(self.vt.cell_h) / self.projection().scale.max(0.1)) * 0.5)
+            .ceil()
+            .max(0.0) as i32;
         if let Some((layout, _)) = self.page_view() {
             let hit = layout.hit_test_body(x, y, &self.doc.blocks)?;
             let page = &layout.pages[hit.page_index];
-            if !page
-                .slices
-                .iter()
-                .any(|s| (s.y_px..s.y_px + s.h_px).contains(&(y - page.sheet_y_px)))
-            {
+            if !page.slices.iter().any(|s| {
+                let sy = y - page.sheet_y_px;
+                s.y_px + s.h_px > sy - band && s.y_px < sy + band
+            }) {
                 return None;
             }
             let (buffer, offsets) = match hit.focus {
@@ -2928,15 +2929,26 @@ impl CanvasApp {
                 }
                 _ => return None,
             };
-            return Some(offsets.edited(glyph(buffer, hit.local_x_px, hit.local_y_px)?));
+            return Some(offsets.edited(layout::glyph_at_band(
+                buffer,
+                hit.local_x_px,
+                hit.local_y_px,
+                band,
+            )?));
         }
         let idx = self.doc.block_at_y(y)?;
         let focus = self.doc.focus_at(idx, x, y);
         let p = self.doc.para_at(focus)?;
         let (x, y) = (x - p.x_left, y - p.y_top);
         match p.shown_markup() {
-            Some(shown) => Some(shown.offsets.edited(glyph(&shown.buffer, x, y)?)),
-            None => p.editor.with_buffer(|b| glyph(b, x, y)),
+            Some(shown) => Some(
+                shown
+                    .offsets
+                    .edited(layout::glyph_at_band(&shown.buffer, x, y, band)?),
+            ),
+            None => p
+                .editor
+                .with_buffer(|b| layout::glyph_at_band(b, x, y, band)),
         }
     }
 
@@ -10272,6 +10284,9 @@ impl CanvasApp {
         self.pointer_event = Some(m);
     }
     fn start_direct(&mut self, x: i32, y: i32, m: MouseEvent) -> bool {
+        if m.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
         let view = self.object_view();
         if let Some(anchor) = self.image_anchor() {
             let (x, y, w, h) = anchor.orig_rect_doc_px;
@@ -10289,6 +10304,13 @@ impl CanvasApp {
         let Some(hit) = self.table_hit(x, y) else {
             return false;
         };
+        if matches!(
+            hit,
+            SelectCol { .. } | AddCol { .. } | SelectTable { .. }
+        ) && self.glyph_at(x, y).is_some()
+        {
+            return false;
+        }
         let (block, row, col, cmd) = match hit {
             ColBorder {
                 block_idx: b,

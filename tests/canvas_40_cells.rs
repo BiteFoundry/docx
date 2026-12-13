@@ -212,7 +212,10 @@ fn cell(app: &CanvasApp, row: usize, col: usize, para: usize) -> Focus {
 fn click_cell(app: &mut CanvasApp, row: usize, col: usize, para: usize) {
     let at = cell(app, row, col, para);
     let p = app.doc.para_at(at).unwrap();
-    let (column, line) = app.vt.doc_to_cell(p.x_left + 3, p.y_top + 3).unwrap();
+    let (column, line) = app
+        .vt
+        .doc_to_cell(p.x_left + 3, p.y_top + p.height / 2)
+        .unwrap();
     click(app, column, line);
     assert_eq!(app.focus(), at);
 }
