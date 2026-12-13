@@ -4147,9 +4147,16 @@ impl CanvasDoc {
     /// Index of the block drawn at document height `y` (the nearest one when `y` is in a gap).
     pub fn block_at_y(&self, y: i32) -> Option<usize> {
         let after = self.blocks.partition_point(|b| b.y_top() <= y);
-        after
-            .checked_sub(1)
-            .or((!self.blocks.is_empty()).then_some(0))
+        let Some(prev) = after.checked_sub(1) else {
+            return (!self.blocks.is_empty()).then_some(0);
+        };
+        if let Some(next) = self.blocks.get(after) {
+            let prev_bottom = self.blocks[prev].y_top() + self.blocks[prev].height();
+            if y >= prev_bottom && (next.y_top() - y) < (y - prev_bottom) {
+                return Some(after);
+            }
+        }
+        Some(prev)
     }
 
     /// Runs `edit` on the paragraph at `at`, re-lays it out and puts the caret at the returned
