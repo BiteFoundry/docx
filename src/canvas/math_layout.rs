@@ -15,8 +15,13 @@ const ASCENT: f32 = 0.76;
 const DESCENT: f32 = 0.24;
 /// Height of the math axis, where a fraction bar lies, above the baseline.
 const AXIS: f32 = 0.35;
-/// No script is set smaller than this.
-const MIN_FONT_PX: f32 = 5.0;
+fn math_px(px: f32) -> f32 {
+    if px.is_finite() && px > 0. {
+        px.min(256.)
+    } else {
+        5.
+    }
+}
 
 /// One thing an equation draws. `x` grows to the right from the left edge of its box and `y`
 /// grows downwards from the baseline of the box.
@@ -126,6 +131,7 @@ pub fn glyph_safe_text(text: &str, has_glyph: impl Fn(char) -> bool) -> String {
 }
 
 fn shape(fonts: &mut FontSystem, text: &str, size_px: f32) -> Buffer {
+    let size_px = math_px(size_px);
     let mut buffer = Buffer::new(fonts, Metrics::new(size_px, size_px * 1.25));
     let attrs = Attrs::new().family(InstalledFonts::of(fonts).family(None));
     buffer.set_text(text, &attrs, Shaping::Advanced, None);
@@ -147,7 +153,7 @@ fn missing(buffer: &Buffer) -> Vec<char> {
 
 /// `text` set at `size_px`, with the characters the host cannot draw spelled in ASCII.
 fn text_box(fonts: &mut FontSystem, text: &str, size_px: f32) -> MathBox {
-    let size_px = size_px.max(MIN_FONT_PX);
+    let size_px = math_px(size_px);
     let mut text = text.to_string();
     let mut buffer = shape(fonts, &text, size_px);
     let absent = missing(&buffer);
@@ -230,7 +236,7 @@ fn fence(fonts: &mut FontSystem, mark: &str, inner: &MathBox, px: f32) -> (MathB
     if mark.is_empty() {
         return (MathBox::default(), 0.0);
     }
-    let size = inner.height_px().max(px);
+    let size = math_px(inner.height_px().max(px));
     let centre = (inner.descent_px - inner.ascent_px) / 2.0;
     (
         text_box(fonts, mark, size),
@@ -239,7 +245,7 @@ fn fence(fonts: &mut FontSystem, mark: &str, inner: &MathBox, px: f32) -> (MathB
 }
 
 fn node(fonts: &mut FontSystem, node: &MathNode, px: f32) -> MathBox {
-    let px = px.max(MIN_FONT_PX);
+    let px = math_px(px);
     let rule = (0.06 * px).max(1.0);
     match node {
         MathNode::Run(text) | MathNode::Raw(text) => text_box(fonts, text, px),
@@ -311,7 +317,7 @@ fn node(fonts: &mut FontSystem, node: &MathNode, px: f32) -> MathBox {
             out
         }
         MathNode::Nary { op, sub, sup, body } => {
-            let big = 1.35 * px;
+            let big = math_px(1.35 * px);
             // The operator is centred on the math axis.
             let drop = (ASCENT - DESCENT) / 2.0 * big - AXIS * px;
             let mut sign = text_box(fonts, op, big);
@@ -398,7 +404,7 @@ fn node(fonts: &mut FontSystem, node: &MathNode, px: f32) -> MathBox {
 
 /// Lays the equation `nodes` out at a font size of `base_font_px`, measured with `fonts`.
 pub fn layout_equation(fonts: &mut FontSystem, nodes: &[MathNode], base_font_px: f32) -> MathBox {
-    row(fonts, nodes, base_font_px.max(MIN_FONT_PX))
+    row(fonts, nodes, math_px(base_font_px))
 }
 
 /// Paints `math_box`, whose top-left corner is at `(ox, oy)`, in `ink`: `put` takes each
@@ -425,7 +431,13 @@ pub fn paint_math_box_rgba(
                 let dx = (ox + x).round() as i32;
                 let dy = (base + y_baseline - line_y).round() as i32;
                 buffer.draw(fonts, swash, ink, |x, y, w, h, color| {
-                    put(x + dx, y + dy, w as i32, h as i32, color);
+                    put(
+                        x.saturating_add(dx),
+                        y.saturating_add(dy),
+                        w as i32,
+                        h as i32,
+                        color,
+                    );
                 });
             }
             MathDraw::Line {
@@ -442,20 +454,24 @@ pub fn paint_math_box_rgba(
                     let (left, right) = (x0.min(x1).round() as i32, x0.max(x1).round() as i32);
                     put(
                         left,
-                        y0.round() as i32 - t / 2,
-                        (right - left).max(1),
+                        (y0.round() as i32).saturating_sub(t / 2),
+                        right.saturating_sub(left).max(1),
                         t,
                         ink,
                     );
                     continue;
                 }
-                let steps = (x1 - x0).abs().max((y1 - y0).abs()).ceil().max(1.0) as i32;
+                let steps = (x1 - x0)
+                    .abs()
+                    .max((y1 - y0).abs())
+                    .ceil()
+                    .clamp(1.0, 4096.0) as i32;
                 for i in 0..=steps {
                     let f = i as f32 / steps as f32;
                     let (x, y) = (x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
                     put(
-                        x.round() as i32 - t / 2,
-                        y.round() as i32 - t / 2,
+                        (x.round() as i32).saturating_sub(t / 2),
+                        (y.round() as i32).saturating_sub(t / 2),
                         t,
                         t,
                         ink,

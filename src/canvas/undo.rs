@@ -67,6 +67,7 @@ pub struct UndoCell {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoCellPara {
     pub id: BlockId,
+    pub heading_level: Option<u8>,
     pub runs: Vec<StyledRunInput>,
     pub align: ParagraphAlign,
     /// The handles of the images the paragraph shows, as in a body paragraph.

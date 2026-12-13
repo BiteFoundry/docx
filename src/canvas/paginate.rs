@@ -17,11 +17,11 @@ use cosmic_text::{Buffer, Edit, FontSystem};
 
 use super::image::{CachedImagePayload, ImageItem, EMU_PER_PX, IMAGE_GAP};
 use super::layout::{
-    active_grid_pitch, behind, border_px, card_paras, compute_visual_lines, cursor_at, cursor_rect,
+    active_grid_pitch, behind, border_px, bounded_twips, card_paras, cursor_at, cursor_rect,
     hit_point, line_bytes, line_offset, lines_or_twips_px, normalize_runs, offset_of,
     para_boundary_gap_px, parse_hex_color, runs_from_segments, twips_to_px, BlockId, BoxJoin,
     BoxPaint, CanvasBlock, Focus, InlineAnchorKind, MarkupView, OffsetMap, ParaBlock, ParaFlow,
-    StyleLook, VisualLineMetric,
+    StyleLook, VisualLineMetric, MAX_PAGE_PX, MAX_TWIPS,
 };
 pub use super::layout::{ObjectKind, RenderedObjectHit};
 use super::math_layout::{layout_equation, MathBox};
@@ -660,8 +660,9 @@ impl PageLayout {
                         };
                         let step = u32::from(spec.count_by.unwrap_or(1));
                         if step > 0 && number.is_multiple_of(step) {
-                            let distance =
-                                spec.distance_twips.map_or(16, |d| twips_to_px(d as i32));
+                            let distance = spec
+                                .distance_twips
+                                .map_or(16, |d| twips_to_px(bounded_twips(d)));
                             page.line_labels.push(LineLabel {
                                 number: *number,
                                 x: col - distance,
@@ -1077,7 +1078,7 @@ fn buffer_text(buffer: &Buffer) -> String {
     for (i, line) in buffer.lines.iter().enumerate() {
         text.push_str(line.text());
         if i + 1 < buffer.lines.len() && line.ending() != cosmic_text::LineEnding::None {
-            text.push('\n');
+            text.push_str(line.ending().as_str());
         }
     }
     text
@@ -1126,7 +1127,7 @@ fn line_metrics(
             y_top_px: top,
             height_px: q(y) - top,
             byte_start,
-            byte_end: end.saturating_sub(1),
+            byte_end: end,
         });
     }
     lines
@@ -1273,13 +1274,8 @@ fn shape_para(
         offsets.page_break(at);
     }
     let old_height = p.text_height();
-    let projected = p.markup.is_some();
     let mut buffer = take_buffer(&mut p);
-    let mut visual_lines = if projected {
-        compute_visual_lines(&buffer, fonts, p.spacing.as_ref(), p.grid_pitch_twips)
-    } else {
-        p.visual_lines
-    };
+    let mut visual_lines = p.visual_lines;
     if let Some((old, i)) = prefix {
         buffer.lines.splice(..0, old.buffer.lines.drain(..));
         visual_lines.splice(..0, old.visual_lines.drain(..i));
@@ -1399,7 +1395,10 @@ impl PageLayout {
 /// The shaped text of `p`: its tracked-change layout when it has one.
 fn take_buffer(p: &mut ParaBlock) -> Buffer {
     match p.markup.take() {
-        Some(markup) => markup.buffer,
+        Some(markup) => {
+            p.visual_lines = markup.visual_lines;
+            markup.buffer
+        }
         None => p.editor.with_buffer(Clone::clone),
     }
 }
@@ -1557,16 +1556,20 @@ fn shaped_table(
                     true => None,
                     false => inline.next().map(|image| image.rect),
                 };
-                let rects = (0..src.images.len()).map(|i| rect(i).unwrap_or_default());
+                let rects = (0..src.images.len())
+                    .map(|i| rect(i).unwrap_or_default())
+                    .collect();
+                let offsets = offsets(p);
+                let buffer = take_buffer(p);
                 PaginatedCellPara {
-                    offsets: offsets(p),
+                    offsets,
                     visible_lines: 0..p.visual_lines.len(),
                     visual_lines: std::mem::take(&mut p.visual_lines),
                     y_offset_px: p.y_top - top,
                     height_px: p.height,
                     left_indent_px: p.x_left - text_left,
-                    image_rects: rects.collect(),
-                    buffer: take_buffer(p),
+                    image_rects: rects,
+                    buffer,
                 }
             };
             let paras = cell.paras.iter_mut().zip(&src.paras);
@@ -1932,8 +1935,7 @@ fn exact_cell_baseline_clamps_the_complete_ink_to_fifteen_points() {
 
 /// Text width of the first section's page.
 pub(super) fn first_text_px(docx: &DocxDocument) -> i32 {
-    let first = docx.sections().first().cloned().unwrap_or_default();
-    Geom::of(&first).content_w
+    Geom::of(docx.sections().first().unwrap_or(&SectionSetup::default())).content_w
 }
 
 pub(super) fn story_para(
@@ -2063,15 +2065,13 @@ fn build_story_table(
     field: &dyn Fn(PageFieldKind) -> String,
 ) -> TableBlock {
     let formats = &story.table_formats;
+    let (cols, source, grid) = super::table::display_grid(data);
     let format = formats.get(&data.path).cloned().unwrap_or_default();
-    let mut rows = Vec::with_capacity(data.rows.len());
-    let mut cols = data.grid_cols_dxa.len();
-    for (r, row) in data.rows.iter().enumerate() {
+    let mut rows = Vec::with_capacity(source.len());
+    for (r, row) in source.iter().enumerate() {
         let row_format = format.rows.get(r);
         let mut cells = Vec::with_capacity(row.cells.len());
-        let mut span = usize::from(row.grid_before);
         for (c, cell) in row.cells.iter().enumerate() {
-            span += usize::from(cell.grid_span.max(1));
             let (mut paras, mut nested_tables, mut order) = (Vec::new(), Vec::new(), Vec::new());
             for block in &cell.blocks {
                 match block {
@@ -2112,7 +2112,6 @@ fn build_story_table(
                 order,
             });
         }
-        cols = cols.max(span);
         rows.push(TableRowBlock {
             id: BlockId(0),
             inserted: false,
@@ -2128,7 +2127,7 @@ fn build_story_table(
         format: format.into(),
         id: BlockId(0),
         orig_path: None,
-        grid_cols_dxa: data.grid_cols_dxa.clone(),
+        grid_cols_dxa: grid.to_vec(),
         width: data.width,
         col_ids: vec![BlockId(0); cols],
         rows,
@@ -2302,7 +2301,7 @@ fn take_fit(
 ) -> Vec<ResolvedStoryPara> {
     let (mut out, mut used) = (Vec::new(), 0);
     while let Some(next) = paras.first_mut() {
-        if used + next.height_px <= avail {
+        if next.height_px <= avail.saturating_sub(used) {
             let mut whole = paras.remove(0);
             whole.y_offset_px = used;
             used += whole.height_px;
@@ -2310,13 +2309,15 @@ fn take_fit(
             continue;
         }
         let lines = line_metrics(&next.buffer, &mut next.visual_lines, |_| false);
-        let fits = |l: &&ParaLineMetric| used + l.y_top_px + l.height_px <= avail;
+        let fits = |l: &&ParaLineMetric| {
+            l.y_top_px.saturating_add(l.height_px) <= avail.saturating_sub(used)
+        };
         let fit = lines.iter().take_while(fits).count();
         if (1..lines.len()).contains(&fit) {
             let cut = lines[fit].byte_start;
             let (mut head, mut tail, mut start) = (Vec::new(), Vec::new(), 0);
             for run in &next.runs {
-                let at = cut.clamp(start, start + run.text.len()) - start;
+                let at = run.text.floor_char_boundary(cut.saturating_sub(start));
                 let part = |text: &str| StyledRunInput {
                     text: text.to_string(),
                     ..run.clone()
@@ -2327,6 +2328,9 @@ fn take_fit(
             }
             normalize_runs(&mut head);
             normalize_runs(&mut tail);
+            if head.is_empty() || tail.is_empty() {
+                break;
+            }
             let align = next.align;
             let mut head = story_para(fonts, head, align, width);
             head.y_offset_px = used;
@@ -2353,13 +2357,17 @@ struct Geom {
 
 impl Geom {
     fn of(sec: &SectionSetup) -> Self {
-        let (w, h) = (sec.width_twips.max(1440), sec.height_twips.max(1440));
+        let (w, h) = (
+            sec.width_twips.clamp(1440, MAX_TWIPS),
+            sec.height_twips.clamp(1440, MAX_TWIPS),
+        );
         let (width_px, height_px) = (twips_to_px(w as i32), twips_to_px(h as i32));
         let m = &sec.margins;
-        let left = twips_to_px((m.left_twips + m.gutter_twips) as i32);
-        let right = twips_to_px(m.right_twips as i32);
-        let top = twips_to_px(m.top_twips.abs());
-        let margins = f64::from(m.top_twips.abs()) + f64::from(m.bottom_twips.abs());
+        let left = twips_to_px(bounded_twips(m.left_twips.saturating_add(m.gutter_twips)));
+        let right = twips_to_px(bounded_twips(m.right_twips));
+        let top = twips_to_px(bounded_twips(m.top_twips.unsigned_abs()));
+        let margins = f64::from(m.top_twips.unsigned_abs().min(MAX_TWIPS))
+            + f64::from(m.bottom_twips.unsigned_abs().min(MAX_TWIPS));
         Self {
             width_pt: w as f32 / 20.0,
             height_pt: h as f32 / 20.0,
@@ -2464,15 +2472,16 @@ fn sheet_stories(
         header.as_deref().map(story_blocks_height),
         footer.as_deref().map(story_blocks_height),
     );
-    let head_y = twips_to_px(m.header_twips as i32);
-    let foot_gap = twips_to_px(m.footer_twips as i32);
-    let mut top = twips_to_px(m.top_twips.abs());
-    let mut bottom = twips_to_px(m.bottom_twips.abs());
+    let head_y = twips_to_px(bounded_twips(m.header_twips));
+    let foot_gap = twips_to_px(bounded_twips(m.footer_twips));
+    let mut top = g.top;
+    let bottom_margin = twips_to_px(bounded_twips(m.bottom_twips.unsigned_abs()));
+    let mut bottom = bottom_margin;
     if let Some(h) = head_h.filter(|_| m.top_twips >= 0) {
-        top = top.max(head_y + h);
+        top = top.max(head_y.saturating_add(h));
     }
     if let Some(h) = foot_h.filter(|_| m.bottom_twips >= 0) {
-        bottom = bottom.max(foot_gap + h);
+        bottom = bottom.max(foot_gap.saturating_add(h));
     }
     let placed = |kind, blocks: Option<Vec<StoryBlock>>, y: i32| {
         let blocks = blocks?;
@@ -2484,7 +2493,7 @@ fn sheet_stories(
             blocks,
         })
     };
-    let foot_y = g.height_px - foot_gap - foot_h.unwrap_or(0);
+    let foot_y = (g.height_px - foot_gap).saturating_sub(foot_h.unwrap_or(0));
     (
         placed(HeaderFooterKind::Header, header, head_y),
         placed(HeaderFooterKind::Footer, footer, foot_y),
@@ -2492,8 +2501,7 @@ fn sheet_stories(
             g.left,
             top,
             g.content_w,
-            (g.content_h - f64::from(top - g.top + bottom - twips_to_px(m.bottom_twips.abs())))
-                .max(1.),
+            (g.content_h - f64::from(top - g.top) - f64::from(bottom - bottom_margin)).max(1.),
         ),
     )
 }
@@ -2512,17 +2520,26 @@ struct Excl {
 /// `(x, width)` in sheet px of each text column of `sec`, whose pages have geometry `g`.
 fn columns_px(sec: &SectionSetup, g: &Geom) -> Vec<(i32, i32)> {
     let mut out = Vec::new();
-    if sec.columns.num > 1 {
-        let mut at = 0;
-        let widths = sec
-            .columns
-            .effective_column_widths_twips(g.content_w as u32 * 15);
+    let spec = &sec.columns;
+    let num = if spec.num == 0 && !spec.equal_width {
+        spec.cols.len().min(45) as u16
+    } else {
+        spec.num.min(45)
+    };
+    if num > 1 {
+        let mut at = 0u32;
+        let columns = bitefoundry_docx::SectionColumns {
+            num,
+            cols: spec.cols[..spec.cols.len().min(usize::from(num))].to_vec(),
+            ..*spec
+        };
+        let widths = columns.effective_column_widths_twips(g.content_w as u32 * 15);
         for (width, gap) in widths {
             out.push((
                 g.left + twips_to_px(at as i32),
                 twips_to_px(width as i32).max(24),
             ));
-            at += width + gap;
+            at = at.saturating_add(width).saturating_add(gap).min(MAX_TWIPS);
         }
     }
     if out.len() < 2 {
@@ -2576,17 +2593,19 @@ fn page_float(
     (left, width): (i32, i32),
     para_y: i32,
 ) -> (PageFloat, Option<Excl>) {
-    let px = |emu: i64| (emu / EMU_PER_PX as i64) as i32;
+    let px = |emu: i128| {
+        (emu / EMU_PER_PX as i128).clamp(-i128::from(MAX_PAGE_PX), i128::from(MAX_PAGE_PX)) as i32
+    };
     let (w, h) = (
-        px(a.width_emu as i64).max(1),
-        px(a.height_emu as i64).max(1),
+        px(a.width_emu.into()).max(1),
+        px(a.height_emu.into()).max(1),
     );
     let place = |(from, room): (i32, i32), size: i32, align: Option<&str>, offset: i64| match align
     {
-        Some("center") => from + (room - size) / 2,
-        Some("right" | "bottom" | "outside") => from + room - size,
+        Some("center") => from.saturating_add((room - size) / 2),
+        Some("right" | "bottom" | "outside") => from.saturating_add(room - size),
         Some(_) => from,
-        None => from + px(offset),
+        None => from.saturating_add(px(offset.into())),
     };
     let across = match a.relative_h.as_str() {
         "page" => (0, g.width_px),
@@ -2618,10 +2637,10 @@ fn page_float(
         FloatingWrap::None | FloatingWrap::BehindText | FloatingWrap::Other(_) => None,
     };
     let excl = side.map(|side| Excl {
-        x0: x - px(a.dist_l_emu as i64),
-        y0: y - px(a.dist_t_emu as i64),
-        x1: x + w + px(a.dist_r_emu as i64),
-        y1: y + h + px(a.dist_b_emu as i64),
+        x0: x.saturating_sub(px(a.dist_l_emu.into())),
+        y0: y.saturating_sub(px(a.dist_t_emu.into())),
+        x1: x.saturating_add(w).saturating_add(px(a.dist_r_emu.into())),
+        y1: y.saturating_add(h).saturating_add(px(a.dist_b_emu.into())),
         side,
     });
     let mut hit = RenderedObjectHit::new(
@@ -2664,11 +2683,34 @@ struct Pending {
     paras: Vec<ResolvedStoryPara>,
 }
 
+fn balance_target(
+    mut low: i32,
+    full: f64,
+    monotone: bool,
+    fits: impl Fn(f64) -> bool,
+) -> Option<f64> {
+    let mut high = full.ceil() as i32;
+    let height = |t| f64::from(t).min(full);
+    // Moving a negative gap to the top discards it, so a taller target may fail.
+    if !monotone {
+        return (low..=high).map(height).find(|&t| fits(t));
+    }
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if fits(height(mid)) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    (low <= high && fits(height(low))).then(|| height(low))
+}
 /// The pages being filled, top to bottom.
 struct Flow<'a> {
     fonts: &'a mut FontSystem,
     blocks: &'a [CanvasBlock],
     docx: &'a DocxDocument,
+    negative_table_gap: bool,
     secs: &'a [SectionSetup],
     markup: MarkupView,
     out: PageLayout,
@@ -2947,42 +2989,39 @@ impl Flow<'_> {
                 });
             }
         }
-        // The units of each column, each with the gap it keeps, and the tallest column, when no
-        // column but the last is filled past `target`.
-        // Height of each unit with the units after it that no column may start with.
-        let held: Vec<f64> = (0..units.len())
-            .map(|i| {
-                let rest = units[i + 1..].iter().take_while(|u| !u.can_break_before);
-                units[i].gap + units[i].h + rest.map(|u| u.gap + u.h).sum::<f64>()
-            })
-            .collect();
-        let fill = |target: f64| {
+        // Height through the next legal break, including each retained gap once.
+        let mut held = vec![0.; units.len()];
+        for (i, u) in units.iter().enumerate().rev() {
+            held[i] += u.gap + u.h;
+            if i > 0 && !u.can_break_before {
+                held[i - 1] += held[i];
+            }
+        }
+        let fill = |target: f64, place: &mut dyn FnMut(usize, usize, f64)| {
             let (mut col, mut used, mut tallest) = (0, 0., 0_f64);
-            let mut cols = vec![Vec::new(); n];
             for (i, u) in units.iter().enumerate() {
                 if u.can_break_before && used > 0. && used + held[i] > target && col + 1 < n {
                     (col, used) = (col + 1, 0.);
                 }
                 // The top of a column the text moved to starts without the gap.
                 let gap = if used == 0. && col > 0 { 0. } else { u.gap };
-                cols[col].push((i, gap));
+                place(col, i, gap);
                 used += gap + u.h;
                 tallest = tallest.max(used);
             }
-            (cols, tallest)
+            tallest
         };
         let total: f64 = units.iter().map(|u| u.gap + u.h).sum();
         let full = self.avail() + self.y - top;
-        let lowest = (total / n as f64).floor() as i32;
-        let fit = (lowest.max(1)..=full.ceil() as i32).find_map(|target| {
-            let target = f64::from(target).min(full);
-            let (cols, tallest) = fill(target);
-            (tallest <= target).then_some((cols, tallest))
-        });
-        let Some((cols, tallest)) = fit else {
+        let lowest = ((total / n as f64).floor() as i32).max(1);
+        let monotone = units.iter().all(|u| u.gap >= 0.);
+        let target = balance_target(lowest, full, monotone, |t| fill(t, &mut |_, _, _| {}) <= t);
+        let Some(target) = target else {
             self.out.pages[last].slices.extend(old);
             return false;
         };
+        let mut cols = vec![Vec::new(); n];
+        let tallest = fill(target, &mut |col, i, gap| cols[col].push((i, gap)));
         let mut out: Vec<PageSlice> = Vec::new();
         for (c, placed) in cols.iter().enumerate() {
             // Block and next unit of the paragraph slice being built in this column.
@@ -3070,7 +3109,7 @@ impl Flow<'_> {
         self.seal();
         let (sec, g) = (&self.secs[self.sec], self.geom);
         let prev = self.out.pages.last();
-        let mut num = prev.map_or(1, |p| p.display_page_num + 1);
+        let mut num = prev.map_or(1, |p| p.display_page_num.saturating_add(1));
         let first = prev.is_none_or(|p| {
             p.section_index != self.sec && p.sections.iter().all(|s| s.index != self.sec)
         });
@@ -3078,12 +3117,14 @@ impl Flow<'_> {
             num = sec.page_num_start.unwrap_or(num);
             // An odd or even section break skips a number, as the blank page it stands for.
             match sec.break_type {
-                SectionBreakType::OddPage if num.is_multiple_of(2) => num += 1,
-                SectionBreakType::EvenPage if !num.is_multiple_of(2) => num += 1,
+                SectionBreakType::OddPage if num.is_multiple_of(2) => num = num.saturating_add(1),
+                SectionBreakType::EvenPage if !num.is_multiple_of(2) => num = num.saturating_add(1),
                 _ => {}
             }
         }
-        let sheet_y_px = prev.map_or(0, |p| p.sheet_y_px + p.height_px + PAGE_GAP_PX);
+        let sheet_y_px = prev.map_or(0, |p| {
+            p.sheet_y_px.saturating_add(p.height_px + PAGE_GAP_PX)
+        });
         let in_sec = |p: &&PageSheet| p.section_index == self.sec;
         let totals = match &self.totals {
             Some((total, counts)) => (*total, counts[self.sec]),
@@ -3206,7 +3247,7 @@ impl Flow<'_> {
             } else {
                 0
             };
-            let avail = self.avail().floor() as i32 - rule;
+            let avail = (self.avail().floor() as i32).saturating_sub(rule);
             let fit = take_fit(self.fonts, &mut note.paras, avail, g.content_w);
             if !fit.is_empty() {
                 let page = self.page();
@@ -3246,7 +3287,7 @@ impl Flow<'_> {
                 p.spacing
                     .as_ref()
                     .and_then(|s| s.after_twips)
-                    .map(|t| t as i32),
+                    .map(bounded_twips),
                 pitch(p),
             )
         });
@@ -3256,7 +3297,7 @@ impl Flow<'_> {
                 p.spacing
                     .as_ref()
                     .and_then(|s| s.before_twips)
-                    .map(|t| t as i32),
+                    .map(bounded_twips),
                 pitch(p),
             )
         });
@@ -3299,7 +3340,12 @@ impl Flow<'_> {
         let (blocks, mut kept, mut above, mut last) = (self.blocks, own, all(para), src);
         // A table with no row is not there: the chain goes on with the block below it.
         let shown = |b: &&CanvasBlock| !matches!(b, CanvasBlock::Table(t) if t.rows.is_empty());
+        let page = self.sheet_geom().content_h;
         for next in blocks.get(idx + 1..).unwrap_or(&[]).iter().filter(shown) {
+            // Paragraph pairs clamp their gap to zero. A following table may keep negative after-lines.
+            if kept > page && !self.negative_table_gap {
+                break;
+            }
             let ends_section =
                 last.orig_path.is_some() && last.orig_path == self.secs[self.sec].end_para_path;
             if !(chained && last.flow.keep_next) || ends_section {
@@ -3323,33 +3369,41 @@ impl Flow<'_> {
                 }
             }
         }
-        let page = self.sheet_geom().content_h;
         [kept, own, head_need(unkept, para)]
             .into_iter()
             .find(|need| *need <= page)
     }
 
-    fn line_room(&self, h: f64) -> (i32, i32, f64) {
-        let (left, width) = self.cols[self.col];
-        let mut y = self.y;
-        for e in &self.excl {
-            if e.y0 >= q(y + h) || q(y) >= e.y1 || e.x0 >= left + width || left >= e.x1 {
-                continue;
+    fn line_room((left, width): (i32, i32), mut y: f64, h: f64, excl: &[Excl]) -> (i32, i32, f64) {
+        loop {
+            let (mut lo, mut hi) = (left, left + width);
+            let mut bottom = None;
+            for e in excl {
+                if e.y0 >= q(y + h) || q(y) >= e.y1 || e.x0 >= left + width || left >= e.x1 {
+                    continue;
+                }
+                bottom = Some(bottom.map_or(e.y1, |b: i32| b.min(e.y1)));
+                let right = match e.side {
+                    None => {
+                        hi = lo;
+                        continue;
+                    }
+                    Some(WrapSide::Left) => false,
+                    Some(WrapSide::Right) => true,
+                    _ => left + width - e.x1 > e.x0 - left,
+                };
+                if right {
+                    lo = lo.max(e.x1);
+                } else {
+                    hi = hi.min(e.x0);
+                }
             }
-            let (l, r) = (e.x0 - left, left + width - e.x1);
-            let right = match e.side {
-                Some(WrapSide::Left) => false,
-                Some(WrapSide::Right) => true,
-                _ => r > l,
-            };
-            let (x, w) = if right { (e.x1, r) } else { (left, l) };
-            if e.side.is_none() || w < MIN_WRAP_W_PX {
-                y = f64::from(e.y1);
-                continue;
+            if let Some(next) = bottom.filter(|_| hi - lo < MIN_WRAP_W_PX) {
+                y = f64::from(next);
+            } else {
+                return (lo, hi - lo, y);
             }
-            return (x, w, y);
         }
-        (left, width, y)
     }
 
     fn paragraph(&mut self, idx: usize, src: &ParaBlock) {
@@ -3464,7 +3518,7 @@ impl Flow<'_> {
                 open = (i, self.y);
                 continue;
             }
-            let room = self.line_room(h);
+            let room = Self::line_room(self.cols[self.col], self.y, h, &self.excl);
             if room != (left, width, self.y) {
                 close(self, open, i, (left, &para, &units));
                 (left, width, self.y) = room;
@@ -3552,7 +3606,7 @@ impl Flow<'_> {
         // Below them, a summary card for each chart of the paragraph.
         let charts = docx.charts().iter();
         for chart in charts.filter(|c| Some(c.para_path.as_str()) == path) {
-            let px = |emu: i64| emu as f64 / EMU_PER_PX as f64;
+            let px = |emu: i64| (emu as f64 / EMU_PER_PX as f64).min(f64::from(MAX_PAGE_PX));
             let natural = chart.width_emu.map_or(f64::from(width), px).max(1.);
             let scale = (f64::from(width) / natural).min(1.);
             let w = q(natural * scale);
@@ -3898,7 +3952,7 @@ impl Flow<'_> {
             }
         }
         let last = out.pages.last();
-        out.total_height_px = last.map_or(0, |p| p.sheet_y_px + p.height_px);
+        out.total_height_px = last.map_or(0, |p| p.sheet_y_px.saturating_add(p.height_px));
         out.max_page_w_px = out.pages.iter().map(|p| p.width_px).max().unwrap_or(0);
         out.place_objects(self.blocks);
         (out, stale.then_some((total, counts)))
@@ -3940,6 +3994,9 @@ fn flow_pages(
         fonts,
         blocks,
         docx,
+        negative_table_gap: blocks.iter().any(
+            |b| matches!(b, CanvasBlock::Paragraph(p) if p.after_lines.is_some_and(|l| l < 0)),
+        ),
         secs,
         markup,
         out: PageLayout {
@@ -4214,5 +4271,136 @@ impl PageLayout {
                 add(&mut f.hit, f.rect_px);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w1b {
+    use super::*;
+
+    #[test]
+    fn columns_and_sheet_geometry_are_bounded_before_layout() {
+        let mut sec = SectionSetup {
+            width_twips: u32::MAX,
+            height_twips: 0,
+            ..Default::default()
+        };
+        sec.margins.left_twips = u32::MAX;
+        sec.margins.gutter_twips = u32::MAX;
+        sec.margins.top_twips = i32::MIN;
+        sec.margins.bottom_twips = i32::MIN;
+        sec.columns.num = u16::MAX;
+        sec.columns.space_twips = u32::MAX;
+        let geom = Geom::of(&sec);
+        assert_eq!((geom.width_px, geom.height_px, geom.top), (2112, 96, 2112));
+        assert_eq!(columns_px(&sec, &geom).len(), 45);
+        sec.columns.equal_width = false;
+        sec.columns.cols = vec![
+            bitefoundry_docx::ColumnSpec {
+                width_twips: u32::MAX,
+                space_twips: u32::MAX
+            };
+            100
+        ];
+        for count in [0, u16::MAX] {
+            sec.columns.num = count;
+            let columns = columns_px(&sec, &geom);
+            assert_eq!(columns.len(), 45);
+            assert!(columns
+                .iter()
+                .all(|&(x, w)| x <= geom.left + geom.content_w && w > 0));
+        }
+        let doc = DocxDocument::create_blank().unwrap();
+        let (_, _, (_, top, _, h)) = sheet_stories(
+            &mut FontSystem::new(),
+            (&doc, &[sec]),
+            &mut ImageCache::new(),
+            (0, true, 1),
+            (1, 1),
+        );
+        assert_eq!((top, h), (2112, 1.));
+    }
+
+    #[test]
+    fn negative_gap_can_lose_a_feasible_target_at_the_next_pixel() {
+        let fits = |target: f64| {
+            let (mut used, mut col) = (0., 0);
+            for (gap, h) in [(0., 10.), (0., 2.), (-9., 10.), (0., 6.), (0., 9.)] {
+                if used > 0. && used + gap + h > target && col < 2 {
+                    col += 1;
+                    used = 0.;
+                }
+                used += h + if used == 0. { 0. } else { gap };
+                if used > target {
+                    return false;
+                }
+            }
+            true
+        };
+        assert!(fits(11.) && !fits(12.));
+        assert_eq!(balance_target(9, 16., false, fits), Some(10.));
+        for t in 1..=101 {
+            let fits = |h| h >= f64::from(t);
+            assert_eq!(
+                balance_target(1, 100., true, fits),
+                balance_target(1, 100., false, fits)
+            );
+        }
+    }
+
+    #[test]
+    fn opposing_floats_intersect_and_rescan_at_first_bottom() {
+        let left = Excl {
+            x0: 0,
+            x1: 100,
+            y0: 0,
+            y1: 90,
+            side: Some(WrapSide::Right),
+        };
+        let right = Excl {
+            x0: 250,
+            x1: 400,
+            y0: 0,
+            y1: 70,
+            side: Some(WrapSide::Left),
+        };
+        let room = |floats: &[Excl]| Flow::line_room((0, 400), 0., 16., floats);
+        assert_eq!(room(&[left, right]), (100, 150, 0.));
+        let wide = Excl { x0: 120, ..right };
+        assert_eq!(room(&[wide, left]), (100, 300, 70.));
+        let full = Excl {
+            y0: 80,
+            y1: 120,
+            side: None,
+            ..right
+        };
+        assert_eq!(room(&[left, full, wide]), (0, 400, 120.));
+    }
+
+    #[test]
+    fn note_splitting_consumes_complete_utf8_and_hard_breaks() {
+        let mut fonts = FontSystem::new();
+        let text = "한글\r\n😀 abc ".repeat(8);
+        let runs = vec![StyledRunInput {
+            text: text.clone(),
+            ..Default::default()
+        }];
+        let mut paras = vec![story_para(&mut fonts, runs, ParagraphAlign::Left, 120)];
+        let mut remaining = text.len();
+        let mut rebuilt = String::new();
+        while !paras.is_empty() {
+            let fit = take_fit(&mut fonts, &mut paras, 55, 120);
+            for p in fit {
+                rebuilt.push_str(&super::super::layout::runs_text(&p.runs));
+            }
+            let next = paras
+                .iter()
+                .flat_map(|p| &p.runs)
+                .map(|r| r.text.len())
+                .sum();
+            assert!(next < remaining);
+            remaining = next;
+        }
+        assert_eq!(rebuilt, text);
     }
 }
