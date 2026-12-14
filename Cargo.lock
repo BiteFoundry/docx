@@ -189,8 +189,8 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bitefoundry-docx"
-version = "0.12.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.12.1#f2d7f4a6ac170c9cd5304598a4b80b4188b7c0de"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.13.0#7de07f27c896d1421b0a6ec0f077e296638d669e"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -202,8 +202,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-mcp"
-version = "0.12.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.2#1d279bb9821202dae12b40f50088bfbc1b5cc229"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "serde",
  "serde_json",
@@ -213,8 +213,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-media"
-version = "0.12.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.2#1d279bb9821202dae12b40f50088bfbc1b5cc229"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "anyhow",
  "base64",
@@ -225,17 +225,33 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.12.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.12.1#f2d7f4a6ac170c9cd5304598a4b80b4188b7c0de"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.13.0#7de07f27c896d1421b0a6ec0f077e296638d669e"
 dependencies = [
  "quick-xml",
  "zip",
 ]
 
 [[package]]
+name = "bitefoundry-pixel-ui"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
+dependencies = [
+ "anyhow",
+ "bitefoundry-media",
+ "bitefoundry-theme",
+ "bitefoundry-tui-chrome",
+ "bitefoundry-tui-mouse",
+ "cosmic-text",
+ "ratatui",
+ "tiny-skia",
+ "unicode-width",
+]
+
+[[package]]
 name = "bitefoundry-runtime"
-version = "0.12.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.2#1d279bb9821202dae12b40f50088bfbc1b5cc229"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "anyhow",
  "open",
@@ -248,8 +264,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-serve"
-version = "0.12.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.2#1d279bb9821202dae12b40f50088bfbc1b5cc229"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "axum",
  "bitefoundry-mcp",
@@ -264,8 +280,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-sqlite"
-version = "0.12.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.2#1d279bb9821202dae12b40f50088bfbc1b5cc229"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -273,8 +289,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-theme"
-version = "0.12.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.2#1d279bb9821202dae12b40f50088bfbc1b5cc229"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "crossterm",
  "dirs",
@@ -288,8 +304,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.12.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.2#1d279bb9821202dae12b40f50088bfbc1b5cc229"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
@@ -303,8 +319,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-mouse"
-version = "0.12.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.12.2#1d279bb9821202dae12b40f50088bfbc1b5cc229"
+version = "0.13.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.13.0#6fe66f5bc4dfe2a0c6dfb62a6d135d1ee7e03555"
 dependencies = [
  "ratatui-core",
  "unicode-width",
@@ -739,12 +755,14 @@ dependencies = [
  "bitefoundry-docx",
  "bitefoundry-mcp",
  "bitefoundry-media",
+ "bitefoundry-pixel-ui",
  "bitefoundry-runtime",
  "bitefoundry-serve",
  "bitefoundry-sqlite",
  "bitefoundry-theme",
  "bitefoundry-tui-chrome",
  "bitefoundry-tui-mouse",
+ "bytemuck",
  "clap",
  "cosmic-text",
  "crossterm",

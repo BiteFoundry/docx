@@ -12,16 +12,14 @@ use bitefoundry_docx::{
     CellVAlign, NoteKind, ParagraphAlign, PropChange, ProtectionKind,
 };
 use bitefoundry_runtime::sanitize_terminal_inline;
+pub use bitefoundry_tui_chrome::Editor;
 use bitefoundry_tui_chrome::{
-    edit_line,
-    frame::{draw_elevated_card, fill_surface, FrameStyles},
-    is_actionable_key, HangulComposer,
+    frame::{draw_elevated_card, FrameStyles},
+    is_actionable_key,
 };
-use bitefoundry_tui_mouse::{
-    visual_col_to_byte_offset, visual_row_count, wrapped_click_to_byte_offset, HitMap,
-};
+use bitefoundry_tui_mouse::HitMap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
+use ratatui::{buffer::Buffer, layout::Rect};
 use unicode_width::UnicodeWidthStr;
 
 pub(super) fn valid_hex(value: &str) -> Option<String> {
@@ -30,150 +28,15 @@ pub(super) fn valid_hex(value: &str) -> Option<String> {
     (s.len() == 6 && s.bytes().all(|v| v.is_ascii_hexdigit())).then(|| s.to_ascii_uppercase())
 }
 
-/// Composition lives in the prefix. The visible preedit already belongs to the draft.
-#[derive(Default)]
-pub struct Editor {
-    pub hangul: bool,
-    pub caret: usize,
-    pub cursor: Option<(u16, u16)>,
-    composer: HangulComposer,
-    width: u16,
-    clipped_rows: usize,
-}
-impl Editor {
-    pub fn flush(&mut self) {
-        self.composer.flush();
-    }
-    pub fn composing(&self) -> bool {
-        self.composer.is_composing()
-    }
-    pub(super) fn toggle(&mut self, key: KeyEvent) -> bool {
-        if key.code == KeyCode::F(2)
-            || key.code == KeyCode::Char(' ') && key.modifiers == KeyModifiers::SHIFT
-        {
-            self.flush();
-            self.hangul ^= true;
-            true
-        } else {
-            false
-        }
-    }
-    pub(super) fn edit(&mut self, s: &mut String, key: KeyEvent, ime: bool) -> bool {
-        self.caret = s.floor_char_boundary(self.caret);
-        let mut tail = s.split_off(self.caret);
-        let changed = edit_line(s, key, (self.hangul && ime).then_some(&mut self.composer));
-        self.caret = s.len();
-        if !changed {
-            match key.code {
-                KeyCode::Left => self.caret = s.floor_char_boundary(self.caret.saturating_sub(1)),
-                KeyCode::Right => self.caret += tail.chars().next().map_or(0, char::len_utf8),
-                KeyCode::Home => self.caret = s.rfind('\n').map_or(0, |n| n + 1),
-                KeyCode::End => self.caret += tail.find('\n').unwrap_or(tail.len()),
-                KeyCode::Delete if !tail.is_empty() => {
-                    tail.remove(0);
-                }
-                _ => {}
-            }
-        }
-        s.push_str(&tail);
-        changed || key.code == KeyCode::Delete
-    }
-    pub(super) fn paste(&mut self, s: &mut String, value: &str, multiline: bool) {
-        self.flush();
-        let value = if multiline {
-            value.replace("\r\n", "\n").replace('\r', "\n")
-        } else {
-            value.replace(['\r', '\n'], "")
-        };
-        self.caret = s.floor_char_boundary(self.caret);
-        s.insert_str(self.caret, &value);
-        self.caret += value.len();
-    }
-    fn start(&self, s: &str, w: u16) -> usize {
-        let prefix = &s[..s.floor_char_boundary(self.caret)];
-        let skip = prefix.width().saturating_sub(w.saturating_sub(1) as usize);
-        visual_col_to_byte_offset(prefix, skip as u16)
-    }
-    fn visual_row(&self, s: &str, w: u16) -> usize {
-        let at = s.floor_char_boundary(self.caret);
-        let n = visual_row_count(&s[..at], w).saturating_sub(1);
-        n + usize::from(at < s.len() && wrapped_click_to_byte_offset(s, w, n + 1, 0, 0) == at)
-    }
-    fn vertical(&mut self, s: &str, down: bool) {
-        self.flush();
-        let w = if self.width == 0 {
-            u16::MAX
-        } else {
-            self.width
-        };
-        let n = self.visual_row(s, w);
-        let start = wrapped_click_to_byte_offset(s, w, n, 0, 0);
-        let x = s[start..self.caret].width() as u16;
-        let dest = if down { n + 1 } else { n.saturating_sub(1) };
-        self.caret = wrapped_click_to_byte_offset(s, w, dest, x, 0);
-    }
-    pub(super) fn click(&mut self, s: &str, r: Rect, x: u16, y: u16, multi: bool) {
-        self.flush();
-        let col = x.saturating_sub(r.x);
-        self.caret = if multi {
-            let scroll = (self.visual_row(s, r.width) + 1)
-                .saturating_sub(r.height as usize)
-                .max(self.clipped_rows);
-            wrapped_click_to_byte_offset(s, r.width, scroll, col, y.saturating_sub(r.y))
-        } else {
-            let start = self.start(s, r.width);
-            start + visual_col_to_byte_offset(&s[start..], col)
-        };
-    }
-    pub(super) fn draw(
-        &mut self,
-        buf: &mut Buffer,
-        r: Rect,
-        s: &str,
-        styles: &FrameStyles,
-        active: bool,
-        multi: bool,
-    ) {
-        if r.is_empty() {
-            return;
-        }
-        let style = if active { styles.selected } else { styles.pill };
-        fill_surface(buf, r, style);
-        let current = if active && multi {
-            self.visual_row(s, r.width)
-        } else {
-            0
-        };
-        let scroll = (current + 1)
-            .saturating_sub(r.height as usize)
-            .max(self.clipped_rows);
-        for dy in 0..r.height {
-            let n = scroll + dy as usize;
-            let (start, end) = if multi {
-                (
-                    wrapped_click_to_byte_offset(s, r.width, n, 0, 0),
-                    wrapped_click_to_byte_offset(s, r.width, n, r.width, 0),
-                )
-            } else {
-                (if active { self.start(s, r.width) } else { 0 }, s.len())
-            };
-            let y = r.y + dy;
-            buf.set_stringn(r.x, y, &s[start..end], r.width as usize, style);
-            if active && n == current {
-                self.width = r.width;
-                let prefix = &s[start..s.floor_char_boundary(self.caret).max(start)];
-                let x = r.x + (prefix.width() as u16).min(r.width - 1);
-                self.cursor = Some((x, y));
-                buf[(x, y)].set_style(style.add_modifier(Modifier::REVERSED));
-                if self.composing() {
-                    let pre = r.x
-                        + (prefix[..prefix.floor_char_boundary(prefix.len().saturating_sub(1))]
-                            .width() as u16)
-                            .min(r.width - 1);
-                    buf[(pre, y)].set_style(style.add_modifier(Modifier::UNDERLINED));
-                }
-            }
-        }
+pub(super) fn toggle_ime(ed: &mut Editor, key: KeyEvent) -> bool {
+    if key.code == KeyCode::F(2)
+        || key.code == KeyCode::Char(' ') && key.modifiers == KeyModifiers::SHIFT
+    {
+        ed.flush();
+        ed.hangul ^= true;
+        true
+    } else {
+        false
     }
 }
 
@@ -1082,10 +945,8 @@ use DialogOutcome::{Cancelled, Pending, Submitted};
 impl FormDialog {
     pub fn new(kind: DialogKind) -> Self {
         let (title, fields) = kind.schema();
-        let editor = Editor {
-            caret: fields[0].caret,
-            ..Editor::default()
-        };
+        let mut editor = Editor::default();
+        editor.caret = fields[0].caret;
         Self {
             kind,
             title,
@@ -1784,7 +1645,7 @@ impl FormDialog {
                 self.editor.caret = f.text_mut().map_or(0, |s| s.len());
             }
             FieldKind::MultilineText if matches!(key, Up | Down) => {
-                self.editor.vertical(&f.value, next)
+                self.editor.vertical(&f.value, next);
             }
             FieldKind::Number {
                 min,
@@ -1816,7 +1677,7 @@ impl FormDialog {
     }
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogOutcome {
         use KeyCode::*;
-        if !is_actionable_key(key) || self.editor.toggle(key) {
+        if !is_actionable_key(key) || toggle_ime(&mut self.editor, key) {
             return Pending;
         }
         self.reveal = true;
@@ -1909,7 +1770,7 @@ impl FormDialog {
                     self.editor.caret = 0
                 }
                 let f = &mut self.fields[i];
-                self.editor.clipped_rows = f.clipped_rows;
+                self.editor.set_clipped_rows(f.clipped_rows);
                 match &mut f.kind {
                     FieldKind::Checkbox(v) => *v ^= true,
                     FieldKind::Select { .. } => {
@@ -2152,7 +2013,7 @@ impl FormDialog {
     ) {
         use DialogHit::*;
         self.fields[i].clipped_rows = skip.saturating_sub(1) as usize;
-        self.editor.clipped_rows = self.fields[i].clipped_rows;
+        self.editor.set_clipped_rows(self.fields[i].clipped_rows);
         let f = &self.fields[i];
         let focused = i == self.focus;
         let disabled = self.disabled(f.label);

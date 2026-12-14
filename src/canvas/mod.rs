@@ -307,7 +307,6 @@ const KEYMAP: [&str; 65] = [
 ];
 
 const TOOLBAR: ((u8, u8, u8), (u8, u8, u8)) = ((15, 23, 42), (241, 245, 249));
-const KITTY_OVERLAY_ID_BASE: u32 = bitefoundry_media::KITTY_BAND_ID_BASE + 10_000;
 
 /// Docked left panel. Searchable pickers take over the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9114,7 +9113,7 @@ impl CanvasApp {
         if !l.doc.is_empty() && (v || h || caret.is_some()) {
             let safe_height = px.region(Doc).safe_height(protocol);
             let mut surf = pixel_ui::PixelSurface::new(
-                px.region_mut(Doc).overlay_rgba(),
+                px.region_mut(Doc).overlay_bytes(),
                 self.vt.px_w,
                 self.vt.px_h,
             );
@@ -9333,7 +9332,7 @@ impl CanvasApp {
         }
         if self.force_full {
             if self.tracker.was_kitty_used() {
-                if self.pixels.tmux_passthrough {
+                if self.pixels.tmux_passthrough() {
                     self.pixels.delete_all_kitty(out)?;
                 } else {
                     out.write_all(kitty_cleanup_sequence())?;
@@ -9387,7 +9386,7 @@ impl CanvasApp {
 
     /// Removes Kitty image placements before the terminal goes back to the shell or text viewer.
     pub fn leave<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        if self.pixels.tmux_passthrough {
+        if self.pixels.tmux_passthrough() {
             if self.tracker.was_kitty_used() {
                 self.pixels.delete_all_kitty(out)?;
             }
@@ -9728,81 +9727,25 @@ fn cell_margins(values: [PropChange<f64>; 4]) -> Option<PropChange<bitefoundry_d
     }))
 }
 
-fn outside_popup(canvas: Rect, popup: Rect) -> [Rect; 4] {
-    let cut = canvas.intersection(popup);
-    if cut.is_empty() {
-        return [canvas, Rect::ZERO, Rect::ZERO, Rect::ZERO];
-    }
-    [
-        Rect::new(canvas.x, canvas.y, canvas.width, cut.y - canvas.y),
-        Rect::new(canvas.x, cut.y, cut.x - canvas.x, cut.height),
-        Rect::new(cut.right(), cut.y, canvas.right() - cut.right(), cut.height),
-        Rect::new(
-            canvas.x,
-            cut.bottom(),
-            canvas.width,
-            canvas.bottom() - cut.bottom(),
-        ),
-    ]
-}
-
 pub fn write_chrome(out: &mut impl Write, buf: &Buffer, prev: Option<&Buffer>) -> io::Result<()> {
-    let rect = buf.area;
-    let prev = prev.filter(|b| b.area == rect);
-    use bitefoundry_media::color_to_rgb;
-    for y in rect.y..rect.bottom() {
-        let mut x = rect.x;
-        while x < rect.right() {
-            let changed = |x| {
-                let cell = &buf[(x, y)];
-                prev.map_or_else(
-                    || cell != &ratatui::buffer::Cell::default(),
-                    |old| {
-                        old[(x, y)] != *cell
-                            || (x > rect.x
-                                && old[(x - 1, y)].symbol().width() == 2
-                                && buf[(x - 1, y)].symbol().width() != 2)
-                    },
-                )
-            };
-            if !changed(x) {
-                x += buf[(x, y)].symbol().width().max(1) as u16;
-                continue;
-            }
-            let first = &buf[(x, y)];
-            let start = x;
-            let mut text = String::new();
-            while x < rect.right() {
-                let cell = &buf[(x, y)];
-                if !changed(x)
-                    || (cell.bg, cell.fg, cell.modifier) != (first.bg, first.fg, first.modifier)
-                {
-                    break;
-                }
-                text.push_str(cell.symbol());
-                x += cell.symbol().width().max(1) as u16;
-            }
-            let colors = (
-                color_to_rgb(first.bg, TOOLBAR.0),
-                color_to_rgb(first.fg, TOOLBAR.1),
-            );
-            use ratatui::style::Modifier as M;
-            for (flag, code) in [
-                (M::BOLD, 1),
-                (M::DIM, 2),
-                (M::ITALIC, 3),
-                (M::UNDERLINED, 4),
-                (M::REVERSED, 7),
-                (M::CROSSED_OUT, 9),
-            ] {
-                if first.modifier.contains(flag) {
-                    write!(out, "\x1b[{code}m")?;
-                }
-            }
-            render::write_cells(out, (start, y), x - start, colors, &text)?;
+    // Default cells are transparent over the pixel layers on the first frame.
+    let blank;
+    let prev = match prev.filter(|old| old.area == buf.area) {
+        Some(old) => old,
+        None => {
+            blank = Buffer::empty(buf.area);
+            &blank
         }
-    }
-    Ok(())
+    };
+    bitefoundry_tui_chrome::write_chrome(
+        out,
+        buf,
+        Some(prev),
+        TOOLBAR.0,
+        TOOLBAR.1,
+        bitefoundry_media::color_to_rgb,
+        sanitize_terminal_inline,
+    )
 }
 
 /// What an `Alt+B` command changes on a paragraph that has the tab stops `tabs`; `None` for a
@@ -10362,6 +10305,21 @@ mod shell_ux {
     }
 
     #[test]
+    fn first_chrome_frame_leaves_pixel_cells_untouched_and_sanitizes_text() {
+        let mut buf = Buffer::empty(Rect::new(2, 3, 4, 1));
+        buf[(3, 3)].set_symbol("\x1b[31mX");
+        let old = Buffer::empty(Rect::new(0, 0, 4, 1));
+        for prev in [None, Some(&old)] {
+            let mut out = Vec::new();
+            write_chrome(&mut out, &buf, prev).unwrap();
+            assert_eq!(
+                out,
+                b"\x1b[4;4H\x1b[48;2;15;23;42m\x1b[38;2;241;245;249mX\x1b[0m"
+            );
+        }
+    }
+
+    #[test]
     fn popup_preserves_selection_consumes_input_and_repaints_every_protocol() {
         for (protocol, signature) in [
             (Kitty, "\x1b_Gf=100"),
@@ -10387,7 +10345,7 @@ mod shell_ux {
             let popup = a.menu.as_ref().unwrap().state.popup_rect(a.menu_area());
             let canvas = a.layout.doc;
             assert_eq!(canvas, Rect::new(4, 5, 76, 22));
-            let pieces = outside_popup(canvas, popup);
+            let pieces = bitefoundry_pixel_ui::outside_popup(canvas, popup);
             assert!(pieces.iter().all(|r| r.intersection(popup).is_empty()));
             assert_eq!(
                 pieces.iter().map(|r| r.area()).sum::<u32>() + popup.intersection(canvas).area(),
@@ -10996,7 +10954,7 @@ impl CanvasApp {
             })
             .unwrap_or_default();
         let mut overlay = render::DirectOverlay {
-            rgba: self.pixels.region_mut(RegionId::Doc).overlay_rgba(),
+            rgba: self.pixels.region_mut(RegionId::Doc).overlay_bytes(),
             fonts: &mut self.doc.fonts,
             swash: &mut self.ui_swash,
             view,

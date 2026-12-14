@@ -308,6 +308,7 @@ impl Content {
             path,
             OpcConfig {
                 max_unpacked_bytes: 64 * 1024 * 1024,
+                ..OpcConfig::default()
             },
         ) {
             content.title = doc.core_properties().title.unwrap_or_default();
