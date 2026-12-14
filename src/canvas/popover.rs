@@ -2,7 +2,7 @@
 pub use super::picker::StyleEntry as StyleGalleryItem;
 use super::{
     chrome_contract::{ChromeHit, OverflowEntry, RibbonCommand, ZoomMode},
-    dialog::{valid_hex, Editor, Paper},
+    dialog::{toggle_ime, valid_hex, Editor, Paper},
     layout::{parse_hex_color, MarkupView, HIGHLIGHTS},
     picker::filter_families,
     ZOOM_STOPS,
@@ -908,7 +908,7 @@ impl Popover {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> PopoverOutcome {
-        if !is_actionable_key(key) || self.editor.toggle(key) {
+        if !is_actionable_key(key) || toggle_ime(&mut self.editor, key) {
             return Pending;
         }
         use KeyCode::*;
@@ -1473,7 +1473,7 @@ impl FindBar {
     }
     pub fn handle_key(&mut self, key: KeyEvent) -> FindAction {
         use FindAction::*;
-        if !is_actionable_key(key) || self.editor.toggle(key) {
+        if !is_actionable_key(key) || toggle_ime(&mut self.editor, key) {
             return Pending;
         }
         let action = match key.code {

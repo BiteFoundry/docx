@@ -11,7 +11,9 @@ use super::{
         PopoverKind::*, SelectionMiniBar, Tile,
     },
 };
-use bitefoundry_tui_chrome::ContextMenuState;
+pub use bitefoundry_pixel_ui::widgets::ContextMenuPaintResult;
+use bitefoundry_pixel_ui::widgets::{ContextMenu, Toast};
+use bitefoundry_tui_chrome::{ContextMenuState, ToastLevel};
 use bitefoundry_tui_mouse::HitMap;
 use cosmic_text::{Attrs, Family, Weight};
 use ratatui::{layout::Rect, style::Color};
@@ -28,12 +30,6 @@ pub struct PopoverPaintResult {
 pub struct FindBarPaintResult {
     pub rect: Rect,
     pub cursor: Option<Cell>,
-}
-
-pub struct ContextMenuPaintResult {
-    pub rect: Rect,
-    /// Only actionable rows, indexed into ContextMenuState::items.
-    pub item_hits: Vec<(Rect, usize)>,
 }
 
 pub struct CommandPalettePaintResult {
@@ -711,33 +707,7 @@ pub fn paint_pixel_context_menu(
     area: Rect,
     menu: &ContextMenuState,
 ) -> ContextMenuPaintResult {
-    let rect = plan_context_menu_rect(area, menu);
-    let p = ctx.palette;
-    let mut painter = Painter::new(ctx, origin, cell);
-    painter.card(rect, 10., p.popover_bg);
-    painter.title(inner(row(rect, rect.y)), &menu.title);
-    let mut item_hits = menu.item_hit_rects(area);
-    let mut next = rect.y.saturating_add(1);
-    for &(r, i) in &item_hits {
-        if r.y > next {
-            let [x, y, w, h] = painter.px(inner(row(rect, next)));
-            painter
-                .ctx
-                .surf
-                .fill_rect([x, y + h / 2., w, 1.], p.hairline);
-        }
-        next = r.bottom();
-        let item = &menu.items[i];
-        painter.menu_row(
-            r,
-            &item.label,
-            item.shortcut.as_deref().unwrap_or_default(),
-            item.enabled,
-            i == menu.selected,
-        );
-    }
-    item_hits.retain(|&(_, i)| menu.items[i].enabled);
-    ContextMenuPaintResult { rect, item_hits }
+    ContextMenu { menu }.render(ctx, origin, cell, area)
 }
 
 pub fn plan_find_bar_rect(doc: Rect, bar: &FindBar) -> Rect {
@@ -891,11 +861,15 @@ pub fn paint_pixel_command_palette(
     }
 }
 
+fn toast(message: &str) -> Toast<'_> {
+    Toast {
+        message,
+        level: ToastLevel::Info,
+    }
+}
+
 pub fn plan_toast_rect(area: Rect, message: &str) -> Rect {
-    let width = u16::try_from(message.width() + 4).unwrap_or(u16::MAX);
-    let mut rect = centered(area, width, if area.height < 18 { 1 } else { 2 });
-    rect.y = area.bottom().saturating_sub(rect.height + 1).max(area.y);
-    rect
+    toast(message).rect(area)
 }
 
 pub fn paint_pixel_toast(
@@ -905,12 +879,7 @@ pub fn paint_pixel_toast(
     area: Rect,
     message: &str,
 ) -> Rect {
-    let r = plan_toast_rect(area, message);
-    let p = ctx.palette;
-    let mut painter = Painter::new(ctx, origin, cell);
-    painter.card(r, 18., p.ink);
-    painter.center(inner(r), message, p.chrome_bg);
-    r
+    toast(message).render(ctx, origin, cell, area)
 }
 
 #[test]

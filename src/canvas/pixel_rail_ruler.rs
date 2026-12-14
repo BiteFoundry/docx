@@ -14,6 +14,7 @@ use super::{
     ruler::{RulerHits, RulerMarker, RulerSnapshot},
 };
 use bitefoundry_docx::TabAlign;
+use bitefoundry_pixel_ui::widgets::{OverlayScrollbars, ScrollbarAxisState};
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_tui_chrome::selection_offset;
 use bitefoundry_tui_mouse::{HitMap, HorizontalScrollbarGeom, ScrollbarGeom};
@@ -780,36 +781,17 @@ pub struct OverlayScrollInput<'a> {
 
 /// Composite over the Doc surface. The geometry already includes its screen origin.
 pub fn paint_overlay_scrollbars(ctx: &mut DrawCtx<'_>, input: OverlayScrollInput<'_>) {
-    let s = scale(input.cell);
-    let p = ctx.palette;
-    let bottom = input.safe_height as f32;
-    let color = |axis| {
-        if input.hover == Some(&axis) || input.drag == Some(&axis) {
-            p.scroll_thumb_hover
-        } else {
-            p.scroll_thumb
-        }
+    let state = |axis| ScrollbarAxisState {
+        hovered: input.hover == Some(&axis),
+        dragging: input.drag == Some(&axis),
     };
-    if input.v_geom.is_scrollable() {
-        let [x, y, w, h] = cell_pixels(input.v_geom.thumb_rect(), input.doc, input.cell);
-        let gutter = (8. * s).min(w);
-        let end = (y + h).min(bottom);
-        ctx.surf.fill_rounded_rect(
-            [x + w - gutter * 0.75, y, gutter * 0.5, end - y],
-            gutter * 0.25,
-            color(ChromeHit::VScroll),
-        );
+    OverlayScrollbars {
+        vertical: Some(&input.v_geom),
+        horizontal: Some(&input.h_geom),
+        vertical_state: state(ChromeHit::VScroll),
+        horizontal_state: state(ChromeHit::HScroll),
     }
-    if input.h_geom.is_scrollable() {
-        let [x, y, w, h] = cell_pixels(input.h_geom.thumb_rect(), input.doc, input.cell);
-        let end = (y + h).min(bottom);
-        let gutter = (8. * s).min(end - y);
-        ctx.surf.fill_rounded_rect(
-            [x, end - gutter * 0.75, w, gutter * 0.5],
-            gutter * 0.25,
-            color(ChromeHit::HScroll),
-        );
-    }
+    .render(ctx, input.doc, input.cell, input.safe_height);
 }
 
 #[test]

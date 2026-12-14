@@ -8,7 +8,6 @@ use bitefoundry_docx::{BorderSpec, CellBorders, CellFootprint, WatermarkSpec};
 use bitefoundry_media::CanvasBandGeom;
 use cosmic_text::{Attrs, Buffer, Color, Edit, Family, FontSystem, Metrics, Shaping, SwashCache};
 use ratatui::layout::Rect as CellRect;
-use unicode_width::UnicodeWidthChar;
 
 use super::image::{blit_rect, DecodedImage, ImageItem, EMU_PER_PX};
 use super::layout::{
@@ -2038,18 +2037,7 @@ pub fn paint_page_rgba(
 
 /// `text` cut or padded with spaces to exactly `cols` terminal columns.
 pub fn fit_cols(text: &str, cols: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in bitefoundry_runtime::sanitize_terminal_inline(text).chars() {
-        let cw = ch.width().unwrap_or(0);
-        if used + cw > cols {
-            break;
-        }
-        out.push(ch);
-        used += cw;
-    }
-    out.extend(std::iter::repeat_n(' ', cols - used));
-    out
+    bitefoundry_tui_chrome::fit_cols_with(text, cols, bitefoundry_runtime::sanitize_terminal_inline)
 }
 
 /// Writes one run of native terminal cells at 0-based `(col, row)` in the given colours.
