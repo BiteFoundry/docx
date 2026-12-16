@@ -2611,7 +2611,7 @@ pub fn run_interactive_with_protocol(
                     path = saved_path;
                     pending_edits = edits;
                     dirty = unsaved;
-                    if !pending_edits.is_empty() {
+                    if !pending_edits.is_empty() || doc.has_overlay() {
                         let track = saved_view.track_all_changes;
                         match materialize_for_text(&doc, &pending_edits, &author, track) {
                             Ok(applied) => {

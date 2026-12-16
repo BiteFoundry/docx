@@ -16,6 +16,8 @@ use docx_cli::canvas::{
         ChromeHit as Hit, RailItem, RibbonCommand as Cmd, RibbonTab as Tab, RulerUnit,
         StatusControl as Status,
     },
+    pixel_compositor::{PixelCompositor, RegionId},
+    pixel_ui::StudioPalette,
     popover::PopoverKind,
     write_chrome, CanvasApp, CanvasLaunch, Panel,
 };
@@ -213,6 +215,57 @@ fn chrome_hover_is_pixel_only_and_coalesces() {
     }
 }
 
+// The first 32 base64 digits decode to the signature, IHDR tag and both dimensions.
+fn png_size(b64: &str) -> (u32, u32) {
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::new();
+    for group in b64.as_bytes()[..32].as_chunks::<4>().0 {
+        let value = group.iter().fold(0u32, |n, b| {
+            n * 64 + digits.iter().position(|d| d == b).unwrap() as u32
+        });
+        bytes.extend_from_slice(&value.to_be_bytes()[1..]);
+    }
+    assert_eq!(&bytes[12..16], b"IHDR");
+    (
+        u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
+        u32::from_be_bytes(bytes[20..24].try_into().unwrap()),
+    )
+}
+
+/// Every iTerm2 image restores one whole 4-row band of a region, each band at most once.
+fn check_iterm_bands(a: &CanvasApp, frame: &str) {
+    let mut px = PixelCompositor::default();
+    px.layout(&a.layout, (8, 16), &StudioPalette::LIGHT);
+    let regions = RegionId::ALL.map(|id| px.region(id).rect);
+    let mut sent = std::collections::HashSet::new();
+    for part in frame
+        .split("\x1b[")
+        .filter(|p| p.contains("H\x1b]1337;File="))
+    {
+        let (cup, rest) = part.split_once('H').unwrap();
+        let (row, col) = cup.split_once(';').unwrap();
+        let (y, x) = (
+            row.parse::<u16>().unwrap() - 1,
+            col.parse::<u16>().unwrap() - 1,
+        );
+        let field = |name: &str| {
+            let value = rest.split_once(&format!(";{name}=")).unwrap().1;
+            value.split_once(';').unwrap().0.parse::<u16>().unwrap()
+        };
+        let (w, h) = (field("width"), field("height"));
+        let r = regions
+            .iter()
+            .find(|r| r.x == x && r.width == w && (r.y..r.bottom()).contains(&y))
+            .unwrap_or_else(|| panic!("no region holds the band at ({x}, {y})"));
+        assert_eq!((y - r.y) % 4, 0, "band at ({x}, {y}) in {r:?}");
+        assert_eq!(h, 4.min(r.bottom() - y));
+        let png = rest.split_once(':').unwrap().1;
+        assert_eq!(png_size(png), (u32::from(w) * 8, u32::from(h) * 16));
+        assert!(sent.insert((x, y)), "band at ({x}, {y}) sent twice");
+    }
+    assert!(!sent.is_empty());
+}
+
 #[test]
 fn overlays_cut_restore_and_consume_clicks_on_every_protocol() {
     for (protocol, sig) in PROTOCOLS {
@@ -260,7 +313,8 @@ fn overlays_cut_restore_and_consume_clicks_on_every_protocol() {
                 assert!(restored.contains("i=4300,"));
             }
             if protocol == ITerm2 {
-                assert!((1..=5).contains(&restored.matches(sig).count()));
+                check_iterm_bands(&a, &restored);
+                assert!(!frame(&mut a).contains(sig), "{cmd:?} idle frame");
             }
             assert_eq!((a.focus(), a.caret()), before);
         }

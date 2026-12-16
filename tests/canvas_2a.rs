@@ -182,7 +182,7 @@ fn diff_delete_a_then_edit_b_targets_original_b_and_undo_is_clean() {
     undo.record(UndoSnapshot {
         blocks: original.clone(),
         caret: (BlockId(1), 0),
-        working_doc_bytes: None,
+        working_doc: None,
         working_epoch: 0,
         baseline: None,
     });
@@ -211,7 +211,7 @@ fn diff_delete_a_then_edit_b_targets_original_b_and_undo_is_clean() {
         .undo(UndoSnapshot {
             blocks: edited,
             caret: (BlockId(2), 0),
-            working_doc_bytes: None,
+            working_doc: None,
             working_epoch: 0,
             baseline: None,
         })
@@ -263,7 +263,7 @@ fn undo_history_is_bounded() {
         undo.record(UndoSnapshot {
             blocks: vec![para(1, &i.to_string())],
             caret: (BlockId(1), 0),
-            working_doc_bytes: None,
+            working_doc: None,
             working_epoch: 0,
             baseline: None,
         });

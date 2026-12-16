@@ -35,16 +35,17 @@ use std::time::{Duration, Instant};
 use crate::tui::{self, ShellMenu, OPEN_APP, PRINT};
 use anyhow::Result;
 use bitefoundry_docx::{
-    BorderSpec, CellVAlign, CommentItem, DocEdit, DocStats, DocxDocument, EditOptions, EditOutcome,
-    HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, ListKind, NoteKind, OpcConfig,
-    PageNumberStyle, ParagraphAlign, ParagraphBorders, PropChange, ProtectionKind, RevisionKind,
-    SdtKind, SdtValue, StyledRunInput, TabAlign, TabLeader, TabStop, VertAlign, WatermarkAction,
-    WatermarkSpec,
+    BorderSpec, CellVAlign, CommentItem, DocEdit, DocStats, DocxDocument, DocxSnapshot,
+    EditOptions, EditOutcome, HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, ListKind,
+    NoteKind, PageNumberStyle, ParagraphAlign, ParagraphBorders, PropChange, ProtectionKind,
+    RevisionKind, SdtKind, SdtValue, StyledRunInput, TabAlign, TabLeader, TabStop, VertAlign,
+    WatermarkAction, WatermarkSpec,
 };
 use bitefoundry_media::{
     flush_kitty_cleanup_if_used, kitty_cleanup_sequence, PixelLayerTracker, TerminalGraphicsCaps,
     TerminalImageProtocol,
 };
+use bitefoundry_pixel_ui::TextShapeCache;
 use bitefoundry_runtime::{sanitize_terminal_inline, watch::FileStamp};
 use bitefoundry_theme::{editorial_light, SemanticStyles};
 use bitefoundry_tui_chrome::{
@@ -65,7 +66,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::index::DocIndex;
 use bitefoundry_theme::{ThemePickerOutcome, ThemePickerState};
 use bitefoundry_tui_chrome::{
-    frame, render_confirm_modal_with_layout, ConfirmModalLayout, ConfirmSpec,
+    frame, render_confirm_modal_with_layout, terminal, ConfirmModalLayout, ConfirmSpec,
 };
 use bitefoundry_tui_mouse::PaneDividerDrag;
 pub use chrome_contract::{CanvasLayoutRects, CanvasProjection, ToolbarMode, ZoomMode};
@@ -520,7 +521,7 @@ pub struct CanvasApp {
     menu: Option<ShellMenu<CanvasTarget>>,
     scroll_drag: ScrollbarDrag,
     docx: DocxDocument,
-    working_doc_bytes: Option<Arc<Vec<u8>>>,
+    working_doc: Option<Arc<DocxSnapshot>>,
     baseline_arc: Option<Arc<SavedBaseline>>,
     working_epoch: u64,
     saved_epoch: u64,
@@ -537,6 +538,9 @@ pub struct CanvasApp {
     swash: SwashCache,
     swash_scale: u32,
     ui_swash: SwashCache,
+    /// Shaped fixed chrome labels; `ui_font_gen` changes with the UI font sizes.
+    ui_text_cache: TextShapeCache,
+    ui_font_gen: u64,
     pub doc: CanvasDoc,
     pub baseline: SavedBaseline,
     /// Index of the block that has the focus.
@@ -773,7 +777,7 @@ impl CanvasApp {
             menu: None,
             scroll_drag: ScrollbarDrag::new(),
             docx,
-            working_doc_bytes: None,
+            working_doc: None,
             baseline_arc: None,
             working_epoch: u64::from(launch.dirty),
             saved_epoch: 0,
@@ -788,6 +792,8 @@ impl CanvasApp {
             swash: SwashCache::new(),
             swash_scale: 0,
             ui_swash: SwashCache::new(),
+            ui_text_cache: TextShapeCache::new(),
+            ui_font_gen: 0,
             doc,
             baseline,
             active,
@@ -1332,8 +1338,8 @@ impl CanvasApp {
     // ---- undo -------------------------------------------------------------------------------
 
     fn snapshot(&mut self) -> UndoSnapshot {
-        self.working_doc_bytes
-            .get_or_insert_with(|| Arc::new(self.docx.source_bytes().to_vec()));
+        self.working_doc
+            .get_or_insert_with(|| Arc::new(self.docx.snapshot()));
         self.baseline_arc
             .get_or_insert_with(|| Arc::new(self.baseline.clone()));
         UndoSnapshot {
@@ -1342,7 +1348,7 @@ impl CanvasApp {
                 self.para().map_or(layout::BlockId(0), |p| p.id),
                 self.caret(),
             ),
-            working_doc_bytes: self.working_doc_bytes.clone(),
+            working_doc: self.working_doc.clone(),
             working_epoch: self.working_epoch,
             baseline: self.baseline_arc.clone(),
         }
@@ -1414,22 +1420,15 @@ impl CanvasApp {
             )
             .map_err(|e| e.to_string())?;
         }
-        let (new_bytes, outcome) = self
+        let (new_docx, outcome) = self
             .docx
-            .apply_edits_bytes(&edits, &opts)
+            .apply_edits_in_memory(&edits, &opts)
             .map_err(|err| err.to_string())?;
-        self.commit_draft(new_bytes, prev_image)?;
+        self.commit_draft(new_docx, prev_image);
         Ok(outcome)
     }
 
-    fn commit_draft(
-        &mut self,
-        new_bytes: Vec<u8>,
-        prev_image: Option<usize>,
-    ) -> Result<(), String> {
-        let new_docx = DocxDocument::from_bytes(new_bytes.clone(), OpcConfig::default())
-            .map_err(|err| err.to_string())?;
-
+    fn commit_draft(&mut self, new_docx: DocxDocument, prev_image: Option<usize>) {
         if !self.story_typing {
             let before = self.snapshot();
             self.undo.record(before);
@@ -1452,7 +1451,7 @@ impl CanvasApp {
         self.table_hover = None;
         self.object = None;
         self.docx = new_docx;
-        self.working_doc_bytes = Some(Arc::new(new_bytes));
+        self.working_doc = Some(Arc::new(self.docx.snapshot()));
         self.advance_epoch();
         self.touch();
         self.typing = false;
@@ -1462,7 +1461,6 @@ impl CanvasApp {
         self.clamp_review();
         self.place_scalar(scalar);
         self.after_move();
-        Ok(())
     }
 
     fn advance_epoch(&mut self) {
@@ -1493,19 +1491,18 @@ impl CanvasApp {
 
     fn restore(&mut self, snapshot: &UndoSnapshot) -> Result<(), String> {
         if snapshot.working_epoch != self.working_epoch {
-            let bytes = snapshot
-                .working_doc_bytes
+            let snap = snapshot
+                .working_doc
                 .as_ref()
                 .ok_or("Missing undo package")?;
             let baseline = snapshot.baseline.as_ref().ok_or("Missing undo baseline")?;
-            let restored = DocxDocument::from_bytes((**bytes).clone(), OpcConfig::default())
-                .map_err(|e| e.to_string())?;
+            let restored = DocxDocument::from_snapshot(snap).map_err(|e| e.to_string())?;
             // Local undo after an ID-preserving save remains a delta against the saved file.
             if self.working_epoch != self.saved_epoch
                 || self.saved_parent != Some(snapshot.working_epoch)
             {
                 self.docx = restored;
-                self.working_doc_bytes = Some(Arc::clone(bytes));
+                self.working_doc = Some(Arc::clone(snap));
                 self.working_epoch = snapshot.working_epoch;
                 self.baseline = (**baseline).clone();
                 self.baseline_arc = Some(Arc::clone(baseline));
@@ -3735,6 +3732,7 @@ impl CanvasApp {
         let relative = cell_changed.then(|| self.relative_y()).flatten();
         if cell_changed {
             self.ui_swash = SwashCache::new();
+            self.ui_font_gen += 1;
         }
         if vt.canvas_cols != self.vt.canvas_cols {
             self.doc.set_width(vt.text_w);
@@ -4876,6 +4874,7 @@ impl CanvasApp {
         self.end_composition();
         let edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         let opts = self.edit_options();
+        let was_overlaid = self.docx.has_overlay();
         let saved = self
             .docx
             .apply_edits_save(&dst, &edits, &opts)
@@ -4892,11 +4891,14 @@ impl CanvasApp {
                 self.baseline = baseline;
                 self.docx = reopened;
                 self.touch();
-                if !edits.is_empty() || outcome.signature_stripped {
+                let new_package = !edits.is_empty() || outcome.signature_stripped;
+                if new_package {
                     self.saved_parent =
                         (ids_kept && !self.track_all_changes).then_some(self.working_epoch);
                     self.advance_epoch();
-                    self.working_doc_bytes = Some(Arc::new(self.docx.source_bytes().to_vec()));
+                }
+                if new_package || was_overlaid {
+                    self.working_doc = Some(Arc::new(self.docx.snapshot()));
                     self.baseline_arc = Some(Arc::new(self.baseline.clone()));
                 }
                 self.saved_epoch = self.working_epoch;
@@ -9002,8 +9004,9 @@ impl CanvasApp {
         }
         let safe_height = px.region(Top).safe_height(protocol);
         if !l.tab_bar.is_empty() {
-            result.bars.top = bars::paint_top(
+            result.bars.top = bars::paint_top_with(
                 ctx!(px.region_mut(Top).surface()),
+                (&mut self.ui_text_cache, self.ui_font_gen),
                 hits,
                 bars::TopChromeInput {
                     layout: l,
@@ -9041,8 +9044,9 @@ impl CanvasApp {
             let alert = (text.is_none()
                 && (prompting || self.file_picker.is_some() || self.external_change))
                 .then_some(notice.as_str());
-            result.bars.status = bars::paint_status(
+            result.bars.status = bars::paint_status_with(
                 ctx!(px.region_mut(Status).surface()),
+                (&mut self.ui_text_cache, self.ui_font_gen),
                 hits,
                 bars::StatusBarInput {
                     area: l.status,
@@ -9277,7 +9281,16 @@ impl CanvasApp {
             let origin = padded(rect);
             paint_overlay(px, protocol, origin, |surface| {
                 let mut surf = surface;
-                let card = cards::paint_pixel_popover(ctx!(surf), origin, cell, rect, pop, hits);
+                let shapes = Some((&mut self.ui_text_cache, self.ui_font_gen));
+                let card = cards::paint_pixel_popover_with(
+                    ctx!(surf),
+                    shapes,
+                    origin,
+                    cell,
+                    rect,
+                    pop,
+                    hits,
+                );
                 cursor = card.cursor;
                 result.popover = Some(card);
             });
@@ -9911,6 +9924,7 @@ pub fn run_canvas_with_guard(
     app.desktop_enabled = true;
     app.enable_os_clipboard();
     let mut out = BufWriter::with_capacity(256 * 1024, io::stdout());
+    let mut pending = None;
     while app.exit.is_none() {
         if app.needs_frame() {
             let sync = SyncGuard::begin()?;
@@ -9930,7 +9944,7 @@ pub fn run_canvas_with_guard(
             } else {
                 1000
             });
-            if event::poll(timeout)? {
+            if pending.is_some() || event::poll(timeout)? {
                 break false;
             }
             if app.edge_tick() || app.disk_changed() {
@@ -9941,40 +9955,23 @@ pub fn run_canvas_with_guard(
             app.overlay_dirty = true;
             continue;
         }
-        let started = Instant::now();
-        let mut batch = Vec::new();
-        loop {
-            let ev = event::read()?;
-            let moving = matches!(
-                ev,
-                Event::Mouse(MouseEvent {
-                    kind: MouseEventKind::Moved,
-                    ..
-                })
-            );
-            bitefoundry_tui_chrome::terminal::coalesce_pushed_event(&mut batch, ev);
-            let more =
-                started.elapsed() < Duration::from_millis(16) && event::poll(Duration::ZERO)?;
-            if moving && more {
-                continue;
-            }
-            for ev in batch.drain(..) {
-                if matches!(ev, Event::Resize(..)) {
-                    let had_mouse = guard.mouse_capture_enabled();
-                    if had_mouse {
-                        guard.set_mouse_capture(false)?;
-                    }
-                    bitefoundry_media::refresh_cell_pixel_size_with_passthrough(
-                        &mut app.caps,
-                        tmux_passthrough,
-                    );
-                    if had_mouse {
-                        guard.set_mouse_capture(true)?;
-                    }
+        let ready = || event::poll(Duration::ZERO)?.then(event::read).transpose();
+        for ev in read_events(app.is_drag_active(), &mut pending, ready)? {
+            if matches!(ev, Event::Resize(..)) {
+                let had_mouse = guard.mouse_capture_enabled();
+                if had_mouse {
+                    guard.set_mouse_capture(false)?;
                 }
-                app.handle_event(ev);
+                bitefoundry_media::refresh_cell_pixel_size_with_passthrough(
+                    &mut app.caps,
+                    tmux_passthrough,
+                );
+                if had_mouse {
+                    guard.set_mouse_capture(true)?;
+                }
             }
-            if !more || app.exit.is_some() {
+            app.handle_event(ev);
+            if app.exit.is_some() {
                 break;
             }
         }
@@ -9983,9 +9980,43 @@ pub fn run_canvas_with_guard(
     Ok(app.into_exit())
 }
 
+/// Reads the ready input, at most [`terminal::BATCH_EVENT_CAP`] events within
+/// [`terminal::BATCH_TIME_CAP`], collapsing runs of `Moved`, `Resize` and active `Drag`. It stops
+/// after an event the screen is redrawn for before the next pointer event, and after a first `Drag`
+/// so the drag it starts is active; the event that ends a `Resize` run waits in `pending`.
+fn read_events(
+    drag_active: bool,
+    pending: &mut Option<Event>,
+    mut ready: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<Vec<Event>> {
+    let started = Instant::now();
+    let mut batch = Vec::new();
+    let mut received = 0;
+    while received < terminal::BATCH_EVENT_CAP && started.elapsed() < terminal::BATCH_TIME_CAP {
+        let Some(ev) = pending.take().map_or_else(&mut ready, |ev| Ok(Some(ev)))? else {
+            break;
+        };
+        received += 1;
+        let resize = matches!(ev, Event::Resize(..));
+        if !resize && matches!(batch.last(), Some(Event::Resize(..))) {
+            *pending = Some(ev);
+            break;
+        }
+        let first_drag = !drag_active
+            && matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Drag(_)));
+        let stop = first_drag || !resize && terminal::event_invalidates_hitmap(&ev);
+        terminal::coalesce_pushed_event_interactive(&mut batch, ev, drag_active);
+        if stop {
+            break;
+        }
+    }
+    Ok(batch)
+}
+
 #[cfg(test)]
 mod shell_ux {
     use super::*;
+    use bitefoundry_docx::OpcConfig;
     use bitefoundry_media::TerminalImageProtocol::{ITerm2, Kitty, Sixel};
     use MouseButton::{Left, Right};
     use MouseEventKind::{Down, Drag, Up};
@@ -10043,7 +10074,7 @@ mod shell_ux {
         let original = a.snapshot();
         let mut bad = original.clone();
         bad.working_epoch = 100;
-        bad.working_doc_bytes = Some(Arc::new(vec![1]));
+        bad.working_doc = None;
         a.undo.record(bad.clone());
         a.undo();
         assert!(a.status.starts_with("Undo failed"));
@@ -10059,6 +10090,60 @@ mod shell_ux {
     }
 
     #[test]
+    fn chrome_labels_keep_their_shapes_until_the_cell_size_changes() {
+        let mut a = app();
+        frame(&mut a);
+        let bars = a.ui_text_cache.len();
+        a.run_command(Cmd::FontPicker);
+        frame(&mut a);
+        let (shaped, font_gen) = (a.ui_text_cache.len(), a.ui_font_gen);
+        assert!(bars > 0 && a.popover.is_some() && shaped > bars);
+        a.chrome_dirty = true;
+        a.overlay_dirty = true;
+        frame(&mut a);
+        assert_eq!(a.ui_text_cache.len(), shaped);
+        a.caps.cell_px = (10, 20);
+        a.resize(80, 28);
+        assert_eq!(a.ui_font_gen, font_gen + 1);
+    }
+
+    #[test]
+    fn resize_runs_collapse_and_draw_before_the_next_event() {
+        let resize = |w| Event::Resize(w, 28);
+        let moved = |x| Event::Mouse(mouse(MouseEventKind::Moved, (x, 5)));
+        let drag = |x| Event::Mouse(mouse(Drag(Left), (x, 5)));
+        let down = Event::Mouse(mouse(Down(Left), (5, 5)));
+        let key = Event::Key(KeyCode::Char('x').into());
+        for (input, frames) in [
+            (
+                vec![resize(90), resize(100), down.clone()],
+                vec![vec![resize(100)], vec![down.clone()]],
+            ),
+            (
+                vec![resize(90), key.clone(), resize(100)],
+                vec![vec![resize(90)], vec![key.clone(), resize(100)]],
+            ),
+            (
+                vec![moved(1), moved(2), down.clone(), moved(3)],
+                vec![vec![moved(2), down.clone()], vec![moved(3)]],
+            ),
+        ] {
+            let mut queue = std::collections::VecDeque::from(input);
+            let mut pending = None;
+            let mut drawn = vec![];
+            while !queue.is_empty() || pending.is_some() {
+                drawn.push(read_events(false, &mut pending, || Ok(queue.pop_front())).unwrap());
+            }
+            assert_eq!(drawn, frames);
+        }
+        // The first Drag is handled alone; once its drag is active the rest collapse.
+        let mut queue = std::collections::VecDeque::from([drag(1), drag(2), drag(3)]);
+        let mut next = || io::Result::Ok(queue.pop_front());
+        assert_eq!(read_events(false, &mut None, &mut next).unwrap(), [drag(1)]);
+        assert_eq!(read_events(true, &mut None, &mut next).unwrap(), [drag(3)]);
+    }
+
+    #[test]
     fn save_only_advances_epoch_for_new_package() {
         let mut a = app();
         let dir = tempfile::tempdir().unwrap();
@@ -10069,11 +10154,19 @@ mod shell_ux {
         assert!(a.dirty());
         assert_eq!(a.next_epoch, epoch);
         a.save(path.clone());
-        a.save(path);
+        a.save(path.clone());
         assert_eq!(
             (a.saved_epoch, a.working_epoch, a.next_epoch),
             (epoch, epoch, epoch + 1)
         );
+        // A save of semantic edits alone keeps the epoch and drops the in-memory package.
+        a.apply_semantic_edit(DocEdit::SetTrackRevisions { enabled: true })
+            .unwrap();
+        assert!(a.docx().has_overlay() && a.dirty());
+        a.save(path);
+        assert!(!a.dirty() && !a.docx().has_overlay() && a.docx().track_revisions());
+        assert_eq!(a.next_epoch, epoch + 2);
+        assert_eq!(a.working_doc.as_deref(), Some(&a.docx().snapshot()));
     }
 
     #[test]
@@ -10671,6 +10764,11 @@ impl CanvasApp {
     fn capture(&mut self, drag: DirectDrag, m: MouseEvent) {
         self.direct = Some((drag, self.pointer(m)));
         self.pointer_event = Some(m);
+    }
+    /// A direct manipulation or text drag under way; zoom, divider and scrollbar drags keep every step.
+    fn is_drag_active(&self) -> bool {
+        self.direct.is_some()
+            || matches!(self.pointer_event, Some(m) if matches!(m.kind, MouseEventKind::Drag(_)))
     }
     fn start_direct(&mut self, x: i32, y: i32, m: MouseEvent) -> bool {
         if m.modifiers.contains(KeyModifiers::CONTROL) {

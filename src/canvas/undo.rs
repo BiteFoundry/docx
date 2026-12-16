@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use bitefoundry_docx::{
-    ListSpec, ParagraphAlign, ParagraphBorders, ParagraphIndent, ParagraphSpacing, StyledRunInput,
-    TabStop, VMerge,
+    DocxSnapshot, ListSpec, ParagraphAlign, ParagraphBorders, ParagraphIndent, ParagraphSpacing,
+    StyledRunInput, TabStop, VMerge,
 };
 
 use super::image::ImageItem;
@@ -80,8 +80,8 @@ pub struct UndoSnapshot {
     pub blocks: Vec<UndoBlockData>,
     /// Active caret as `(paragraph or table cell, byte offset in its text)`.
     pub caret: (BlockId, usize),
-    /// In-memory working `.docx` package bytes for semantic edits (shared via `Arc`).
-    pub working_doc_bytes: Option<Arc<Vec<u8>>>,
+    /// In-memory working `.docx` package state for semantic edits (shared via `Arc`).
+    pub working_doc: Option<Arc<DocxSnapshot>>,
     /// Monotonic epoch incremented on every semantic edit applied to the working `.docx`.
     pub working_epoch: u64,
     /// Saved baseline matching `working_epoch`, so undo/redo across structural merges stays exact.

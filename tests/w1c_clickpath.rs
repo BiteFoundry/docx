@@ -178,19 +178,24 @@ fn rectangular_column_delete_and_row_drag_are_single_undo_steps() {
         let grid = a.doc.table(1).unwrap().geometry(1);
         let at = a.vt.doc_to_cell(x, grid.rows[0].2).unwrap();
         let to = (at.0, at.1 + 2);
-        let before = a.docx().source_bytes().to_vec();
+        let before = a.docx().to_zip_bytes().unwrap();
         for cancel in [true, false] {
             mouse(&mut a, Press(L), at);
             mouse(&mut a, Drag(L), to);
-            assert_eq!(before, a.docx().source_bytes());
+            assert_eq!(before, a.docx().to_zip_bytes().unwrap());
             if cancel {
                 key(&mut a, Esc);
             }
             mouse(&mut a, Release(L), to);
-            assert_eq!(before == a.docx().source_bytes(), cancel, "{}", a.status);
+            assert_eq!(
+                before == a.docx().to_zip_bytes().unwrap(),
+                cancel,
+                "{}",
+                a.status
+            );
         }
         ctrl(&mut a, 'z');
-        assert_eq!(before, a.docx().source_bytes());
+        assert_eq!(before, a.docx().to_zip_bytes().unwrap());
     }
 }
 

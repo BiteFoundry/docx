@@ -101,7 +101,7 @@ fn page_batch_retains_pending_text_on_undo_and_failure() {
         break_type: SectionBreakType::NextPage,
     }]);
     a.paste("draft");
-    let before = a.docx().source_bytes().to_vec();
+    let before = a.docx().to_zip_bytes().unwrap();
     a.dispatch_command(Cmd::PageSetup);
     forms::submit_form(
         &mut a,
@@ -123,7 +123,7 @@ fn page_batch_retains_pending_text_on_undo_and_failure() {
     }
     assert_eq!(a.docx().page_background(), Some("ABCDEF"));
     a.dispatch_command(Cmd::Undo);
-    assert_eq!(a.docx().source_bytes(), before);
+    assert_eq!(a.docx().to_zip_bytes().unwrap(), before);
     assert_eq!(a.doc.para(0).unwrap().text(), "draft");
     let bad = DocEdit::DeleteSectionBreak { section_index: 99 };
     assert!(a
@@ -133,7 +133,7 @@ fn page_batch_retains_pending_text_on_undo_and_failure() {
         )
         .is_err());
     assert!(!a.docx().track_revisions());
-    assert_eq!(a.docx().source_bytes(), before);
+    assert_eq!(a.docx().to_zip_bytes().unwrap(), before);
     a.dispatch_command(Cmd::Undo);
     assert!(!a.dirty());
 }
@@ -539,14 +539,14 @@ fn table_drag_single_commit_and_cross_cell_copy() {
     let y = (grid.rows[0].1 + grid.rows[0].2) / 2;
     let at = cell(&a, grid.edges[1], y);
     let to = (at.0 + 3, at.1);
-    let old = a.docx().source_bytes().to_vec();
+    let old = a.docx().to_zip_bytes().unwrap();
     mouse(&mut a, Press(L), at);
     mouse(&mut a, Drag(L), to);
-    assert_eq!(old, a.docx().source_bytes());
+    assert_eq!(old, a.docx().to_zip_bytes().unwrap());
     mouse(&mut a, Release(L), to);
-    assert!(old != a.docx().source_bytes(), "{}", a.status);
+    assert!(old != a.docx().to_zip_bytes().unwrap(), "{}", a.status);
     a.dispatch_command(Cmd::Undo);
-    assert_eq!(old, a.docx().source_bytes());
+    assert_eq!(old, a.docx().to_zip_bytes().unwrap());
     let at = cell(&a, grid.edges[0] + 12, y);
     let end = cell(&a, grid.edges[1] + 90, y);
     mouse(&mut a, Press(L), at);
@@ -629,11 +629,15 @@ fn ruler_margins_indents_and_tab_lifecycle() {
         a.handle_key(Esc.into());
         mouse(&mut a, Release(L), to);
         assert!(!a.dirty());
-        let old = a.docx().source_bytes().to_vec();
+        let old = a.docx().to_zip_bytes().unwrap();
         drag(&mut a, at, to);
-        assert!(a.docx().source_bytes() != old, "{m:?} {}", a.status);
+        assert!(
+            a.docx().to_zip_bytes().unwrap() != old,
+            "{m:?} {}",
+            a.status
+        );
         a.dispatch_command(Cmd::Undo);
-        assert_eq!(a.docx().source_bytes(), old);
+        assert_eq!(a.docx().to_zip_bytes().unwrap(), old);
         assert!(!a.dirty());
     }
     let mut a = app(&[]);

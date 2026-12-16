@@ -448,15 +448,15 @@ fn protection_requires_explicit_force_and_failed_refresh_keeps_undo() {
         a.docx().protection().unwrap().kind,
         ProtectionKind::ReadOnly
     );
-    let bytes = a.docx().source_bytes().to_vec();
+    let bytes = a.docx().to_zip_bytes().unwrap();
     command(&mut a, "Refresh Fields");
     assert!(a.status.to_lowercase().contains("protect"), "{}", a.status);
-    assert_eq!(bytes, a.docx().source_bytes());
+    assert_eq!(bytes, a.docx().to_zip_bytes().unwrap());
     a.dispatch_command(Cmd::Unprotect);
     key(&mut a, Enter);
     assert!(a.status.contains("force_unprotect"));
     key(&mut a, Esc);
-    assert_eq!(bytes, a.docx().source_bytes());
+    assert_eq!(bytes, a.docx().to_zip_bytes().unwrap());
     ctrl(&mut a, 'z');
     assert!(!a.dirty());
     ctrl(&mut a, 'y');
@@ -851,7 +851,7 @@ fn notes_panel_rich_edit_preserves_runs_and_siblings() {
 #[test]
 fn escape_from_authoring_prompts_preserves_draft_and_undo() {
     let mut a = app();
-    let bytes = a.docx().source_bytes().to_vec();
+    let bytes = a.docx().to_zip_bytes().unwrap();
     for name in [
         "Letter Spacing",
         "East Asian Font",
@@ -886,7 +886,7 @@ fn escape_from_authoring_prompts_preserves_draft_and_undo() {
             ctrl(&mut a, 'z');
         }
         assert!(!a.dirty(), "{name}");
-        assert_eq!(a.docx().source_bytes(), bytes);
+        assert_eq!(a.docx().to_zip_bytes().unwrap(), bytes);
     }
     key(&mut a, Char('x'));
     command(&mut a, "Document Properties");
@@ -982,11 +982,11 @@ fn field_insertion_and_failed_refresh_keep_unicode_draft_and_history() {
     // An invalid XML character cannot be serialized by the engine.
     a.paste("\u{1}");
     let before = a.doc.para(0).unwrap().text();
-    let bytes = a.docx().source_bytes().to_vec();
+    let bytes = a.docx().to_zip_bytes().unwrap();
     command(&mut a, "Refresh Fields");
     assert!(a.status.contains("U+0001"), "{}", a.status);
     assert_eq!(a.doc.para(0).unwrap().text(), before);
-    assert_eq!(a.docx().source_bytes(), bytes);
+    assert_eq!(a.docx().to_zip_bytes().unwrap(), bytes);
     ctrl(&mut a, 'z');
     assert_eq!(a.doc.para(0).unwrap().text(), "한😀date글abc");
     ctrl(&mut a, 'z');
