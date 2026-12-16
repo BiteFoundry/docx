@@ -276,10 +276,21 @@ fn undoing_typing_lays_out_one_paragraph_and_keeps_the_pages() {
     // The continuous view builds no pages of its own, so a dropped layout stays dropped.
     a.view_mode = ViewMode::Continuous;
     frame(&mut a);
-    // Nothing to undo or redo leaves the pages and the screen alone.
-    a.undo();
-    a.redo();
-    assert!(a.paginated.is_some() && !a.doc_dirty);
+    // Nothing to undo or redo leaves the pages and the screen alone, including via key shortcuts.
+    for (ch, mods) in [
+        ('z', KeyModifiers::CONTROL),
+        ('y', KeyModifiers::CONTROL),
+        ('z', KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+    ] {
+        key(&mut a, KeyCode::Char(ch), mods);
+        assert!(a.paginated.is_some() && !a.doc_dirty && !a.chrome_dirty && !a.overlay_dirty);
+    }
+    // Dismissing KeyTips on empty Ctrl+Z still marks chrome dirty so the hints erase.
+    key(&mut a, KeyCode::F(12), KeyModifiers::NONE);
+    assert!(a.ribbon.keytips.is_some());
+    frame(&mut a);
+    key(&mut a, KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert!(a.ribbon.keytips.is_none() && a.chrome_dirty);
     let before = a.snapshot();
     key(&mut a, KeyCode::Char('x'), KeyModifiers::NONE);
     assert!(a.paginated.is_some());

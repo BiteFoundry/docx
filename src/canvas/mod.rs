@@ -5310,6 +5310,11 @@ impl CanvasApp {
     }
 
     fn dispatch_key(&mut self, key: KeyEvent) {
+        let prev_dirty = (self.chrome_dirty, self.overlay_dirty);
+        let quiet = self.anchor.is_empty()
+            && self.ribbon.keytips.is_none()
+            && self.mini_bar.selection().is_none()
+            && self.para().is_none_or(|p| p.preedit.is_none());
         self.anchor = Rect::ZERO;
         self.chrome_dirty = true;
         self.overlay_dirty = true;
@@ -5458,7 +5463,16 @@ impl CanvasApp {
             // Windows Caps Lock gives `P` as well, so only Unix reads the case.
             KeyCode::Char(ch) if ctrl => {
                 let shift = shift || (cfg!(unix) && ch.is_ascii_uppercase());
-                self.ctrl_key(ch.to_ascii_lowercase(), shift);
+                let ch = ch.to_ascii_lowercase();
+                let empty_history = match (ch, shift) {
+                    ('z', false) => !self.undo.can_undo(),
+                    ('y', _) | ('z', true) => !self.undo.can_redo(),
+                    _ => false,
+                };
+                self.ctrl_key(ch, shift);
+                if quiet && empty_history {
+                    (self.chrome_dirty, self.overlay_dirty) = prev_dirty;
+                }
             }
             KeyCode::Char('o' | 'O') if alt => self.toggle_panel(Panel::Outline),
             KeyCode::Char('c' | 'C') if alt && shift => self.begin_comment(),
