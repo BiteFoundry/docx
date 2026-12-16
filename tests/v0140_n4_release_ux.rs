@@ -385,7 +385,16 @@ fn three_protocol_1000_hovers_200_keystrokes_and_overlay_zero_ghost() {
                 assert!(closed.contains("i=4300,"));
             }
             if protocol == ITerm2 {
-                assert!((1..=5).contains(&closed.matches(sig).count()));
+                // kit v0.15.0 restores the damaged area as 4-row bands, each at most once.
+                let cups: Vec<_> = closed.split("\x1b[").filter(|p| p.contains(sig)).collect();
+                let unique: std::collections::HashSet<_> =
+                    cups.iter().map(|p| p.split_once('H').unwrap().0).collect();
+                assert!(!cups.is_empty() && unique.len() == cups.len());
+                let height = |p: &str| -> u16 {
+                    let rest = p.split_once(";height=").unwrap().1;
+                    rest.split_once(';').unwrap().0.parse().unwrap()
+                };
+                assert!(cups.iter().all(|p| (1..=4).contains(&height(p))));
             }
             assert!(a.popover.is_none() && a.form_dialog.is_none() && a.find_bar.is_none());
             assert_eq!((a.focus(), a.caret()), before_pos);

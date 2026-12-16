@@ -266,6 +266,75 @@ fn check_iterm_bands(a: &CanvasApp, frame: &str) {
     assert!(!sent.is_empty());
 }
 
+/// Present and base RGBA of pixel (dx, dy) inside cell (x, y).
+fn rgba(a: &CanvasApp, x: u16, y: u16, dx: usize, dy: usize) -> ([u8; 4], [u8; 4]) {
+    let r = RegionId::ALL
+        .into_iter()
+        .map(|id| a.pixels().region(id))
+        .find(|r| r.rect.contains((x, y).into()))
+        .unwrap_or_else(|| panic!("no region at ({x}, {y})"));
+    let (cw, ch) = (usize::from(r.cell.0), usize::from(r.cell.1));
+    let row = usize::from(y - r.rect.y) * ch + dy;
+    let i = 4 * (row * usize::from(r.rect.width) * cw + usize::from(x - r.rect.x) * cw + dx);
+    let at = |b: &[u8]| <[u8; 4]>::try_from(&b[i..i + 4]).unwrap();
+    (at(r.present_rgba()), at(&r.base_rgba))
+}
+
+/// The pixel theme picker dims every region and paints an opaque card whose rows sit over the
+/// dim, with only the selected row tinted. Returns the row hits as (rect, filtered index).
+fn theme_card(a: &CanvasApp) -> Vec<(Rect, usize)> {
+    let mut rows: Vec<(Rect, usize)> = a
+        .hits
+        .entries()
+        .iter()
+        .filter_map(|(r, h)| match h {
+            Hit::PopoverItem(i) => Some((*r, *i)),
+            _ => None,
+        })
+        .collect();
+    rows.sort_by_key(|(r, _)| r.y);
+    let (first, last) = (rows[0].0, rows[rows.len() - 1].0);
+    for (k, (r, _)) in rows.iter().enumerate() {
+        assert_eq!(
+            (r.x, r.y, r.width),
+            (first.x, first.y + k as u16, first.width)
+        );
+    }
+    let at = |x, y, dx, dy| rgba(a, x, y, dx, dy);
+    let dimmed = |(present, base): ([u8; 4], [u8; 4])| {
+        (0..3).all(|c| (i32::from(present[c]) - i32::from(base[c]) * 115 / 255).abs() <= 2)
+    };
+    let near_card = Rect::new(
+        first.x - 3,
+        first.y - 4,
+        first.width + 6,
+        last.bottom() + 3 - (first.y - 4),
+    );
+    for id in RegionId::ALL {
+        let r = a.pixels().region(id).rect;
+        if !r.is_empty() {
+            assert!(
+                !near_card.contains(r.as_position()),
+                "{id:?} corner under the card"
+            );
+            assert!(dimmed(at(r.x, r.y, 4, 8)), "{id:?} is not dimmed");
+        }
+    }
+    let card = a.studio_palette().surface_elevated;
+    let pad = at(first.x - 1, first.y, 4, 8);
+    assert_eq!(pad.0, card);
+    assert!(!dimmed(pad));
+    // Left of the swatches, the row background shows; the selected row alone is tinted.
+    let tinted = rows.iter().filter(|(r, _)| {
+        let (bg, _) = at(r.right() - 7, r.y, 2, 1);
+        let ink = (r.x..r.right()).any(|x| (0..16).any(|dy| at(x, r.y, 4, dy).0 != bg));
+        assert!(ink, "row {r:?} has no label or swatches");
+        bg != card
+    });
+    assert_eq!(tinted.count(), 1);
+    rows
+}
+
 #[test]
 fn overlays_cut_restore_and_consume_clicks_on_every_protocol() {
     for (protocol, sig) in PROTOCOLS {
@@ -283,10 +352,17 @@ fn overlays_cut_restore_and_consume_clicks_on_every_protocol() {
             Cmd::Theme,
             Cmd::Find,
         ] {
+            let doc_base = a.pixels().region(RegionId::Doc).base_rgba.clone();
             a.dispatch_command(cmd);
             let open = frame(&mut a);
             assert!(open.contains(sig), "{protocol:?} {cmd:?}");
-            let heavy = a.form_dialog.is_some() || cmd == Cmd::Theme;
+            // The theme card is composited in pixels: nothing is cut out of the image.
+            let heavy = a.form_dialog.is_some();
+            if cmd == Cmd::Theme {
+                assert!(!open.contains("Theme"), "{protocol:?}");
+                theme_card(&a);
+                assert!(a.pixels().region(RegionId::Doc).base_rgba == doc_base);
+            }
             if protocol == Kitty {
                 assert_eq!(open.contains("i=14300,"), heavy);
                 assert_eq!(open.contains("i=4300,c="), !heavy);
@@ -315,6 +391,13 @@ fn overlays_cut_restore_and_consume_clicks_on_every_protocol() {
             if protocol == ITerm2 {
                 check_iterm_bands(&a, &restored);
                 assert!(!frame(&mut a).contains(sig), "{cmd:?} idle frame");
+            }
+            if cmd == Cmd::Theme {
+                for id in RegionId::ALL {
+                    let r = a.pixels().region(id).rect;
+                    let (present, base) = rgba(&a, r.x, r.y, 4, 8);
+                    assert_eq!(present, base, "{protocol:?} {id:?} still dim");
+                }
             }
             assert_eq!((a.focus(), a.caret()), before);
         }
@@ -358,7 +441,8 @@ fn keytips_and_palette_use_the_same_command_as_clicks() {
     key(&mut a, F(9));
     a.paste("Theme");
     key(&mut a, Enter);
-    assert!(frame(&mut a).contains("Theme"));
+    frame(&mut a);
+    assert_eq!(theme_card(&a).len(), 14);
     key(&mut a, Esc);
     key(&mut a, F(9));
     a.paste("Go To");
@@ -464,6 +548,47 @@ fn find_replace_minibar_and_theme_preview() {
             (a.theme_id.clone(), a.studio_palette(), a.dark_paper),
             preview
         );
+        // The wheel previews and a click on the dimmed backdrop cancels.
+        a.dispatch_command(Cmd::Theme);
+        assert!(frame(&mut a).contains(sig));
+        let (row, _) = theme_card(&a)[0];
+        mouse(&mut a, MouseEventKind::ScrollDown, row.x, row.y);
+        assert_ne!(a.theme_id, preview.0);
+        let backdrop = a.layout.doc.y;
+        mouse(&mut a, Press(Button), 0, backdrop);
+        assert_eq!(
+            (a.theme_id.clone(), a.studio_palette(), a.dark_paper),
+            preview
+        );
+        // A pasted filter previews its match; Esc clears it, then restores.
+        a.dispatch_command(Cmd::Theme);
+        a.paste("nord");
+        assert_eq!(a.theme_id, "nord");
+        assert!(frame(&mut a).contains(sig));
+        assert_eq!(theme_card(&a).len(), 1);
+        key(&mut a, Esc);
+        key(&mut a, Esc);
+        assert_eq!(
+            (a.theme_id.clone(), a.studio_palette(), a.dark_paper),
+            preview
+        );
+        // A row click applies its theme and closes the card.
+        a.dispatch_command(Cmd::Theme);
+        assert!(frame(&mut a).contains(sig), "{protocol:?}");
+        let entries = bitefoundry_theme::builtin_entries();
+        let (row, i) = theme_card(&a)
+            .into_iter()
+            .find(|(_, i)| !entries[*i].id.starts_with("editorial"))
+            .unwrap();
+        mouse(&mut a, Press(Button), row.x, row.y);
+        assert_eq!(a.theme_id, entries[i].id);
+        assert_ne!(a.studio_palette(), preview.1);
+        assert!(frame(&mut a).contains(sig), "{protocol:?}");
+        assert!(!a
+            .hits
+            .entries()
+            .iter()
+            .any(|(_, h)| matches!(h, Hit::PopoverItem(_))));
     }
 }
 

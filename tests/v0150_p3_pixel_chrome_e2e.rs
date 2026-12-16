@@ -373,10 +373,33 @@ fn active_input_gets_one_final_absolute_cursor() {
         let cursor = a.form_dialog.as_ref().unwrap().editor.cursor.unwrap();
         expect_cursor(&out, Some(cursor));
         key(&mut a, Esc);
+        // The filter caret sits after "/ " and the query, on the row above the first theme row.
         a.dispatch_command(Cmd::Theme);
         expect_cursor(&frame(&mut a), None);
+        let first_row = |a: &CanvasApp| {
+            a.hits
+                .entries()
+                .iter()
+                .filter(|(_, h)| matches!(h, Hit::PopoverItem(_)))
+                .map(|(r, _)| *r)
+                .min_by_key(|r| r.y)
+                .unwrap()
+        };
         key(&mut a, Char('/'));
-        expect_cursor(&frame(&mut a), Some((21, 3)));
+        let out = frame(&mut a);
+        let (row, slash) = (first_row(&a), a.chrome_summary().cursor.unwrap());
+        assert_eq!(slash.1 + 1, row.y);
+        assert!(
+            (row.x + 1..=row.x + 2).contains(&slash.0),
+            "{slash:?} {row:?}"
+        );
+        expect_cursor(&out, Some(slash));
+        a.paste("dark");
+        let out = frame(&mut a);
+        let (moved, typed) = (first_row(&a), a.chrome_summary().cursor.unwrap());
+        assert_eq!((typed.1 + 1, moved.x), (moved.y, row.x));
+        assert!(typed.0 > slash.0 + 2, "{typed:?}");
+        expect_cursor(&out, Some(typed));
         key(&mut a, Esc);
         key(&mut a, Esc);
         expect_cursor(&frame(&mut a), a.caret_cell());

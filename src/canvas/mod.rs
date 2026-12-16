@@ -5262,7 +5262,15 @@ impl CanvasApp {
                 self.hangul_mode = bar.editor.hangul;
                 return self.find_action(action);
             }
-            if self.ribbon.keytips.is_some() || key.code == KeyCode::F(12) {
+            // Ctrl and Alt shortcuts close KeyTips and still run; only a bare F12 opens them.
+            let keytip_mod = key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if keytip_mod && self.ribbon.keytips.is_some() {
+                self.ribbon.keytips = None;
+            } else if self.ribbon.keytips.is_some()
+                || (key.code == KeyCode::F(12) && key.modifiers.is_empty())
+            {
                 use ribbon::KeyTipOutcome::*;
                 let outcome = self.ribbon.handle_keytip(key, &self.ribbon_snapshot());
                 return match outcome {
@@ -9309,12 +9317,45 @@ impl CanvasApp {
         }
         let styles = &frame::FrameStyles::from_semantic(&self.theme);
         if let Some(t) = &mut self.theme_picker {
-            let (r, filter) = draw_theme(t, area, &mut buf, styles, |row, i| {
-                hits.push(row, ChromeHit::PopoverItem(i))
+            let hover_filtered = match hover {
+                Some(&ChromeHit::PopoverItem(i)) => Some(i),
+                _ => None,
+            };
+            let labels = bitefoundry_pixel_ui::ThemePickerLabels {
+                title: "Theme",
+                filter_placeholder: "/ filter",
+                footer: "↑↓ preview · Enter apply · Esc cancel",
+                light_tag: "Light",
+                dark_tag: "Dark",
+            };
+            let mut card = None;
+            paint_overlay(px, protocol, area, |surface| {
+                let mut surf = surface;
+                card = Some(bitefoundry_pixel_ui::paint_theme_picker_pixel(
+                    ctx!(surf),
+                    area,
+                    cell,
+                    t,
+                    hover_filtered,
+                    &labels,
+                ));
             });
-            self.theme_rect = r;
-            cuts.push(r);
-            cursor = filter;
+            // The compositor skips the card when the whole area is over its RGBA limit.
+            if let Some((layout, filter)) = card {
+                for &(i, row) in &layout.row_rects {
+                    hits.push(row, ChromeHit::PopoverItem(i));
+                }
+                t.scroll = layout.row_rects.first().map_or(t.scroll, |&(top, _)| top);
+                self.theme_rect = layout.modal_area;
+                cursor = filter;
+            } else {
+                let (r, filter) = draw_theme(t, area, &mut buf, styles, |row, i| {
+                    hits.push(row, ChromeHit::PopoverItem(i))
+                });
+                self.theme_rect = r;
+                cuts.push(r);
+                cursor = filter;
+            }
         }
         if let Some(d) = &mut self.form_dialog {
             cuts.push(d.render(&mut buf, area, styles));
@@ -10105,6 +10146,72 @@ mod shell_ux {
         a.caps.cell_px = (10, 20);
         a.resize(80, 28);
         assert_eq!(a.ui_font_gen, font_gen + 1);
+    }
+
+    #[test]
+    fn only_bare_f12_opens_keytips_and_shortcuts_close_them() {
+        let mut a = app();
+        let f12 = |mods| KeyEvent::new(KeyCode::F(12), mods);
+        let focused = |a: &CanvasApp| a.ribbon.keytips.as_ref().map(|t| t.focused);
+        for mods in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SHIFT,
+        ] {
+            a.handle_key(f12(mods));
+            assert_eq!(focused(&a), None, "{mods:?}");
+        }
+        a.handle_key(f12(KeyModifiers::NONE));
+        let opened = focused(&a).unwrap();
+        a.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert!(focused(&a).is_some_and(|f| f != opened));
+        a.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(focused(&a), None);
+        assert!(matches!(a.prompt, Some(Prompt::SaveAs(_))));
+        a.handle_key(KeyCode::Esc.into());
+        a.paste("x");
+        a.handle_key(f12(KeyModifiers::NONE));
+        assert!(focused(&a).is_some());
+        a.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert_eq!(focused(&a), None);
+        assert!(matches!(a.prompt, Some(Prompt::Quit)) && a.exit.is_none());
+    }
+
+    #[test]
+    fn theme_card_falls_back_to_cells_over_the_pixel_limit() {
+        let mut a = app();
+        a.run_command(Cmd::Theme);
+        let popover_items = |a: &CanvasApp| {
+            a.hits
+                .entries()
+                .iter()
+                .filter(|(_, h)| matches!(h, ChromeHit::PopoverItem(_)))
+                .map(|(r, _)| *r)
+                .collect::<Vec<_>>()
+        };
+        // Every region fits, but one overlay surface over the whole area does not.
+        a.resize(1030, 256);
+        let (buf, cuts) = a.build_chrome();
+        let area = a.menu_area();
+        let (cw, ch) = a.cell_px();
+        let bytes = usize::from(area.width * cw) * usize::from(area.height * ch) * 4;
+        assert!(bytes > bitefoundry_pixel_ui::MAX_SURFACE_RGBA_BYTES);
+        assert!(!a.pixels.region(RegionId::Doc).base_rgba.is_empty());
+        let card = a.theme_rect;
+        assert_eq!(cuts, [card]);
+        let title: String = (card.x..card.right())
+            .map(|x| buf[(x, card.y)].symbol())
+            .collect();
+        assert!(title.contains("Theme"), "{title:?}");
+        let rows = popover_items(&a);
+        assert_eq!(rows.len(), 16);
+        assert!(rows.iter().all(|r| card.contains(r.as_position())));
+        a.resize(80, 28);
+        let (_, cuts) = a.build_chrome();
+        assert!(cuts.is_empty() && !a.theme_rect.is_empty() && a.theme_rect != card);
+        let rows = popover_items(&a);
+        assert_eq!(rows.len(), 14);
+        assert!(rows.iter().all(|r| a.theme_rect.contains(r.as_position())));
     }
 
     #[test]

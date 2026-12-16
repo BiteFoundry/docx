@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt, fs,
     io::{ErrorKind, Read, Write as _},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -23,7 +23,11 @@ use bitefoundry_docx::{
     StyleSummary, StyledRunInput, TabStop, TableData, TableFormat, TableLook, TableWidth,
     TextDirection, TextboxItem, TocInfo, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
-use bitefoundry_runtime::{canonicalize_existing_ancestor, strip_verbatim_prefix};
+use bitefoundry_runtime::{
+    canonicalize_existing_ancestor,
+    path_scope::{self, is_link_metadata, strip_trailing_separators},
+    strip_verbatim_prefix,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -3423,23 +3427,22 @@ impl std::error::Error for OutsideRoot {}
 /// Optional `--root` containment for paths received over MCP and HTTP.
 #[derive(Debug, Clone, Default)]
 pub struct PathScope {
-    root: Option<PathBuf>,
+    inner: path_scope::PathScope,
 }
 
 impl PathScope {
     /// The canonical root configured for this caller.
     pub fn root(&self) -> Option<&Path> {
-        self.root.as_deref()
+        self.inner.root()
     }
 
     pub fn new(root: Option<&Path>) -> Result<Self> {
-        let root = root
-            .map(|r| {
-                fs::canonicalize(r)
-                    .with_context(|| format!("--root {} is not accessible", r.display()))
-            })
-            .transpose()?;
-        Ok(Self { root })
+        let inner = match root {
+            Some(r) => path_scope::PathScope::new(r, false)
+                .with_context(|| format!("--root {} is not accessible", r.display()))?,
+            None => path_scope::PathScope::unrestricted(),
+        };
+        Ok(Self { inner })
     }
 
     pub fn resolve_write(&self, raw: &str) -> Result<PathBuf> {
@@ -3453,9 +3456,8 @@ impl PathScope {
     fn write_path(&self, raw: &str, directory: bool) -> Result<PathBuf> {
         let resolved = self.resolve(raw)?;
         // Inspect the request, before canonicalization can hide an in-root link.
-        let requested = output_path(Path::new(raw))?;
         // A trailing slash would make symlink_metadata follow a directory link on Unix.
-        let requested = requested.components().as_path();
+        let requested = strip_trailing_separators(&output_path(Path::new(raw))?);
         let root = self.root().unwrap_or(Path::new(""));
         for part in requested.ancestors().collect::<Vec<_>>().into_iter().rev() {
             let path = root.join(part);
@@ -3469,17 +3471,13 @@ impl PathScope {
                     return Err(e).with_context(|| format!("cannot inspect {}", shown(&path)))
                 }
             };
-            #[cfg(windows)]
-            let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
-            #[cfg(not(windows))]
-            let linked = meta.is_symlink();
             let valid = if directory || part != requested {
                 meta.is_dir()
             } else {
                 meta.is_file()
             };
             ensure!(
-                !linked && valid,
+                !is_link_metadata(&meta) && valid,
                 "refusing linked or invalid output {}",
                 shown(&path)
             );
@@ -3490,17 +3488,9 @@ impl PathScope {
     /// Without `--root` the path is used as given. With `--root`, relative paths start at the
     /// root and the resolved path (symlinks followed) must stay inside it.
     pub fn resolve(&self, raw: &str) -> Result<PathBuf, OutsideRoot> {
-        let Some(root) = &self.root else {
-            return Ok(PathBuf::from(raw));
-        };
-        let resolved = canonicalize_existing_ancestor(&root.join(raw));
-        let escapes = resolved
-            .components()
-            .any(|c| matches!(c, Component::ParentDir));
-        if escapes || !resolved.starts_with(root) {
-            return Err(OutsideRoot(raw.to_string()));
-        }
-        Ok(resolved)
+        self.inner
+            .resolve(Path::new(raw), false)
+            .map_err(|_| OutsideRoot(raw.to_string()))
     }
 }
 
