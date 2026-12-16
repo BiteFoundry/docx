@@ -518,7 +518,7 @@ fn kitty_deletes_changed_placements_even_when_band_count_is_unchanged() {
 }
 
 #[test]
-fn kitty_repositions_every_chunk_and_only_replaces_the_dirty_band() {
+fn kitty_moves_to_the_dirty_band_once_and_chains_its_chunks() {
     let mut c = screen(80, 24, (8, 16));
     emit(&mut c, Kitty, &[]);
     let data = &mut c.region_mut(Doc).base_rgba;
@@ -529,12 +529,20 @@ fn kitty_repositions_every_chunk_and_only_replaces_the_dirty_band() {
         px[..3].copy_from_slice(&seed.to_be_bytes()[..3]);
     }
     let frame = emit(&mut c, Kitty, &[]);
+    // One image, the second band of the document, placed by a single CUP at its first row.
     assert_eq!(frame.matches(KITTY).count(), 1);
-    assert!(frame.contains("i=4301,"));
-    assert!(frame.matches("\x1b_G").count() > 1);
-    for chunk in frame.split_terminator("\x1b\\") {
-        assert!(chunk.starts_with("\x1b[10;5H\x1b_G"));
+    assert!(frame.starts_with(&format!("\x1b[10;5H{KITTY}i=4301,c=76,r=4,")));
+    assert_eq!(frame.matches("\x1b[").count(), 1);
+    let chunks: Vec<_> = frame.split_terminator("\x1b\\").collect();
+    assert!(chunks.len() > 1 && frame.ends_with("\x1b\\"));
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i > 0 {
+            assert!(chunk.starts_with("\x1b_Gq=2,m="));
+        }
+        let more = if i + 1 < chunks.len() { "m=1;" } else { "m=0;" };
+        assert!(chunk.contains(more), "chunk {i}");
     }
+    assert_eq!(emit(&mut c, Kitty, &[]), "");
 }
 
 // The first 32 base64 digits decode to the signature, IHDR tag and both dimensions.

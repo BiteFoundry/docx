@@ -13,6 +13,7 @@ use super::{
 };
 pub use bitefoundry_pixel_ui::widgets::ContextMenuPaintResult;
 use bitefoundry_pixel_ui::widgets::{ContextMenu, Toast};
+use bitefoundry_pixel_ui::TextShapeCache;
 use bitefoundry_tui_chrome::{ContextMenuState, ToastLevel};
 use bitefoundry_tui_mouse::HitMap;
 use cosmic_text::{Attrs, Family, Weight};
@@ -75,6 +76,8 @@ fn segment(r: Rect, i: usize, n: usize) -> Rect {
 
 struct Painter<'a, 'b> {
     ctx: &'a mut DrawCtx<'b>,
+    /// Fixed labels are shaped once per font generation when the caller keeps a cache.
+    shapes: Option<(&'a mut TextShapeCache, u64)>,
     origin: Rect,
     cell: Cell,
     primary: f32,
@@ -87,6 +90,7 @@ impl<'a, 'b> Painter<'a, 'b> {
         let px = |role| ui_font_px(cell, role, cell.1.into()) as f32;
         Self {
             ctx,
+            shapes: None,
             origin,
             cell,
             primary: px(UiFontRole::Primary),
@@ -121,13 +125,30 @@ impl<'a, 'b> Painter<'a, 'b> {
             .fill_rounded_rect(inset(self.px(r), 1.), self.dp(5.), color);
     }
 
+    fn draw(&mut self, text: &str, rect: PxRect, px: f32, color: Rgba, attrs: Attrs) {
+        match &mut self.shapes {
+            Some((c, gen)) => self
+                .ctx
+                .draw_text_cached(c, *gen, text, rect, px, color, attrs),
+            None => self.ctx.draw_text(text, rect, px, color, attrs),
+        }
+    }
+
+    fn measure(&mut self, text: &str, px: f32) -> f32 {
+        match &mut self.shapes {
+            Some((c, gen)) => self
+                .ctx
+                .measure_text_cached(c, *gen, text, px, Attrs::new()),
+            None => self.ctx.measure_text(text, px, Attrs::new()),
+        }
+    }
+
     fn text(&mut self, r: Rect, text: &str, color: Rgba) {
-        self.ctx
-            .draw_text(text, self.px(r), self.primary, color, Attrs::new());
+        self.draw(text, self.px(r), self.primary, color, Attrs::new());
     }
 
     fn title(&mut self, r: Rect, text: &str) {
-        self.ctx.draw_text(
+        self.draw(
             text,
             self.px(r),
             self.primary,
@@ -139,9 +160,8 @@ impl<'a, 'b> Painter<'a, 'b> {
     fn center(&mut self, r: Rect, text: &str, color: Rgba) {
         let [x, y, w, h] = self.px(r);
         let size = self.secondary;
-        let dx = ((w - self.ctx.measure_text(text, size, Attrs::new())) / 2.).max(0.);
-        self.ctx
-            .draw_text(text, [x + dx, y, w - dx, h], size, color, Attrs::new());
+        let dx = ((w - self.measure(text, size)) / 2.).max(0.);
+        self.draw(text, [x + dx, y, w - dx, h], size, color, Attrs::new());
     }
 
     fn button(&mut self, r: Rect, label: &str, active: bool) {
@@ -466,7 +486,7 @@ impl Painter<'_, '_> {
             let group = take(&mut r, 12);
             if i == start || e.group != entries[i - 1].group {
                 self.rule(group.union(r));
-                self.ctx.draw_text(
+                self.draw(
                     e.group,
                     self.px(group),
                     self.secondary,
@@ -553,7 +573,7 @@ impl Painter<'_, '_> {
                     t.label.split_whitespace().next().unwrap_or_default(),
                     p.muted,
                 );
-                self.ctx.draw_text(
+                self.draw(
                     &format!("가나다 Aa 09   {name}"),
                     self.px(r),
                     self.primary,
@@ -567,7 +587,7 @@ impl Painter<'_, '_> {
                 } else {
                     Weight::NORMAL
                 };
-                self.ctx.draw_text(
+                self.draw(
                     &t.label,
                     self.px(r),
                     self.primary,
@@ -592,8 +612,22 @@ pub fn paint_pixel_popover(
     pop: &mut Popover,
     canvas_hits: &mut HitMap<ChromeHit>,
 ) -> PopoverPaintResult {
+    paint_pixel_popover_with(ctx, None, origin, cell, rect, pop, canvas_hits)
+}
+
+/// [`paint_pixel_popover`] shaping its fixed labels once per `font_gen` in `shapes`.
+pub fn paint_pixel_popover_with(
+    ctx: &mut DrawCtx<'_>,
+    shapes: Option<(&mut TextShapeCache, u64)>,
+    origin: Rect,
+    cell: Cell,
+    rect: Rect,
+    pop: &mut Popover,
+    canvas_hits: &mut HitMap<ChromeHit>,
+) -> PopoverPaintResult {
     let p = ctx.palette;
     let mut painter = Painter::new(ctx, origin, cell);
+    painter.shapes = shapes;
     painter.card(rect, 10., p.popover_bg);
     let mut hits = HitMap::new();
     pop.editor.cursor = None;

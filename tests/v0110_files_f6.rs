@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use bitefoundry_docx::{DocxDocument, OpcConfig};
+use bitefoundry_docx::{DocEdit, DocxDocument, OpcConfig};
 use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol};
 use bitefoundry_theme::{editorial_dark, SemanticStyles};
 use crossterm::event::{
@@ -304,7 +304,7 @@ fn visit(mut app: CanvasApp) -> (App, Option<CanvasViewState>) {
     else {
         panic!("F6 must switch to text")
     };
-    let doc = if pending_edits.is_empty() {
+    let doc = if pending_edits.is_empty() && !doc.has_overlay() {
         doc
     } else {
         materialize_for_text(&doc, &pending_edits, "tester", view_state.track_all_changes).unwrap()
@@ -329,6 +329,35 @@ fn return_to_canvas(mut text: App, mut view: Option<CanvasViewState>, path: &Pat
     let mut launch = launch(path, view);
     launch.dirty = text.is_dirty();
     CanvasApp::new(doc, launch, (120, 12))
+}
+
+#[test]
+fn f6_carries_a_semantic_canvas_edit_into_the_text_save_and_its_first_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = file(tmp.path(), "tracked.docx", "first");
+    let tracked = || {
+        let mut app = canvas(ops::open(&path).unwrap(), &path, None);
+        app.apply_semantic_edit(DocEdit::SetTrackRevisions { enabled: true })
+            .unwrap();
+        assert!(app.docx().has_overlay() && app.dirty());
+        visit(app).0
+    };
+    let mut text = tracked();
+    assert!(text.doc().track_revisions() && text.is_dirty());
+    let seeded = text.doc().source_bytes().to_vec();
+    text.handle_key(key(KeyCode::Char('i')));
+    text.paste("typed ");
+    text.handle_key(key(KeyCode::Enter));
+    assert_ne!(text.doc().source_bytes(), seeded);
+    text.handle_key(ctrl('z'));
+    assert_eq!(text.doc().source_bytes(), seeded);
+    assert!(text.doc().track_revisions());
+    assert!(!ops::open(&path).unwrap().track_revisions());
+
+    let mut text = tracked();
+    text.handle_key(ctrl('s'));
+    assert!(!text.is_dirty());
+    assert!(ops::open(&path).unwrap().track_revisions());
 }
 
 #[test]

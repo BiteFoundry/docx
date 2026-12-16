@@ -124,7 +124,7 @@ fn cell_heading_undo_redo_does_not_add_a_body_heading() {
         blocks: doc.snapshot(),
         caret: (doc.para_at(AT).unwrap().id, 0),
         working_epoch: 0,
-        working_doc_bytes: None,
+        working_doc: None,
         baseline: None,
     };
     let mut stack = UndoStack::default();

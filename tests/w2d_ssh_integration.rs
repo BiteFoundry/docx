@@ -229,7 +229,7 @@ fn editing_only_color_preserves_inheritance_and_undo_restores_source() {
             ("Underline", "Yes"),
         ],
     );
-    let before = a.docx().source_bytes().to_vec();
+    let before = a.docx().to_zip_bytes().unwrap();
     a.dispatch_command(Cmd::StylePicker);
     a.popover.as_mut().unwrap().handle_paste("Pull");
     a.chrome();
@@ -250,7 +250,7 @@ fn editing_only_color_preserves_inheritance_and_undo_restores_source() {
     }
     submit_form(&mut a, &[("Color", "123456")]);
     let reopened =
-        DocxDocument::from_bytes(a.docx().source_bytes().to_vec(), OpcConfig::default()).unwrap();
+        DocxDocument::from_bytes(a.docx().to_zip_bytes().unwrap(), OpcConfig::default()).unwrap();
     let own = reopened.style_own_run_props("Pull", false).unwrap();
     assert_eq!(own.bold, None);
     assert_eq!(own.underline, Some(true));
@@ -264,7 +264,7 @@ fn editing_only_color_preserves_inheritance_and_undo_restores_source() {
             .bold
     );
     a.handle_key(KeyEvent::new(Char('z'), KeyModifiers::CONTROL));
-    assert_eq!(a.docx().source_bytes(), before);
+    assert_eq!(a.docx().to_zip_bytes().unwrap(), before);
 }
 
 fn screen(a: &mut App) -> String {

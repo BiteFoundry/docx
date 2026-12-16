@@ -174,16 +174,16 @@ impl CanvasApp {
 
     pub(super) fn live_doc(&self) -> Result<DocxDocument> {
         let diff = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
-        let (bytes, _) = self.docx.apply_edits_bytes(&diff, &self.edit_options())?;
-        Ok(DocxDocument::from_bytes(bytes, OpcConfig::default())?)
+        let opts = self.edit_options();
+        Ok(self.docx.apply_edits_in_memory(&diff, &opts)?.0)
     }
 
     pub(super) fn refresh_fields(&mut self) -> Result<()> {
         anyhow::ensure!(!self.reading, "Exit Read Mode to edit");
         let live = self.live_doc()?;
-        let (bytes, count) = crate::ops::update_fields_draft_bytes(&live, &self.edit_options())?;
+        let (doc, count) = crate::ops::update_fields_draft_in_memory(&live, &self.edit_options())?;
         if count > 0 {
-            self.commit_draft(bytes, None).map_err(anyhow::Error::msg)?;
+            self.commit_draft(doc, None);
         }
         self.status = format!("Fields refreshed: {count}");
         Ok(())
@@ -247,8 +247,10 @@ impl CanvasApp {
             runs.extend(p.runs_in(end, p.text().len()));
             edits.push(set_runs(self.path_in_order(at, &order), runs));
         }
-        let (bytes, _) = self.docx.apply_edits_bytes(&edits, &self.edit_options())?;
-        self.commit_draft(bytes, None).map_err(anyhow::Error::msg)
+        let opts = self.edit_options();
+        let (doc, _) = self.docx.apply_edits_in_memory(&edits, &opts)?;
+        self.commit_draft(doc, None);
+        Ok(())
     }
 
     pub(super) fn character_style(&mut self, id: Option<String>) {

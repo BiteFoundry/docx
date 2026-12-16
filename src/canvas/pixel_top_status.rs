@@ -12,6 +12,7 @@ use super::{
         hover_command, tab_commands, tab_label, RibbonSnapshot, RibbonState, TriState, PRIMARY,
     },
 };
+use bitefoundry_pixel_ui::TextShapeCache;
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_tui_chrome::{middle_truncate, truncate_width};
 use bitefoundry_tui_mouse::{visual_col_to_byte_offset, HitMap};
@@ -116,6 +117,8 @@ impl BarFonts {
 
 struct Bar<'a, 'b> {
     ctx: &'a mut DrawCtx<'b>,
+    shapes: &'a mut TextShapeCache,
+    font_gen: u64,
     hits: PixelHitCollector<'a>,
     snapshot: &'a RibbonSnapshot,
     hover: Option<&'a Hit>,
@@ -158,17 +161,26 @@ impl Bar<'_, '_> {
         }
     }
 
+    fn measure_px(&mut self, text: &str, px: f32) -> f32 {
+        self.ctx
+            .measure_text_cached(self.shapes, self.font_gen, text, px, sans())
+    }
+
+    fn draw(&mut self, text: &str, rect: PxRect, px: f32, color: Rgba) {
+        self.ctx
+            .draw_text_cached(self.shapes, self.font_gen, text, rect, px, color, sans());
+    }
+
     fn measure(&mut self, text: &str) -> f32 {
-        self.ctx.measure_text(text, self.font.primary, sans())
+        self.measure_px(text, self.font.primary)
     }
 
     fn badge_width(&mut self, code: &str) -> f32 {
-        self.ctx.measure_text(code, self.font.badge, sans()) + 6.
+        self.measure_px(code, self.font.badge) + 6.
     }
 
     fn badge_text(&mut self, rect: PxRect, code: &str, ink: Rgba) {
-        self.ctx
-            .draw_text(code, inset(rect, 2.5, 0.), self.font.badge, ink, sans());
+        self.draw(code, inset(rect, 2.5, 0.), self.font.badge, ink);
         self.labels.push(code.to_owned());
     }
 
@@ -209,12 +221,11 @@ impl Bar<'_, '_> {
         } else {
             0.
         };
-        self.ctx.draw_text(
+        self.draw(
             &label,
             [x + offset, y, w - offset, h],
             self.font.primary,
             color,
-            sans(),
         );
         self.labels.push(label);
     }
@@ -281,7 +292,7 @@ impl Bar<'_, '_> {
         let unit = (16. * self.scale()).min(h).min(w / 2.);
         let lock = s.lock_badge.as_deref().map(sanitize_terminal_inline);
         let badge = lock.as_deref().map_or(0., |label| {
-            let width = self.ctx.measure_text(label, self.font.secondary, sans()) + unit + 4.;
+            let width = self.measure_px(label, self.font.secondary) + unit + 4.;
             if width + unit * 5. <= w {
                 width
             } else {
@@ -302,13 +313,8 @@ impl Bar<'_, '_> {
         if let Some(text) = lock {
             self.icon([x + unit, y, unit, h], Icon::Lock, p.muted);
             if badge > unit {
-                self.ctx.draw_text(
-                    &text,
-                    [x + 2. * unit, y, badge - unit, h],
-                    self.font.secondary,
-                    p.muted,
-                    sans(),
-                );
+                let rect = [x + 2. * unit, y, badge - unit, h];
+                self.draw(&text, rect, self.font.secondary, p.muted);
                 self.labels.push(text.into_owned());
             }
         }
@@ -342,13 +348,7 @@ impl Bar<'_, '_> {
         let d = (16. * self.scale()).min(h - 2.);
         let mark = [x + 4., y + (h - d) / 2., d, d];
         self.ctx.surf.fill_rounded_rect(mark, 3., p.badge_blue);
-        self.ctx.draw_text(
-            "D",
-            inset(mark, d * 0.16, 0.),
-            self.font.badge,
-            [255; 4],
-            sans(),
-        );
+        self.draw("D", inset(mark, d * 0.16, 0.), self.font.badge, [255; 4]);
         self.text([x + d + 4., y, w - d - 18., h], "File", p.ink, true);
         self.icon([x + w - 15., y, 12., h], Icon::ChevronDown, p.muted);
 
@@ -742,6 +742,16 @@ pub fn paint_top(
     hits: &mut HitMap<Hit>,
     input: TopChromeInput<'_>,
 ) -> TopPaintResult {
+    paint_top_with(ctx, (&mut TextShapeCache::new(), 0), hits, input)
+}
+
+/// [`paint_top`] shaping its fixed labels once per `font_gen` in `shapes`.
+pub fn paint_top_with(
+    ctx: &mut DrawCtx<'_>,
+    (shapes, font_gen): (&mut TextShapeCache, u64),
+    hits: &mut HitMap<Hit>,
+    input: TopChromeInput<'_>,
+) -> TopPaintResult {
     let mut result = TopPaintResult::default();
     let start = hits.len();
     let area = input.layout.tab_bar;
@@ -752,6 +762,8 @@ pub fn paint_top(
     });
     let mut bar = Bar {
         ctx,
+        shapes,
+        font_gen,
         hits: PixelHitCollector { area, hits },
         snapshot: input.snapshot,
         hover: input.hover,
@@ -986,6 +998,16 @@ pub fn paint_status(
     hits: &mut HitMap<Hit>,
     input: StatusBarInput<'_>,
 ) -> StatusPaintResult {
+    paint_status_with(ctx, (&mut TextShapeCache::new(), 0), hits, input)
+}
+
+/// [`paint_status`] shaping its fixed labels once per `font_gen` in `shapes`.
+pub fn paint_status_with(
+    ctx: &mut DrawCtx<'_>,
+    (shapes, font_gen): (&mut TextShapeCache, u64),
+    hits: &mut HitMap<Hit>,
+    input: StatusBarInput<'_>,
+) -> StatusPaintResult {
     let mut result = StatusPaintResult::default();
     let area = input.area;
     ctx.surf.clear(ctx.palette.chrome_bg);
@@ -993,6 +1015,8 @@ pub fn paint_status(
         .fill_rect([0., 0., ctx.surf.width() as f32, 1.], ctx.palette.hairline);
     let mut bar = Bar {
         ctx,
+        shapes,
+        font_gen,
         hits: PixelHitCollector { area, hits },
         snapshot: input.snapshot,
         hover: input.hover,
@@ -1039,6 +1063,8 @@ fn bar_fonts_and_keytips_keep_their_size_on_narrow_hits() {
         let safe = if cell.1 == 20 { 36 } else { 60 };
         let mut bar = Bar {
             ctx: &mut ctx,
+            shapes: &mut TextShapeCache::new(),
+            font_gen: 0,
             hits: PixelHitCollector {
                 area,
                 hits: &mut hits,
@@ -1055,7 +1081,7 @@ fn bar_fonts_and_keytips_keep_their_size_on_narrow_hits() {
         for row in area.rows() {
             bar.text(bar.px(row), "A", [255; 4], false);
         }
-        let width = bar.ctx.measure_text("Q02", badge, sans());
+        let width = bar.measure_px("Q02", badge);
         bar.keytips(&state, 0);
         let sizes = ctx
             .swash

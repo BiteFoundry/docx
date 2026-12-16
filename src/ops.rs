@@ -466,6 +466,13 @@ pub fn update_fields_draft_bytes(
     Ok(doc.update_fields_bytes(opts)?)
 }
 
+pub(crate) fn update_fields_draft_in_memory(
+    doc: &DocxDocument,
+    opts: &EditOptions,
+) -> Result<(DocxDocument, usize)> {
+    Ok(doc.update_fields_in_memory(opts)?)
+}
+
 pub fn page_setup_get(path: &Path) -> Result<Value> {
     let doc = open(path)?;
     Ok(json!({"sections":doc.sections(),"page_background":doc.page_background()}))
