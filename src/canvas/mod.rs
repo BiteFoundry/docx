@@ -77,7 +77,7 @@ use layout::{
     diff_to_edits, diff_to_edits_with, CanvasBlock, CanvasDoc, CanvasList, ParaBlock,
     SavedBaseline, DEFAULT_HALF_PT,
 };
-pub use layout::{Focus, MarkupView};
+pub use layout::{Focus, MarkupView, RestoreDelta};
 use paginate::PageLayout;
 use picker::{
     filter_families, font_families, palette_matches, FilePicker, FilePickerMode, FontPicker,
@@ -238,6 +238,8 @@ const LINE_SPACINGS: [u32; 4] = [240, 276, 360, 480];
 const SHADINGS: [&str; 4] = ["E2E8F0", "FEF9C3", "DCFCE7", "DBEAFE"];
 /// Zoom levels of the print view, in percent, stepped by `Alt+=` and `Alt+-`.
 const ZOOM_STOPS: [u16; 10] = [50, 67, 75, 90, 100, 110, 125, 150, 175, 200];
+/// How long the terminal size stays put before the size of a cell in pixels is asked again.
+const RESIZE_PROBE_DELAY: Duration = Duration::from_millis(150);
 
 const KEYMAP: [&str; 65] = [
     "Ctrl+O        open / search files",
@@ -671,6 +673,8 @@ pub struct CanvasApp {
 
     direct: Option<(DirectDrag, [f64; 2])>,
     pointer_event: Option<MouseEvent>,
+    /// When the size of a cell in pixels is asked again, once a run of resizes has settled.
+    resize_probe_due: Option<Instant>,
     table_hover: Option<Affordance>,
     cells: Option<CellRange>,
     gridlines: bool,
@@ -691,12 +695,15 @@ fn trim_swash(cache: &mut SwashCache, rgba_bytes: usize) {
     }
 }
 
+/// Composites `draw` over `area`, after dimming the whole screen with `scrim` when given. False
+/// when the compositor skipped the card, as one over its RGBA limit.
 fn paint_overlay(
     px: &mut PixelCompositor,
     protocol: TerminalImageProtocol,
     area: Rect,
+    scrim: Option<pixel_ui::Rgba>,
     draw: impl FnOnce(pixel_ui::PixelSurface<'_>),
-) {
+) -> bool {
     let mut bands = Vec::new();
     if protocol == TerminalImageProtocol::Sixel {
         for id in RegionId::ALL {
@@ -715,10 +722,14 @@ fn paint_overlay(
             }
         }
     }
-    px.composite_overlay(area, |mut surface| {
+    let draw = |mut surface: pixel_ui::PixelSurface<'_>| {
         surface.set_tail_bands(bands);
         draw(surface);
-    });
+    };
+    match scrim {
+        Some(scrim) => px.composite_overlay_scrim(area, scrim, draw),
+        None => px.composite_overlay(area, draw),
+    }
 }
 
 fn viewport(
@@ -759,7 +770,12 @@ impl CanvasApp {
         let width = vs.and_then(|v| v.web_width);
         let vt = viewport(term, launch.caps, layout.doc, 0, width);
         let (mut doc, baseline) = CanvasDoc::from_docx(FontSystem::new(), &docx, vt.text_w);
-        doc.apply_edits(&launch.pending_edits);
+        // The edits of a tracked session count the deletions they leave in the file.
+        let track = vs.is_some_and(|v| v.track_all_changes)
+            || docx
+                .protection()
+                .is_some_and(|p| p.enforced && matches!(p.kind, ProtectionKind::TrackedChanges));
+        doc.apply_edits_with(&launch.pending_edits, track);
         let families = font_families(doc.fonts.db());
         let active = (0..doc.blocks.len())
             .find(|&i| doc.para(i).is_some())
@@ -898,6 +914,7 @@ impl CanvasApp {
             layout,
             direct: None,
             pointer_event: None,
+            resize_probe_due: None,
             table_hover: None,
             cells: None,
             gridlines: false,
@@ -905,9 +922,7 @@ impl CanvasApp {
             strip_drag: false,
             exit: None,
         };
-        let mut track_carried = false;
         if let Some(vs) = launch.view_state {
-            track_carried = vs.track_all_changes;
             app.toolbar_mode = vs.toolbar_mode;
             app.apply_theme(vs.theme_id, Some(vs.dark_paper));
             app.view_mode = vs.view_mode;
@@ -972,8 +987,7 @@ impl CanvasApp {
             app.status = format!("Table formatting unavailable: {error}");
         }
         app.sync_style();
-        app.track_all_changes =
-            matches!(app.lock(), Some((ProtectionKind::TrackedChanges, ..))) || track_carried;
+        app.track_all_changes = track;
         app
     }
 
@@ -1108,9 +1122,11 @@ impl CanvasApp {
     pub fn into_exit(self) -> CanvasExit {
         match self.exit {
             Some(ExitRequest::SwitchToText) => {
-                let pending_edits = diff_to_edits(&self.baseline, &self.doc);
-                let dirty = !pending_edits.is_empty() || self.working_epoch != self.saved_epoch;
+                // The text viewer applies them as a save does, tracked when the session tracks.
                 let view_state = self.view_state();
+                let track = view_state.track_all_changes;
+                let pending_edits = diff_to_edits_with(&self.baseline, &self.doc, track);
+                let dirty = !pending_edits.is_empty() || self.working_epoch != self.saved_epoch;
                 CanvasExit::SwitchToText {
                     doc: self.docx,
                     path: self.path,
@@ -1174,21 +1190,26 @@ impl CanvasApp {
     }
 
     /// Re-shapes `focus` in place inside `self.paginated` when it stayed a single unchanged-height
-    /// body paragraph; drops `self.paginated` otherwise so the next print frame re-paginates.
+    /// body or cell paragraph; drops `self.paginated` otherwise so the next print frame
+    /// re-paginates.
     fn finish_para_text_edit(&mut self, focus: Focus) {
         let Some(layout) = self.paginated.as_mut() else {
             return;
         };
-        let kept = match focus {
-            Focus::Paragraph(idx) => {
-                let markup = self.doc.markup;
-                match self.doc.blocks.get(idx) {
-                    Some(CanvasBlock::Paragraph(p)) => {
-                        layout.try_update_para(&mut self.doc.fonts, idx, p, markup)
-                    }
-                    _ => false,
-                }
+        let (fonts, markup) = (&mut self.doc.fonts, self.doc.markup);
+        let kept = match (focus, self.doc.blocks.get(focus.block())) {
+            (Focus::Paragraph(idx), Some(CanvasBlock::Paragraph(p))) => {
+                layout.try_update_para(fonts, idx, p, markup)
             }
+            (
+                Focus::Cell {
+                    block,
+                    row,
+                    col,
+                    para,
+                },
+                Some(CanvasBlock::Table(t)),
+            ) => layout.try_update_cell(fonts, block, t, (row, col, para), markup),
             _ => false,
         };
         if !kept {
@@ -1411,6 +1432,7 @@ impl CanvasApp {
             )
         });
         let mut edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
+        let body_saved = edits.is_empty();
         edits.extend_from_slice(batch);
         if !opts.force_unprotect {
             bitefoundry_docx::protection::check_edits_allowed(
@@ -1420,33 +1442,47 @@ impl CanvasApp {
             )
             .map_err(|e| e.to_string())?;
         }
-        let (new_docx, outcome) = self
+        let (new_docx, outcome, hf_only) = self
             .docx
-            .apply_edits_in_memory(&edits, &opts)
+            .apply_edits_in_memory_detail(&edits, &opts)
             .map_err(|err| err.to_string())?;
-        self.commit_draft(new_docx, prev_image);
+        // Edits that changed only header and footer parts leave the body the canvas holds.
+        // Stripping a signature reloads the whole package, so it never takes this path.
+        let stories_only = hf_only && body_saved && !outcome.signature_stripped;
+        self.commit_draft(new_docx, prev_image, stories_only);
         Ok(outcome)
     }
 
-    fn commit_draft(&mut self, new_docx: DocxDocument, prev_image: Option<usize>) {
+    /// Makes `new_docx` the draft. With `stories_only` its body is the one the canvas
+    /// holds, which then keeps its blocks and baseline.
+    fn commit_draft(
+        &mut self,
+        new_docx: DocxDocument,
+        prev_image: Option<usize>,
+        stories_only: bool,
+    ) {
         if !self.story_typing {
             let before = self.snapshot();
             self.undo.record(before);
         }
 
         let scalar = self.at_char(self.focus(), self.caret());
-        let physical = self.track_all_changes.then(|| self.live_path(self.focus()));
-        let (baseline, kept) = self.doc.rebase(&new_docx);
-        if !kept {
-            if let Some(at) = physical
-                .as_deref()
-                .and_then(|path| self.focus_of_orig_path(path))
-            {
-                self.place(at);
+        if stories_only {
+            self.doc.sync_stories(&new_docx);
+        } else {
+            let physical = self.track_all_changes.then(|| self.live_path(self.focus()));
+            let (baseline, kept) = self.doc.rebase(&new_docx);
+            if !kept {
+                if let Some(at) = physical
+                    .as_deref()
+                    .and_then(|path| self.focus_of_orig_path(path))
+                {
+                    self.place(at);
+                }
             }
+            self.baseline = baseline;
+            self.baseline_arc = Some(Arc::new(self.baseline.clone()));
         }
-        self.baseline = baseline;
-        self.baseline_arc = Some(Arc::new(self.baseline.clone()));
         self.cells = None;
         self.table_hover = None;
         self.object = None;
@@ -1490,18 +1526,18 @@ impl CanvasApp {
     }
 
     fn restore(&mut self, snapshot: &UndoSnapshot) -> Result<(), String> {
-        if snapshot.working_epoch != self.working_epoch {
+        let same_epoch = snapshot.working_epoch == self.working_epoch;
+        if !same_epoch {
             let snap = snapshot
                 .working_doc
                 .as_ref()
                 .ok_or("Missing undo package")?;
             let baseline = snapshot.baseline.as_ref().ok_or("Missing undo baseline")?;
-            let restored = DocxDocument::from_snapshot(snap).map_err(|e| e.to_string())?;
             // Local undo after an ID-preserving save remains a delta against the saved file.
             if self.working_epoch != self.saved_epoch
                 || self.saved_parent != Some(snapshot.working_epoch)
             {
-                self.docx = restored;
+                self.docx = DocxDocument::from_snapshot(snap).map_err(|e| e.to_string())?;
                 self.working_doc = Some(Arc::clone(snap));
                 self.working_epoch = snapshot.working_epoch;
                 self.baseline = (**baseline).clone();
@@ -1514,9 +1550,18 @@ impl CanvasApp {
         self.table_hover = None;
         self.story_typing = false;
         self.doc_anchor = None;
-        self.touch();
-        self.doc
-            .restore(&snapshot.blocks, &self.baseline, &self.docx);
+        let (blocks, resynced) = (&snapshot.blocks, !same_epoch);
+        match self
+            .doc
+            .restore_with(blocks, &self.baseline, &self.docx, resynced)
+        {
+            // The pages keep their breaks when the paragraph keeps its lines.
+            RestoreDelta::Single(focus) => {
+                self.touch_text();
+                self.finish_para_text_edit(focus);
+            }
+            RestoreDelta::Full => self.touch(),
+        }
         let to = self.doc.focus_of(snapshot.caret.0);
         self.place(to.unwrap_or(Focus::Paragraph(0)));
         self.clamp_focus();
@@ -1534,6 +1579,9 @@ impl CanvasApp {
 
     fn undo(&mut self) {
         self.end_composition();
+        if !self.undo.can_undo() {
+            return;
+        }
         let current = self.snapshot();
         if let Some(previous) = self.undo.undo(current) {
             if let Err(e) = self.restore(&previous) {
@@ -1545,6 +1593,9 @@ impl CanvasApp {
 
     fn redo(&mut self) {
         self.end_composition();
+        if !self.undo.can_redo() {
+            return;
+        }
         let current = self.snapshot();
         if let Some(next) = self.undo.redo(current) {
             if let Err(e) = self.restore(&next) {
@@ -1857,14 +1908,22 @@ impl CanvasApp {
             return;
         }
         self.end_composition();
-        self.begin_edit(false);
         let at = self.caret();
+        // A delete inside one paragraph keeps the pages when its lines stay.
+        let within = !self.has_selection() && at > 0;
+        if within {
+            self.begin_text_edit(false);
+        } else {
+            self.begin_edit(false);
+        }
         if self.has_selection() {
             self.delete_selection();
-        } else if at > 0 {
+        } else if within {
             let text = self.para().map(ParaBlock::text).unwrap_or_default();
             let prev = text[..at].char_indices().last().map_or(0, |(i, _)| i);
-            self.doc.delete(self.focus(), prev, at);
+            let focus = self.focus();
+            self.doc.delete(focus, prev, at);
+            self.finish_para_text_edit(focus);
         } else if self.doc.merge_cell_para(self.focus()).is_some() {
             self.cell.2 -= 1;
         } else if self.doc.merge_with_prev(self.active).is_some() {
@@ -1881,13 +1940,20 @@ impl CanvasApp {
             return;
         }
         self.end_composition();
-        self.begin_edit(false);
         let at = self.caret();
         let text = self.para().map(ParaBlock::text).unwrap_or_default();
+        let next = text[at..].chars().next().filter(|_| !self.has_selection());
+        if next.is_some() {
+            self.begin_text_edit(false);
+        } else {
+            self.begin_edit(false);
+        }
         if self.has_selection() {
             self.delete_selection();
-        } else if let Some(ch) = text[at..].chars().next() {
-            self.doc.delete(self.focus(), at, at + ch.len_utf8());
+        } else if let Some(ch) = next {
+            let focus = self.focus();
+            self.doc.delete(focus, at, at + ch.len_utf8());
+            self.finish_para_text_edit(focus);
         } else if let Focus::Cell {
             block,
             row,
@@ -3139,6 +3205,7 @@ impl CanvasApp {
             ViewMode::Continuous => ViewMode::Paginated,
             ViewMode::Paginated => ViewMode::Continuous,
         };
+        self.sync_doc_width();
         self.clamp_scroll();
         self.restore_y(relative);
         let pages = self.page_view().map(|(layout, _)| layout.pages.len());
@@ -3364,6 +3431,24 @@ impl CanvasApp {
     /// while the text has it.
     pub fn control_focus(&self) -> Option<usize> {
         self.sdt
+    }
+
+    /// Whether the content control that has the keyboard is marked on paragraph `focus`: the
+    /// one that holds it, or the one with the focus when the control's paragraph is not known.
+    fn control_shown(&self, focus: Focus) -> bool {
+        self.sdt
+            .is_some_and(|idx| self.sdt_host(idx).is_none_or(|host| host == focus))
+    }
+
+    /// What the page raster shows of the focus: a selected image or a focused cell, and the
+    /// marked content control with the caret it draws. A caret in plain text is drawn over it.
+    fn painted_focus(&self) -> (Option<Focus>, Option<(Focus, usize)>) {
+        let focus = self.focus();
+        let shown = (!matches!(focus, Focus::Paragraph(_))).then_some(focus);
+        (
+            shown,
+            self.control_shown(focus).then(|| (focus, self.caret())),
+        )
     }
 
     /// The paragraph that holds content control `idx`: the one a control in the text is in,
@@ -3704,14 +3789,8 @@ impl CanvasApp {
     }
 
     fn relayout(&mut self, term: (u16, u16)) {
-        self.anchor = Rect::ZERO;
-        self.hits.clear();
-        if let Some(pop) = &mut self.popover {
-            pop.anchor = Rect::ZERO;
-        }
         let scroll = self.vt.scroll_y_px;
-        let old = self.layout.doc;
-        self.layout = CanvasLayoutRects::compute_pixel(
+        let layout = CanvasLayoutRects::compute_pixel(
             term.0,
             term.1,
             self.ribbon_expanded,
@@ -3719,11 +3798,21 @@ impl CanvasApp {
             self.has_drawer(),
             self.drawer_width,
         );
+        let width = Some((self.vt.canvas_cols, self.vt.paper_w));
+        let vt = viewport(term, self.caps, layout.doc, scroll, width);
+        let cell_changed = (vt.cell_w, vt.cell_h) != (self.vt.cell_w, self.vt.cell_h);
+        // The same screen keeps its hit targets and the frame it has.
+        if layout == self.layout && !cell_changed {
+            return;
+        }
+        self.anchor = Rect::ZERO;
+        self.hits.clear();
+        if let Some(pop) = &mut self.popover {
+            pop.anchor = Rect::ZERO;
+        }
+        let old = std::mem::replace(&mut self.layout, layout).doc;
         self.chrome_dirty = true;
         self.overlay_dirty = true;
-        let width = Some((self.vt.canvas_cols, self.vt.paper_w));
-        let vt = viewport(term, self.caps, self.layout.doc, scroll, width);
-        let cell_changed = (vt.cell_w, vt.cell_h) != (self.vt.cell_w, self.vt.cell_h);
         if old == self.layout.doc && !cell_changed {
             self.vt.sidebar_w = self.layout.drawer.width;
             return;
@@ -3734,7 +3823,9 @@ impl CanvasApp {
             self.ui_swash = SwashCache::new();
             self.ui_font_gen += 1;
         }
-        if vt.canvas_cols != self.vt.canvas_cols {
+        // Pages take their widths from the sections; the text is wrapped again on the way back
+        // to the continuous view.
+        if vt.canvas_cols != self.vt.canvas_cols && self.view_mode == ViewMode::Continuous {
             self.doc.set_width(vt.text_w);
         }
         self.vt = vt;
@@ -3746,6 +3837,15 @@ impl CanvasApp {
             self.restore_y(relative);
         }
         self.cancel_pan();
+    }
+
+    /// Wraps the continuous text to the width of the view when a resize in the paginated view
+    /// left it at another one.
+    fn sync_doc_width(&mut self) {
+        if self.view_mode == ViewMode::Continuous && self.doc.text_w != self.vt.text_w {
+            self.doc.set_width(self.vt.text_w);
+            self.doc_dirty = true;
+        }
     }
 
     pub fn resize(&mut self, term_w: u16, term_h: u16) {
@@ -4875,27 +4975,41 @@ impl CanvasApp {
         let edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         let opts = self.edit_options();
         let was_overlaid = self.docx.has_overlay();
-        let saved = self
-            .docx
-            .apply_edits_save(&dst, &edits, &opts)
-            .and_then(|outcome| Ok((outcome, DocxDocument::open(&dst)?)));
+        // The saved document is the one the written bytes hold; the file is not read back.
+        let saved = (|| -> anyhow::Result<_> {
+            let (saved, bytes, outcome, patch_empty) =
+                self.docx.prepare_saved_edits(&dst, &edits, &opts)?;
+            // Saving makes no folders, as the engine's own save did not.
+            let folder = dst.parent().filter(|p| !p.as_os_str().is_empty());
+            if let Some(folder) = folder.filter(|p| !p.is_dir()) {
+                anyhow::bail!("no folder {}", folder.display());
+            }
+            crate::ops::write_replacing(&dst, &bytes)?;
+            Ok((saved, outcome, patch_empty))
+        })();
         match saved {
-            Ok((outcome, reopened)) => {
+            Ok((saved, outcome, patch_empty)) => {
                 let stripped = outcome.signature_stripped
                     || (self.originally_signed && !self.docx.outline().digitally_signed);
                 let scalar = self.at_char(self.focus(), self.caret());
-                let (baseline, ids_kept) = self.doc.rebase(&reopened);
-                if !ids_kept {
-                    self.undo.clear();
-                }
-                self.baseline = baseline;
-                self.docx = reopened;
-                self.touch();
-                let new_package = !edits.is_empty() || outcome.signature_stripped;
+                // An empty patch leaves the body, so the blocks and their baseline, as they are.
+                let new_package = !patch_empty || outcome.signature_stripped;
+                let ids_kept = !new_package || {
+                    let (baseline, kept) = self.doc.rebase(&saved);
+                    if !kept {
+                        self.undo.clear();
+                    }
+                    self.baseline = baseline;
+                    kept
+                };
+                self.docx = saved;
                 if new_package {
+                    self.touch();
                     self.saved_parent =
                         (ids_kept && !self.track_all_changes).then_some(self.working_epoch);
                     self.advance_epoch();
+                } else {
+                    self.dirty_cache.set(None);
                 }
                 if new_package || was_overlaid {
                     self.working_doc = Some(Arc::new(self.docx.snapshot()));
@@ -5075,7 +5189,10 @@ impl CanvasApp {
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => self.paste(&text),
-            Event::Resize(w, h) => self.resize(w, h),
+            Event::Resize(w, h) => {
+                self.resize_probe_due = Some(Instant::now() + RESIZE_PROBE_DELAY);
+                self.resize(w, h);
+            }
             // Passive window_size only. An active probe can consume keys on ConPTY.
             Event::FocusGained => self.focus_gained(bitefoundry_media::detect_graphics_caps_auto()),
         }
@@ -5145,8 +5262,7 @@ impl CanvasApp {
         let visible = |app: &Self| {
             (
                 (
-                    app.focus(),
-                    app.caret(),
+                    app.painted_focus(),
                     app.para().and_then(|p| p.selection()),
                     app.doc_anchor,
                     app.cells,
@@ -5160,7 +5276,6 @@ impl CanvasApp {
                 ),
                 (
                     app.sdt,
-                    app.find_focused,
                     app.editing_story,
                     app.story_highlight,
                     app.show_invisibles,
@@ -5173,6 +5288,10 @@ impl CanvasApp {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // A release or repeat the editor ignores leaves the screen and the typing run alone.
+        if !is_actionable_key(key) {
+            return;
+        }
         self.input(|app| app.dispatch_key(key));
         self.ensure_paginated();
         if key.modifiers.contains(KeyModifiers::SHIFT)
@@ -8493,11 +8612,7 @@ impl CanvasApp {
             dark_paper: self.dark_paper,
             show_invisibles: self.show_invisibles,
         };
-        // The paragraph with the focus holds the content control that has the keyboard.
-        // A control whose paragraph is not known is marked on the one with the focus.
-        let control = self
-            .sdt
-            .is_some_and(|idx| self.sdt_host(idx).is_none_or(|host| host == focus));
+        let control = self.control_shown(focus);
 
         match (view, &self.paginated) {
             (Some(view), Some(layout)) => render::paint_paginated_canvas(
@@ -8904,7 +9019,7 @@ impl CanvasApp {
         &self.pixels
     }
 
-    fn build_chrome(&mut self) -> (Buffer, Vec<Rect>) {
+    fn build_chrome(&mut self) -> (Option<Buffer>, Vec<Rect>) {
         let result = self.paint_chrome();
         let bytes = RegionId::ALL
             .into_iter()
@@ -8914,11 +9029,13 @@ impl CanvasApp {
         result
     }
 
-    fn paint_chrome(&mut self) -> (Buffer, Vec<Rect>) {
+    /// The text cells drawn over the pixels, allocated only for a dialog drawn in them, and the
+    /// rectangles they cover.
+    fn paint_chrome(&mut self) -> (Option<Buffer>, Vec<Rect>) {
         use RegionId::*;
         let l = self.layout;
         let area = self.menu_area();
-        let mut buf = Buffer::empty(area);
+        let mut buf: Option<Buffer> = None;
         let mut cuts = Vec::new();
         let cell = self.cell_px();
         let palette = self.studio_palette();
@@ -8928,6 +9045,7 @@ impl CanvasApp {
             && !self.overlay_dirty
             && !self.doc_dirty
             && !self.force_full
+            && !self.copy_toast
             && self.osc52.is_none();
         if !bars_only && !self.pixels.layout(&l, cell, &palette) {
             return (buf, cuts);
@@ -8958,6 +9076,94 @@ impl CanvasApp {
         if !snap.has_selection {
             self.mini_bar.dismiss();
         }
+        let notice = self.status_text();
+        let composing = self.prompt_composer.is_composing();
+        let protocol = self.caps.protocol;
+        let prompting = self.prompt.is_some();
+        // DrawCtx borrows its surface and font caches only for this paint call.
+        macro_rules! ctx {
+            ($surface:expr) => {
+                &mut DrawCtx {
+                    surf: &mut $surface,
+                    palette: &palette,
+                    fonts: &mut self.doc.fonts,
+                    swash: &mut self.ui_swash,
+                }
+            };
+        }
+        // The cursor of the prompt in the status bar, when there is one.
+        let mut prompt_cursor = None;
+        {
+            let px = &mut self.pixels;
+            let hits = &mut self.hits;
+            let result = &mut self.summary;
+            let safe_height = px.region(Top).safe_height(protocol);
+            if !l.tab_bar.is_empty() {
+                result.bars.top = bars::paint_top_with(
+                    ctx!(px.region_mut(Top).surface()),
+                    (&mut self.ui_text_cache, self.ui_font_gen),
+                    hits,
+                    bars::TopChromeInput {
+                        layout: l,
+                        cell,
+                        safe_height,
+                        snapshot: &snap,
+                        state: &self.ribbon,
+                        mode: self.toolbar_mode,
+                        hover,
+                    },
+                );
+                self.ribbon.overflow.clone_from(&result.bars.top.overflow);
+            }
+            let safe_height = px.region(Status).safe_height(protocol);
+            if !l.status.is_empty() {
+                let mut editor = dialog::Editor::default();
+                let label = self
+                    .prompt
+                    .as_ref()
+                    .map(Prompt::field_label)
+                    .unwrap_or_default();
+                let text = self
+                    .prompt
+                    .as_mut()
+                    .and_then(Prompt::field)
+                    .map(|s| sanitize_terminal_inline(s));
+                let prompt = text.as_deref().map(|text| {
+                    editor.caret = text.len();
+                    bars::StatusPrompt {
+                        label: &label,
+                        text,
+                        editor: &mut editor,
+                    }
+                });
+                let alert = (text.is_none()
+                    && (prompting || self.file_picker.is_some() || self.external_change))
+                    .then_some(notice.as_str());
+                result.bars.status = bars::paint_status_with(
+                    ctx!(px.region_mut(Status).surface()),
+                    (&mut self.ui_text_cache, self.ui_font_gen),
+                    hits,
+                    bars::StatusBarInput {
+                        area: l.status,
+                        cell,
+                        safe_height,
+                        snapshot: &snap,
+                        hover,
+                        prompt,
+                        alert,
+                    },
+                );
+                if prompting {
+                    prompt_cursor = Some(result.bars.status.prompt_cursor);
+                }
+            }
+        }
+        if bars_only {
+            if let Some(cursor) = prompt_cursor {
+                self.summary.cursor = cursor.filter(|p| area.contains((*p).into()));
+            }
+            return (buf, cuts);
+        }
         let ruler = self.ruler_snapshot(snap.page_cur - 1);
         let proj = self.projection();
         let preview = match (&self.direct, self.pointer_event) {
@@ -8976,19 +9182,15 @@ impl CanvasApp {
         };
         let (h_geom, v_geom) = (self.horizontal_bar(), self.vertical_bar());
         let confirm = self.confirm_spec();
-        let notice = self.status_text();
         let sidebar = self.sidebar();
 
-        let composing = self.prompt_composer.is_composing();
         let show_caret =
             !self.modal() && !self.find_focused && self.sdt.is_none() && self.image.is_none();
         let caret = show_caret.then(|| self.caret_logical()).flatten();
-        let mut cursor = show_caret.then(|| self.caret_cell()).flatten();
-        let protocol = self.caps.protocol;
+        let mut cursor =
+            prompt_cursor.unwrap_or_else(|| show_caret.then(|| self.caret_cell()).flatten());
         let toast = std::mem::take(&mut self.copy_toast) && !self.modal();
-        let prompting = self.prompt.is_some();
-        if !bars_only
-            && !l.doc.is_empty()
+        if !l.doc.is_empty()
             && (self.gridlines
                 || self.cells.is_some()
                 || self.table_hover.is_some()
@@ -8999,80 +9201,6 @@ impl CanvasApp {
         let px = &mut self.pixels;
         let hits = &mut self.hits;
         let result = &mut self.summary;
-        // DrawCtx borrows its surface and font caches only for this paint call.
-        macro_rules! ctx {
-            ($surface:expr) => {
-                &mut DrawCtx {
-                    surf: &mut $surface,
-                    palette: &palette,
-                    fonts: &mut self.doc.fonts,
-                    swash: &mut self.ui_swash,
-                }
-            };
-        }
-        let safe_height = px.region(Top).safe_height(protocol);
-        if !l.tab_bar.is_empty() {
-            result.bars.top = bars::paint_top_with(
-                ctx!(px.region_mut(Top).surface()),
-                (&mut self.ui_text_cache, self.ui_font_gen),
-                hits,
-                bars::TopChromeInput {
-                    layout: l,
-                    cell,
-                    safe_height,
-                    snapshot: &snap,
-                    state: &self.ribbon,
-                    mode: self.toolbar_mode,
-                    hover,
-                },
-            );
-            self.ribbon.overflow.clone_from(&result.bars.top.overflow);
-        }
-        let safe_height = px.region(Status).safe_height(protocol);
-        if !l.status.is_empty() {
-            let mut editor = dialog::Editor::default();
-            let label = self
-                .prompt
-                .as_ref()
-                .map(Prompt::field_label)
-                .unwrap_or_default();
-            let text = self
-                .prompt
-                .as_mut()
-                .and_then(Prompt::field)
-                .map(|s| sanitize_terminal_inline(s));
-            let prompt = text.as_deref().map(|text| {
-                editor.caret = text.len();
-                bars::StatusPrompt {
-                    label: &label,
-                    text,
-                    editor: &mut editor,
-                }
-            });
-            let alert = (text.is_none()
-                && (prompting || self.file_picker.is_some() || self.external_change))
-                .then_some(notice.as_str());
-            result.bars.status = bars::paint_status_with(
-                ctx!(px.region_mut(Status).surface()),
-                (&mut self.ui_text_cache, self.ui_font_gen),
-                hits,
-                bars::StatusBarInput {
-                    area: l.status,
-                    cell,
-                    safe_height,
-                    snapshot: &snap,
-                    hover,
-                    prompt,
-                    alert,
-                },
-            );
-            if self.prompt.is_some() {
-                cursor = result.bars.status.prompt_cursor;
-            }
-        }
-        if bars_only {
-            return (buf, cuts);
-        }
         let safe_height = px.region(Ruler).safe_height(protocol);
         self.ruler_hits = (!l.ruler.is_empty()).then(|| {
             side::paint_pixel_ruler(
@@ -9189,7 +9317,8 @@ impl CanvasApp {
                 hover,
             };
             if l.drawer_overlay {
-                paint_overlay(px, protocol, input.surface_area(), |surface| {
+                // A drawer it cannot draw leaves the page as it was.
+                let _ = paint_overlay(px, protocol, input.surface_area(), None, |surface| {
                     let mut surf = surface;
                     result.drawer = side::paint_pixel_drawer(ctx!(surf), input, hits);
                 });
@@ -9205,7 +9334,7 @@ impl CanvasApp {
             }
         }
         if let Some(t) = tooltip {
-            paint_overlay(px, protocol, t.area, |surface| {
+            let _ = paint_overlay(px, protocol, t.area, None, |surface| {
                 let mut surf = surface;
                 side::paint_rail_tooltip(ctx!(surf), &t)
             });
@@ -9214,45 +9343,39 @@ impl CanvasApp {
             }
         }
         // Shadows extend beyond the hit rect. Never allocate a zero-sized surface.
-        let padded = |r: Rect| {
-            if r.is_empty() {
-                return Rect::ZERO;
-            }
-            let x = r.x.saturating_sub(3);
-            let y = r.y.saturating_sub(2);
-            Rect::new(
-                x,
-                y,
-                r.right().saturating_add(3) - x,
-                r.bottom().saturating_add(2) - y,
-            )
-            .intersection(area)
-        };
+        let padded = |r: Rect| bitefoundry_pixel_ui::shadow_pad_rect(r, area, cell);
+        // A card the compositor skipped, named in the status line.
+        let mut skipped = None;
         if toast {
             let rect = cards::plan_toast_rect(l.doc, &notice);
             let origin = padded(rect);
-            paint_overlay(px, protocol, origin, |surface| {
+            // A toast it cannot draw leaves its notice in the status line.
+            let shown = paint_overlay(px, protocol, origin, None, |surface| {
                 let mut surf = surface;
                 cards::paint_pixel_toast(ctx!(surf), origin, cell, l.doc, &notice);
             });
-            result.toast = Some(notice);
-            if cursor.is_some_and(|p| rect.contains(p.into())) {
-                cursor = None;
+            if shown {
+                result.toast = Some(notice);
+                if cursor.is_some_and(|p| rect.contains(p.into())) {
+                    cursor = None;
+                }
             }
         }
         self.mini_rect = cards::plan_minibar_rect(l.doc, &self.mini_bar, &[l.drawer]);
-        let origin = padded(self.mini_rect);
-        paint_overlay(px, protocol, origin, |surface| {
-            let mut surf = surface;
-            cards::paint_pixel_minibar(ctx!(surf), origin, cell, self.mini_rect, hits);
-        });
-        if cursor.is_some_and(|p| self.mini_rect.contains(p.into())) {
-            cursor = None;
+        if !self.mini_rect.is_empty() {
+            let origin = padded(self.mini_rect);
+            let _ = paint_overlay(px, protocol, origin, None, |surface| {
+                let mut surf = surface;
+                cards::paint_pixel_minibar(ctx!(surf), origin, cell, self.mini_rect, hits);
+            });
+            if cursor.is_some_and(|p| self.mini_rect.contains(p.into())) {
+                cursor = None;
+            }
         }
         self.find_rect = Rect::ZERO;
         if let Some(bar) = &mut self.find_bar {
             let origin = padded(cards::plan_find_bar_rect(l.doc, bar));
-            paint_overlay(px, protocol, origin, |surface| {
+            let _ = paint_overlay(px, protocol, origin, None, |surface| {
                 let mut surf = surface;
                 let mut find =
                     cards::paint_pixel_find_bar(ctx!(surf), origin, cell, l.doc, bar, hits);
@@ -9268,7 +9391,7 @@ impl CanvasApp {
         }
         if let Some(menu) = &self.menu {
             let origin = padded(cards::plan_context_menu_rect(area, &menu.state));
-            paint_overlay(px, protocol, origin, |surface| {
+            let shown = paint_overlay(px, protocol, origin, None, |surface| {
                 let mut surf = surface;
                 let menu =
                     cards::paint_pixel_context_menu(ctx!(surf), origin, cell, area, &menu.state);
@@ -9277,6 +9400,9 @@ impl CanvasApp {
                 }
                 result.menu = Some(menu);
             });
+            if !shown {
+                skipped = Some("menu");
+            }
             cursor = None;
         }
         if let Some(pop) = &mut self.popover {
@@ -9287,7 +9413,7 @@ impl CanvasApp {
             }
             let rect = cards::plan_popover_rect(area, cell, pop);
             let origin = padded(rect);
-            paint_overlay(px, protocol, origin, |surface| {
+            let _ = paint_overlay(px, protocol, origin, None, |surface| {
                 let mut surf = surface;
                 let shapes = Some((&mut self.ui_text_cache, self.ui_font_gen));
                 let card = cards::paint_pixel_popover_with(
@@ -9304,16 +9430,28 @@ impl CanvasApp {
             });
         }
         if let Some(Panel::Palette(picker)) = &self.panel {
-            paint_overlay(px, protocol, area, |surface| {
+            // Only the card's own cells are composited; the scrim dims the rest in place.
+            let origin = padded(cards::plan_command_palette_rect(area, cell));
+            let scrim = Some(cards::COMMAND_PALETTE_SCRIM);
+            let shown = paint_overlay(px, protocol, origin, scrim, |surface| {
                 let mut surf = surface;
-                let card =
-                    cards::paint_pixel_command_palette(ctx!(surf), area, cell, picker, composing);
+                let card = cards::paint_pixel_command_palette_card(
+                    ctx!(surf),
+                    origin,
+                    area,
+                    cell,
+                    picker,
+                    composing,
+                );
                 for &(r, i) in &card.item_hits {
                     hits.push(r, ChromeHit::PopoverItem(i));
                 }
                 cursor = Some(card.cursor);
                 result.palette = Some(card);
             });
+            if !shown {
+                skipped = Some("command palette");
+            }
         }
         let styles = &frame::FrameStyles::from_semantic(&self.theme);
         if let Some(t) = &mut self.theme_picker {
@@ -9329,18 +9467,24 @@ impl CanvasApp {
                 dark_tag: "Dark",
             };
             let mut card = None;
-            paint_overlay(px, protocol, area, |surface| {
-                let mut surf = surface;
-                card = Some(bitefoundry_pixel_ui::paint_theme_picker_pixel(
-                    ctx!(surf),
-                    area,
-                    cell,
-                    t,
-                    hover_filtered,
-                    &labels,
-                ));
-            });
-            // The compositor skips the card when the whole area is over its RGBA limit.
+            let rect = bitefoundry_pixel_ui::theme_picker_card_rect(area, t.filtered.len());
+            if !rect.is_empty() {
+                let origin = padded(rect);
+                let scrim = Some(bitefoundry_pixel_ui::THEME_PICKER_SCRIM);
+                let _ = paint_overlay(px, protocol, origin, scrim, |surface| {
+                    let mut surf = surface;
+                    card = Some(bitefoundry_pixel_ui::paint_theme_picker_card_pixel(
+                        ctx!(surf),
+                        origin,
+                        area,
+                        cell,
+                        t,
+                        hover_filtered,
+                        &labels,
+                    ));
+                });
+            }
+            // A card the compositor skipped is drawn in text cells instead.
             if let Some((layout, filter)) = card {
                 for &(i, row) in &layout.row_rects {
                     hits.push(row, ChromeHit::PopoverItem(i));
@@ -9349,7 +9493,8 @@ impl CanvasApp {
                 self.theme_rect = layout.modal_area;
                 cursor = filter;
             } else {
-                let (r, filter) = draw_theme(t, area, &mut buf, styles, |row, i| {
+                let cells = buf.get_or_insert_with(|| Buffer::empty(area));
+                let (r, filter) = draw_theme(t, area, cells, styles, |row, i| {
                     hits.push(row, ChromeHit::PopoverItem(i))
                 });
                 self.theme_rect = r;
@@ -9358,16 +9503,21 @@ impl CanvasApp {
             }
         }
         if let Some(d) = &mut self.form_dialog {
-            cuts.push(d.render(&mut buf, area, styles));
+            cuts.push(d.render(buf.get_or_insert_with(|| Buffer::empty(area)), area, styles));
             cursor = d.editor.cursor;
         }
-        self.confirm_modal = confirm
-            .map(|spec| render_confirm_modal_with_layout(&mut buf, area, &spec, &self.theme));
+        self.confirm_modal = confirm.map(|spec| {
+            let cells = buf.get_or_insert_with(|| Buffer::empty(area));
+            render_confirm_modal_with_layout(cells, area, &spec, &self.theme)
+        });
         if let Some(c) = &self.confirm_modal {
             cuts.push(c.modal);
             cursor = None;
         }
         result.cursor = cursor.filter(|p| area.contains((*p).into()));
+        if let Some(card) = skipped {
+            self.status = format!("The {card} does not fit in pixels at this window size");
+        }
         cuts.retain(|r| !r.is_empty());
         (buf, cuts)
     }
@@ -9377,7 +9527,9 @@ impl CanvasApp {
     }
 
     pub fn chrome(&mut self) -> Buffer {
-        self.build_chrome().0
+        self.build_chrome()
+            .0
+            .unwrap_or_else(|| Buffer::empty(self.menu_area()))
     }
 
     pub fn emit_frame<W: Write>(&mut self, out: &mut W) -> Result<()> {
@@ -9406,10 +9558,12 @@ impl CanvasApp {
             self.stats.render_ms = started.elapsed().as_secs_f32() * 1000.;
         }
         let (buf, cuts) = self.build_chrome();
-        let moved = cuts != self.last_overlay_rects || self.chrome.area != buf.area;
+        let area = self.menu_area();
+        let moved =
+            cuts != self.last_overlay_rects || (!cuts.is_empty() && self.chrome.area != area);
         if moved {
             for rect in &self.last_overlay_rects {
-                for row in rect.intersection(buf.area).rows() {
+                for row in rect.intersection(area).rows() {
                     write!(out, "\x1b[{};{}H\x1b[{}X", row.y + 1, row.x + 1, row.width)?;
                 }
             }
@@ -9418,8 +9572,8 @@ impl CanvasApp {
         self.pixels
             .emit(out, self.caps.protocol, &mut self.tracker, &cuts)?;
         self.stats.encode_ms = started.elapsed().as_secs_f32() * 1000.;
-        if !cuts.is_empty() {
-            write_chrome(out, &buf, (!moved).then_some(&self.chrome))?;
+        if let (false, Some(buf)) = (cuts.is_empty(), &buf) {
+            write_chrome(out, buf, (!moved).then_some(&self.chrome))?;
         }
         if let Some(text) = &self.osc52 {
             out.write_all(bitefoundry_tui_mouse::encode_osc52(text).as_bytes())?;
@@ -9431,7 +9585,7 @@ impl CanvasApp {
         }
         self.overlay_dirty = false;
         self.last_overlay_rects = cuts;
-        self.chrome = buf;
+        self.chrome = buf.unwrap_or_default();
         self.force_full = false;
         self.chrome_dirty = false;
         self.doc_dirty = false;
@@ -9978,13 +10132,35 @@ pub fn run_canvas_with_guard(
             if app.poll_file_scan() {
                 break true;
             }
-            let timeout = Duration::from_millis(if app.pointer_event.is_some() {
+            if app
+                .resize_probe_due
+                .is_some_and(|due| due <= Instant::now())
+            {
+                app.resize_probe_due = None;
+                let had_mouse = guard.mouse_capture_enabled();
+                if had_mouse {
+                    guard.set_mouse_capture(false)?;
+                }
+                bitefoundry_media::refresh_cell_pixel_size_with_passthrough(
+                    &mut app.caps,
+                    tmux_passthrough,
+                );
+                if had_mouse {
+                    guard.set_mouse_capture(true)?;
+                }
+                app.resize(app.vt.term_w, app.vt.term_h);
+                break false;
+            }
+            let mut timeout = Duration::from_millis(if app.pointer_event.is_some() {
                 33
             } else if app.file_scan_active() {
                 100
             } else {
                 1000
             });
+            if let Some(due) = app.resize_probe_due {
+                timeout = timeout.min(due.saturating_duration_since(Instant::now()));
+            }
             if pending.is_some() || event::poll(timeout)? {
                 break false;
             }
@@ -9998,19 +10174,6 @@ pub fn run_canvas_with_guard(
         }
         let ready = || event::poll(Duration::ZERO)?.then(event::read).transpose();
         for ev in read_events(app.is_drag_active(), &mut pending, ready)? {
-            if matches!(ev, Event::Resize(..)) {
-                let had_mouse = guard.mouse_capture_enabled();
-                if had_mouse {
-                    guard.set_mouse_capture(false)?;
-                }
-                bitefoundry_media::refresh_cell_pixel_size_with_passthrough(
-                    &mut app.caps,
-                    tmux_passthrough,
-                );
-                if had_mouse {
-                    guard.set_mouse_capture(true)?;
-                }
-            }
             app.handle_event(ev);
             if app.exit.is_some() {
                 break;
@@ -10053,6 +10216,9 @@ fn read_events(
     }
     Ok(batch)
 }
+
+#[cfg(test)]
+mod v0172_p0;
 
 #[cfg(test)]
 mod shell_ux {
@@ -10178,7 +10344,7 @@ mod shell_ux {
     }
 
     #[test]
-    fn theme_card_falls_back_to_cells_over_the_pixel_limit() {
+    fn theme_card_stays_in_pixels_over_the_full_screen_pixel_limit() {
         let mut a = app();
         a.run_command(Cmd::Theme);
         let popover_items = |a: &CanvasApp| {
@@ -10189,7 +10355,8 @@ mod shell_ux {
                 .map(|(r, _)| *r)
                 .collect::<Vec<_>>()
         };
-        // Every region fits, but one overlay surface over the whole area does not.
+        // Every region fits, but one overlay surface over the whole area does not. The scrim
+        // dims the regions in place, so only the card and its shadow are composited.
         a.resize(1030, 256);
         let (buf, cuts) = a.build_chrome();
         let area = a.menu_area();
@@ -10198,13 +10365,9 @@ mod shell_ux {
         assert!(bytes > bitefoundry_pixel_ui::MAX_SURFACE_RGBA_BYTES);
         assert!(!a.pixels.region(RegionId::Doc).base_rgba.is_empty());
         let card = a.theme_rect;
-        assert_eq!(cuts, [card]);
-        let title: String = (card.x..card.right())
-            .map(|x| buf[(x, card.y)].symbol())
-            .collect();
-        assert!(title.contains("Theme"), "{title:?}");
+        assert!(buf.is_none() && cuts.is_empty() && !card.is_empty());
         let rows = popover_items(&a);
-        assert_eq!(rows.len(), 16);
+        assert_eq!(rows.len(), 14);
         assert!(rows.iter().all(|r| card.contains(r.as_position())));
         a.resize(80, 28);
         let (_, cuts) = a.build_chrome();

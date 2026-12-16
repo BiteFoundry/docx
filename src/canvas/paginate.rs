@@ -1390,6 +1390,85 @@ impl PageLayout {
         self.paras.insert(block_idx, fresh);
         true
     }
+
+    /// As [`Self::try_update_para`] for paragraph `para` of cell `(row, col)` of body table
+    /// `block_idx`, `src`: re-shapes it in place when its height, indent and line metrics stay
+    /// the same, so the rows and the page breaks do. Returns `false` for full [`paginate`].
+    pub fn try_update_cell(
+        &mut self,
+        fonts: &mut FontSystem,
+        block_idx: usize,
+        src: &TableBlock,
+        (row, col, para): (usize, usize, usize),
+        markup: MarkupView,
+    ) -> bool {
+        let Some(cell) = src.rows.get(row).and_then(|r| r.cells.get(col)) else {
+            return false;
+        };
+        let Some(p) = cell.paras.get(para) else {
+            return false;
+        };
+        // An autofit table sizes its columns to the text of a cell that does not wrap.
+        if self.markup != markup
+            || !src.rows[row].visible(markup)
+            || !p.images.is_empty()
+            || !break_offsets(p).is_empty()
+            || !(src.format.layout_fixed || !cell.format.no_wrap)
+        {
+            return false;
+        }
+        let Some(table) = self.tables.get_mut(&block_idx) else {
+            return false;
+        };
+        let master = table.footprints.iter();
+        let Some(f) = master
+            .copied()
+            .find(|f| (f.physical_row, f.physical_col) == (row, col))
+        else {
+            return false;
+        };
+        let x = table.edge(f.col_start);
+        let w = table.edge(f.col_start + f.col_span) - x;
+        let Some(&(l, r)) = table.padding.get(row).and_then(|c| c.get(col)) else {
+            return false;
+        };
+        let old = table.cells.get_mut(row).and_then(|c| c.get_mut(col));
+        let Some(old) = old.and_then(|c| c.get_mut(para)) else {
+            return false;
+        };
+        if old.visible_lines != (0..old.visual_lines.len()) {
+            return false;
+        }
+        let mut copy = copy_para(fonts, p, markup, false);
+        let style = &cell.resolved_style;
+        let at = (x + l, (w - l - r).max(1));
+        super::table::layout_cell_para(fonts, &mut copy, style, at, markup, &HashMap::new());
+        let left_indent_px = copy.x_left - (x + l);
+        let offsets = offsets(&copy);
+        let buffer = take_buffer(&mut copy);
+        let metric = |m: &VisualLineMetric| (m.top_px, m.height_px, m.baseline_px);
+        if copy.height != old.height_px
+            || left_indent_px != old.left_indent_px
+            || !copy
+                .visual_lines
+                .iter()
+                .map(metric)
+                .eq(old.visual_lines.iter().map(metric))
+        {
+            return false;
+        }
+        *old = PaginatedCellPara {
+            offsets,
+            buffer,
+            visible_lines: 0..copy.visual_lines.len(),
+            visual_lines: copy.visual_lines,
+            y_offset_px: old.y_offset_px,
+            height_px: copy.height,
+            left_indent_px,
+            image_rects: Vec::new(),
+        };
+        true
+    }
 }
 
 /// The shaped text of `p`: its tracked-change layout when it has one.

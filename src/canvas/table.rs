@@ -545,38 +545,14 @@ impl TableBlock {
             let (l, t, r, b) = cell.padding(&self.format);
             let text_w = (w - l - r).max(1);
             for p in &mut cell.paras {
-                // Shape with the table defaults, keeping direct properties for edits and saves.
-                let direct = (p.align, p.spacing.clone(), p.indent.clone());
-                if let Some(style) = &cell.resolved_style {
-                    if p.align == ParagraphAlign::Left {
-                        p.align = style.align.unwrap_or(p.align);
-                    }
-                    if let Some(s) = &style.spacing {
-                        let dest = p.spacing.get_or_insert_default();
-                        if dest.line.is_none() {
-                            dest.line = s.line;
-                            dest.line_rule.clone_from(&s.line_rule);
-                        }
-                    }
-                    if let Some(i) = &style.indent {
-                        let dest = p.indent.get_or_insert_default();
-                        dest.left_twips = dest.left_twips.or(i.left_twips);
-                        dest.right_twips = dest.right_twips.or(i.right_twips);
-                        if dest.first_line_twips.is_none() && dest.hanging_twips.is_none() {
-                            dest.first_line_twips = i.first_line_twips;
-                            dest.hanging_twips = i.hanging_twips;
-                        }
-                    }
-                }
-                if p.cell_style != cell.resolved_style || p.align != direct.0 {
-                    p.rebuild_cell(fonts, &cell.resolved_style);
-                }
-                p.markup = None;
-                p.layout(fonts, x + l, 0, text_w);
-                p.layout_cell_images();
-                p.project(fonts, markup);
-                p.place_objects(fonts, objects);
-                (p.align, p.spacing, p.indent) = direct;
+                layout_cell_para(
+                    fonts,
+                    p,
+                    &cell.resolved_style,
+                    (x + l, text_w),
+                    markup,
+                    objects,
+                );
             }
             // A nested table is as wide as the cell's text; it is moved to its place below.
             for nested in &mut cell.nested_tables {
@@ -1171,4 +1147,47 @@ pub fn resized_row(height_px: f64, delta_px: f64) -> RowHeight {
         val_twips: ((height_px + delta_px) * 15.).round().max(1.) as u32,
         rule: RowHeightRule::AtLeast,
     }
+}
+
+/// Lays out cell paragraph `p` at `x`, `text_w` px wide, shaped with the defaults of the
+/// cell's style `style` and keeping its direct properties for edits and saves.
+pub(super) fn layout_cell_para(
+    fonts: &mut FontSystem,
+    p: &mut ParaBlock,
+    style: &Option<TableCellResolvedStyle>,
+    (x, text_w): (i32, i32),
+    markup: MarkupView,
+    objects: &std::collections::HashMap<String, Vec<super::layout::WebSource>>,
+) {
+    let direct = (p.align, p.spacing.clone(), p.indent.clone());
+    if let Some(style) = style {
+        if p.align == ParagraphAlign::Left {
+            p.align = style.align.unwrap_or(p.align);
+        }
+        if let Some(s) = &style.spacing {
+            let dest = p.spacing.get_or_insert_default();
+            if dest.line.is_none() {
+                dest.line = s.line;
+                dest.line_rule.clone_from(&s.line_rule);
+            }
+        }
+        if let Some(i) = &style.indent {
+            let dest = p.indent.get_or_insert_default();
+            dest.left_twips = dest.left_twips.or(i.left_twips);
+            dest.right_twips = dest.right_twips.or(i.right_twips);
+            if dest.first_line_twips.is_none() && dest.hanging_twips.is_none() {
+                dest.first_line_twips = i.first_line_twips;
+                dest.hanging_twips = i.hanging_twips;
+            }
+        }
+    }
+    if p.cell_style != *style || p.align != direct.0 {
+        p.rebuild_cell(fonts, style);
+    }
+    p.markup = None;
+    p.layout(fonts, x, 0, text_w);
+    p.layout_cell_images();
+    p.project(fonts, markup);
+    p.place_objects(fonts, objects);
+    (p.align, p.spacing, p.indent) = direct;
 }

@@ -837,6 +837,9 @@ pub fn plan_command_palette_rect(area: Rect, cell: Cell) -> Rect {
     centered(area, columns(440., cell), 20)
 }
 
+/// What the command palette dims the screen behind its card with.
+pub const COMMAND_PALETTE_SCRIM: Rgba = [15, 23, 42, 61];
+
 /// Composite over the entire viewport so the scrim covers all five regions.
 pub fn paint_pixel_command_palette(
     ctx: &mut DrawCtx<'_>,
@@ -845,11 +848,24 @@ pub fn paint_pixel_command_palette(
     picker: &PalettePicker,
     composing: bool,
 ) -> CommandPalettePaintResult {
+    ctx.surf
+        .fill_rect(cell_pixels(area, area, cell), COMMAND_PALETTE_SCRIM);
+    paint_pixel_command_palette_card(ctx, area, area, cell, picker, composing)
+}
+
+/// The command palette card alone, centred in `area`, on a surface rooted at `origin`, such as
+/// the card's shadow under a compositor that dims the rest with [`COMMAND_PALETTE_SCRIM`].
+pub fn paint_pixel_command_palette_card(
+    ctx: &mut DrawCtx<'_>,
+    origin: Rect,
+    area: Rect,
+    cell: Cell,
+    picker: &PalettePicker,
+    composing: bool,
+) -> CommandPalettePaintResult {
     let card_rect = plan_command_palette_rect(area, cell);
     let p = ctx.palette;
-    ctx.surf
-        .fill_rect(cell_pixels(area, area, cell), [15, 23, 42, 61]);
-    let mut painter = Painter::new(ctx, area, cell);
+    let mut painter = Painter::new(ctx, origin, cell);
     painter.card(card_rect, 10., p.popover_bg);
     let r = inner(card_rect);
     let mut field = row(r, r.y);
