@@ -2,7 +2,7 @@
 //! back to front, emit images, then let the cell renderer paint heavy dialogs.
 use super::{
     chrome_contract::CanvasLayoutRects,
-    pixel_ui::{PixelSurface, StudioPalette},
+    pixel_ui::{PixelSurface, Rgba, StudioPalette},
 };
 use anyhow::Result;
 use bitefoundry_media::{PixelLayerTracker, TerminalImageProtocol as Protocol, KITTY_BAND_ID_BASE};
@@ -136,7 +136,26 @@ impl PixelCompositor {
         self.0.reset_overlays();
     }
 
-    pub fn composite_overlay(&mut self, area: Rect, draw: impl FnOnce(PixelSurface<'_>)) {
+    /// False when the shared compositor skipped the card: over its RGBA limit, or across
+    /// regions of different cell sizes.
+    pub fn composite_overlay(&mut self, area: Rect, draw: impl FnOnce(PixelSurface<'_>)) -> bool {
+        self.seed_cell(area);
+        self.0.composite_overlay(area, draw)
+    }
+
+    /// [`Self::composite_overlay`] after every region is dimmed with `scrim`, which is left
+    /// undone when it returns false.
+    pub fn composite_overlay_scrim(
+        &mut self,
+        area: Rect,
+        scrim: Rgba,
+        draw: impl FnOnce(PixelSurface<'_>),
+    ) -> bool {
+        self.seed_cell(area);
+        self.0.composite_overlay_scrim(area, scrim, draw)
+    }
+
+    fn seed_cell(&mut self, area: Rect) {
         // The shared compositor takes its cell size from slot zero. A standalone
         // region can be resized before the top bar exists.
         if self.region(RegionId::Top).rect.is_empty() {
@@ -149,7 +168,6 @@ impl PixelCompositor {
                 self.region_mut(RegionId::Top).cell = cell;
             }
         }
-        let _ = self.0.composite_overlay(area, draw);
     }
 
     pub fn emit(

@@ -432,27 +432,7 @@ pub fn get(path: &Path, target: Option<&str>) -> Result<GetContent> {
 
 /// Direct formats are keyed by physical body paths, including nested tables.
 pub fn load_body_table_formats(doc: &DocxDocument) -> Result<HashMap<String, TableFormat>> {
-    fn visit(
-        doc: &DocxDocument,
-        blocks: &[BodyBlock],
-        formats: &mut HashMap<String, TableFormat>,
-    ) -> Result<()> {
-        for block in blocks {
-            if let BodyBlock::Table(table) = block {
-                let format = doc
-                    .table_format(&table.path)
-                    .with_context(|| format!("table format at {}", table.path))?;
-                formats.insert(table.path.clone(), format);
-                for cell in table.rows.iter().flat_map(|row| &row.cells) {
-                    visit(doc, &cell.blocks, formats)?;
-                }
-            }
-        }
-        Ok(())
-    }
-    let mut formats = HashMap::new();
-    visit(doc, doc.blocks(), &mut formats)?;
-    Ok(formats)
+    Ok(doc.all_table_formats()?)
 }
 
 pub fn get_with_table_format(path: &Path, target: Option<&str>) -> Result<Value> {
@@ -2310,24 +2290,25 @@ pub fn export_md(
     })
 }
 
-/// The document as RTF, returned, or written to `output`; the engine refuses an `output` that
-/// is the document.
+/// The document as RTF, returned, or written to `output`, which must not be the document.
 pub fn export_rtf(src_docx: &Path, output: Option<&Path>) -> Result<ExportTextResult> {
-    let doc = open(src_docx)?;
+    let rtf = open(src_docx)?.to_rtf()?;
+    let bytes = rtf.len();
     let Some(dst) = output else {
-        let rtf = doc.to_rtf()?;
         return Ok(ExportTextResult {
-            bytes: rtf.len(),
             content: Some(rtf),
             output: None,
+            bytes,
         });
     };
-    doc.export_rtf_save(dst)?;
-    let size = fs::metadata(dst).with_context(|| format!("cannot read {}", shown(dst)))?;
+    if same_file(src_docx, dst) {
+        bail!("output {} is the document itself", shown(dst));
+    }
+    write_replacing(dst, rtf.as_bytes())?;
     Ok(ExportTextResult {
         content: None,
         output: Some(shown(dst)),
-        bytes: usize::try_from(size.len()).unwrap_or(usize::MAX),
+        bytes,
     })
 }
 
@@ -3539,7 +3520,7 @@ impl DraftOutput {
             ExportMarkdown => {
                 write_replacing(&dst, doc.to_clean_markdown(&Default::default()).as_bytes())?
             }
-            ExportRtf => doc.export_rtf_save(&dst)?,
+            ExportRtf => write_replacing(&dst, doc.to_rtf()?.as_bytes())?,
             ExportPdf => {
                 let pdf = crate::pdf::export_pdf_range_as(
                     doc,

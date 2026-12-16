@@ -1,7 +1,7 @@
 //! Canvas document model: blocks with stable identity, paragraph editing on run data, and the
 //! diff that turns the edited document into save operations.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use bitefoundry_docx::numbering::format_counter;
@@ -1625,16 +1625,37 @@ impl SavedPara {
         p.grid_pitch_twips = self.grid_pitch_twips;
         if let Some(mark) = &self.mark {
             p.file_mark = true;
-            p.empty_style = StyledRunInput {
-                font: mark.font.clone(),
-                east_asia_font: mark.east_asia_font.clone(),
-                font_size_half_pt: mark.size_half_pt,
-                bold: mark.bold,
-                italic: mark.italic,
-                color: mark.color.clone(),
-                ..Default::default()
-            };
+            p.empty_style = mark_style(mark);
         }
+    }
+
+    /// Whether `p` holds what [`Self::apply`] gives it.
+    fn holds(&self, p: &ParaBlock) -> bool {
+        let list = match (&p.list, &self.list) {
+            (Some(list), Some(lm)) => list.unchanged(lm),
+            (list, lm) => list.is_none() && lm.is_none(),
+        };
+        list && p.list_marker == self.list
+            && p.bookmarks == self.bookmarks
+            && p.flow == self.flow
+            && (p.before_lines, p.after_lines) == (self.before_lines, self.after_lines)
+            && (p.contextual_spacing, p.snap_to_grid)
+                == (self.contextual_spacing, self.snap_to_grid)
+            && p.grid_pitch_twips == self.grid_pitch_twips
+            && (self.mark.as_ref()).is_none_or(|m| p.file_mark && p.empty_style == mark_style(m))
+    }
+}
+
+/// The style of the text typed into a paragraph that has none, from its paragraph mark.
+fn mark_style(mark: &bitefoundry_docx::ParagraphMarkStyle) -> StyledRunInput {
+    StyledRunInput {
+        font: mark.font.clone(),
+        east_asia_font: mark.east_asia_font.clone(),
+        font_size_half_pt: mark.size_half_pt,
+        bold: mark.bold,
+        italic: mark.italic,
+        color: mark.color.clone(),
+        ..Default::default()
     }
 }
 
@@ -3319,6 +3340,15 @@ fn lines_up(mine: &CanvasBlock, theirs: &BodyBlock) -> bool {
     }
 }
 
+/// What [`CanvasDoc::restore_with`] changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreDelta {
+    /// The text of this body or cell paragraph alone; only its block was laid out again.
+    Single(Focus),
+    /// More than that; the whole document was laid out again.
+    Full,
+}
+
 /// The editable document: ordered blocks plus the font system that lays them out.
 pub struct CanvasDoc {
     web_sources: HashMap<String, Vec<WebSource>>,
@@ -3344,12 +3374,21 @@ pub struct CanvasDoc {
     /// The interactive constructor retains load errors for its caller. Export
     /// entry points use try_from_docx to return them before writing any files.
     pub table_format_error: Option<DocxError>,
-    /// The media parts of the images by part path, each with the `media_epoch` it was last
-    /// read at.
-    media: HashMap<String, (u64, Option<CachedImagePayload>)>,
-    /// Counts the packages the canvas has read from: a part path says which picture it holds
-    /// only within one of them.
-    media_epoch: u64,
+    /// The media parts of the images by part path, each with the part revision it was last
+    /// read at: a part path says which picture it holds only within one revision.
+    media: HashMap<String, (Option<u64>, Option<CachedImagePayload>)>,
+}
+
+/// Checks the tables of the headers and footers, which the canvas paints as the file has them.
+fn story_tables(docx: &DocxDocument) -> Result<(), DocxError> {
+    for story in docx
+        .sections()
+        .iter()
+        .flat_map(|s| s.header_refs.iter().chain(&s.footer_refs))
+    {
+        super::table::validate_tables(&story.blocks)?;
+    }
+    Ok(())
 }
 
 fn row_revision(docx: &DocxDocument, path: &str, r: usize, kind: RevisionKind) -> bool {
@@ -3378,7 +3417,6 @@ impl CanvasDoc {
             formats: HashMap::new(),
             table_format_error: None,
             media: HashMap::new(),
-            media_epoch: 0,
         };
         let baseline = doc.load(docx, Vec::new());
         (doc, baseline)
@@ -3399,38 +3437,41 @@ impl CanvasDoc {
     }
 
     fn read_formats(&mut self, docx: &DocxDocument) {
-        fn visit(
-            docx: &DocxDocument,
-            blocks: &[BodyBlock],
-            formats: &mut HashMap<String, std::sync::Arc<TableFormat>>,
-        ) -> Result<(), DocxError> {
+        fn columns(blocks: &[BodyBlock]) -> Result<(), DocxError> {
             for block in blocks {
                 let BodyBlock::Table(t) = block else { continue };
                 super::table::read_columns(t)?;
-                formats.insert(
-                    t.path.clone(),
-                    std::sync::Arc::new(docx.table_format(&t.path)?),
-                );
                 for cell in t.rows.iter().flat_map(|r| &r.cells) {
-                    visit(docx, &cell.blocks, formats)?;
+                    columns(&cell.blocks)?;
                 }
             }
             Ok(())
         }
         self.formats.clear();
-        self.table_format_error = visit(docx, docx.blocks(), &mut self.formats)
-            .and_then(|_| {
-                for story in docx
-                    .sections()
-                    .iter()
-                    .flat_map(|s| s.header_refs.iter().chain(&s.footer_refs))
-                {
-                    super::table::validate_tables(&story.blocks)?;
-                }
-                Ok(())
+        // One pass over the main part reads the format of every body table.
+        self.table_format_error = docx
+            .all_table_formats()
+            .and_then(|formats| {
+                let formats = formats
+                    .into_iter()
+                    .map(|(p, f)| (p, std::sync::Arc::new(f)));
+                self.formats.extend(formats);
+                columns(docx.blocks())
             })
+            .and_then(|()| story_tables(docx))
             .err();
         self.read_objects(docx);
+    }
+
+    /// After an edit of the headers and footers alone, which leaves the body as the canvas holds
+    /// it: checks their tables again.
+    pub fn sync_stories(&mut self, docx: &DocxDocument) {
+        if self.table_format_error.is_some() {
+            // The error may be the body's, which the edit kept.
+            self.read_formats(docx);
+        } else {
+            self.table_format_error = story_tables(docx).err();
+        }
     }
 
     fn read_objects(&mut self, docx: &DocxDocument) {
@@ -3482,7 +3523,6 @@ impl CanvasDoc {
 
     fn load(&mut self, docx: &DocxDocument, old: Vec<CanvasBlock>) -> SavedBaseline {
         let mut baseline = SavedBaseline::default();
-        self.media_epoch += 1;
         self.default_tab_stop_twips = docx.default_tab_stop_twips();
         self.page_text_px = first_text_px(docx);
         self.read_formats(docx);
@@ -3559,16 +3599,18 @@ impl CanvasDoc {
         baseline
     }
 
-    /// The media part `path` of `docx`. It is read once for each package and decoded only
-    /// when its bytes are not the ones decoded before, for that path or for the image `kept`.
+    /// The media part `path` of `docx`. It is read once for each revision of the part and
+    /// decoded only when its bytes are not the ones decoded before, for that path or for the
+    /// image `kept`.
     fn media(
         &mut self,
         docx: &DocxDocument,
         path: &str,
         kept: Option<&ImageItem>,
     ) -> Option<&CachedImagePayload> {
-        let entry = self.media.entry(path.to_string()).or_insert((0, None));
-        if entry.0 != self.media_epoch {
+        let revision = docx.part_revision(path);
+        let entry = self.media.entry(path.to_string()).or_insert((None, None));
+        if revision.is_none() || entry.0 != revision {
             let bytes = docx.read_part_bytes(path).ok();
             if bytes.as_ref() != entry.1.as_ref().map(|p| &*p.source) {
                 entry.1 = bytes.map(|bytes| {
@@ -3583,7 +3625,7 @@ impl CanvasDoc {
                     }
                 });
             }
-            entry.0 = self.media_epoch;
+            entry.0 = revision;
         }
         entry.1.as_ref()
     }
@@ -3662,7 +3704,6 @@ impl CanvasDoc {
     }
 
     fn save_props(&mut self, docx: &DocxDocument, baseline: &SavedBaseline) {
-        self.media_epoch += 1;
         let mut saved = SavedProps::default();
         let para = |saved: &mut SavedProps, id: BlockId, p: &ParagraphData, pitch| {
             saved.paras.insert(id, SavedPara::new(p, pitch));
@@ -4292,30 +4333,52 @@ impl CanvasDoc {
         self.layout();
     }
 
-    /// As [`Self::edit_para`] for an `edit` of the text alone. Such an edit of a body paragraph
-    /// renumbers no list and moves no box, so the paragraph alone is laid out again and the
-    /// blocks below it move by what its height changed.
+    /// As [`Self::edit_para`] for an `edit` of the text alone. Such an edit of a body or cell
+    /// paragraph renumbers no list and moves no box, so its block alone is laid out again.
     fn edit_text(&mut self, at: Focus, edit: impl FnOnce(&mut ParaBlock) -> usize) {
         if self.markup == MarkupView::Original {
             self.set_markup(MarkupView::Simple);
         }
-        let Focus::Paragraph(idx) = at else {
+        if matches!(at, Focus::Image { .. }) {
             return self.edit_para(at, edit);
-        };
-        let Self { blocks, fonts, .. } = self;
-        let below = blocks.get_mut(idx..).and_then(<[_]>::split_first_mut);
-        let Some((CanvasBlock::Paragraph(p), below)) = below else {
+        }
+        let Some(p) = para_in(&mut self.blocks, at) else {
             return;
         };
-        let (old_h, y_top) = (p.height, p.y_top);
         let caret = edit(p);
-        p.rebuild(fonts);
+        p.rebuild(&mut self.fonts);
         p.set_caret(caret);
-        p.markup = None;
-        p.layout(fonts, 0, y_top, self.text_w as i32);
-        p.project(fonts, self.markup);
-        p.place_objects(fonts, &self.web_sources);
-        let grown = p.height - old_h;
+        self.relayout_block(at.block());
+    }
+
+    /// Lays out block `idx` again in place, after a change to the text of one of its
+    /// paragraphs; the blocks below it move by what its height changed.
+    fn relayout_block(&mut self, idx: usize) {
+        let Self { blocks, fonts, .. } = self;
+        let Some((block, below)) = blocks.get_mut(idx..).and_then(<[_]>::split_first_mut) else {
+            return;
+        };
+        let old_h = block.height();
+        match block {
+            CanvasBlock::Paragraph(p) => {
+                p.markup = None;
+                p.layout(fonts, 0, p.y_top, self.text_w as i32);
+                p.project(fonts, self.markup);
+                p.place_objects(fonts, &self.web_sources);
+            }
+            CanvasBlock::Table(t) => {
+                let (text_w, page_text_px, y_top) = (self.text_w, self.page_text_px, t.y_top);
+                t.layout_with_objects(
+                    fonts,
+                    text_w,
+                    page_text_px,
+                    y_top,
+                    self.markup,
+                    &self.web_sources,
+                );
+            }
+        }
+        let grown = block.height() - old_h;
         self.height += grown;
         for block in below.iter_mut().filter(|_| grown != 0) {
             match block {
@@ -4631,7 +4694,35 @@ impl CanvasDoc {
             .collect()
     }
 
-    /// `existing` (or a new paragraph) brought to the given content.
+    /// Brings `block` to the given content; whether it changed.
+    fn restore_para(
+        &mut self,
+        block: &mut ParaBlock,
+        runs: &[StyledRunInput],
+        align: ParagraphAlign,
+        heading_level: Option<u8>,
+        props: &UndoPara,
+    ) -> bool {
+        if block.runs == runs
+            && block.align == align
+            && block.heading_level == heading_level
+            && block.preedit.is_none()
+            && block.props() == *props
+        {
+            return false;
+        }
+        block.set_props(props);
+        block.runs = runs.to_vec();
+        block.align = align;
+        block.heading_level = heading_level;
+        block.preedit = None;
+        block.settle();
+        block.rebuild(&mut self.fonts);
+        true
+    }
+
+    /// `existing` (or a new paragraph) brought to the given content, and whether it is new or
+    /// changed.
     fn restored_para(
         &mut self,
         existing: Option<ParaBlock>,
@@ -4640,55 +4731,61 @@ impl CanvasDoc {
         align: ParagraphAlign,
         heading_level: Option<u8>,
         props: &UndoPara,
-    ) -> ParaBlock {
+    ) -> (ParaBlock, bool) {
         let text_w = self.text_w;
-        let mut block = match existing {
-            Some(block) => block,
-            None => ParaBlock::new(
-                &mut self.fonts,
-                id,
-                Vec::new(),
-                align,
-                heading_level,
-                text_w,
-            ),
+        let (mut block, new) = match existing {
+            Some(block) => (block, false),
+            None => {
+                let fonts = &mut self.fonts;
+                let block = ParaBlock::new(fonts, id, Vec::new(), align, heading_level, text_w);
+                (block, true)
+            }
         };
-        if block.runs != runs
-            || block.align != align
-            || block.heading_level != heading_level
-            || block.preedit.is_some()
-            || block.props() != *props
-        {
-            block.set_props(props);
-            block.runs = runs.to_vec();
-            block.align = align;
-            block.heading_level = heading_level;
-            block.preedit = None;
-            block.settle();
-            block.rebuild(&mut self.fonts);
-        }
-        block
+        let edited = self.restore_para(&mut block, runs, align, heading_level, props);
+        (block, new || edited)
     }
 
-    /// Puts the marks that the file has on the paragraph at `path` back on `block`.
-    fn restore_marks(&self, block: &mut ParaBlock, path: &str, revised: bool, comments: &[String]) {
-        block.orig_path = Some(path.to_string());
-        block.has_revisions = revised;
-        block.comment_ids = comments.to_vec();
-        block.inline_anchors = self
+    /// Puts the marks that the file has on the paragraph at `path` back on `block`. Returns
+    /// whether it did not have them already.
+    fn restore_marks(
+        &self,
+        block: &mut ParaBlock,
+        path: &str,
+        revised: bool,
+        comments: &[String],
+    ) -> bool {
+        let anchors = self
             .saved
             .anchors
             .get(&block.id)
-            .cloned()
-            .unwrap_or_default();
-        let segments = self.saved.revisions.get(&block.id).cloned();
-        block.revision_segments = segments.unwrap_or_default();
-        if let Some(saved) = self.saved.paras.get(&block.id) {
+            .map_or(&[][..], Vec::as_slice);
+        let segments = self
+            .saved
+            .revisions
+            .get(&block.id)
+            .map_or(&[][..], Vec::as_slice);
+        let saved = self.saved.paras.get(&block.id);
+        if block.orig_path.as_deref() == Some(path)
+            && block.has_revisions == revised
+            && block.comment_ids == comments
+            && block.inline_anchors == anchors
+            && block.revision_segments == segments
+            && saved.is_none_or(|s| s.holds(block))
+        {
+            return false;
+        }
+        block.orig_path = Some(path.to_string());
+        block.has_revisions = revised;
+        block.comment_ids = comments.to_vec();
+        block.inline_anchors = anchors.to_vec();
+        block.revision_segments = segments.to_vec();
+        if let Some(saved) = saved {
             saved.apply(block);
             if block.runs.is_empty() {
                 block.set_text(InstalledFonts::of(&self.fonts));
             }
         }
+        true
     }
 
     /// Puts the document back to `snapshot`. Paragraphs and cells that still exist are reused;
@@ -4700,9 +4797,37 @@ impl CanvasDoc {
         baseline: &SavedBaseline,
         docx: &DocxDocument,
     ) {
+        self.restore_with(snapshot, baseline, docx, true);
+    }
+
+    /// [`Self::restore`]. Unless `resynced`, the saved data the blocks were loaded with is still
+    /// the canvas's, so a table of the same shape keeps its cells and layout, and a change to
+    /// the text of one paragraph alone lays out only its block again.
+    pub fn restore_with(
+        &mut self,
+        snapshot: &[UndoBlockData],
+        baseline: &SavedBaseline,
+        docx: &DocxDocument,
+        resynced: bool,
+    ) -> RestoreDelta {
+        let saved_blocks: HashMap<BlockId, &BaselineBlock> =
+            baseline.blocks.iter().map(|b| (b.id, b)).collect();
+        let id_of = |data: &UndoBlockData| match data {
+            UndoBlockData::Paragraph { id, .. } | UndoBlockData::Table { id, .. } => *id,
+        };
+        let in_place = !resynced
+            && snapshot.len() == self.blocks.len()
+            && snapshot
+                .iter()
+                .zip(&self.blocks)
+                .all(|(d, b)| id_of(d) == b.id());
+        // Whether anything but the text of the paragraphs in `changed` changed.
+        let mut full = !in_place;
+        let mut changed = Vec::new();
         let mut old: HashMap<BlockId, CanvasBlock> =
             self.blocks.drain(..).map(|b| (b.id(), b)).collect();
         for data in snapshot {
+            let idx = self.blocks.len();
             match data {
                 UndoBlockData::Table {
                     id,
@@ -4711,105 +4836,171 @@ impl CanvasDoc {
                     has_merged_cells,
                     rows,
                 } => {
-                    let mut paras: HashMap<BlockId, ParaBlock> = match old.remove(id) {
-                        Some(CanvasBlock::Table(t)) => t
-                            .rows
-                            .into_iter()
-                            .flat_map(|row| row.cells)
-                            .flat_map(|cell| cell.paras)
-                            .map(|p| (p.id, p))
-                            .collect(),
-                        _ => HashMap::new(),
-                    };
-                    let saved = baseline.blocks.iter().find(|b| b.id == *id);
+                    let saved = saved_blocks.get(id).copied();
                     let saved_paras: HashMap<BlockId, &BaselineCellPara> = saved
                         .iter()
                         .filter_map(|b| b.table.as_ref())
                         .flat_map(|t| t.rows.iter().flat_map(|row| &row.cells))
                         .flat_map(|cell| cell.paras.iter().map(|p| (p.id, p)))
                         .collect();
-                    let mut restored = Vec::with_capacity(rows.len());
-                    for row in rows {
-                        let mut row_cells = Vec::with_capacity(row.cells.len());
-                        for cell in &row.cells {
-                            let mut cell_paras = Vec::with_capacity(cell.paras.len());
-                            for p in &cell.paras {
-                                let existing = paras.remove(&p.id);
-                                let mut para = self.restored_para(
-                                    existing,
-                                    p.id,
-                                    &p.runs,
-                                    p.align,
-                                    p.heading_level,
-                                    &p.props,
-                                );
-                                if let Some(saved) = saved_paras.get(&p.id) {
-                                    let (revised, comments) =
-                                        (saved.has_revisions, &saved.comment_ids);
-                                    self.restore_marks(&mut para, &saved.path, revised, comments);
+                    let same_shape = |t: &TableBlock| {
+                        let cells = |a: &TableCellBlock, b: &UndoCell| {
+                            (a.id, a.grid_span, a.v_merge) == (b.id, b.grid_span, b.v_merge)
+                                && a.paras.len() == b.paras.len()
+                                && a.paras
+                                    .iter()
+                                    .zip(&b.paras)
+                                    .all(|(a, b)| a.id == b.id && a.images == b.images)
+                        };
+                        (&t.grid_cols_dxa, &t.col_ids, t.has_merged_cells)
+                            == (grid_cols_dxa, col_ids, *has_merged_cells)
+                            && t.rows.len() == rows.len()
+                            && t.rows.iter().zip(rows).all(|(a, b)| {
+                                a.id == b.id
+                                    && a.cells.len() == b.cells.len()
+                                    && a.cells.iter().zip(&b.cells).all(|(a, b)| cells(a, b))
+                            })
+                    };
+                    let kept = match old.remove(id) {
+                        Some(CanvasBlock::Table(t)) => Some(t),
+                        _ => None,
+                    };
+                    match kept {
+                        // The cells keep their styles, nested tables and layout.
+                        Some(mut t) if !resynced && same_shape(&t) => {
+                            for (r, row) in rows.iter().enumerate() {
+                                for (c, cell) in row.cells.iter().enumerate() {
+                                    for (n, p) in cell.paras.iter().enumerate() {
+                                        let para = &mut t.rows[r].cells[c].paras[n];
+                                        let (runs, align, level) =
+                                            (&p.runs, p.align, p.heading_level);
+                                        if self.restore_para(para, runs, align, level, &p.props) {
+                                            let (row, col) = (r, c);
+                                            changed.push(Focus::Cell {
+                                                block: idx,
+                                                row,
+                                                col,
+                                                para: n,
+                                            });
+                                        }
+                                        if let Some(saved) = saved_paras.get(&p.id) {
+                                            let (revised, comments) =
+                                                (saved.has_revisions, &saved.comment_ids);
+                                            full |= self.restore_marks(
+                                                para,
+                                                &saved.path,
+                                                revised,
+                                                comments,
+                                            );
+                                        }
+                                    }
                                 }
-                                para.images.clone_from(&p.images);
-                                cell_paras.push(para);
                             }
-                            let style = self.saved.cells.get(&cell.id).cloned();
-                            let (shading, v_align, borders, resolved_style) =
-                                style.unwrap_or_default();
-                            let (nested, order) =
-                                self.saved.nested.get(&cell.id).cloned().unwrap_or_default();
-                            row_cells.push(TableCellBlock {
-                                format: self
-                                    .saved
-                                    .cell_formats
-                                    .get(&cell.id)
-                                    .cloned()
-                                    .unwrap_or_default(),
-                                id: cell.id,
-                                grid_span: cell.grid_span,
-                                v_merge: cell.v_merge,
-                                shading,
-                                v_align,
-                                borders,
-                                resolved_style,
-                                paras: cell_paras,
-                                nested_tables: self.load_nested(docx, &nested, None),
-                                order,
-                            });
+                            self.blocks.push(CanvasBlock::Table(t));
                         }
-                        let row_props = self.saved.rows.get(&row.id).copied();
-                        let (grid_before, tbl_header, cant_split, deleted) =
-                            row_props.unwrap_or_default();
-                        let (height, inserted) =
-                            self.saved.heights.get(&row.id).copied().unwrap_or_default();
-                        restored.push(TableRowBlock {
-                            height,
-                            inserted,
-                            id: row.id,
-                            grid_before,
-                            tbl_header,
-                            cant_split,
-                            deleted,
-                            cells: row_cells,
-                        });
+                        kept => {
+                            full = true;
+                            let mut paras: HashMap<BlockId, ParaBlock> = kept
+                                .into_iter()
+                                .flat_map(|t| t.rows)
+                                .flat_map(|row| row.cells)
+                                .flat_map(|cell| cell.paras)
+                                .map(|p| (p.id, p))
+                                .collect();
+                            let mut restored = Vec::with_capacity(rows.len());
+                            for row in rows {
+                                let mut row_cells = Vec::with_capacity(row.cells.len());
+                                for cell in &row.cells {
+                                    let mut cell_paras = Vec::with_capacity(cell.paras.len());
+                                    for p in &cell.paras {
+                                        let existing = paras.remove(&p.id);
+                                        let (mut para, _) = self.restored_para(
+                                            existing,
+                                            p.id,
+                                            &p.runs,
+                                            p.align,
+                                            p.heading_level,
+                                            &p.props,
+                                        );
+                                        if let Some(saved) = saved_paras.get(&p.id) {
+                                            let (revised, comments) =
+                                                (saved.has_revisions, &saved.comment_ids);
+                                            self.restore_marks(
+                                                &mut para,
+                                                &saved.path,
+                                                revised,
+                                                comments,
+                                            );
+                                        }
+                                        para.images.clone_from(&p.images);
+                                        cell_paras.push(para);
+                                    }
+                                    let style = self.saved.cells.get(&cell.id).cloned();
+                                    let (shading, v_align, borders, resolved_style) =
+                                        style.unwrap_or_default();
+                                    let (nested, order) = self
+                                        .saved
+                                        .nested
+                                        .get(&cell.id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    row_cells.push(TableCellBlock {
+                                        format: self
+                                            .saved
+                                            .cell_formats
+                                            .get(&cell.id)
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        id: cell.id,
+                                        grid_span: cell.grid_span,
+                                        v_merge: cell.v_merge,
+                                        shading,
+                                        v_align,
+                                        borders,
+                                        resolved_style,
+                                        paras: cell_paras,
+                                        nested_tables: self.load_nested(docx, &nested, None),
+                                        order,
+                                    });
+                                }
+                                let row_props = self.saved.rows.get(&row.id).copied();
+                                let (grid_before, tbl_header, cant_split, deleted) =
+                                    row_props.unwrap_or_default();
+                                let (height, inserted) =
+                                    self.saved.heights.get(&row.id).copied().unwrap_or_default();
+                                restored.push(TableRowBlock {
+                                    height,
+                                    inserted,
+                                    id: row.id,
+                                    grid_before,
+                                    tbl_header,
+                                    cant_split,
+                                    deleted,
+                                    cells: row_cells,
+                                });
+                            }
+                            let (borders, width) =
+                                self.saved.tables.get(id).cloned().unwrap_or_default();
+                            self.blocks.push(CanvasBlock::Table(TableBlock {
+                                format: self.saved.formats.get(id).cloned().unwrap_or_default(),
+                                id: *id,
+                                orig_path: saved.map(|b| b.path.clone()),
+                                grid_cols_dxa: grid_cols_dxa.clone(),
+                                width,
+                                col_ids: col_ids.clone(),
+                                rows: restored,
+                                has_merged_cells: *has_merged_cells,
+                                borders,
+                                footprints: Vec::new(),
+                                y_top: 0,
+                                height: 0,
+                                col_xs: Vec::new(),
+                                col_ws: Vec::new(),
+                                row_ys: Vec::new(),
+                                row_hs: Vec::new(),
+                            }));
+                        }
                     }
-                    let (borders, width) = self.saved.tables.get(id).cloned().unwrap_or_default();
-                    self.blocks.push(CanvasBlock::Table(TableBlock {
-                        format: self.saved.formats.get(id).cloned().unwrap_or_default(),
-                        id: *id,
-                        orig_path: saved.map(|b| b.path.clone()),
-                        grid_cols_dxa: grid_cols_dxa.clone(),
-                        width,
-                        col_ids: col_ids.clone(),
-                        rows: restored,
-                        has_merged_cells: *has_merged_cells,
-                        borders,
-                        footprints: Vec::new(),
-                        y_top: 0,
-                        height: 0,
-                        col_xs: Vec::new(),
-                        col_ws: Vec::new(),
-                        row_ys: Vec::new(),
-                        row_hs: Vec::new(),
-                    }));
                 }
                 UndoBlockData::Paragraph {
                     id,
@@ -4827,27 +5018,43 @@ impl CanvasDoc {
                         Some(CanvasBlock::Paragraph(p)) => Some(p),
                         _ => None,
                     };
-                    let mut block =
+                    let (mut block, edited) =
                         self.restored_para(existing, *id, runs, *align, *heading_level, props);
+                    if edited {
+                        changed.push(Focus::Paragraph(idx));
+                    }
                     // Undoing a review or comment step also puts the file's own marks back.
-                    let saved = baseline.blocks.iter().find(|b| b.id == *id);
+                    let saved = saved_blocks.get(id).copied();
                     if let Some((saved, para)) = saved.and_then(|b| Some((b, b.para.as_ref()?))) {
                         let (revised, comments) = (para.has_revisions, &para.comment_ids);
-                        self.restore_marks(&mut block, &saved.path, revised, comments);
+                        full |= self.restore_marks(&mut block, &saved.path, revised, comments);
                     }
-                    block.list = list.as_ref().map(CanvasList::from);
+                    if block.list.as_ref().map(CanvasList::spec) != *list {
+                        full = true;
+                        block.list = list.as_ref().map(CanvasList::from);
+                    }
+                    full |= block.page_break_before != *page_break_before;
                     block.page_break_before = *page_break_before;
                     if block.spacing != *spacing || block.indent != *indent {
+                        full = true;
                         block.spacing.clone_from(spacing);
                         block.indent.clone_from(indent);
                         block.rebuild(&mut self.fonts);
                     }
-                    block.images.clone_from(images);
+                    if resynced || block.images != *images {
+                        full |= block.images != *images;
+                        block.images.clone_from(images);
+                    }
                     self.blocks.push(CanvasBlock::Paragraph(block));
                 }
             }
         }
+        if let (false, &[focus]) = (full, changed.as_slice()) {
+            self.relayout_block(focus.block());
+            return RestoreDelta::Single(focus);
+        }
         self.layout();
+        RestoreDelta::Full
     }
 
     /// Index of the block that `path` (`/body/p[N]` or `/body/tbl[N]`) names right now.
@@ -4892,9 +5099,20 @@ impl CanvasDoc {
     /// Replays unsaved edits (as produced by [`diff_to_edits`]) onto the document, so work
     /// carried through the text viewer is back on the canvas.
     pub fn apply_edits(&mut self, edits: &[DocEdit]) {
+        self.apply_edits_with(edits, false);
+    }
+
+    /// [`Self::apply_edits`] for edits from [`diff_to_edits_with`]. A tracked save leaves what
+    /// it deletes in the file, where the paths of later edits count it, so with `track_changes`
+    /// the deleted paragraphs, tables and rows go only after the last edit.
+    pub fn apply_edits_with(&mut self, edits: &[DocEdit], track_changes: bool) {
+        let mut gone = HashSet::new();
         for edit in edits {
             match edit {
                 DocEdit::DeleteParagraph { path } => match self.focus_of_path(path) {
+                    Some(at) if track_changes => {
+                        gone.extend(para_in(&mut self.blocks, at).map(|p| p.id));
+                    }
                     Some(at @ Focus::Cell { para, .. }) => match cell_in(&mut self.blocks, at) {
                         Some(cell) if para < cell.paras.len() && cell.paras.len() > 1 => {
                             cell.paras.remove(para);
@@ -5031,10 +5249,24 @@ impl CanvasDoc {
                         }
                     }
                 }
+                DocEdit::DeleteTable { path } => {
+                    if let Some(block) = self.index_of_path(path) {
+                        if track_changes {
+                            gone.insert(self.blocks[block].id());
+                        } else {
+                            self.blocks.remove(block);
+                        }
+                    }
+                }
                 DocEdit::TableDeleteRow { table_path, row } => {
                     if let Some(block) = self.index_of_path(table_path) {
                         if let Some(at) = row.checked_sub(1) {
-                            self.table_delete_row(block, at);
+                            if track_changes {
+                                let rows = self.table(block).map(|t| &t.rows[..]);
+                                gone.extend(rows.and_then(|r| r.get(at)).map(|r| r.id));
+                            } else {
+                                self.table_delete_row(block, at);
+                            }
                         }
                     }
                 }
@@ -5082,6 +5314,18 @@ impl CanvasDoc {
                     }
                 }
                 _ => {}
+            }
+        }
+        if !gone.is_empty() {
+            self.blocks.retain(|b| !gone.contains(&b.id()));
+            for block in &mut self.blocks {
+                let CanvasBlock::Table(t) = block else {
+                    continue;
+                };
+                t.rows.retain(|r| !gone.contains(&r.id));
+                for cell in t.rows.iter_mut().flat_map(|r| &mut r.cells) {
+                    cell.paras.retain(|p| !gone.contains(&p.id));
+                }
             }
         }
         self.layout();

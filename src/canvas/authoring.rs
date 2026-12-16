@@ -183,7 +183,7 @@ impl CanvasApp {
         let live = self.live_doc()?;
         let (doc, count) = crate::ops::update_fields_draft_in_memory(&live, &self.edit_options())?;
         if count > 0 {
-            self.commit_draft(doc, None);
+            self.commit_draft(doc, None, false);
         }
         self.status = format!("Fields refreshed: {count}");
         Ok(())
@@ -249,7 +249,7 @@ impl CanvasApp {
         }
         let opts = self.edit_options();
         let (doc, _) = self.docx.apply_edits_in_memory(&edits, &opts)?;
-        self.commit_draft(doc, None);
+        self.commit_draft(doc, None, false);
         Ok(())
     }
 
@@ -573,6 +573,7 @@ impl CanvasApp {
         self.story_highlight = None;
         if let Some((mode, x, y, focus, caret)) = self.story_return.take() {
             self.view_mode = mode;
+            self.sync_doc_width();
             self.place(focus);
             self.clamp_focus();
             if let Some(p) = self.para_mut() {
