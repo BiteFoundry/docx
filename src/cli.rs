@@ -32,6 +32,7 @@ pub struct Cli {
     /// Use the text viewer even when the terminal can draw the WYSIWYG canvas
     #[arg(long)]
     pub text_ui: bool,
+    /// Canvas image protocol; auto uses DOCX_IMAGE_PROTOCOL when set, else detects the terminal
     #[arg(long, default_value_t, value_name = PROTOCOLS)]
     pub protocol: ImageProtocolPreference,
     /// Author name recorded on tracked changes (default: OS user name)
@@ -177,7 +178,8 @@ pub enum TocAction {
     Insert(TocInsertArgs),
 }
 
-/// Where `toc insert`, `watermark`, `sdt`, `columns`, `textbox` and `equation` save their edit.
+// Where `toc insert`, `watermark`, `sdt`, `columns`, `textbox` and `equation` save their edit.
+// A plain comment: a doc comment here would become the help text of every command that flattens it.
 #[derive(Debug, Args)]
 pub struct EditSaveArgs {
     /// Output document (default: save in place)
@@ -374,11 +376,14 @@ pub enum TextboxAction {
     },
     /// Replace the text of one text box, in its DrawingML and its VML copy alike
     Set(TextboxSetArgs),
+    /// Remove one text box
     Delete {
+        /// Target from "textbox list"
         target: String,
         #[command(flatten)]
         save: EditSaveArgs,
     },
+    /// Add a text box anchored to a paragraph, with its size and place in millimetres
     Insert {
         #[command(flatten)]
         content: TextboxSetArgs,
@@ -444,7 +449,9 @@ pub enum EquationAction {
     Insert(EquationInsertArgs),
     /// Replace one equation
     Set(EquationSetArgs),
+    /// Remove one equation
     Delete {
+        /// Target from "equation list", e.g. /body/p[2]/math[1]
         target: String,
         #[command(flatten)]
         save: EditSaveArgs,
@@ -997,6 +1004,7 @@ pub struct NewArgs {
     /// Use the text viewer even when the terminal can draw the WYSIWYG canvas
     #[arg(long)]
     pub text_ui: bool,
+    /// Canvas image protocol; auto uses DOCX_IMAGE_PROTOCOL when set, else detects the terminal
     #[arg(long, default_value_t, value_name = PROTOCOLS)]
     pub protocol: ImageProtocolPreference,
     /// Author name recorded on tracked changes (default: OS user name)
@@ -1344,7 +1352,7 @@ pub enum ImageAction {
     },
 }
 
-fn parse_file(raw: &str) -> Result<PathBuf, ops::OutsideRoot> {
+fn parse_file(raw: &str) -> Result<PathBuf, ops::ResolveError> {
     ops::PathScope::default().resolve(raw)
 }
 
@@ -1724,16 +1732,22 @@ pub struct NotesArgs {
 
 #[derive(Debug, Args)]
 pub struct IndexArgs {
+    /// Directory to index, or to clear with --clear
     #[arg(default_value = ".")]
     dir: PathBuf,
+    /// Index no deeper than this many directory levels below DIR
     #[arg(long)]
     depth: Option<usize>,
+    /// Print how many documents and directories the index holds
     #[arg(long, conflicts_with = "clear")]
     status: bool,
+    /// Remove the documents below DIR from the index
     #[arg(long)]
     clear: bool,
+    /// With --clear, empty the whole index
     #[arg(long, requires = "clear")]
     all: bool,
+    /// Print the result as JSON
     #[arg(long)]
     json: bool,
 }
@@ -1750,6 +1764,7 @@ pub enum Command {
         /// Use the text viewer even when the terminal can draw the WYSIWYG canvas
         #[arg(long)]
         text_ui: bool,
+        /// Canvas image protocol; auto uses DOCX_IMAGE_PROTOCOL when set, else detects the terminal
         #[arg(long, default_value_t, value_name = PROTOCOLS)]
         protocol: ImageProtocolPreference,
         /// Author name recorded on tracked changes (default: OS user name)

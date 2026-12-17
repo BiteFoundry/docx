@@ -112,6 +112,59 @@ async fn linked_ancestor_is_readable_but_not_writable() {
     assert!(!real.join("page-001.png").exists());
 }
 
+#[tokio::test]
+async fn refused_paths_name_only_the_request() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(root.join("folder")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "x").unwrap();
+    link_dir(&outside, &root.join("out"));
+    ops::create_new(&root.join("real.docx")).unwrap();
+    let scope = PathScope::new(Some(&root)).unwrap();
+    // Nothing behind a link out of the root is looked at: a file there reads as a missing one.
+    for raw in ["out/file/x", "out/missing", "out/file"] {
+        let refused = scope.resolve(raw);
+        assert!(
+            matches!(refused, Err(ops::ResolveError::OutsideRoot(_))),
+            "{raw}"
+        );
+    }
+    assert!(matches!(
+        scope.resolve_write("real.docx/x"),
+        Err(ops::ResolveError::InvalidInput(_))
+    ));
+    let app = docx_cli::serve::build_router(scope, false);
+    let send = |req: Request<Body>| {
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status().as_u16();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let get = |path: &str| Request::get(format!("/api/outline?path={path}")).body(Body::empty());
+    assert_eq!(send(get("missing.docx").unwrap()).await.0, 404);
+    assert_eq!(send(get("folder").unwrap()).await.0, 400);
+    assert_eq!(send(get("out/file/x").unwrap()).await.0, 403);
+    let body = json!({"path": "real.docx", "out_dir": "real.docx"}).to_string();
+    let render = Request::post("/api/render/png")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let (status, message) = send(render).await;
+    assert_eq!(status, 400, "{message}");
+    assert!(message.contains("refusing invalid output"), "{message}");
+    // The temporary folder's own name would be part of any absolute path in the message.
+    let tmp = dir.path().file_name().unwrap().to_string_lossy();
+    assert!(!message.contains(&*tmp), "{message}");
+}
+
 #[test]
 fn linked_and_dangling_page_files_are_never_replaced() {
     #[cfg(unix)]

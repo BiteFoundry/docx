@@ -487,9 +487,14 @@ fn two_row_ruler_handles_keep_independent_targets() {
 fn split_buttons_apply_and_open_separately() {
     let mut a = app(Kitty, (160, 45));
     frame(&mut a);
+    // With no colour picked yet, the button opens the swatch instead of applying one.
     click(&mut a, Hit::Button(Cmd::TextColor));
+    frame(&mut a);
+    assert!(a.popover.is_some());
+    assert_eq!(a.style.color, None);
+    key(&mut a, Esc);
+    frame(&mut a);
     assert!(a.popover.is_none());
-    assert_eq!(a.style.color.as_deref(), Some("0F172A"));
     click(&mut a, Hit::Button(Cmd::Highlight));
     assert_eq!(a.style.highlight.as_deref(), Some("yellow"));
     click(&mut a, Hit::Button(Cmd::Highlight));

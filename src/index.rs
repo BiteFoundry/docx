@@ -530,9 +530,13 @@ impl SearchArea {
         let root = scope.root().map(Path::to_owned);
         let dir = match dir {
             Some(raw) => {
-                let resolved = scope
-                    .resolve(raw)
-                    .map_err(|_| ops::OutsideRoot("search directory".into()))?;
+                // The refusal names the parameter, never the directory the client guessed at.
+                let resolved = scope.resolve(raw).map_err(|e| match e {
+                    ops::ResolveError::Io(_, kind) => {
+                        ops::ResolveError::Io("search directory".into(), kind)
+                    }
+                    _ => ops::ResolveError::OutsideRoot("search directory".into()),
+                })?;
                 let dir = resolved
                     .canonicalize()
                     .map_err(|_| anyhow!("search directory is unavailable"))?;

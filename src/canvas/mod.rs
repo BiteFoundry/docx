@@ -385,6 +385,8 @@ pub enum Prompt {
     OpenConfirm(PathBuf),
     /// `Ctrl+S` after the file changed on disk: `o` overwrites it, `F10` reads it again.
     OverwriteExternal,
+    /// Save As onto another file that exists: `y` replaces it.
+    OverwriteSaveAs(PathBuf),
 }
 
 impl Prompt {
@@ -440,7 +442,8 @@ impl Prompt {
             | Self::TableAction
             | Self::OpenConfirm(_)
             | Self::ReloadConfirm
-            | Self::OverwriteExternal => None,
+            | Self::OverwriteExternal
+            | Self::OverwriteSaveAs(_) => None,
         }
     }
 }
@@ -563,6 +566,9 @@ pub struct CanvasApp {
     composer: HangulComposer,
     /// Composes the last character of the prompt or font picker text.
     prompt_composer: HangulComposer,
+    /// Caret and syllable of the line a prompt types into, fresh for each prompt opened.
+    prompt_editor: dialog::Editor,
+    prompt_kind: Option<std::mem::Discriminant<Prompt>>,
     /// The tip about `F2` was shown once after the OS IME sent a Hangul syllable.
     ime_hint_shown: bool,
     /// Every edit of the next save is written as a tracked change.
@@ -649,6 +655,8 @@ pub struct CanvasApp {
     pub theme_id: String,
     theme_picker: Option<ThemePickerState>,
     theme_rect: Rect,
+    /// The filter row of the theme picker, which a click starts typing into.
+    theme_filter_rect: Rect,
     pub popover: Option<Popover>,
     pub form_dialog: Option<FormDialog>,
     dialog_command: Cmd,
@@ -823,6 +831,8 @@ impl CanvasApp {
             hangul_mode: launch.hangul_mode,
             composer: HangulComposer::default(),
             prompt_composer: HangulComposer::default(),
+            prompt_editor: fresh_prompt_editor(),
+            prompt_kind: None,
             ime_hint_shown: false,
             track_all_changes: false,
             vt,
@@ -890,6 +900,7 @@ impl CanvasApp {
             theme_id: "editorial-light".into(),
             theme_picker: None,
             theme_rect: Rect::ZERO,
+            theme_filter_rect: Rect::ZERO,
             popover: None,
             form_dialog: None,
             dialog_command: Cmd::Properties,
@@ -2372,6 +2383,7 @@ impl CanvasApp {
     fn toggle_hangul(&mut self) {
         self.end_composition();
         self.prompt_composer.flush();
+        self.prompt_editor.flush();
         self.hangul_mode = !self.hangul_mode;
     }
 
@@ -4358,7 +4370,7 @@ impl CanvasApp {
     fn prompt_key(&mut self, key: KeyEvent) {
         // Only typing and Backspace carry on with the syllable being composed.
         if !matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
-            self.prompt_composer.flush();
+            self.prompt_editor.flush();
         }
         match (self.prompt.take(), key.code) {
             (Some(Prompt::Quit), KeyCode::Char('s' | 'S')) => match self.path.clone() {
@@ -4394,7 +4406,16 @@ impl CanvasApp {
                 self.quit_after_save = false;
                 self.reload_from_disk();
             }
-            (Some(Prompt::ReloadConfirm | Prompt::OverwriteExternal), _) => {
+            (Some(Prompt::OverwriteSaveAs(path)), KeyCode::Char('y' | 'Y')) => {
+                self.write_document(path, false);
+                self.quit_if_saved();
+            }
+            (
+                Some(
+                    Prompt::ReloadConfirm | Prompt::OverwriteExternal | Prompt::OverwriteSaveAs(_),
+                ),
+                _,
+            ) => {
                 self.quit_after_save = false;
             }
             (Some(Prompt::SaveAs(name)), KeyCode::Enter) => {
@@ -4402,10 +4423,7 @@ impl CanvasApp {
                     self.prompt = Some(Prompt::SaveAs(name));
                     return;
                 }
-                self.save(PathBuf::from(name.trim()));
-                if std::mem::take(&mut self.quit_after_save) && !self.dirty() {
-                    self.exit = Some(ExitRequest::Quit);
-                }
+                self.save_as(name.trim());
             }
             (Some(Prompt::Table(size)), KeyCode::Enter) => self.insert_table(&size),
             (Some(Prompt::Image(path)), KeyCode::Enter) => self.insert_image(&path),
@@ -4441,6 +4459,7 @@ impl CanvasApp {
             (Some(Prompt::Run(mut p)), KeyCode::Up | KeyCode::Down) => {
                 p.step(key.code == KeyCode::Down);
                 self.prompt = Some(Prompt::Run(p));
+                self.prompt_editor = fresh_prompt_editor();
             }
             (Some(Prompt::PageSetup(spec)), KeyCode::Enter) => self.set_page_setup(&spec),
             (Some(Prompt::Footnote(text)), KeyCode::Enter) => {
@@ -4475,9 +4494,9 @@ impl CanvasApp {
                         | Prompt::ParagraphBox(_)
                         | Prompt::Equation(_)
                 );
-                let hangul = self.hangul_mode && !latin;
                 if let Some(text) = prompt.field() {
-                    edit_line(text, key, hangul.then_some(&mut self.prompt_composer));
+                    self.prompt_editor.hangul = self.hangul_mode && !latin;
+                    self.prompt_editor.edit(text, key, true);
                 }
                 self.prompt = Some(prompt);
             }
@@ -4969,9 +4988,34 @@ impl CanvasApp {
             self.open_dialog(DialogKind::SignedSave);
             return;
         }
-        self.write_document(dst);
+        self.write_document(dst, false);
     }
-    fn write_document(&mut self, dst: PathBuf) {
+
+    /// Save As: a link or anything but a regular file is refused, the document's own file is
+    /// saved in place, and another file that exists is replaced only after asking.
+    fn save_as(&mut self, raw: &str) {
+        let dst = match crate::ops::PathScope::default().resolve_write(raw) {
+            Ok(dst) => dst,
+            Err(e) => {
+                self.status = e.to_string();
+                self.quit_after_save = false;
+                return;
+            }
+        };
+        if let Some(path) = self.path.clone().filter(|p| crate::ops::same_file(p, &dst)) {
+            return self.save_in_place(path);
+        }
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            self.end_composition();
+            self.prompt = Some(Prompt::OverwriteSaveAs(dst));
+            return;
+        }
+        self.write_document(dst, true);
+        self.quit_if_saved();
+    }
+
+    /// Writes the document to `dst`; with `new_file`, only when nothing is there yet.
+    fn write_document(&mut self, dst: PathBuf, new_file: bool) {
         self.end_composition();
         let edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         let opts = self.edit_options();
@@ -4985,7 +5029,11 @@ impl CanvasApp {
             if let Some(folder) = folder.filter(|p| !p.is_dir()) {
                 anyhow::bail!("no folder {}", folder.display());
             }
-            crate::ops::write_replacing(&dst, &bytes)?;
+            if new_file {
+                crate::ops::write_new(&dst, &bytes)?;
+            } else {
+                crate::ops::write_replacing(&dst, &bytes)?;
+            }
             Ok((saved, outcome, patch_empty))
         })();
         match saved {
@@ -5199,11 +5247,68 @@ impl CanvasApp {
         }
     }
 
+    /// Whether typing goes into a line of text: a prompt, a dialog, a picker's query or the
+    /// find bar. The body of the document is left out, since it types as fast as it reads.
+    fn typing_into_field(&mut self) -> bool {
+        self.menu.is_none()
+            && self.ribbon.keytips.is_none()
+            && (self.prompt.as_mut().is_some_and(|p| p.field().is_some())
+                || self.form_dialog.is_some()
+                || self.theme_picker.as_ref().is_some_and(|t| t.filter_active)
+                || self.picker_open()
+                || self.file_picker.is_some()
+                || (self.find_focused && self.find_bar.is_some()))
+    }
+
+    /// Feeds input that has no bracketed-paste framing one event at a time; `None` ends a
+    /// burst after a quiet interval. Keys typed fast into a field wait in `burst`, which then
+    /// goes in as one paste when it holds a line break, else key by key.
+    pub fn dispatch_unframed(
+        &mut self,
+        burst: &mut terminal::PasteBurstDetector,
+        event: Option<Event>,
+    ) {
+        if let Some(Event::Key(mut key)) = event {
+            if !is_actionable_key(key) {
+                // ConPTY can interleave key releases with the characters of one paste.
+                return self.handle_key(key);
+            }
+            if self.typing_into_field() {
+                if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+                    key.code = KeyCode::Char('\t');
+                } else if !terminal::PasteBurstDetector::is_candidate_key(&key) {
+                    self.flush_burst(burst);
+                    return self.handle_key(key);
+                }
+                return burst.push(key);
+            }
+        }
+        self.flush_burst(burst);
+        if let Some(event) = event {
+            self.handle_event(event);
+        }
+    }
+
+    fn flush_burst(&mut self, burst: &mut terminal::PasteBurstDetector) {
+        match std::mem::take(burst).into_paste_or_keys() {
+            Ok(text) => self.paste(&text),
+            Err(keys) => {
+                for mut key in keys {
+                    if key.code == KeyCode::Char('\t') {
+                        key.code = KeyCode::Tab;
+                    }
+                    self.handle_key(key);
+                }
+            }
+        }
+    }
+
     /// A paste from the terminal goes where typing would: its first line into the open prompt
     /// or picker, else all of it into the text. A content control that has the keyboard takes
     /// none of it.
     pub fn paste(&mut self, text: &str) {
         self.overlay_dirty = true;
+        self.sync_prompt_editor();
         if self.confirm_spec().is_some() {
             return;
         }
@@ -5229,9 +5334,8 @@ impl CanvasApp {
         }
         let line = text.split(['\r', '\n']).next().unwrap_or_default();
         if let Some(prompt) = &mut self.prompt {
-            self.prompt_composer.flush();
             if let Some(field) = prompt.field() {
-                field.push_str(line);
+                self.prompt_editor.paste(field, line, false);
             }
         } else if let Some(picker) = &mut self.file_picker {
             self.prompt_composer.flush();
@@ -5284,8 +5388,19 @@ impl CanvasApp {
             )
         };
         let before = visible(self);
+        self.sync_prompt_editor();
         event(self);
+        self.sync_prompt_editor();
         self.doc_dirty |= before != visible(self);
+    }
+
+    /// A prompt that opens, or opens again, starts with its caret at the end of its text.
+    fn sync_prompt_editor(&mut self) {
+        let kind = self.prompt.as_ref().map(std::mem::discriminant);
+        if kind != self.prompt_kind {
+            self.prompt_kind = kind;
+            self.prompt_editor = fresh_prompt_editor();
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -6229,17 +6344,24 @@ impl CanvasApp {
                 current: snap.underline_style,
                 selected: 0,
             }),
-            TextColor | TextShading | PageColor => self.open_pop(P::ColorSwatch {
-                target: match cmd {
-                    PageColor => ColorTarget::PageBg,
-                    TextShading => ColorTarget::Shading,
-                    _ => ColorTarget::Text,
-                },
-                current_hex: snap.text_color,
-                recent: vec![],
-                custom_hex: String::new(),
-                selected: 0,
-            }),
+            TextColor | TextShading | PageColor => {
+                // The swatch marks the colour of what it changes.
+                let (target, current_hex) = match cmd {
+                    PageColor => (
+                        ColorTarget::PageBg,
+                        self.docx.page_background().map(str::to_owned),
+                    ),
+                    TextShading => (ColorTarget::Shading, self.style.shading.clone()),
+                    _ => (ColorTarget::Text, snap.text_color),
+                };
+                self.open_pop(P::ColorSwatch {
+                    target,
+                    current_hex,
+                    recent: vec![],
+                    custom_hex: String::new(),
+                    selected: 0,
+                })
+            }
             Highlight => self.open_pop(P::HighlightSwatch {
                 current: snap.highlight,
                 selected: 0,
@@ -7275,7 +7397,7 @@ impl CanvasApp {
                 let path = self.path.clone().ok_or("Choose Save As")?;
                 match choice {
                     dialog::SignedSaveChoice::OverwriteOriginal => {
-                        self.write_document(path);
+                        self.write_document(path, false);
                         self.quit_if_saved();
                     }
                     dialog::SignedSaveChoice::SaveUnsignedCopy => {
@@ -8017,6 +8139,31 @@ impl CanvasApp {
         }
         self.overlay_dirty = true;
         let hit = self.hits.hit_ref(mouse.column, mouse.row).cloned();
+        // A text drag ends here, before any dialog can take the release: one that opened under
+        // the drag lets go of the text and the format painter paints nothing.
+        if self.dragging && matches!(mouse.kind, Drag(Left) | Up(Left)) {
+            // The pickers in the sidebar are not dialogs: the text takes the mouse beside them.
+            let dialog = self.confirm_modal.is_some()
+                || self.form_dialog.is_some()
+                || self.theme_picker.is_some()
+                || self.popover.is_some()
+                || self.menu.is_some()
+                || self.prompt.is_some()
+                || matches!(self.panel, Some(Panel::Palette(_)));
+            if dialog {
+                self.dragging = false;
+                self.pointer_event = None;
+            } else if mouse.kind == Drag(Left) {
+                self.pointer_event = Some(mouse);
+                self.drag_text(mouse);
+            } else {
+                self.dragging = false;
+                self.pointer_event = None;
+                self.paint_format();
+                self.show_selection();
+            }
+            return;
+        }
         if let Some(c) = &self.confirm_modal {
             if mouse.kind == Down(Left) {
                 if c.ok_button.contains(pos) {
@@ -8033,7 +8180,15 @@ impl CanvasApp {
         }
         if let Some(t) = &mut self.theme_picker {
             let key = match mouse.kind {
-                Down(Left) if !self.theme_rect.contains(pos) => KeyCode::Esc,
+                // Outside the card a click cancels at once, a typed filter and all.
+                Down(Left) if !self.theme_rect.contains(pos) => {
+                    let out = t.cancel();
+                    return self.theme_result(out);
+                }
+                Down(Left) if self.theme_filter_rect.contains(pos) => {
+                    t.filter_active = true;
+                    return;
+                }
                 Down(Left) => {
                     if let Some(ChromeHit::PopoverItem(i)) = hit {
                         t.select_filtered(i);
@@ -8258,11 +8413,10 @@ impl CanvasApp {
                             }
                             self.end_composition();
                             let choice = if cmd == Cmd::TextColor {
-                                let [r, g, b, _] = self.studio_palette().ink;
-                                let color = self
-                                    .last_text_color
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{r:02X}{g:02X}{b:02X}"));
+                                // Until a colour is picked, the button opens the swatch.
+                                let Some(color) = self.last_text_color.clone() else {
+                                    return self.dispatch_command(Cmd::TextColor);
+                                };
                                 PopoverChoice::Color(
                                     popover::ColorTarget::Text,
                                     popover::Ink::Rgb(color),
@@ -8313,6 +8467,7 @@ impl CanvasApp {
                     || (self.layout.h_scroll.contains(pos) && self.horizontal_bar().is_scrollable())
                 {
                     self.dragging = false;
+                    self.pointer_event = None;
                     let (geom, at) = if vertical {
                         (self.vertical_bar(), mouse.row)
                     } else {
@@ -8488,6 +8643,7 @@ impl CanvasApp {
                     } else if self.format_painter.is_some() && !on_text {
                         // A press beside the text paints nothing and keeps the painter armed.
                         self.dragging = false;
+                        self.pointer_event = None;
                     }
                     if on_text
                         && self.image.is_none()
@@ -8500,15 +8656,6 @@ impl CanvasApp {
                         }
                     }
                 }
-            }
-            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
-                self.pointer_event = Some(mouse);
-                self.drag_text(mouse);
-            }
-            MouseEventKind::Up(MouseButton::Left) if std::mem::take(&mut self.dragging) => {
-                self.pointer_event = None;
-                self.paint_format();
-                self.show_selection();
             }
             _ => {}
         }
@@ -8588,6 +8735,12 @@ impl CanvasApp {
             }
             Some(Prompt::OverwriteExternal) => {
                 " File changed on disk — o overwrite, F10 reload, Esc cancel".into()
+            }
+            Some(Prompt::OverwriteSaveAs(path)) => {
+                format!(
+                    " {} exists — y replaces it, Esc cancel",
+                    crate::ops::shown(path)
+                )
             }
             None if self.external_change => {
                 format!("File changed on disk — F10 reload │ {}", self.status)
@@ -9017,6 +9170,7 @@ impl CanvasApp {
         let title = match self.prompt {
             Some(Prompt::ReloadConfirm | Prompt::OpenConfirm(_)) => "Discard unsaved edits?",
             Some(Prompt::OverwriteExternal) => "Overwrite changed file?",
+            Some(Prompt::OverwriteSaveAs(_)) => "Replace existing file?",
             _ => return None,
         };
         Some(ConfirmSpec::standard(title, self.status_text()))
@@ -9092,7 +9246,11 @@ impl CanvasApp {
             self.mini_bar.dismiss();
         }
         let notice = self.status_text();
-        let composing = self.prompt_composer.is_composing();
+        let composing = if self.prompt.is_some() {
+            self.prompt_editor.composing()
+        } else {
+            self.prompt_composer.is_composing()
+        };
         let protocol = self.caps.protocol;
         let prompting = self.prompt.is_some();
         // DrawCtx borrows its surface and font caches only for this paint call.
@@ -9138,18 +9296,17 @@ impl CanvasApp {
                     .as_ref()
                     .map(Prompt::field_label)
                     .unwrap_or_default();
-                let text = self
-                    .prompt
-                    .as_mut()
-                    .and_then(Prompt::field)
-                    .map(|s| sanitize_terminal_inline(s));
-                let prompt = text.as_deref().map(|text| {
-                    editor.caret = text.len();
-                    bars::StatusPrompt {
-                        label: &label,
-                        text,
-                        editor: &mut editor,
-                    }
+                // The caret of the prompt's own editor, placed in the text as it is shown.
+                let caret = self.prompt_editor.caret;
+                let text = self.prompt.as_mut().and_then(Prompt::field).map(|s| {
+                    let head = &s[..s.floor_char_boundary(caret)];
+                    editor.caret = sanitize_terminal_inline(head).len();
+                    sanitize_terminal_inline(s)
+                });
+                let prompt = text.as_deref().map(|text| bars::StatusPrompt {
+                    label: &label,
+                    text,
+                    editor: &mut editor,
                 });
                 let alert = (text.is_none()
                     && (prompting || self.file_picker.is_some() || self.external_change))
@@ -9506,13 +9663,15 @@ impl CanvasApp {
                 }
                 t.scroll = layout.row_rects.first().map_or(t.scroll, |&(top, _)| top);
                 self.theme_rect = layout.modal_area;
+                self.theme_filter_rect = layout.filter_area;
                 cursor = filter;
             } else {
                 let cells = buf.get_or_insert_with(|| Buffer::empty(area));
-                let (r, filter) = draw_theme(t, area, cells, styles, |row, i| {
+                let (r, filter_row, filter) = draw_theme(t, area, cells, styles, |row, i| {
                     hits.push(row, ChromeHit::PopoverItem(i))
                 });
                 self.theme_rect = r;
+                self.theme_filter_rect = filter_row;
                 cuts.push(r);
                 cursor = filter;
             }
@@ -9798,7 +9957,7 @@ pub(crate) fn draw_theme(
     buf: &mut Buffer,
     styles: &bitefoundry_tui_chrome::FrameStyles,
     mut hit: impl FnMut(Rect, usize),
-) -> (Rect, Option<(u16, u16)>) {
+) -> (Rect, Rect, Option<(u16, u16)>) {
     let w = area.width.min(44);
     let h = area.height.min(20);
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
@@ -9806,7 +9965,9 @@ pub(crate) fn draw_theme(
     let inner = frame::draw_elevated_card(buf, r, "Theme", None, styles);
     let mut rows = inner.rows();
     let mut cursor = None;
+    let mut filter_row = Rect::ZERO;
     if let Some(row) = rows.next() {
+        filter_row = row;
         let query = sanitize_terminal_inline(&t.query);
         let mut tail = query.as_ref();
         let room = row.width.saturating_sub(3) as usize;
@@ -9847,7 +10008,18 @@ pub(crate) fn draw_theme(
         );
         hit(row, i);
     }
-    (r, cursor)
+    if t.filtered.is_empty() {
+        if let Some(row) = inner.rows().nth(1) {
+            buf.set_stringn(
+                row.x,
+                row.y,
+                "No matching themes",
+                row.width as usize,
+                styles.muted,
+            );
+        }
+    }
+    (r, filter_row, cursor)
 }
 pub(crate) fn preset_page(d: &mut FormDialog, doc: &DocxDocument, section: usize) {
     let now = doc
@@ -10135,6 +10307,9 @@ pub fn run_canvas_with_guard(
     app.enable_os_clipboard();
     let mut out = BufWriter::with_capacity(256 * 1024, io::stdout());
     let mut pending = None;
+    // Without bracketed paste, a paste arrives as keys: those typed into a field are gathered.
+    let unframed = !guard.bracketed_paste_enabled();
+    let mut burst = terminal::PasteBurstDetector::new();
     while app.exit.is_none() {
         if app.needs_frame() {
             let sync = SyncGuard::begin()?;
@@ -10151,6 +10326,7 @@ pub fn run_canvas_with_guard(
                 .resize_probe_due
                 .is_some_and(|due| due <= Instant::now())
             {
+                app.dispatch_unframed(&mut burst, None);
                 app.resize_probe_due = None;
                 let had_mouse = guard.mouse_capture_enabled();
                 if had_mouse {
@@ -10166,7 +10342,9 @@ pub fn run_canvas_with_guard(
                 app.resize(app.vt.term_w, app.vt.term_h);
                 break false;
             }
-            let mut timeout = Duration::from_millis(if app.pointer_event.is_some() {
+            let mut timeout = Duration::from_millis(if !burst.is_empty() {
+                16
+            } else if app.pointer_event.is_some() {
                 33
             } else if app.file_scan_active() {
                 100
@@ -10179,6 +10357,11 @@ pub fn run_canvas_with_guard(
             if pending.is_some() || event::poll(timeout)? {
                 break false;
             }
+            if !burst.is_empty() {
+                // The keys stopped coming: what they type is drawn on the next frame.
+                app.dispatch_unframed(&mut burst, None);
+                break false;
+            }
             if app.edge_tick() || app.disk_changed() {
                 break true;
             }
@@ -10189,7 +10372,11 @@ pub fn run_canvas_with_guard(
         }
         let ready = || event::poll(Duration::ZERO)?.then(event::read).transpose();
         for ev in read_events(app.is_drag_active(), &mut pending, ready)? {
-            app.handle_event(ev);
+            if unframed {
+                app.dispatch_unframed(&mut burst, Some(ev));
+            } else {
+                app.handle_event(ev);
+            }
             if app.exit.is_some() {
                 break;
             }
@@ -10199,10 +10386,19 @@ pub fn run_canvas_with_guard(
     Ok(app.into_exit())
 }
 
+fn fresh_prompt_editor() -> dialog::Editor {
+    let mut editor = dialog::Editor::default();
+    // Past the end: the caret stays at the end of the text the prompt opens with.
+    editor.caret = usize::MAX;
+    editor
+}
+
 /// Reads the ready input, at most [`terminal::BATCH_EVENT_CAP`] events within
 /// [`terminal::BATCH_TIME_CAP`], collapsing runs of `Moved`, `Resize` and active `Drag`. It stops
-/// after an event the screen is redrawn for before the next pointer event, and after a first `Drag`
-/// so the drag it starts is active; the event that ends a `Resize` run waits in `pending`.
+/// after an event the screen is redrawn for before the next pointer event, after a button
+/// release, and after a first `Drag` so the drag it starts is active. A run of wheel scrolls
+/// (`Ctrl` zoom aside) is read in one go; the event that ends it, or a `Resize` run, waits in
+/// `pending`.
 fn read_events(
     drag_active: bool,
     pending: &mut Option<Event>,
@@ -10217,13 +10413,21 @@ fn read_events(
         };
         received += 1;
         let resize = matches!(ev, Event::Resize(..));
-        if !resize && matches!(batch.last(), Some(Event::Resize(..))) {
+        let scroll = plain_scroll(&ev);
+        let run_ends = match batch.last() {
+            Some(Event::Resize(..)) => !resize,
+            Some(last) => plain_scroll(last) && !scroll,
+            None => false,
+        };
+        if run_ends {
             *pending = Some(ev);
             break;
         }
         let first_drag = !drag_active
             && matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Drag(_)));
-        let stop = first_drag || !resize && terminal::event_invalidates_hitmap(&ev);
+        let up = matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Up(_)));
+        let stop =
+            first_drag || up || !resize && !scroll && terminal::event_invalidates_hitmap(&ev);
         terminal::coalesce_pushed_event_interactive(&mut batch, ev, drag_active);
         if stop {
             break;
@@ -10232,8 +10436,16 @@ fn read_events(
     Ok(batch)
 }
 
+fn plain_scroll(ev: &Event) -> bool {
+    use MouseEventKind::*;
+    matches!(ev, Event::Mouse(m) if matches!(m.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight)
+        && !m.modifiers.contains(KeyModifiers::CONTROL))
+}
+
 #[cfg(test)]
 mod v0172_p0;
+#[cfg(test)]
+mod w2a_ux;
 
 #[cfg(test)]
 mod shell_ux {
@@ -10426,6 +10638,49 @@ mod shell_ux {
         let mut next = || io::Result::Ok(queue.pop_front());
         assert_eq!(read_events(false, &mut None, &mut next).unwrap(), [drag(1)]);
         assert_eq!(read_events(true, &mut None, &mut next).unwrap(), [drag(3)]);
+    }
+
+    #[test]
+    fn wheel_runs_are_read_together_and_draw_before_a_click() {
+        let wheel = |kind| Event::Mouse(mouse(kind, (5, 5)));
+        let mut zoom = mouse(MouseEventKind::ScrollUp, (5, 5));
+        zoom.modifiers = KeyModifiers::CONTROL;
+        let (up, down) = (
+            wheel(MouseEventKind::ScrollUp),
+            wheel(MouseEventKind::ScrollDown),
+        );
+        let click = Event::Mouse(mouse(Down(Left), (5, 5)));
+        let release = Event::Mouse(mouse(Up(Left), (5, 5)));
+        let key = Event::Key(KeyCode::Char('x').into());
+        for (input, frames) in [
+            (
+                vec![down.clone(), down.clone(), up.clone(), click.clone()],
+                vec![
+                    vec![down.clone(), down.clone(), up.clone()],
+                    vec![click.clone()],
+                ],
+            ),
+            (
+                vec![key.clone(), down.clone(), key.clone()],
+                vec![vec![key.clone(), down.clone()], vec![key.clone()]],
+            ),
+            (
+                vec![Event::Mouse(zoom), down.clone()],
+                vec![vec![Event::Mouse(zoom)], vec![down.clone()]],
+            ),
+            (
+                vec![release.clone(), key.clone()],
+                vec![vec![release.clone()], vec![key.clone()]],
+            ),
+        ] {
+            let mut queue = std::collections::VecDeque::from(input);
+            let mut pending = None;
+            let mut drawn = vec![];
+            while !queue.is_empty() || pending.is_some() {
+                drawn.push(read_events(false, &mut pending, || Ok(queue.pop_front())).unwrap());
+            }
+            assert_eq!(drawn, frames);
+        }
     }
 
     #[test]

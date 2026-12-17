@@ -8,7 +8,7 @@ use bitefoundry_docx::{
 };
 use crossterm::event::KeyEventKind;
 
-fn launch(docx: DocxDocument, pending_edits: Vec<DocEdit>, track: bool) -> CanvasApp {
+pub(super) fn launch(docx: DocxDocument, pending_edits: Vec<DocEdit>, track: bool) -> CanvasApp {
     let caps = TerminalGraphicsCaps {
         protocol: TerminalImageProtocol::Kitty,
         cell_px: (8, 16),
@@ -38,7 +38,11 @@ fn run(text: &str) -> StyledRunInput {
 }
 
 /// `doc` with `edits` applied, as a file opens.
-fn edited(doc: &DocxDocument, edits: &[DocEdit], track_all_changes: bool) -> DocxDocument {
+pub(super) fn edited(
+    doc: &DocxDocument,
+    edits: &[DocEdit],
+    track_all_changes: bool,
+) -> DocxDocument {
     let opts = EditOptions {
         author: "tester".into(),
         timestamp_utc: None,
@@ -94,11 +98,11 @@ fn blocks(a: &CanvasApp) -> Vec<String> {
     a.doc.blocks.iter().map(text).collect()
 }
 
-fn key(a: &mut CanvasApp, code: KeyCode, mods: KeyModifiers) {
+pub(super) fn key(a: &mut CanvasApp, code: KeyCode, mods: KeyModifiers) {
     a.handle_key(KeyEvent::new(code, mods));
 }
 
-fn frame(a: &mut CanvasApp) -> String {
+pub(super) fn frame(a: &mut CanvasApp) -> String {
     let mut out = vec![];
     a.emit_frame(&mut out).unwrap();
     String::from_utf8_lossy(&out).into_owned()
