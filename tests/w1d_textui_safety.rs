@@ -225,6 +225,36 @@ fn appendix_only_view_blocks_offscreen_edits() {
 }
 
 #[test]
+fn search_jumps_select_the_match_and_the_wheel_moves_the_cursor_with_the_view() {
+    let body: String = (0..30).map(|i| format!("para{i}\n\n")).collect();
+    let mut a = app(&format!("{body}needle"));
+    screen(&mut a);
+    a.handle_key(Char('/').into());
+    for ch in "needle".chars() {
+        a.handle_key(Char(ch).into());
+    }
+    screen(&mut a);
+    a.handle_key(Enter.into());
+    screen(&mut a);
+    let needle = a.cursor_path().unwrap().to_owned();
+    a.handle_key(Char('e').into());
+    assert_eq!(a.prompt_text().as_deref(), Some("needle"));
+    a.handle_key(Esc.into());
+    // Wheeled away from the match, `d` would act on a paragraph in view, not on the match.
+    for _ in 0..5 {
+        a.handle_mouse(mouse(ScrollUp, 40, 3));
+    }
+    screen(&mut a);
+    let cursor = a.cursor_path().unwrap().to_owned();
+    assert_ne!(cursor, needle);
+    a.handle_key(Char('e').into());
+    assert!(a.prompt_text().unwrap().starts_with("para"));
+    a.handle_key(Esc.into());
+    a.handle_key(Char('n').into());
+    assert_eq!(a.cursor_path(), Some(needle.as_str()));
+}
+
+#[test]
 fn drawer_wheel_and_paging_follow_resized_inner_rect() {
     let mut a = app(&(0..12)
         .map(|i| format!("# title{i}\n\n"))

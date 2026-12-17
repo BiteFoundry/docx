@@ -1247,13 +1247,11 @@ impl DocxMcp {
     }
 
     fn path(&self, raw: &str) -> Result<PathBuf, McpError> {
-        self.scope
-            .resolve(raw)
-            .map_err(|e| McpError::invalid_params(e.to_string()))
+        self.scope.resolve(raw).map_err(refused)
     }
 
     fn write_path(&self, raw: &str) -> Result<PathBuf, McpError> {
-        self.scope.resolve_write(raw).map_err(op_error)
+        self.scope.resolve_write(raw).map_err(refused)
     }
 
     fn output(&self, args: &Args) -> Result<Option<PathBuf>, McpError> {
@@ -1267,8 +1265,12 @@ impl DocxMcp {
     }
 }
 
+fn refused(err: ops::ResolveError) -> McpError {
+    McpError::invalid_params(err.to_string())
+}
+
 fn op_error(err: anyhow::Error) -> McpError {
-    McpError::invalid_params(format!("{err:#}"))
+    McpError::invalid_params(ops::client_message(&err))
 }
 
 fn params<T: DeserializeOwned>(raw: &Value) -> Result<T, McpError> {
@@ -1588,7 +1590,10 @@ impl DocxMcp {
                         ops::delete_image(&path, output, params::<DeleteImageParams>(&raw)?)
                     }
                     None | Some("insert" | "inline" | "replace") => {
-                        let image = self.path(&args.required_str("image_path")?)?;
+                        let image = self
+                            .scope
+                            .resolve_embed(&args.required_str("image_path")?)
+                            .map_err(refused)?;
                         let params = params::<InsertImageParams>(&raw)?;
                         ops::insert_image(&path, &image, output, params)
                     }
@@ -1629,7 +1634,7 @@ impl DocxMcp {
                 let out_dir = self
                     .scope
                     .resolve_write_dir(&args.required_str("out_dir")?)
-                    .map_err(op_error)?;
+                    .map_err(refused)?;
                 let pages = args.optional_str("pages")?;
                 let markup = args.optional_str("markup")?;
                 let markup = ops::markup_view(markup.as_deref()).map_err(op_error)?;
@@ -1741,7 +1746,7 @@ impl DocxMcp {
                 let out_dir = self
                     .scope
                     .resolve_write_dir(&args.required_str("out_dir")?)
-                    .map_err(op_error)?;
+                    .map_err(refused)?;
                 let data = match args.optional_str("data_path")? {
                     Some(raw) => Some(self.path(&raw)?),
                     None => None,

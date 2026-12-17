@@ -12,8 +12,9 @@ use bitefoundry_docx::{
     ProtectionKind, RevisionKind, StyledRunInput,
 };
 use bitefoundry_media::{
-    detect_graphics_caps, probe_terminal_graphics_caps_with_passthrough,
-    refresh_cell_pixel_size_with_passthrough, ImageProtocolPreference, TerminalImageProtocol,
+    detect_graphics_caps, effective_cli_protocol_preference,
+    probe_terminal_graphics_caps_cli_with_passthrough, refresh_cell_pixel_size_with_passthrough,
+    ImageProtocolPreference, TerminalImageProtocol,
 };
 use bitefoundry_runtime::{desktop, sanitize_terminal_inline, watch::FileStamp};
 use bitefoundry_theme::{builtin_theme, editorial_dark, SemanticStyles};
@@ -153,6 +154,7 @@ const HINTS_FULL: &[(&str, &str)] = &[
     ("F10", "reload"),
     ("v", "revisions"),
     ("/", "search"),
+    ("F9", "menu"),
     ("?", "help"),
     ("q", "quit"),
 ];
@@ -167,6 +169,7 @@ const HINTS_FULL_CANVAS: &[(&str, &str)] = &[
     ("F10", "reload"),
     ("v", "revisions"),
     ("/", "search"),
+    ("F9", "menu"),
     ("?", "help"),
     ("q", "quit"),
 ];
@@ -382,6 +385,8 @@ enum Confirm {
     OpenConfirm(PathBuf),
     ReloadConfirm,
     OverwriteExternal,
+    /// Save As onto another file that exists: `y` replaces it.
+    OverwriteSaveAs(PathBuf),
 }
 
 /// One-line footer input for editing and saving.
@@ -512,6 +517,9 @@ pub struct App {
     pub theme_picker: Option<ThemePickerState>,
     theme_id: String,
     theme_hits: HitMap<usize>,
+    /// The theme picker's card and filter row on the last frame.
+    theme_card: Rect,
+    theme_filter: Rect,
     confirm: Option<Confirm>,
     hangul_mode: bool,
     composer: HangulComposer,
@@ -593,6 +601,8 @@ impl App {
             theme_picker: None,
             theme_id: "editorial-dark".into(),
             theme_hits: HitMap::default(),
+            theme_card: Rect::ZERO,
+            theme_filter: Rect::ZERO,
             confirm: None,
             hangul_mode: false,
             composer: HangulComposer::default(),
@@ -657,8 +667,11 @@ impl App {
     }
 
     fn pixel_notice(&mut self) {
-        let hint = if std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
+        let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        let hint = if set("TMUX") {
             "enable tmux allow-passthrough"
+        } else if set("STY") {
+            "run outside GNU screen, which passes no pixel graphics"
         } else {
             "try --protocol"
         };
@@ -709,6 +722,16 @@ impl App {
         let mut out = Vec::new();
         paragraphs(self.doc.blocks(), &mut out);
         out
+    }
+
+    /// After a search jump the cursor is the paragraph of the match, or none when that one
+    /// cannot be edited, so `e` and `d` act on what the jump showed.
+    fn follow_match(&mut self, jumped: bool) {
+        if jumped {
+            let path = self.state.active_match_path();
+            let editable = path.filter(|path| self.paras().iter().any(|p| p.path == *path));
+            self.cursor_path = editable.map(str::to_owned);
+        }
     }
 
     fn cursor_index(&self) -> Option<usize> {
@@ -871,7 +894,7 @@ impl App {
             PromptKind::Reply(parent_id) => {
                 self.apply(DocEdit::ReplyComment { parent_id, text });
             }
-            PromptKind::SaveAs => self.save_to(PathBuf::from(text.trim())),
+            PromptKind::SaveAs => self.save_as(text.trim()),
         }
     }
 
@@ -939,9 +962,48 @@ impl App {
             }
             return;
         }
-        self.write_document(path);
+        self.write_document(path, false);
     }
-    fn write_document(&mut self, path: PathBuf) {
+
+    /// `Ctrl+S`: saves to the document's file, after asking when another program changed it.
+    fn save_in_place(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return self.open_prompt(PromptKind::SaveAs);
+        };
+        self.check_external_change();
+        if self.external_change {
+            self.confirm = Some(Confirm::OverwriteExternal);
+        } else {
+            self.save_to(path);
+        }
+    }
+
+    /// Save As: a link or anything but a regular file is refused, the document's own file is
+    /// saved in place, and another file that exists is replaced only after asking.
+    fn save_as(&mut self, raw: &str) {
+        let dst = match ops::PathScope::default().resolve_write(raw) {
+            Ok(dst) => dst,
+            Err(e) => {
+                self.status = Some(e.to_string());
+                return;
+            }
+        };
+        if self
+            .path
+            .as_deref()
+            .is_some_and(|p| ops::same_file(p, &dst))
+        {
+            return self.save_in_place();
+        }
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            self.confirm = Some(Confirm::OverwriteSaveAs(dst));
+            return;
+        }
+        self.write_document(dst, true);
+    }
+
+    /// Writes the document to `path`; with `new_file`, only when nothing is there yet.
+    fn write_document(&mut self, path: PathBuf, new_file: bool) {
         let path = match ops::PathScope::default().resolve_write(&path.to_string_lossy()) {
             Ok(p) => p,
             Err(e) => {
@@ -949,7 +1011,12 @@ impl App {
                 return;
             }
         };
-        match ops::write_replacing(&path, self.doc.source_bytes()) {
+        let written = if new_file {
+            ops::write_new(&path, self.doc.source_bytes())
+        } else {
+            ops::write_replacing(&path, self.doc.source_bytes())
+        };
+        match written {
             Ok(()) => {
                 self.dirty = false;
                 self.disk_stamp = FileStamp::capture(&path);
@@ -1414,21 +1481,23 @@ impl App {
     }
 
     fn submitted(&mut self, out: DialogOutcome) {
-        if out == DialogOutcome::Pending {
-            return;
-        }
-        self.form_dialog = None;
-        let DialogOutcome::Submitted(result) = out else {
-            return;
+        let result = match out {
+            DialogOutcome::Pending => return,
+            DialogOutcome::Cancelled => {
+                self.form_dialog = None;
+                return;
+            }
+            DialogOutcome::Submitted(result) => *result,
         };
-        let status = match *result {
+        let status = match result {
             DialogResult::SignedSave(choice) => {
+                self.form_dialog = None;
                 let Some(path) = self.path.clone() else {
                     return;
                 };
                 match choice {
                     SignedSaveChoice::Cancel => return,
-                    SignedSaveChoice::OverwriteOriginal => return self.write_document(path),
+                    SignedSaveChoice::OverwriteOriginal => return self.write_document(path, false),
                     SignedSaveChoice::SaveUnsignedCopy => {
                         ops::save_unsigned(&self.doc, &path).map_err(|e| e.to_string())
                     }
@@ -1444,15 +1513,46 @@ impl App {
             ),
             result => {
                 let mut opts = edit_options(&self.author, self.effective_track_changes());
-                canvas::document_edits(&self.doc, result, &mut opts).map(|batch| {
-                    self.apply_batch(&batch, opts).map_or_else(
-                        || self.status.clone().unwrap_or_default(),
-                        |_| "Applied".into(),
-                    )
+                canvas::document_edits(&self.doc, result, &mut opts).and_then(|batch| {
+                    match self.apply_batch(&batch, opts) {
+                        Some(_) => Ok("Applied".into()),
+                        None => Err(self.status.clone().unwrap_or_default()),
+                    }
                 })
             }
         };
-        self.status = Some(status.unwrap_or_else(|e| e));
+        // A refused form stays open with the reason beside the field, so nothing typed is lost.
+        match status {
+            Ok(status) => {
+                self.form_dialog = None;
+                self.status = Some(status);
+            }
+            Err(e) => {
+                if let Some(d) = self.form_dialog.as_mut() {
+                    d.set_error(d.fields[d.focus].label, e.clone());
+                }
+                self.status = Some(e);
+            }
+        }
+    }
+
+    fn theme_outcome(&mut self, out: ThemePickerOutcome) {
+        let id = match out {
+            ThemePickerOutcome::Confirmed(id) => {
+                self.theme_picker = None;
+                id
+            }
+            ThemePickerOutcome::Cancelled { revert_to } => {
+                self.theme_picker = None;
+                revert_to
+            }
+            ThemePickerOutcome::PreviewChanged(id) => id,
+            _ => return,
+        };
+        if let Some(tokens) = builtin_theme(&id) {
+            self.styles = SemanticStyles::new(tokens);
+            self.theme_id = id;
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -1464,23 +1564,8 @@ impl App {
             return self.submitted(out);
         }
         if let Some(t) = &mut self.theme_picker {
-            let id = match t.handle_key(key) {
-                ThemePickerOutcome::Confirmed(id) => {
-                    self.theme_picker = None;
-                    id
-                }
-                ThemePickerOutcome::Cancelled { revert_to } => {
-                    self.theme_picker = None;
-                    revert_to
-                }
-                ThemePickerOutcome::PreviewChanged(id) => id,
-                _ => return,
-            };
-            if let Some(tokens) = builtin_theme(&id) {
-                self.styles = SemanticStyles::new(tokens);
-                self.theme_id = id;
-            }
-            return;
+            let out = t.handle_key(key);
+            return self.theme_outcome(out);
         }
         if let Some(menu) = &mut self.menu {
             let result = menu.state.handle_key(key);
@@ -1493,7 +1578,8 @@ impl App {
             match key.code {
                 KeyCode::Enter => {
                     self.search_input = None;
-                    self.state.jump_to_next_match();
+                    let jumped = self.state.jump_to_next_match();
+                    self.follow_match(jumped);
                 }
                 KeyCode::Esc => {
                     self.search_input = None;
@@ -1529,6 +1615,9 @@ impl App {
                     }
                 }
                 (Confirm::OverwriteExternal, KeyCode::F(10)) => self.reload(false),
+                (Confirm::OverwriteSaveAs(path), KeyCode::Char('y' | 'Y')) => {
+                    self.write_document(path, false)
+                }
                 _ => {}
             }
             return;
@@ -1624,17 +1713,7 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char('s') if ctrl => match self.path.clone() {
-                Some(path) => {
-                    self.check_external_change();
-                    if self.external_change {
-                        self.confirm = Some(Confirm::OverwriteExternal);
-                    } else {
-                        self.save_to(path);
-                    }
-                }
-                None => self.open_prompt(PromptKind::SaveAs),
-            },
+            KeyCode::Char('s') if ctrl => self.save_in_place(),
             KeyCode::Char('z') if ctrl => self.undo_redo(true),
             KeyCode::Char('y') if ctrl => self.undo_redo(false),
             KeyCode::Char(_) if ctrl => {}
@@ -1655,7 +1734,12 @@ impl App {
                         (1, 1),
                         ACTION_MENU
                             .iter()
-                            .map(|(_, l)| ContextMenuItem::new(*l, None))
+                            .map(|(cmd, l)| {
+                                // Read-only, only the commands that change nothing still run.
+                                let runs = self.read_only.is_none()
+                                    || matches!(cmd, Cmd::Bookmarks | Cmd::Theme);
+                                ContextMenuItem::new(*l, None).with_enabled(runs)
+                            })
                             .collect(),
                     ),
                 })
@@ -1674,10 +1758,12 @@ impl App {
             }
             KeyCode::Char('/') => self.search_input = Some(String::new()),
             KeyCode::Char('n') => {
-                self.state.jump_to_next_match();
+                let jumped = self.state.jump_to_next_match();
+                self.follow_match(jumped);
             }
             KeyCode::Char('N') => {
-                self.state.jump_to_prev_match();
+                let jumped = self.state.jump_to_prev_match();
+                self.follow_match(jumped);
             }
             KeyCode::Up if in_drawer => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down if in_drawer => {
@@ -1790,6 +1876,10 @@ impl App {
         if let Some(d) = &mut self.form_dialog {
             return d.handle_paste(text);
         }
+        if let Some(t) = &mut self.theme_picker {
+            let out = t.handle_paste(text);
+            return self.theme_outcome(out);
+        }
         if self.menu.is_some() {
             return;
         }
@@ -1820,16 +1910,28 @@ impl App {
             return self.submitted(out);
         }
         if let Some(t) = &mut self.theme_picker {
-            if m.kind == MouseEventKind::Down(MouseButton::Left) {
-                let key = if let Some(i) = self.theme_hits.hit(m.column, m.row) {
-                    t.select_filtered(i);
-                    KeyCode::Enter
-                } else {
-                    KeyCode::Esc
-                };
-                self.handle_key(key.into());
-            }
-            return;
+            let point = (m.column, m.row).into();
+            let out = match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    match self.theme_hits.hit(m.column, m.row) {
+                        Some(i) => {
+                            t.select_filtered(i);
+                            t.handle_key(KeyCode::Enter.into())
+                        }
+                        None if self.theme_filter.contains(point) => {
+                            t.filter_active = true;
+                            return;
+                        }
+                        None if self.theme_card.contains(point) => return,
+                        // Outside the card a click cancels at once, a typed filter and all.
+                        None => t.cancel(),
+                    }
+                }
+                MouseEventKind::ScrollUp => t.handle_key(KeyCode::Up.into()),
+                MouseEventKind::ScrollDown => t.handle_key(KeyCode::Down.into()),
+                _ => return,
+            };
+            return self.theme_outcome(out);
         }
         if let Some(menu) = &self.menu {
             return self.menu_result(menu.mouse(self.last_area, m));
@@ -1897,8 +1999,19 @@ impl App {
                     -3
                 });
             }
-            MouseEventKind::ScrollDown => self.state.scroll_down(3),
-            MouseEventKind::ScrollUp => self.state.scroll_up(3),
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let before = self.state.scroll;
+                if m.kind == MouseEventKind::ScrollDown {
+                    self.state.scroll_down(3);
+                } else {
+                    self.state.scroll_up(3);
+                }
+                // The cursor follows the view, so no edit lands on a paragraph scrolled away.
+                if self.state.scroll != before {
+                    self.cursor_path = None;
+                    self.scroll_target = Some(ScrollTarget::FirstVisible);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self
                     .bar_open_hit
@@ -2116,9 +2229,14 @@ impl App {
         }
         if let Some(t) = &mut self.theme_picker {
             self.theme_hits.clear();
-            canvas::draw_theme(t, area, frame.buffer_mut(), &fs, |r, i| {
-                self.theme_hits.push(r, i)
-            });
+            let (card, filter, cursor) =
+                canvas::draw_theme(t, area, frame.buffer_mut(), &fs, |r, i| {
+                    self.theme_hits.push(r, i)
+                });
+            (self.theme_card, self.theme_filter) = (card, filter);
+            if let Some(at) = cursor {
+                frame.set_cursor_position(at);
+            }
         }
         if self.help {
             let cfg = HelpModalConfig {
@@ -2362,6 +2480,10 @@ impl App {
                 Confirm::OverwriteExternal => {
                     " File changed on disk — o overwrite, F10 reload, Esc cancel".into()
                 }
+                Confirm::OverwriteSaveAs(path) => format!(
+                    " {} exists — y replaces it, any other key keeps it",
+                    sanitize_terminal_inline(&ops::shown(path))
+                ),
             };
             buf.set_stringn(footer.x, footer.y, text, width, fs.accent);
             return None;
@@ -2572,9 +2694,11 @@ pub fn run_interactive_with_protocol(
         focus_change: true,
         ..TerminalOptions::default()
     })?;
+    // An explicit --protocol wins over the protocol environment variables, which win over Auto.
+    let protocol = effective_cli_protocol_preference(protocol);
     let can_canvas = !force_text_ui && protocol != ImageProtocolPreference::Halfblock;
     let (mut caps, mut tmux) = if can_canvas {
-        probe_terminal_graphics_caps_with_passthrough(protocol)
+        probe_terminal_graphics_caps_cli_with_passthrough(protocol)
     } else {
         (detect_graphics_caps(protocol), false)
     };
@@ -2656,7 +2780,7 @@ pub fn run_interactive_with_protocol(
                     if caps.protocol.is_pixel() {
                         refresh_cell_pixel_size_with_passthrough(&mut caps, tmux);
                     } else {
-                        (caps, tmux) = probe_terminal_graphics_caps_with_passthrough(protocol);
+                        (caps, tmux) = probe_terminal_graphics_caps_cli_with_passthrough(protocol);
                     }
                     caps.protocol
                 });
@@ -2961,5 +3085,72 @@ mod shell_ux {
         app.handle_mouse(item(&app, "Inspect"));
         let text = draw(&mut app, 110);
         assert!(text.matches("Question").count() >= 2 && text.matches("Answer").count() >= 2);
+    }
+
+    #[test]
+    fn theme_picker_takes_paste_clicks_on_its_filter_and_closes_on_a_backdrop_click() {
+        let mut app = app();
+        let initial = app.theme_id.clone();
+        app.dispatch_command(Cmd::Theme);
+        draw(&mut app, 100);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 12));
+        assert_ne!(app.theme_id, initial);
+        let filter = app.theme_filter;
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            filter.x + 1,
+            filter.y,
+        ));
+        assert!(app.theme_picker.as_ref().unwrap().filter_active);
+        app.paste("zzzz");
+        assert!(draw(&mut app, 100).contains("No matching themes"));
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
+        assert!(app.theme_picker.is_none() && app.theme_id == initial);
+    }
+
+    #[test]
+    fn a_refused_form_stays_open_and_a_read_only_menu_offers_only_what_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.dispatch_command(Cmd::ExportMarkdown);
+        let d = app.form_dialog.as_mut().unwrap();
+        d.preset("Output", &dir.path().display().to_string());
+        let out = d.submit();
+        app.submitted(out);
+        let d = app.form_dialog.as_ref().expect("the form stays open");
+        let error = d.fields[d.focus].error.as_deref().unwrap_or_default();
+        assert!(error.contains("refusing invalid output"), "{error}");
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.form_dialog.is_none());
+        app.set_read_only("test");
+        app.handle_key(KeyEvent::from(KeyCode::F(9)));
+        let items = &app.menu.as_ref().unwrap().state.items;
+        let enabled: Vec<_> = items
+            .iter()
+            .filter(|i| i.enabled)
+            .map(|i| &*i.label)
+            .collect();
+        assert_eq!(enabled, ["Bookmarks", "Theme"]);
+    }
+
+    #[test]
+    fn save_as_asks_before_replacing_another_file_and_refuses_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        let new = dir.path().join("new.docx");
+        app.save_as(&new.display().to_string());
+        assert!(new.is_file() && app.confirm.is_none());
+        let other = dir.path().join("other.docx");
+        std::fs::write(&other, b"keep").unwrap();
+        app.save_as(&other.display().to_string());
+        assert!(matches!(app.confirm, Some(Confirm::OverwriteSaveAs(_))));
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')));
+        assert!(app.confirm.is_none() && std::fs::read(&other).unwrap() != b"keep");
+        app.save_as(&dir.path().display().to_string());
+        let status = app.status.clone().unwrap_or_default();
+        assert!(
+            app.confirm.is_none() && status.contains("refusing invalid output"),
+            "{status}"
+        );
     }
 }

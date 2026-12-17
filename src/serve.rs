@@ -31,10 +31,10 @@ use crate::{
         self, BatchParams, ChartsResult, ColumnsParams, CommentEditParams, CompareResult,
         DeleteBlockParams, EditResult, EquationEditParams, EquationsResult, ExportTextResult,
         FieldsResult, FillResult, Forced, HeaderFooterParams, ImportMdResult, InsertImageParams,
-        InsertParagraphParams, NewResult, NoteEditParams, OutsideRoot, PageSetupParams, PathScope,
-        ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SanitizeResult, SdtInsertParams,
-        SdtListResult, SdtSetParams, SetParagraphParams, TableEditParams, TextboxListResult,
-        TextboxSetParams, TocInsertParams, WatermarkParams, WatermarkResult,
+        InsertParagraphParams, NewResult, NoteEditParams, PageSetupParams, PathScope,
+        ResizeImageParams, ResolveError, ReviewRevisionsParams, SanitizeParams, SanitizeResult,
+        SdtInsertParams, SdtListResult, SdtSetParams, SetParagraphParams, TableEditParams,
+        TextboxListResult, TextboxSetParams, TocInsertParams, WatermarkParams, WatermarkResult,
     },
     pdf::PdfExportOutcome,
     render_png::RenderPagesOutcome,
@@ -225,17 +225,38 @@ struct TocUpdateBody {
     strip_signatures: bool,
 }
 
-fn forbidden(err: impl std::fmt::Display) -> ApiError {
-    ApiError::forbidden(err.to_string())
+/// `403` outside `--root` or through a refused link, `400` for anything else.
+fn scope_error(err: &ResolveError) -> ApiError {
+    match err {
+        ResolveError::OutsideRoot(_) | ResolveError::Linked(_) => {
+            ApiError::forbidden(err.to_string())
+        }
+        ResolveError::InvalidInput(_) | ResolveError::Io(..) => {
+            ApiError::bad_request(err.to_string())
+        }
+    }
 }
 
-/// Resolves an input file path: `403` outside `--root`, `404` when there is no file.
+/// Resolves an input file path: `404` only when nothing is there.
 fn existing(state: &AppState, raw: &str, what: &str) -> Result<PathBuf, ApiError> {
-    let path = state.scope.resolve(raw).map_err(forbidden)?;
-    if !path.is_file() {
-        return Err(ApiError::not_found(format!("no {what} at {raw:?}")));
+    let path = state.scope.resolve(raw).map_err(|e| scope_error(&e))?;
+    is_file(path, raw, what)
+}
+
+fn is_file(path: PathBuf, raw: &str, what: &str) -> Result<PathBuf, ApiError> {
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(path),
+        Ok(_) => Err(ApiError::bad_request(format!(
+            "{raw:?} is not a {what} file"
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(ApiError::not_found(format!("no {what} at {raw:?}")))
+        }
+        Err(e) => Err(ApiError::bad_request(format!(
+            "cannot read {what} at {raw:?}: {}",
+            e.kind()
+        ))),
     }
-    Ok(path)
 }
 
 fn document(state: &AppState, raw: &str) -> Result<PathBuf, ApiError> {
@@ -243,7 +264,7 @@ fn document(state: &AppState, raw: &str) -> Result<PathBuf, ApiError> {
 }
 
 fn write_path(state: &AppState, raw: &str) -> Result<PathBuf, ApiError> {
-    state.scope.resolve_write(raw).map_err(forbidden)
+    state.scope.resolve_write(raw).map_err(|e| scope_error(&e))
 }
 
 fn output(state: &AppState, input: &str, raw: Option<&str>) -> Result<Option<PathBuf>, ApiError> {
@@ -262,10 +283,10 @@ async fn blocking<T: Send + 'static>(
 
 /// `404` for a missing target, `400` for everything else the caller sent.
 fn op_error(err: anyhow::Error) -> ApiError {
-    let message = format!("{err:#}");
-    if err.is::<OutsideRoot>() {
-        return ApiError::forbidden(message);
+    if let Some(refused) = err.downcast_ref::<ResolveError>() {
+        return scope_error(refused);
     }
+    let message = ops::client_message(&err);
     match err.downcast_ref::<DocxError>() {
         Some(DocxError::TargetNotFound(_)) => ApiError::not_found(message),
         _ => ApiError::bad_request(message),
@@ -373,13 +394,7 @@ async fn http_search(
             query.limit.unwrap_or(20),
         )
         .map(Json)
-        .map_err(|e| {
-            if e.is::<OutsideRoot>() {
-                ApiError::forbidden(e.to_string())
-            } else {
-                op_error(e)
-            }
-        })
+        .map_err(op_error)
     })
     .await
 }
@@ -596,7 +611,11 @@ async fn http_image(
                 let Some(image) = &body.image_path else {
                     return Err(ApiError::bad_request("missing field `image_path`"));
                 };
-                let image = existing(&state, image, "image")?;
+                let resolved = state
+                    .scope
+                    .resolve_embed(image)
+                    .map_err(|e| scope_error(&e))?;
+                let image = is_file(resolved, image, "image")?;
                 let mut params = params::<InsertImageParams>(body.params)?;
                 params.action = match body.action.as_deref() {
                     Some("inline") => ops::ImageAction::Inline,
@@ -870,7 +889,7 @@ async fn http_render_png(
         let out_dir = state
             .scope
             .resolve_write_dir(&body.out_dir)
-            .map_err(forbidden)?;
+            .map_err(|e| scope_error(&e))?;
         let markup = ops::markup_view(body.markup.as_deref()).map_err(op_error)?;
         let pages = body.pages.as_deref();
         Ok(Json(
@@ -1003,7 +1022,7 @@ async fn http_merge(
         let out_dir = state
             .scope
             .resolve_write_dir(&body.out_dir)
-            .map_err(forbidden)?;
+            .map_err(|e| scope_error(&e))?;
         let data = match &body.data_path {
             Some(raw) => Some(existing(&state, raw, "data file")?),
             None => None,

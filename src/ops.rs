@@ -26,7 +26,7 @@ use bitefoundry_docx::{
 };
 use bitefoundry_runtime::{
     canonicalize_existing_ancestor,
-    path_scope::{self, is_link_metadata, strip_trailing_separators},
+    path_scope::{self, strip_trailing_separators},
     strip_verbatim_prefix,
 };
 use serde::{Deserialize, Serialize};
@@ -722,19 +722,25 @@ pub fn fill_with_options(
 pub fn create_new(output: &Path) -> Result<NewResult> {
     let (bytes, _) =
         DocxDocument::create_blank()?.apply_edits_bytes(&[], &EditOptions::default())?;
+    write_new(output, &bytes)?;
+    Ok(NewResult {
+        output: shown(output),
+    })
+}
+
+/// Writes `bytes` to a file that must not exist yet; a failed write leaves no file behind.
+pub(crate) fn write_new(output: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(output)
         .with_context(|| format!("cannot create {}", shown(output)))?;
-    if let Err(err) = file.write_all(&bytes) {
+    if let Err(err) = file.write_all(bytes) {
         drop(file);
         let _ = fs::remove_file(output);
         return Err(err).with_context(|| format!("cannot write {}", shown(output)));
     }
-    Ok(NewResult {
-        output: shown(output),
-    })
+    Ok(())
 }
 
 /// Writes a new document made from the template (`.dotx` / `.dotm`) to `output`, which must not
@@ -1963,7 +1969,7 @@ struct BatchImage {
 
 impl BatchImage {
     fn edit(self, scope: &PathScope, action: ImageAction) -> Result<DocEdit> {
-        let file = scope.resolve(&self.image_path)?;
+        let file = scope.resolve_embed(&self.image_path)?;
         image_edit(
             &file,
             InsertImageParams {
@@ -3512,17 +3518,41 @@ fn push_table(table: &TableData, lines: &mut Vec<String>) {
     }
 }
 
-/// A client path that resolves outside `--root`.
+/// Why a client path was refused. The message names the path only as the client sent it,
+/// never the canonical path behind it.
 #[derive(Debug)]
-pub struct OutsideRoot(pub String);
+pub enum ResolveError {
+    /// The path resolves outside `--root`.
+    OutsideRoot(String),
+    /// A component of an output or embedded file is a symlink or reparse point.
+    Linked(String),
+    /// A component of an output exists but is not a directory, or the file is not a regular one.
+    InvalidInput(String),
+    /// A component could not be inspected.
+    Io(String, ErrorKind),
+}
 
-impl fmt::Display for OutsideRoot {
+impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "path {:?} is outside --root", self.0)
+        match self {
+            Self::OutsideRoot(raw) => write!(f, "path {raw:?} is outside --root"),
+            Self::Linked(raw) => write!(f, "refusing linked path {raw:?}"),
+            Self::InvalidInput(raw) => write!(f, "refusing invalid output {raw:?}"),
+            Self::Io(raw, kind) => write!(f, "cannot inspect {raw:?}: {kind}"),
+        }
     }
 }
 
-impl std::error::Error for OutsideRoot {}
+impl std::error::Error for ResolveError {}
+
+/// What a client of the server is told about `err`: a refused path alone, without the context
+/// or canonical path the chain would add.
+pub fn client_message(err: &anyhow::Error) -> String {
+    match err.downcast_ref::<ResolveError>() {
+        Some(refused) => refused.to_string(),
+        None => format!("{err:#}"),
+    }
+}
 
 /// Optional `--root` containment for paths received over MCP and HTTP.
 #[derive(Debug, Clone, Default)]
@@ -3545,52 +3575,86 @@ impl PathScope {
         Ok(Self { inner })
     }
 
-    pub fn resolve_write(&self, raw: &str) -> Result<PathBuf> {
+    /// An output file: no component below the root may be a link, and an existing one must be a
+    /// regular file.
+    pub fn resolve_write(&self, raw: &str) -> Result<PathBuf, ResolveError> {
         self.write_path(raw, false)
     }
 
-    pub(crate) fn resolve_write_dir(&self, raw: &str) -> Result<PathBuf> {
+    pub(crate) fn resolve_write_dir(&self, raw: &str) -> Result<PathBuf, ResolveError> {
         self.write_path(raw, true)
     }
 
-    fn write_path(&self, raw: &str, directory: bool) -> Result<PathBuf> {
+    /// A file read into a document, such as a picture: under `--root`, refused through links as
+    /// an output is. Without a root any file can be read anyway.
+    pub(crate) fn resolve_embed(&self, raw: &str) -> Result<PathBuf, ResolveError> {
+        match self.root() {
+            Some(_) => self.write_path(raw, false),
+            None => self.resolve(raw),
+        }
+    }
+
+    fn write_path(&self, raw: &str, directory: bool) -> Result<PathBuf, ResolveError> {
         let resolved = self.resolve(raw)?;
-        // Inspect the request, before canonicalization can hide an in-root link.
-        // A trailing slash would make symlink_metadata follow a directory link on Unix.
-        let requested = strip_trailing_separators(&output_path(Path::new(raw))?);
-        let root = self.root().unwrap_or(Path::new(""));
-        for part in requested.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            let path = root.join(part);
-            if path.as_os_str().is_empty() {
-                continue;
-            }
-            let meta = match fs::symlink_metadata(&path) {
+        // Inspect the request joined to the root as supplied, before canonicalization can hide
+        // an in-root link; the root itself is the stop, not a component to inspect.
+        let requested = output_path(Path::new(raw))
+            .map_err(|_| ResolveError::Io(raw.into(), ErrorKind::Other))?;
+        let stop = self.inner.raw_root();
+        let candidate =
+            strip_trailing_separators(&stop.map_or(requested.clone(), |r| r.join(&requested)));
+        path_scope::check_unlinked(&candidate, stop).map_err(|e| scope_error(raw, e))?;
+        let parts = candidate
+            .ancestors()
+            .take_while(|p| !p.as_os_str().is_empty() && Some(*p) != stop);
+        for part in parts {
+            let meta = match fs::symlink_metadata(part) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => {
-                    return Err(e).with_context(|| format!("cannot inspect {}", shown(&path)))
-                }
+                Err(e) => return Err(ResolveError::Io(raw.into(), e.kind())),
             };
-            let valid = if directory || part != requested {
+            let valid = if directory || part != candidate {
                 meta.is_dir()
             } else {
                 meta.is_file()
             };
-            ensure!(
-                !is_link_metadata(&meta) && valid,
-                "refusing linked or invalid output {}",
-                shown(&path)
-            );
+            if !valid {
+                return Err(ResolveError::InvalidInput(raw.into()));
+            }
         }
         Ok(resolved)
     }
 
     /// Without `--root` the path is used as given. With `--root`, relative paths start at the
-    /// root and the resolved path (symlinks followed) must stay inside it.
-    pub fn resolve(&self, raw: &str) -> Result<PathBuf, OutsideRoot> {
+    /// root and the resolved path (in-root links followed) must stay inside it. Each existing
+    /// component is placed before the next is looked at, so nothing behind a link out of the
+    /// root is ever inspected.
+    pub fn resolve(&self, raw: &str) -> Result<PathBuf, ResolveError> {
+        let Some(root) = self.root() else {
+            return Ok(PathBuf::from(raw));
+        };
+        let joined = root.join(raw);
+        for part in joined.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            match fs::canonicalize(part) {
+                Ok(real) if real.starts_with(root) || root.starts_with(&real) => {}
+                Ok(_) => return Err(ResolveError::OutsideRoot(raw.into())),
+                Err(_) => break,
+            }
+        }
         self.inner
             .resolve(Path::new(raw), false)
-            .map_err(|_| OutsideRoot(raw.to_string()))
+            .map_err(|e| scope_error(raw, e))
+    }
+}
+
+fn scope_error(raw: &str, err: path_scope::ScopeError) -> ResolveError {
+    use path_scope::ScopeError as E;
+    match err {
+        E::LinkedPath(_) => ResolveError::Linked(raw.into()),
+        E::Io { source, .. } => ResolveError::Io(raw.into(), source.kind()),
+        E::OutsideRoot | E::ParentTraversal | E::NotADirectory(_) => {
+            ResolveError::OutsideRoot(raw.into())
+        }
     }
 }
 
