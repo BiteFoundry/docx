@@ -3611,6 +3611,9 @@ impl PathScope {
             let meta = match fs::symlink_metadata(part) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::NotADirectory => {
+                    return Err(ResolveError::InvalidInput(raw.into()));
+                }
                 Err(e) => return Err(ResolveError::Io(raw.into(), e.kind())),
             };
             let valid = if directory || part != candidate {
@@ -3651,6 +3654,9 @@ fn scope_error(raw: &str, err: path_scope::ScopeError) -> ResolveError {
     use path_scope::ScopeError as E;
     match err {
         E::LinkedPath(_) => ResolveError::Linked(raw.into()),
+        E::Io { source, .. } if source.kind() == ErrorKind::NotADirectory => {
+            ResolveError::InvalidInput(raw.into())
+        }
         E::Io { source, .. } => ResolveError::Io(raw.into(), source.kind()),
         E::OutsideRoot | E::ParentTraversal | E::NotADirectory(_) => {
             ResolveError::OutsideRoot(raw.into())
@@ -3766,4 +3772,21 @@ pub fn save_unsigned(doc: &DocxDocument, path: &Path) -> Result<String> {
         markup: MarkupView::NoMarkup,
     }
     .write(doc, Some(path), &PathScope::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_error_maps_not_a_directory_to_invalid_input() {
+        let err = path_scope::ScopeError::Io {
+            path: PathBuf::from("/tmp/secret/real.docx/x"),
+            source: std::io::Error::from(ErrorKind::NotADirectory),
+        };
+        assert!(matches!(
+            scope_error("real.docx/x", err),
+            ResolveError::InvalidInput(ref raw) if raw == "real.docx/x"
+        ));
+    }
 }
