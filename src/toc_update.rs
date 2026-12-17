@@ -9,14 +9,14 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use bitefoundry_docx::{
-    BodyBlock, DocEdit, DocxDocument, EditOptions, HeadingItem, OpcConfig, TocEntryInput, TocInfo,
+    BodyBlock, DocEdit, DocxDocument, EditOptions, HeadingItem, TocEntryInput, TocInfo,
 };
 use cosmic_text::FontSystem;
 use serde::Serialize;
 
 use crate::{
     canvas::{
-        layout::{CanvasDoc, MarkupView},
+        layout::{shared_font_system, CanvasDoc, MarkupView},
         paginate::{paginate, PageSliceKind},
         table::strip_deleted_table_rows,
     },
@@ -164,7 +164,7 @@ pub fn converge_toc_bytes(
         .collect();
 
     let mut labels = vec!["1".to_string(); headings.len()];
-    let mut fonts = FontSystem::new();
+    let mut fonts = shared_font_system();
     for iteration in 1..=MAX_PASSES {
         let entries: Vec<TocEntryInput> = headings
             .iter()
@@ -178,8 +178,7 @@ pub fn converge_toc_bytes(
                 heading_path: Some(h.path.clone()),
             })
             .collect();
-        let (bytes, count) = doc.update_toc_bytes(&entries, opts)?;
-        let candidate = DocxDocument::from_bytes(bytes.clone(), OpcConfig::default())?;
+        let (candidate, count) = doc.update_toc_in_memory(&entries, opts)?;
         let (next, kept) = page_labels(&candidate, &toc, fonts)?;
         fonts = kept;
         if next.len() != labels.len() {
@@ -190,7 +189,7 @@ pub fn converge_toc_bytes(
             );
         }
         if next == labels {
-            return Ok((bytes, count, iteration));
+            return Ok((candidate.to_zip_bytes()?, count, iteration));
         }
         labels = next;
     }
@@ -229,8 +228,7 @@ pub fn insert_toc(
         max_level,
         use_hyperlinks,
     };
-    let (bytes, outcome) = ops::open(src)?.apply_edits_bytes(&[edit], opts)?;
-    let inserted = DocxDocument::from_bytes(bytes, OpcConfig::default())?;
+    let (inserted, outcome) = ops::open(src)?.apply_edits_in_memory(&[edit], opts)?;
     let (bytes, entries, iterations) = converge_toc_bytes(&inserted, opts)?;
     ops::write_replacing(dst, &bytes)?;
     Ok(TocInsertResult {

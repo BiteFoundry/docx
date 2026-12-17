@@ -2,7 +2,7 @@
 //! diff that turns the edited document into save operations.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
@@ -46,6 +46,13 @@ const DEFAULT_FAMILIES: [&str; 7] = [
     "Noto Sans CJK KR",
     "DejaVu Sans",
 ];
+
+/// A font system over the fonts of the host, which are found and read once per process.
+pub fn shared_font_system() -> FontSystem {
+    static SYSTEM: OnceLock<(String, fontdb::Database)> = OnceLock::new();
+    let (locale, db) = SYSTEM.get_or_init(|| FontSystem::new().into_locale_and_db());
+    FontSystem::new_with_locale_and_db(locale.clone(), db.clone())
+}
 
 /// The font families of a host by lowercase name, each as its font file spells it: the font
 /// database and the shaper match a family name letter for letter.

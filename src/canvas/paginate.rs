@@ -11,7 +11,7 @@ use bitefoundry_docx::{
     HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, InlineSegment, LineNumberRestart,
     NoteKind, PageBorderDisplay, PageBorderOffset, PageBorderZOrder, PageFieldKind,
     PageVerticalAlign, ParagraphAlign, ParagraphData, SectionBreakType, SectionSetup,
-    StyledRunInput, TableData, VertAlign, WrapSide,
+    StyledRunInput, TableData, VertAlign, WatermarkSpec, WrapSide,
 };
 use cosmic_text::{Buffer, Edit, FontSystem};
 
@@ -267,7 +267,7 @@ pub struct PaginatedTable {
 }
 
 impl PaginatedTable {
-    fn visit_band(
+    pub(crate) fn visit_band(
         &self,
         src: &TableBlock,
         (x, y): (i32, i32),
@@ -421,6 +421,8 @@ pub struct PageSheet {
     pub sheet_y_px: i32,
     pub header: Option<PageHeaderFooter>,
     pub footer: Option<PageHeaderFooter>,
+    /// The text watermark of the header the page shows, drawn behind its content.
+    pub watermark: Option<WatermarkSpec>,
     pub slices: Vec<PageSlice>,
     /// The page's footnotes, then the endnotes that follow the body on it.
     pub footnotes: Vec<PageFootnote>,
@@ -2518,21 +2520,26 @@ fn uses_totals(story: &HeaderFooterRef) -> bool {
     shown(&story.blocks)
 }
 
-/// The header and the footer of a sheet of section `at` with page number `num`, which is the
-/// `first` of its section or not, and the content box they leave the body. A top or bottom
-/// margin of zero or more grows to clear its story; one written below zero stays as written.
-/// `totals` are the page counts of the document and of the section.
+/// The header and the footer of a sheet, the watermark of that header and the content box they
+/// leave the body.
+type SheetStories = (
+    Option<PageHeaderFooter>,
+    Option<PageHeaderFooter>,
+    Option<WatermarkSpec>,
+    (i32, i32, i32, f64),
+);
+
+/// The [`SheetStories`] of a sheet of section `at` with page number `num`, which is the `first`
+/// of its section or not. A top or bottom margin of zero or more grows to clear its story; one
+/// written below zero stays as written. `totals` are the page counts of the document and of the
+/// section.
 fn sheet_stories(
     fonts: &mut FontSystem,
     (docx, secs): (&DocxDocument, &[SectionSetup]),
     images: &mut ImageCache,
     (at, first, num): (usize, bool, u32),
     totals: (usize, u32),
-) -> (
-    Option<PageHeaderFooter>,
-    Option<PageHeaderFooter>,
-    (i32, i32, i32, f64),
-) {
+) -> SheetStories {
     let (sec, g) = (&secs[at], Geom::of(&secs[at]));
     let m = &sec.margins;
     let (slot, header, footer) =
@@ -2546,6 +2553,7 @@ fn sheet_stories(
         let media = (docx, &mut *images);
         found.map(|found| story_blocks(fonts, found, sec, g.content_w, &field, media))
     };
+    let watermark = header.and_then(|h| h.watermark.clone());
     let (header, footer) = (shape(header), shape(footer));
     let (head_h, foot_h) = (
         header.as_deref().map(story_blocks_height),
@@ -2576,6 +2584,7 @@ fn sheet_stories(
     (
         placed(HeaderFooterKind::Header, header, head_y),
         placed(HeaderFooterKind::Footer, footer, foot_y),
+        watermark,
         (
             g.left,
             top,
@@ -3212,7 +3221,7 @@ impl Flow<'_> {
                 self.out.pages.iter().filter(in_sec).count() as u32 + 1,
             ),
         };
-        let (header, footer, (x, y, w, h)) = sheet_stories(
+        let (header, footer, watermark, (x, y, w, h)) = sheet_stories(
             self.fonts,
             (self.docx, self.secs),
             self.images,
@@ -3251,6 +3260,7 @@ impl Flow<'_> {
             sheet_y_px,
             header,
             footer,
+            watermark,
             slices: Vec::new(),
             footnotes: Vec::new(),
             footnote_rule_y_px: None,
@@ -3982,7 +3992,7 @@ impl Flow<'_> {
                 continue;
             }
             let sheet = (at, first, num);
-            let (header, footer, (x, y, w, h)) =
+            let (header, footer, _, (x, y, w, h)) =
                 sheet_stories(fonts, (docx, secs), images, sheet, (total, counts[at]));
             stale |= (x, y, w, q(h)) != page.content_rect_px;
             (page.header, page.footer) = (header, footer);
@@ -4390,7 +4400,7 @@ mod w1b {
                 .all(|&(x, w)| x <= geom.left + geom.content_w && w > 0));
         }
         let doc = DocxDocument::create_blank().unwrap();
-        let (_, _, (_, top, _, h)) = sheet_stories(
+        let (_, _, _, (_, top, _, h)) = sheet_stories(
             &mut FontSystem::new(),
             (&doc, &[sec]),
             &mut ImageCache::new(),

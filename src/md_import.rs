@@ -1,5 +1,6 @@
-//! UTF-8 Markdown text (CommonMark with GFM tables, footnotes and strikethrough) as the
-//! [`MarkdownDoc`] tree the engine builds a `.docx` from.
+//! UTF-8 Markdown text (CommonMark with GFM tables, footnotes, strikethrough and task lists,
+//! `$` math, `^superscript^` and `~subscript~`) as the [`MarkdownDoc`] tree the engine builds a
+//! `.docx` from.
 
 use std::iter::Peekable;
 
@@ -10,21 +11,40 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 /// neither this reader nor the engine's builder recurses without bound on `>>>>...` input.
 const MAX_DEPTH: usize = 64;
 
+/// Reads the picture of an image link, as its bytes and extension.
+type ImageReader<'a> = &'a dyn Fn(&str) -> Option<(Vec<u8>, String)>;
+
 struct Reader<'a> {
     events: Peekable<Parser<'a>>,
     footnotes: Vec<MdFootnote>,
     depth: usize,
+    image: ImageReader<'a>,
+    /// The task list marker of the list item being read.
+    task: Option<bool>,
 }
 
 /// Reads Markdown into the engine's tree. Every input gives a document: what Markdown does not
 /// recognise is text, raw HTML is kept as text and an image becomes a link to its file.
 pub fn parse_markdown(input: &str) -> MarkdownDoc {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH;
+    parse_markdown_with(input, &|_| None)
+}
+
+/// [`parse_markdown`] where an image `image` reads is a picture; one it cannot read stays a
+/// link to its file.
+pub fn parse_markdown_with(input: &str, image: ImageReader<'_>) -> MarkdownDoc {
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_SUPERSCRIPT
+        | Options::ENABLE_SUBSCRIPT;
     let mut reader = Reader {
         events: Parser::new_ext(input, options).peekable(),
         footnotes: Vec::new(),
         depth: 0,
+        image,
+        task: None,
     };
     let blocks = reader.blocks();
     MarkdownDoc {
@@ -44,6 +64,23 @@ fn is_inline(tag: &Tag) -> bool {
             | Tag::Link { .. }
             | Tag::Image { .. }
     )
+}
+
+/// The text of `inlines` without their formatting, as an image's alternative text.
+fn plain_text(inlines: &[MdInline], out: &mut String) {
+    for inline in inlines {
+        match inline {
+            MdInline::Text(text) | MdInline::Code(text) => out.push_str(text),
+            MdInline::Bold(children)
+            | MdInline::Italic(children)
+            | MdInline::Strike(children)
+            | MdInline::Superscript(children)
+            | MdInline::Subscript(children)
+            | MdInline::Link { children, .. } => plain_text(children, out),
+            MdInline::SoftBreak | MdInline::HardBreak => out.push(' '),
+            _ => {}
+        }
+    }
 }
 
 /// Adds text to the run of text before it, so one run of words is one `Text`.
@@ -119,13 +156,18 @@ impl Reader<'_> {
                 Some(_) => {}
             }
             match self.events.next() {
-                Some(
-                    Event::Text(text)
-                    | Event::Html(text)
-                    | Event::InlineHtml(text)
-                    | Event::InlineMath(text)
-                    | Event::DisplayMath(text),
-                ) => push_text(&mut out, &text),
+                Some(Event::Text(text) | Event::Html(text) | Event::InlineHtml(text)) => {
+                    push_text(&mut out, &text);
+                }
+                Some(Event::InlineMath(latex)) => out.push(MdInline::Math {
+                    latex: latex.to_string(),
+                    display: false,
+                }),
+                Some(Event::DisplayMath(latex)) => out.push(MdInline::Math {
+                    latex: latex.to_string(),
+                    display: true,
+                }),
+                Some(Event::TaskListMarker(checked)) => self.task = Some(checked),
                 Some(Event::Code(code)) => out.push(MdInline::Code(code.to_string())),
                 Some(Event::SoftBreak) => out.push(MdInline::SoftBreak),
                 Some(Event::HardBreak) => out.push(MdInline::HardBreak),
@@ -135,11 +177,23 @@ impl Reader<'_> {
                 Some(Event::Start(_)) if self.depth >= MAX_DEPTH => flattened += 1,
                 Some(Event::Start(tag)) => {
                     let children = self.closed_inlines();
+                    let picture = match &tag {
+                        Tag::Image { dest_url, .. } => (self.image)(dest_url),
+                        _ => None,
+                    };
+                    if let Some((data, ext)) = picture {
+                        let mut alt = String::new();
+                        plain_text(&children, &mut alt);
+                        out.push(MdInline::Image { alt, data, ext });
+                        continue;
+                    }
                     match tag {
                         Tag::Strong => out.push(MdInline::Bold(children)),
                         Tag::Emphasis => out.push(MdInline::Italic(children)),
                         Tag::Strikethrough => out.push(MdInline::Strike(children)),
-                        // the tree has no image: its alternative text links to the picture
+                        Tag::Superscript => out.push(MdInline::Superscript(children)),
+                        Tag::Subscript => out.push(MdInline::Subscript(children)),
+                        // an image not read: its alternative text links to the picture
                         Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }
                             if !dest_url.is_empty() =>
                         {
@@ -188,9 +242,11 @@ impl Reader<'_> {
         let mut items = Vec::new();
         while matches!(self.events.peek(), Some(Event::Start(Tag::Item))) {
             self.events.next();
-            items.push(MdListItem {
-                blocks: self.blocks(),
-            });
+            // the item's marker is read among its first inlines; an item inside keeps its own
+            let outer = self.task.take();
+            let blocks = self.blocks();
+            let checked = std::mem::replace(&mut self.task, outer);
+            items.push(MdListItem { blocks, checked });
         }
         self.events.next();
         MdBlock::List {

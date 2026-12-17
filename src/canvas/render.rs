@@ -140,7 +140,7 @@ pub struct CanvasLook {
 /// What the print view paints that is neither body text nor look.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PageMarks<'a> {
-    /// Text watermark behind every page.
+    /// Text watermark behind every page in place of the one each page has.
     pub watermark: Option<&'a WatermarkSpec>,
     /// A content control has the keyboard: its paragraph gets a bar in place of the caret.
     pub control: bool,
@@ -451,11 +451,14 @@ fn cell_borders(
 ) -> Vec<(Rect, [u8; 4])> {
     type Edge = fn(&CellBorders) -> &Option<BorderSpec>;
     let cell = &t.rows[f.physical_row].cells[f.physical_col];
+    // Each side its own: the cell's, else its style's, else the table's.
     let stroke = |own: Edge, inside: Edge, outer: bool| {
-        let styled = cell.resolved_style.as_ref();
-        let of_cell = cell.borders.as_ref();
-        let of_cell = of_cell.or_else(|| styled.and_then(|s| s.borders.as_ref()));
-        let of_cell = of_cell.and_then(|b| own(b).as_ref());
+        let styled = cell
+            .resolved_style
+            .as_ref()
+            .and_then(|s| s.borders.as_ref());
+        let of_cell = cell.borders.as_ref().and_then(|b| own(b).as_ref());
+        let of_cell = of_cell.or_else(|| styled.and_then(|b| own(b).as_ref()));
         let of_table = t.borders.as_ref();
         let of_table = of_table.and_then(|b| if outer { own(b) } else { inside(b) }.as_ref());
         border_stroke(of_cell.or(of_table), plain)
@@ -1835,7 +1838,8 @@ fn paint_pages(
         if page.borders_behind {
             painter.boxed(&page.borders, (left, top));
         }
-        if let Some(mark) = marks.watermark.filter(|m| !m.text.trim().is_empty()) {
+        let mark = marks.watermark.or(page.watermark.as_ref());
+        if let Some(mark) = mark.filter(|m| !m.text.trim().is_empty()) {
             painter.watermark(mark, (left, top, pw, ph));
         }
         painter.floats(page, (left, top), true);
@@ -1991,8 +1995,8 @@ fn paint_cursor(
 }
 
 /// Page `page_index` of `layout` alone, as it prints: `(width, height, RGBA)` at 96 dpi on
-/// light paper, without desk, caret or formatting marks. The print view paints it, looking at
-/// exactly that sheet.
+/// light paper, without desk, caret or formatting marks, with `watermark` in place of the page's
+/// own when given. The print view paints it, looking at exactly that sheet.
 pub fn paint_page_rgba(
     layout: &PageLayout,
     page_index: usize,

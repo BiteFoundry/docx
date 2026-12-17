@@ -6,10 +6,10 @@ use std::{collections::BTreeSet, path::Path};
 use anyhow::{bail, ensure, Result};
 use bitefoundry_docx::DocxDocument;
 use bitefoundry_media::encode_png_rgba_fast;
-use cosmic_text::{FontSystem, SwashCache};
+use cosmic_text::SwashCache;
 use serde::Serialize;
 
-use crate::canvas::layout::{CanvasBlock, CanvasDoc, MarkupView};
+use crate::canvas::layout::{shared_font_system, CanvasBlock, CanvasDoc, MarkupView};
 use crate::canvas::paginate::paginate;
 use crate::canvas::render::paint_page_rgba;
 
@@ -72,7 +72,7 @@ pub fn render_pages(
     pages: Option<&str>,
     markup: MarkupView,
 ) -> Result<RenderPagesOutcome> {
-    let (mut doc, _) = CanvasDoc::try_from_docx(FontSystem::new(), docx, 600.0)?;
+    let (mut doc, _) = CanvasDoc::try_from_docx(shared_font_system(), docx, 600.0)?;
     doc.markup = markup;
     for block in &mut doc.blocks {
         match block {
@@ -96,8 +96,9 @@ pub fn render_pages(
                     .is_some_and(|n| n <= 128 * 1024 * 1024),
             "invalid PNG page {page} size {w}x{h} (128 MiB limit)"
         );
+        let mark = sheet.watermark.as_ref();
         let (width_px, height_px, rgba) =
-            paint_page_rgba(&layout, page - 1, &mut doc, &mut swash, docx.watermark());
+            paint_page_rgba(&layout, page - 1, &mut doc, &mut swash, mark);
         let png = encode_png_rgba_fast(&rgba, width_px, height_px)?;
         let path = out_dir.join(format!("page-{page:03}.png"));
         crate::ops::write_replacing(&path, &png)?;
@@ -119,7 +120,7 @@ pub fn render_pages(
 #[test]
 fn nested_table_comments_leave_no_print_badges() {
     let doc = DocxDocument::create_blank().unwrap();
-    let (mut canvas, _) = CanvasDoc::from_docx(FontSystem::new(), &doc, 600.);
+    let (mut canvas, _) = CanvasDoc::from_docx(shared_font_system(), &doc, 600.);
     canvas.insert_table(0, 1, 1);
     canvas.insert_table(0, 1, 1);
     let CanvasBlock::Table(mut inner) = canvas.blocks.remove(0) else {

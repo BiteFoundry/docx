@@ -1,6 +1,7 @@
 //! Read and write tools shared by the stdio and HTTP MCP transports.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use bitefoundry_docx::MarkdownRevisionView;
@@ -12,26 +13,64 @@ use serde_json::{json, Value};
 
 use crate::merge_cli::MergeParams;
 use crate::ops::{
-    self, BatchParams, ColumnsParams, CommentEditParams, DeleteBlockParams, EquationEditParams,
-    InsertImageParams, InsertParagraphParams, PageSetupParams, PathScope, ResizeImageParams,
-    ReviewRevisionsParams, SanitizeParams, SdtInsertParams, SdtSetParams, SetParagraphParams,
-    TableEditParams, TextboxSetParams, TocInsertParams, WatermarkParams,
+    self, BatchParams, ColumnsParams, CommentEditParams, DeleteBlockParams, DeleteImageParams,
+    EquationEditParams, InsertImageParams, InsertParagraphParams, PageSetupParams, PathScope,
+    ResizeImageParams, ReviewRevisionsParams, SanitizeParams, SdtInsertParams, SdtSetParams,
+    SetParagraphParams, TableEditParams, TextboxSetParams, TocInsertParams, WatermarkParams,
 };
 
 pub const SERVER_NAME: &str = "docx";
 
+/// Cheap to clone: each tool call runs on the blocking pool with its own handle.
+#[derive(Clone)]
 pub struct DocxMcp {
     scope: PathScope,
-    tools: Vec<McpToolDef>,
+    tools: Arc<[McpToolDef]>,
 }
 
+/// Tools that can remove content or protection; clients are told so, without a confirm step.
+const DESTRUCTIVE: [&str; 13] = [
+    "docx_delete_block",
+    "docx_chart_delete",
+    "docx_sanitize",
+    "docx_revisions_review",
+    "docx_batch",
+    "docx_table_edit",
+    "docx_notes_edit",
+    "docx_comments_edit",
+    "docx_bookmark_edit",
+    "docx_protection_set",
+    "docx_header_footer",
+    "docx_image_insert",
+    "docx_sdt_set",
+];
+
 fn schema(properties: Value, required: &[&str]) -> Value {
-    json!({
+    let mut schema = json!({
         "type": "object",
         "properties": properties,
-        "required": required,
         "additionalProperties": false
-    })
+    });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    schema
+}
+
+/// Removes `description` and `default` from a schema and the schemas inside it.
+fn strip_descriptions(schema: &mut Value) {
+    let Value::Object(map) = schema else { return };
+    map.remove("description");
+    map.remove("default");
+    for (key, value) in map.iter_mut() {
+        match value {
+            Value::Object(props) if key == "properties" => {
+                props.values_mut().for_each(strip_descriptions);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip_descriptions),
+            _ => strip_descriptions(value),
+        }
+    }
 }
 
 /// `first` with the properties of `second` added.
@@ -79,6 +118,10 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         props[format!("clear_{name}")] = boolean.clone();
     }
     let series = schema(json!({"name":string,"values":strings}), &["values"]);
+    let run_patch = schema(
+        json!({"bold":boolean,"italic":boolean,"underline":boolean,"strikethrough":boolean,"font":string,"east_asia_font":string,"font_size_half_pt":integer,"color":string,"highlight":string}),
+        &[],
+    );
     let write = |name: &str, description: &str, fields: Value, required: &[&str]| {
         McpToolDef::write(
             name,
@@ -89,7 +132,7 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
     vec![
         write(
             "docx_style_upsert",
-            "Create or update a paragraph or character style. run_props uses run formatting without text.",
+            "Create or update a paragraph or character style. run_props replaces its run formatting (run formatting without text); run_patch changes only the properties it names. Not both.",
             json!({
                 "style_id":string,
                 "name":string,
@@ -99,7 +142,8 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
                 "is_default":boolean,
                 "quick_format":boolean,
                 "para_props":para,
-                "run_props":run
+                "run_props":run,
+                "run_patch":run_patch
             }),
             &["path","style_id"],
         ),
@@ -187,8 +231,8 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
 }
 
 /// Derive each tagged step from its tool, excluding the document and save options.
-/// Both stories and the main body accept the same wire format.
-fn ordered_steps(tools: &[McpToolDef]) -> Value {
+/// Stories (`story`) take the body's steps but those of charts, which only the body holds.
+fn ordered_steps(tools: &[McpToolDef], story: bool) -> Value {
     let mut variants = Vec::new();
     let mut fields = json!({});
     let mut names = Vec::new();
@@ -228,6 +272,9 @@ fn ordered_steps(tools: &[McpToolDef]) -> Value {
         ),
         ("delete_bookmark", "docx_bookmark_edit", &["name"]),
     ] {
+        if story && matches!(op, "update_chart" | "delete_chart") {
+            continue;
+        }
         let def = tools.iter().find(|t| t.name == tool).expect("batch tool");
         let mut props = def.input_schema["properties"].clone();
         props.as_object_mut().unwrap().retain(|key, _| {
@@ -264,6 +311,11 @@ fn ordered_steps(tools: &[McpToolDef]) -> Value {
                 _ => true,
             }
         });
+        props
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .for_each(strip_descriptions);
         for key in props.as_object().unwrap().keys() {
             fields[key] = if key == "runs" {
                 props[key].clone()
@@ -552,7 +604,8 @@ impl DocxMcp {
                             "additionalProperties": { "type": "string" },
                             "description": "Placeholder values, e.g. {\"회사명\": \"바이트파운드리\"}"
                         },
-                        "force_unprotect": force_unprotect
+                        "force_unprotect": force_unprotect,
+                        "strip_signatures": strip_signatures
                     }),
                     &["path", "output_path", "vars"],
                 ),
@@ -673,15 +726,15 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_image_insert",
-                "Insert a PNG, JPEG or GIF after a block (insert) or at at_char inside target (inline). replace and resize use the zero-based drawing_index in target. Save in place or to output_path. Fails without writing on a digitally signed document unless strip_signatures is true",
+                "Insert a PNG, JPEG, GIF, BMP or WebP after a block (insert) or at at_char inside target (inline). replace, resize and delete use the zero-based drawing_index in target. Save in place or to output_path. Fails without writing on a digitally signed document unless strip_signatures is true",
                 schema(
                     json!({
                         "path": path,
-                        "action": { "type": "string", "enum": ["insert", "resize", "inline", "replace"], "default": "insert" },
+                        "action": { "type": "string", "enum": ["insert", "resize", "inline", "replace", "delete"], "default": "insert" },
                         "at_char":integer,
                         "image_path": { "type": "string", "description": "Image file for insert, inline or replace" },
-                        "target": { "type": "string", "description": "inline / replace / resize: paragraph that holds the image, e.g. \"/body/p[2]\" (required)" },
-                        "drawing_index": { "type": "integer", "minimum": 0, "default": 0, "description": "replace / resize: 0-based image in target" },
+                        "target": { "type": "string", "description": "inline / replace / resize / delete: paragraph that holds the image, e.g. \"/body/p[2]\" (required)" },
+                        "drawing_index": { "type": "integer", "minimum": 0, "default": 0, "description": "replace / resize / delete: 0-based image in target" },
                         "height_mm": { "type": "number", "description": "resize: new height in millimetres; with only width_mm or height_mm the other keeps the aspect ratio" },
                         "after": {
                             "type": "string",
@@ -775,7 +828,8 @@ impl DocxMcp {
                     json!({
                         "path": path,
                         "output_path": { "type": "string", "description": "Where to write the PDF" },
-                        "markup": markup
+                        "markup": markup,
+                        "pages": { "type": "string", "description": "1-based pages to export such as \"1,3-5\" (default: every page)" }
                     }),
                     &["path", "output_path"],
                 ),
@@ -848,14 +902,21 @@ impl DocxMcp {
                         "remove_comments": { "type": "boolean", "default": true },
                         "accept_revisions": { "type": "boolean", "default": true },
                         "force_unprotect": { "type": "boolean", "default": false, "description": "Sanitize a protected document anyway and remove its protection from the copy" },
-                        "strip_signatures": strip_signatures
+                        "strip_signatures": strip_signatures,
+                        "remove_custom_xml": { "type": "boolean", "default": false, "description": "Custom XML data parts; content controls bound to them keep their text" },
+                        "remove_printer_settings": { "type": "boolean", "default": false },
+                        "remove_glossary": { "type": "boolean", "default": false, "description": "The glossary document: building blocks and AutoText" },
+                        "remove_active_x": { "type": "boolean", "default": false, "description": "ActiveX controls" },
+                        "remove_attached_template": { "type": "boolean", "default": false, "description": "The link to the attached template" },
+                        "remove_embedded_properties": { "type": "boolean", "default": false, "description": "Document properties inside embedded Office files" },
+                        "clear_property_field_caches": { "type": "boolean", "default": false, "description": "Empty the shown results of fields such as AUTHOR, TITLE and DOCPROPERTY" }
                     }),
                     &["path", "output_path"],
                 ),
             ),
             McpToolDef::write(
                 "docx_import_md",
-                "Create a document at output_path from Markdown (CommonMark with GFM tables, footnotes and strikethrough), given as the file markdown_path or as the text markdown: exactly one of the two. Replaces a file that is already there",
+                "Create a document at output_path from Markdown (CommonMark with GFM tables, footnotes, strikethrough and task lists, $math$, ^superscript^ and ~subscript~), given as the file markdown_path or as the text markdown: exactly one of the two. With markdown_path, PNG, JPEG, GIF, BMP and WebP images at relative paths inside its folder are embedded; other images stay links. Replaces a file that is already there",
                 schema(
                     json!({
                         "output_path": { "type": "string", "description": "Where to create the .docx" },
@@ -928,11 +989,13 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_sdt_set",
-                "Set the value of one content control and save in place, or to output_path when given: exactly one of checked (checkbox), dropdown (list item), date (date picker) and text (plain or rich text), by the kind of the control. Allowed on a document protected for forms. Fails without writing on a control locked against content changes or bound to a custom XML part",
+                "Set the value of one content control, or delete it with action delete, and save in place, or to output_path when given. set takes exactly one of checked (checkbox), dropdown (list item), date (date picker) and text (plain or rich text), by the kind of the control; a control bound to custom XML has its store updated too. Allowed on a document protected for forms. Fails without writing on a control locked against the change",
                 schema(
                     json!({
                         "path": path,
                         "selector": { "type": "string", "description": "target from docx_sdt_list such as \"/body/sdt[1]\", \"id:<w:id>\" or \"tag:<w:tag>\"" },
+                        "action": { "type": "string", "enum": ["set", "delete"], "default": "set" },
+                        "keep_content": { "type": "boolean", "default": true, "description": "delete: keep what the control holds in its place" },
                         "checked": { "type": "boolean", "description": "Check or uncheck a checkbox" },
                         "dropdown": { "type": "string", "description": "Value or display text of a list item; a combo box also takes other text" },
                         "date": { "type": "string", "description": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ" },
@@ -1093,7 +1156,7 @@ impl DocxMcp {
                     json!({
                         "path": path,
                         "ops": {"type":"array"},
-                        "track_changes": { "type": "boolean", "default": false, "description": "Track paragraph text and formatting (pPrChange / rPrChange), paragraph insertions and deletions, table delete_row and whole-table deletion (trPr/del) by author. Other table actions (delete_col, add_row, merge, style_cell, ...) apply directly" },
+                        "track_changes": { "type": "boolean", "default": false, "description": "Track paragraph text and formatting (pPrChange / rPrChange), paragraph insertions and deletions, table add_row (w:ins), delete_row and whole-table deletion (trPr/del) by author. Other table actions (delete_col, merge, style_cell, ...) apply directly" },
                         "author": author,
                         "strip_signatures": strip_signatures,
                         "force_unprotect": force_unprotect,
@@ -1161,16 +1224,26 @@ impl DocxMcp {
             ),
         ];
         tools.extend(authoring_tools(json!({"path":path,"output_path":output_path,"force_unprotect":force_unprotect,"strip_signatures":strip_signatures}),&runs));
-        let steps = ordered_steps(&tools);
+        let (body, story) = (ordered_steps(&tools, false), ordered_steps(&tools, true));
         for tool in &mut tools {
-            let key = match tool.name.as_str() {
-                "docx_batch" => "ops",
-                "docx_header_footer" | "docx_notes_edit" => "edits",
+            let (key, steps) = match tool.name.as_str() {
+                "docx_batch" => ("ops", &body),
+                "docx_header_footer" | "docx_notes_edit" => ("edits", &story),
                 _ => continue,
             };
             tool.input_schema["properties"][key] = steps.clone();
         }
-        Self { scope, tools }
+        let tools = tools.into_iter().map(|tool| {
+            if !DESTRUCTIVE.contains(&tool.name.as_str()) {
+                return tool;
+            }
+            McpToolDef::destructive(tool.name, tool.description, tool.input_schema)
+                .with_requires_confirm(false)
+        });
+        Self {
+            scope,
+            tools: tools.collect(),
+        }
     }
 
     fn path(&self, raw: &str) -> Result<PathBuf, McpError> {
@@ -1221,488 +1294,492 @@ impl McpHandler for DocxMcp {
         name: &'a str,
         raw: Value,
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
+        let (this, name) = (self.clone(), name.to_owned());
         Box::pin(async move {
-            let args = Args::new(&raw)?;
-            // Use the same keys for discovery and execution on both transports.
-            let tool = self
-                .tools
-                .iter()
-                .find(|t| t.name == name)
-                .ok_or_else(|| McpError::unknown_tool(name))?;
-            let properties = tool.input_schema["properties"]
-                .as_object()
-                .expect("tool properties");
-            args.reject_unknown(&properties.keys().map(String::as_str).collect::<Vec<_>>())?;
-            match name {
-                "docx_search" => {
-                    let query = raw["query"]
-                        .as_str()
-                        .ok_or_else(|| McpError::invalid_params("query must be a string"))?;
-                    let hits = crate::index::search_default(
-                        query,
-                        &self.scope,
-                        args.optional_str("dir")?.as_deref(),
-                        args.optional_usize("limit")?.unwrap_or(20),
-                    )
-                    .map_err(op_error)?;
-                    ToolCallOutput::json_structured(&json!({"hits":hits}))
+            tokio::task::spawn_blocking(move || this.call(&name, raw))
+                .await
+                .map_err(|e| McpError::internal(e.to_string()))?
+        })
+    }
+}
+
+impl DocxMcp {
+    /// One tool call, run to its end on the calling thread.
+    fn call(&self, name: &str, raw: Value) -> Result<ToolCallOutput, McpError> {
+        let args = Args::new(&raw)?;
+        // Use the same keys for discovery and execution on both transports.
+        let tool = self
+            .tools
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| McpError::unknown_tool(name))?;
+        let properties = tool.input_schema["properties"]
+            .as_object()
+            .expect("tool properties");
+        args.reject_unknown(&properties.keys().map(String::as_str).collect::<Vec<_>>())?;
+        match name {
+            "docx_search" => {
+                let query = raw["query"]
+                    .as_str()
+                    .ok_or_else(|| McpError::invalid_params("query must be a string"))?;
+                let hits = crate::index::search_default(
+                    query,
+                    &self.scope,
+                    args.optional_str("dir")?.as_deref(),
+                    args.optional_usize("limit")?.unwrap_or(20),
+                )
+                .map_err(op_error)?;
+                ToolCallOutput::json_structured(&json!({"hits":hits}))
+            }
+            "docx_bookmarks_list" | "docx_page_setup_get" => {
+                let path = self.path(&args.required_str("path")?)?;
+                if name == "docx_bookmarks_list" {
+                    let bookmarks = ops::bookmarks(&path).map_err(op_error)?;
+                    ToolCallOutput::json_structured(&json!({"bookmarks":bookmarks}))
+                } else {
+                    ToolCallOutput::json_structured(&ops::page_setup_get(&path).map_err(op_error)?)
                 }
-                "docx_bookmarks_list" | "docx_page_setup_get" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    if name == "docx_bookmarks_list" {
-                        let bookmarks = ops::bookmarks(&path).map_err(op_error)?;
-                        ToolCallOutput::json_structured(&json!({"bookmarks":bookmarks}))
-                    } else {
+            }
+            "docx_style_upsert"
+            | "docx_doc_defaults"
+            | "docx_properties_set"
+            | "docx_track_revisions_set"
+            | "docx_protection_set"
+            | "docx_bookmark_edit"
+            | "docx_field_insert"
+            | "docx_fields_update"
+            | "docx_chart_update"
+            | "docx_chart_delete" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let out = output.as_deref();
+                match name {
+                    "docx_style_upsert" => ToolCallOutput::json_structured(
+                        &ops::style_upsert(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                    ),
+                    "docx_doc_defaults" => ToolCallOutput::json_structured(
+                        &ops::doc_defaults(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                    ),
+                    "docx_properties_set" => ToolCallOutput::json_structured(
+                        &ops::properties_set(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                    ),
+                    "docx_track_revisions_set" => ToolCallOutput::json_structured(
+                        &ops::track_revisions_set(&path, out, edit_params(&raw)?)
+                            .map_err(op_error)?,
+                    ),
+                    "docx_protection_set" => ToolCallOutput::json_structured(
+                        &ops::protection_set(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                    ),
+                    "docx_bookmark_edit" => ToolCallOutput::json_structured(
+                        &ops::bookmark_edit(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                    ),
+                    "docx_field_insert" => ToolCallOutput::json_structured(
+                        &ops::field_insert(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                    ),
+                    "docx_fields_update" => ToolCallOutput::json_structured(
+                        &ops::fields_update(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                    ),
+                    "docx_chart_update" => ToolCallOutput::json_structured(
+                        &ops::chart_update(&path, out, edit_params(&raw)?, &self.scope)
+                            .map_err(op_error)?,
+                    ),
+                    "docx_chart_delete" => ToolCallOutput::json_structured(
+                        &ops::chart_delete(&path, out, edit_params(&raw)?).map_err(op_error)?,
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+            "docx_outline"
+            | "docx_stats"
+            | "docx_revisions_list"
+            | "docx_comments_list"
+            | "docx_notes_list"
+            | "docx_styles_list" => {
+                let path = self.path(&args.required_str("path")?)?;
+                match name {
+                    "docx_outline"
+                        if args.optional_bool("include_properties")?.unwrap_or(false) =>
+                    {
+                        let outline = ops::outline(&path).map_err(op_error)?;
+                        let props = ops::properties(&path).map_err(op_error)?;
+                        ToolCallOutput::json_structured(&merged(json!(outline), props))
+                    }
+                    "docx_outline" => {
+                        ToolCallOutput::json_structured(&ops::outline(&path).map_err(op_error)?)
+                    }
+                    "docx_stats" => {
+                        ToolCallOutput::json_structured(&ops::stats(&path).map_err(op_error)?)
+                    }
+                    "docx_revisions_list" => {
+                        let revisions = ops::revisions(&path).map_err(op_error)?;
+                        ToolCallOutput::json_structured(&json!({ "revisions": revisions }))
+                    }
+                    "docx_notes_list" => {
+                        let notes = ops::notes_list(&path).map_err(op_error)?;
+                        ToolCallOutput::json_structured(&json!({ "notes": notes }))
+                    }
+                    "docx_styles_list" if args.optional_bool("detail")?.unwrap_or(false) => {
                         ToolCallOutput::json_structured(
-                            &ops::page_setup_get(&path).map_err(op_error)?,
+                            &ops::styles_detail(&path).map_err(op_error)?,
                         )
                     }
-                }
-                "docx_style_upsert"
-                | "docx_doc_defaults"
-                | "docx_properties_set"
-                | "docx_track_revisions_set"
-                | "docx_protection_set"
-                | "docx_bookmark_edit"
-                | "docx_field_insert"
-                | "docx_fields_update"
-                | "docx_chart_update"
-                | "docx_chart_delete" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let out = output.as_deref();
-                    match name {
-                        "docx_style_upsert" => ToolCallOutput::json_structured(
-                            &ops::style_upsert(&path, out, edit_params(&raw)?).map_err(op_error)?,
-                        ),
-                        "docx_doc_defaults" => ToolCallOutput::json_structured(
-                            &ops::doc_defaults(&path, out, edit_params(&raw)?).map_err(op_error)?,
-                        ),
-                        "docx_properties_set" => ToolCallOutput::json_structured(
-                            &ops::properties_set(&path, out, edit_params(&raw)?)
-                                .map_err(op_error)?,
-                        ),
-                        "docx_track_revisions_set" => ToolCallOutput::json_structured(
-                            &ops::track_revisions_set(&path, out, edit_params(&raw)?)
-                                .map_err(op_error)?,
-                        ),
-                        "docx_protection_set" => ToolCallOutput::json_structured(
-                            &ops::protection_set(&path, out, edit_params(&raw)?)
-                                .map_err(op_error)?,
-                        ),
-                        "docx_bookmark_edit" => ToolCallOutput::json_structured(
-                            &ops::bookmark_edit(&path, out, edit_params(&raw)?)
-                                .map_err(op_error)?,
-                        ),
-                        "docx_field_insert" => ToolCallOutput::json_structured(
-                            &ops::field_insert(&path, out, edit_params(&raw)?).map_err(op_error)?,
-                        ),
-                        "docx_fields_update" => ToolCallOutput::json_structured(
-                            &ops::fields_update(&path, out, edit_params(&raw)?)
-                                .map_err(op_error)?,
-                        ),
-                        "docx_chart_update" => ToolCallOutput::json_structured(
-                            &ops::chart_update(&path, out, edit_params(&raw)?, &self.scope)
-                                .map_err(op_error)?,
-                        ),
-                        "docx_chart_delete" => ToolCallOutput::json_structured(
-                            &ops::chart_delete(&path, out, edit_params(&raw)?).map_err(op_error)?,
-                        ),
-                        _ => unreachable!(),
+                    "docx_styles_list" => {
+                        let styles = ops::styles_list(&path).map_err(op_error)?;
+                        ToolCallOutput::json_structured(&json!({ "styles": styles }))
+                    }
+                    _ => {
+                        let comments = ops::comments(&path).map_err(op_error)?;
+                        ToolCallOutput::json_structured(&json!({ "comments": comments }))
                     }
                 }
-                "docx_outline"
-                | "docx_stats"
-                | "docx_revisions_list"
-                | "docx_comments_list"
-                | "docx_notes_list"
-                | "docx_styles_list" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    match name {
-                        "docx_outline"
-                            if args.optional_bool("include_properties")?.unwrap_or(false) =>
-                        {
-                            let outline = ops::outline(&path).map_err(op_error)?;
-                            let props = ops::properties(&path).map_err(op_error)?;
-                            ToolCallOutput::json_structured(&merged(json!(outline), props))
-                        }
-                        "docx_outline" => {
-                            ToolCallOutput::json_structured(&ops::outline(&path).map_err(op_error)?)
-                        }
-                        "docx_stats" => {
-                            ToolCallOutput::json_structured(&ops::stats(&path).map_err(op_error)?)
-                        }
-                        "docx_revisions_list" => {
-                            let revisions = ops::revisions(&path).map_err(op_error)?;
-                            ToolCallOutput::json_structured(&json!({ "revisions": revisions }))
-                        }
-                        "docx_notes_list" => {
-                            let notes = ops::notes_list(&path).map_err(op_error)?;
-                            ToolCallOutput::json_structured(&json!({ "notes": notes }))
-                        }
-                        "docx_styles_list" if args.optional_bool("detail")?.unwrap_or(false) => {
-                            ToolCallOutput::json_structured(
-                                &ops::styles_detail(&path).map_err(op_error)?,
-                            )
-                        }
-                        "docx_styles_list" => {
-                            let styles = ops::styles_list(&path).map_err(op_error)?;
-                            ToolCallOutput::json_structured(&json!({ "styles": styles }))
-                        }
-                        _ => {
-                            let comments = ops::comments(&path).map_err(op_error)?;
-                            ToolCallOutput::json_structured(&json!({ "comments": comments }))
-                        }
-                    }
-                }
-                "docx_get" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let target = args.optional_str("target")?;
-                    let target = target.as_deref();
-                    match args.optional_str("format")?.as_deref() {
-                        None | Some("json")
-                            if args.optional_bool("include_table_format")?.unwrap_or(false) =>
-                        {
-                            ToolCallOutput::json_structured(
-                                &ops::get_with_table_format(&path, target).map_err(op_error)?,
-                            )
-                        }
-                        None | Some("json") => ToolCallOutput::json_structured(
-                            &ops::get(&path, target).map_err(op_error)?,
-                        ),
-                        Some("annotated_md") => Ok(ToolCallOutput::text(
-                            ops::get_annotated_markdown(&path, target).map_err(op_error)?,
-                        )),
-                        Some(other) => Err(McpError::invalid_params(format!(
-                            "format {other:?} is not json or annotated_md"
-                        ))),
-                    }
-                }
-                "docx_diff" => {
-                    let old = self.path(&args.required_str("old_path")?)?;
-                    let new = self.path(&args.required_str("new_path")?)?;
-                    ToolCallOutput::json_structured(&ops::diff(&old, &new).map_err(op_error)?)
-                }
-                "docx_compare" => {
-                    let old = self.path(&args.required_str("old_path")?)?;
-                    let new = self.path(&args.required_str("new_path")?)?;
-                    let output = self.write_path(&args.required_str("output_path")?)?;
-                    let author = args.optional_str("author")?;
-                    let strip = args.optional_bool("strip_signatures")?.unwrap_or(false);
-                    let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
-                    ToolCallOutput::json_structured(
-                        &ops::compare(&old, &new, &output, author, strip, force)
-                            .map_err(op_error)?,
-                    )
-                }
-                "docx_revisions_review" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let params: ReviewRevisionsParams = serde_json::from_value(raw.clone())
-                        .map_err(|e| McpError::invalid_params(e.to_string()))?;
-                    ToolCallOutput::json_structured(
-                        &ops::review_revisions(&path, output.as_deref(), params)
-                            .map_err(op_error)?,
-                    )
-                }
-                "docx_comments_edit" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let params: CommentEditParams = serde_json::from_value(raw.clone())
-                        .map_err(|e| McpError::invalid_params(e.to_string()))?;
-                    ToolCallOutput::json_structured(
-                        &ops::edit_comments(&path, output.as_deref(), params).map_err(op_error)?,
-                    )
-                }
-                "docx_fill" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.write_path(&args.required_str("output_path")?)?;
-                    let vars = args.get("vars").ok_or_else(|| {
-                        McpError::invalid_params("missing required argument: 'vars'")
-                    })?;
-                    let vars = ops::vars_from_json(vars).map_err(op_error)?;
-                    let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
-                    ToolCallOutput::json_structured(
-                        &ops::fill_with_options(&path, &output, &vars, force).map_err(op_error)?,
-                    )
-                }
-                "docx_new" => {
-                    let output = self.write_path(&args.required_str("output_path")?)?;
-                    let result = match args.optional_str("from_template")? {
-                        Some(template) => ops::create_from_template(
-                            &self.path(&template)?,
-                            &output,
-                            args.optional_bool("strip_signatures")?.unwrap_or(false),
-                            args.optional_bool("force_unprotect")?.unwrap_or(false),
-                        ),
-                        None => ops::create_new(&output),
-                    };
-                    ToolCallOutput::json_structured(&result.map_err(op_error)?)
-                }
-                "docx_set_paragraph" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let params: SetParagraphParams = edit_params(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::set_paragraph(&path, output.as_deref(), params).map_err(op_error)?,
-                    )
-                }
-                "docx_insert_paragraph" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let params: InsertParagraphParams = edit_params(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::insert_paragraph(&path, output.as_deref(), params)
-                            .map_err(op_error)?,
-                    )
-                }
-                "docx_delete_block" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let params: DeleteBlockParams = params(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::delete_block(&path, output.as_deref(), params).map_err(op_error)?,
-                    )
-                }
-                "docx_batch" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let params: BatchParams = params(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::batch_scoped(&path, output.as_deref(), params, &self.scope)
-                            .map_err(op_error)?,
-                    )
-                }
-                "docx_toc_insert" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let params: TocInsertParams = params(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::toc_insert(&path, output.as_deref(), params).map_err(op_error)?,
-                    )
-                }
-                "docx_sdt_insert" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let params: SdtInsertParams = params(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::sdt_insert(&path, output.as_deref(), params).map_err(op_error)?,
-                    )
-                }
-                "docx_table_edit" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let params: TableEditParams = edit_params(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::table_edit(&path, output.as_deref(), params).map_err(op_error)?,
-                    )
-                }
-                "docx_image_insert" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let output = output.as_deref();
-                    let result = match args.optional_str("action")?.as_deref() {
-                        Some("resize") => {
-                            ops::resize_image(&path, output, params::<ResizeImageParams>(&raw)?)
-                        }
-                        None | Some("insert" | "inline" | "replace") => {
-                            let image = self.path(&args.required_str("image_path")?)?;
-                            let params = params::<InsertImageParams>(&raw)?;
-                            ops::insert_image(&path, &image, output, params)
-                        }
-                        Some(other) => Err(anyhow::anyhow!(
-                            "action {other:?} is not insert, inline, replace or resize"
-                        )),
-                    };
-                    ToolCallOutput::json_structured(&result.map_err(op_error)?)
-                }
-                "docx_page_setup" | "docx_header_footer" | "docx_notes_edit" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let output = output.as_deref();
-                    let result = match name {
-                        "docx_page_setup" => {
-                            ops::page_setup(&path, output, params::<PageSetupParams>(&raw)?)
-                        }
-                        "docx_header_footer" => {
-                            ops::header_footer_scoped(&path, output, params(&raw)?, &self.scope)
-                        }
-                        _ => ops::notes_edit_scoped(&path, output, params(&raw)?, &self.scope),
-                    };
-                    ToolCallOutput::json_structured(&result.map_err(op_error)?)
-                }
-                "docx_export_pdf" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.write_path(&args.required_str("output_path")?)?;
-                    let markup = args.optional_str("markup")?;
-                    let markup = ops::markup_view(markup.as_deref()).map_err(op_error)?;
-                    ToolCallOutput::json_structured(
-                        &ops::export_pdf_as(&path, &output, markup).map_err(op_error)?,
-                    )
-                }
-                "docx_render_pages" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let out_dir = self
-                        .scope
-                        .resolve_write_dir(&args.required_str("out_dir")?)
-                        .map_err(op_error)?;
-                    let pages = args.optional_str("pages")?;
-                    let markup = args.optional_str("markup")?;
-                    let markup = ops::markup_view(markup.as_deref()).map_err(op_error)?;
-                    ToolCallOutput::json_structured(
-                        &ops::render_pages(&path, &out_dir, pages.as_deref(), markup)
-                            .map_err(op_error)?,
-                    )
-                }
-                "docx_sanitize" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.write_path(&args.required_str("output_path")?)?;
-                    let params = params::<SanitizeParams>(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::sanitize(&path, &output, params).map_err(op_error)?,
-                    )
-                }
-                "docx_export_md"
-                | "docx_export_md_file"
-                | "docx_export_rtf"
-                | "docx_export_rtf_file" => {
-                    let (md, to_file) = (name.contains("_md"), name.ends_with("_file"));
-
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = match to_file {
-                        true => Some(self.write_path(&args.required_str("output_path")?)?),
-                        false => None,
-                    };
-                    let output = output.as_deref();
-                    let result = match args.get("revisions") {
-                        _ if !md => ops::export_rtf(&path, output),
-                        Some(view) => ops::export_md(&path, params(view)?, output),
-                        None => ops::export_md(&path, MarkdownRevisionView::default(), output),
-                    }
-                    .map_err(op_error)?;
-                    match (to_file, md) {
-                        (true, _) => ToolCallOutput::json_structured(&result),
-                        (false, true) => ToolCallOutput::json_structured(&result.keyed("markdown")),
-                        (false, false) => ToolCallOutput::json_structured(&result.keyed("rtf")),
-                    }
-                }
-                "docx_fields_list" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    ToolCallOutput::json_structured(&ops::fields(&path).map_err(op_error)?)
-                }
-                "docx_sdt_list"
-                | "docx_watermark_get"
-                | "docx_textboxes_list"
-                | "docx_equations_list"
-                | "docx_charts_list" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    match name {
-                        "docx_textboxes_list" => ToolCallOutput::json_structured(
-                            &ops::textboxes(&path).map_err(op_error)?,
-                        ),
-                        "docx_equations_list" => ToolCallOutput::json_structured(
-                            &ops::equations(&path).map_err(op_error)?,
-                        ),
-                        "docx_charts_list" => {
-                            ToolCallOutput::json_structured(&ops::charts(&path).map_err(op_error)?)
-                        }
-                        "docx_sdt_list" => {
-                            ToolCallOutput::json_structured(&ops::sdts(&path).map_err(op_error)?)
-                        }
-                        _ => ToolCallOutput::json_structured(
-                            &ops::watermark(&path).map_err(op_error)?,
-                        ),
-                    }
-                }
-                "docx_sdt_set" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let set = params::<SdtSetParams>(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::set_sdt(&path, output.as_deref(), set).map_err(op_error)?,
-                    )
-                }
-                "docx_columns_set" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let set = params::<ColumnsParams>(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::set_columns(&path, output.as_deref(), set).map_err(op_error)?,
-                    )
-                }
-                "docx_textbox_set" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let set = params::<TextboxSetParams>(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::set_textbox(&path, output.as_deref(), set).map_err(op_error)?,
-                    )
-                }
-                "docx_equation_edit" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let set = params::<EquationEditParams>(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::edit_equation(&path, output.as_deref(), set).map_err(op_error)?,
-                    )
-                }
-                "docx_watermark_set" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let set = params::<WatermarkParams>(&raw)?;
-                    ToolCallOutput::json_structured(
-                        &ops::set_watermark(&path, output.as_deref(), set).map_err(op_error)?,
-                    )
-                }
-                "docx_merge" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let out_dir = self
-                        .scope
-                        .resolve_write_dir(&args.required_str("out_dir")?)
-                        .map_err(op_error)?;
-                    let data = match args.optional_str("data_path")? {
-                        Some(raw) => Some(self.path(&raw)?),
-                        None => None,
-                    };
-                    let merge = params::<MergeParams>(&raw)?;
-                    let records = args.get("records").filter(|v| !v.is_null());
-                    ToolCallOutput::json_structured(
-                        &ops::merge(&path, data.as_deref(), records, &out_dir, &merge)
-                            .map_err(op_error)?,
-                    )
-                }
-                "docx_toc_update" => {
-                    let path = self.path(&args.required_str("path")?)?;
-                    let output = self.output(&args)?;
-                    let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
-                    let strip = args.optional_bool("strip_signatures")?.unwrap_or(false);
-                    ToolCallOutput::json_structured(
-                        &ops::toc_update(&path, output.as_deref(), force, strip)
-                            .map_err(op_error)?,
-                    )
-                }
-                "docx_import_md" => {
-                    let output = self.write_path(&args.required_str("output_path")?)?;
-                    let source = match args.optional_str("markdown_path")? {
-                        Some(raw) => Some(self.path(&raw)?),
-                        None => None,
-                    };
-                    // as it is: `optional_str` would trim the indent of a leading code block
-                    let markdown = match args.get("markdown") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(text)) => Some(text.as_str()),
-                        Some(_) => {
-                            return Err(McpError::invalid_params("'markdown' must be a string"))
-                        }
-                    };
-                    ToolCallOutput::json_structured(
-                        &ops::import_md_from(source.as_deref(), markdown, &output)
-                            .map_err(op_error)?,
-                    )
-                }
-                other => Err(McpError::unknown_tool(other)),
             }
-        })
+            "docx_get" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let target = args.optional_str("target")?;
+                let target = target.as_deref();
+                match args.optional_str("format")?.as_deref() {
+                    None | Some("json")
+                        if args.optional_bool("include_table_format")?.unwrap_or(false) =>
+                    {
+                        ToolCallOutput::json_structured(
+                            &ops::get_with_table_format(&path, target).map_err(op_error)?,
+                        )
+                    }
+                    None | Some("json") => {
+                        ToolCallOutput::json_structured(&ops::get(&path, target).map_err(op_error)?)
+                    }
+                    Some("annotated_md") => {
+                        let md = ops::get_annotated_markdown(&path, target).map_err(op_error)?;
+                        Ok(ToolCallOutput::text(md.clone())
+                            .with_structured_content(json!({ "markdown": md })))
+                    }
+                    Some(other) => Err(McpError::invalid_params(format!(
+                        "format {other:?} is not json or annotated_md"
+                    ))),
+                }
+            }
+            "docx_diff" => {
+                let old = self.path(&args.required_str("old_path")?)?;
+                let new = self.path(&args.required_str("new_path")?)?;
+                ToolCallOutput::json_structured(&ops::diff(&old, &new).map_err(op_error)?)
+            }
+            "docx_compare" => {
+                let old = self.path(&args.required_str("old_path")?)?;
+                let new = self.path(&args.required_str("new_path")?)?;
+                let output = self.write_path(&args.required_str("output_path")?)?;
+                let author = args.optional_str("author")?;
+                let strip = args.optional_bool("strip_signatures")?.unwrap_or(false);
+                let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
+                ToolCallOutput::json_structured(
+                    &ops::compare(&old, &new, &output, author, strip, force).map_err(op_error)?,
+                )
+            }
+            "docx_revisions_review" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let params: ReviewRevisionsParams = serde_json::from_value(raw.clone())
+                    .map_err(|e| McpError::invalid_params(e.to_string()))?;
+                ToolCallOutput::json_structured(
+                    &ops::review_revisions(&path, output.as_deref(), params).map_err(op_error)?,
+                )
+            }
+            "docx_comments_edit" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let params: CommentEditParams = serde_json::from_value(raw.clone())
+                    .map_err(|e| McpError::invalid_params(e.to_string()))?;
+                ToolCallOutput::json_structured(
+                    &ops::edit_comments(&path, output.as_deref(), params).map_err(op_error)?,
+                )
+            }
+            "docx_fill" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.write_path(&args.required_str("output_path")?)?;
+                let vars = args
+                    .get("vars")
+                    .ok_or_else(|| McpError::invalid_params("missing required argument: 'vars'"))?;
+                let vars = ops::vars_from_json(vars).map_err(op_error)?;
+                let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
+                let strip = args.optional_bool("strip_signatures")?.unwrap_or(false);
+                ToolCallOutput::json_structured(
+                    &ops::fill_with_options(&path, &output, &vars, force, strip)
+                        .map_err(op_error)?,
+                )
+            }
+            "docx_new" => {
+                let output = self.write_path(&args.required_str("output_path")?)?;
+                let result = match args.optional_str("from_template")? {
+                    Some(template) => ops::create_from_template(
+                        &self.path(&template)?,
+                        &output,
+                        args.optional_bool("strip_signatures")?.unwrap_or(false),
+                        args.optional_bool("force_unprotect")?.unwrap_or(false),
+                    ),
+                    None => ops::create_new(&output),
+                };
+                ToolCallOutput::json_structured(&result.map_err(op_error)?)
+            }
+            "docx_set_paragraph" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let params: SetParagraphParams = edit_params(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::set_paragraph(&path, output.as_deref(), params).map_err(op_error)?,
+                )
+            }
+            "docx_insert_paragraph" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let params: InsertParagraphParams = edit_params(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::insert_paragraph(&path, output.as_deref(), params).map_err(op_error)?,
+                )
+            }
+            "docx_delete_block" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let params: DeleteBlockParams = params(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::delete_block(&path, output.as_deref(), params).map_err(op_error)?,
+                )
+            }
+            "docx_batch" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let params: BatchParams = params(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::batch_scoped(&path, output.as_deref(), params, &self.scope)
+                        .map_err(op_error)?,
+                )
+            }
+            "docx_toc_insert" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let params: TocInsertParams = params(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::toc_insert(&path, output.as_deref(), params).map_err(op_error)?,
+                )
+            }
+            "docx_sdt_insert" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let params: SdtInsertParams = params(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::sdt_insert(&path, output.as_deref(), params).map_err(op_error)?,
+                )
+            }
+            "docx_table_edit" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let params: TableEditParams = edit_params(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::table_edit(&path, output.as_deref(), params).map_err(op_error)?,
+                )
+            }
+            "docx_image_insert" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let output = output.as_deref();
+                let result = match args.optional_str("action")?.as_deref() {
+                    Some("resize") => {
+                        ops::resize_image(&path, output, params::<ResizeImageParams>(&raw)?)
+                    }
+                    Some("delete") => {
+                        ops::delete_image(&path, output, params::<DeleteImageParams>(&raw)?)
+                    }
+                    None | Some("insert" | "inline" | "replace") => {
+                        let image = self.path(&args.required_str("image_path")?)?;
+                        let params = params::<InsertImageParams>(&raw)?;
+                        ops::insert_image(&path, &image, output, params)
+                    }
+                    Some(other) => Err(anyhow::anyhow!(
+                        "action {other:?} is not insert, inline, replace, resize or delete"
+                    )),
+                };
+                ToolCallOutput::json_structured(&result.map_err(op_error)?)
+            }
+            "docx_page_setup" | "docx_header_footer" | "docx_notes_edit" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let output = output.as_deref();
+                let result = match name {
+                    "docx_page_setup" => {
+                        ops::page_setup(&path, output, params::<PageSetupParams>(&raw)?)
+                    }
+                    "docx_header_footer" => {
+                        ops::header_footer_scoped(&path, output, params(&raw)?, &self.scope)
+                    }
+                    _ => ops::notes_edit_scoped(&path, output, params(&raw)?, &self.scope),
+                };
+                ToolCallOutput::json_structured(&result.map_err(op_error)?)
+            }
+            "docx_export_pdf" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.write_path(&args.required_str("output_path")?)?;
+                let markup = args.optional_str("markup")?;
+                let markup = ops::markup_view(markup.as_deref()).map_err(op_error)?;
+                let pages = args.optional_str("pages")?;
+                ToolCallOutput::json_structured(
+                    &ops::export_pdf_as(&path, &output, markup, pages.as_deref())
+                        .map_err(op_error)?,
+                )
+            }
+            "docx_render_pages" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let out_dir = self
+                    .scope
+                    .resolve_write_dir(&args.required_str("out_dir")?)
+                    .map_err(op_error)?;
+                let pages = args.optional_str("pages")?;
+                let markup = args.optional_str("markup")?;
+                let markup = ops::markup_view(markup.as_deref()).map_err(op_error)?;
+                ToolCallOutput::json_structured(
+                    &ops::render_pages(&path, &out_dir, pages.as_deref(), markup)
+                        .map_err(op_error)?,
+                )
+            }
+            "docx_sanitize" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.write_path(&args.required_str("output_path")?)?;
+                let params = params::<SanitizeParams>(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::sanitize(&path, &output, params).map_err(op_error)?,
+                )
+            }
+            "docx_export_md"
+            | "docx_export_md_file"
+            | "docx_export_rtf"
+            | "docx_export_rtf_file" => {
+                let (md, to_file) = (name.contains("_md"), name.ends_with("_file"));
+
+                let path = self.path(&args.required_str("path")?)?;
+                let output = match to_file {
+                    true => Some(self.write_path(&args.required_str("output_path")?)?),
+                    false => None,
+                };
+                let output = output.as_deref();
+                let result = match args.get("revisions") {
+                    _ if !md => ops::export_rtf(&path, output),
+                    Some(view) => ops::export_md(&path, params(view)?, output),
+                    None => ops::export_md(&path, MarkdownRevisionView::default(), output),
+                }
+                .map_err(op_error)?;
+                match (to_file, md) {
+                    (true, _) => ToolCallOutput::json_structured(&result),
+                    (false, true) => ToolCallOutput::json_structured(&result.keyed("markdown")),
+                    (false, false) => ToolCallOutput::json_structured(&result.keyed("rtf")),
+                }
+            }
+            "docx_fields_list" => {
+                let path = self.path(&args.required_str("path")?)?;
+                ToolCallOutput::json_structured(&ops::fields(&path).map_err(op_error)?)
+            }
+            "docx_sdt_list"
+            | "docx_watermark_get"
+            | "docx_textboxes_list"
+            | "docx_equations_list"
+            | "docx_charts_list" => {
+                let path = self.path(&args.required_str("path")?)?;
+                match name {
+                    "docx_textboxes_list" => {
+                        ToolCallOutput::json_structured(&ops::textboxes(&path).map_err(op_error)?)
+                    }
+                    "docx_equations_list" => {
+                        ToolCallOutput::json_structured(&ops::equations(&path).map_err(op_error)?)
+                    }
+                    "docx_charts_list" => {
+                        ToolCallOutput::json_structured(&ops::charts(&path).map_err(op_error)?)
+                    }
+                    "docx_sdt_list" => {
+                        ToolCallOutput::json_structured(&ops::sdts(&path).map_err(op_error)?)
+                    }
+                    _ => ToolCallOutput::json_structured(&ops::watermark(&path).map_err(op_error)?),
+                }
+            }
+            "docx_sdt_set" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let set = params::<SdtSetParams>(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::set_sdt(&path, output.as_deref(), set).map_err(op_error)?,
+                )
+            }
+            "docx_columns_set" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let set = params::<ColumnsParams>(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::set_columns(&path, output.as_deref(), set).map_err(op_error)?,
+                )
+            }
+            "docx_textbox_set" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let set = params::<TextboxSetParams>(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::set_textbox(&path, output.as_deref(), set).map_err(op_error)?,
+                )
+            }
+            "docx_equation_edit" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let set = params::<EquationEditParams>(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::edit_equation(&path, output.as_deref(), set).map_err(op_error)?,
+                )
+            }
+            "docx_watermark_set" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let set = params::<WatermarkParams>(&raw)?;
+                ToolCallOutput::json_structured(
+                    &ops::set_watermark(&path, output.as_deref(), set).map_err(op_error)?,
+                )
+            }
+            "docx_merge" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let out_dir = self
+                    .scope
+                    .resolve_write_dir(&args.required_str("out_dir")?)
+                    .map_err(op_error)?;
+                let data = match args.optional_str("data_path")? {
+                    Some(raw) => Some(self.path(&raw)?),
+                    None => None,
+                };
+                let merge = params::<MergeParams>(&raw)?;
+                let records = args.get("records").filter(|v| !v.is_null());
+                ToolCallOutput::json_structured(
+                    &ops::merge(&path, data.as_deref(), records, &out_dir, &merge)
+                        .map_err(op_error)?,
+                )
+            }
+            "docx_toc_update" => {
+                let path = self.path(&args.required_str("path")?)?;
+                let output = self.output(&args)?;
+                let force = args.optional_bool("force_unprotect")?.unwrap_or(false);
+                let strip = args.optional_bool("strip_signatures")?.unwrap_or(false);
+                ToolCallOutput::json_structured(
+                    &ops::toc_update(&path, output.as_deref(), force, strip).map_err(op_error)?,
+                )
+            }
+            "docx_import_md" => {
+                let output = self.write_path(&args.required_str("output_path")?)?;
+                let source = match args.optional_str("markdown_path")? {
+                    Some(raw) => Some(self.path(&raw)?),
+                    None => None,
+                };
+                // as it is: `optional_str` would trim the indent of a leading code block
+                let markdown = match args.get("markdown") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => Some(text.as_str()),
+                    Some(_) => return Err(McpError::invalid_params("'markdown' must be a string")),
+                };
+                ToolCallOutput::json_structured(
+                    &ops::import_md_from(source.as_deref(), markdown, &output).map_err(op_error)?,
+                )
+            }
+            other => Err(McpError::unknown_tool(other)),
+        }
     }
 }
 

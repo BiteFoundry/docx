@@ -3,13 +3,14 @@
 //! Shares `cosmic-text` glyph shaping and `fontdb` face loading with the Canvas so rendered
 //! line breaks, Korean/CJK fallback fonts, images, and clickable links match print layout.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, ensure, Result};
 use bitefoundry_docx::{
-    BorderSpec, CellBorders, DocxDocument, NoteKind, RowHeightRule, StyledRunInput, WatermarkSpec,
+    BorderSpec, CellBorders, DocxDocument, NoteKind, RowHeightRule, StyledRunInput,
 };
 use bitefoundry_runtime::canonicalize_existing_ancestor;
 use cosmic_text::{fontdb, Attrs, Buffer, Color, FontSystem, LayoutRun, Metrics, Shaping};
@@ -23,7 +24,7 @@ use krilla::metadata::Metadata;
 use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::{Page, PageSettings};
-use krilla::paint::{Fill, FillRule, Stroke};
+use krilla::paint::{Fill, FillRule, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use krilla::text::{Font as KrillaFont, GlyphId, KrillaGlyph, Tag};
 use krilla::{Data, Document};
@@ -31,9 +32,10 @@ use serde::Serialize;
 
 use crate::canvas::image::{validate_dimensions, validate_image_header, ImageItem};
 use crate::canvas::layout::{
-    decorations, glyph_highlight, glyph_shading, line_bytes, line_offset, run_leaders, visual_runs,
-    watermark_buffer, BoxPaint, CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind,
-    InstalledFonts, MarkupView, OffsetMap, ParaBlock, VisualLineMetric, DELETED_COLOR, INK,
+    decorations, glyph_highlight, glyph_shading, line_bytes, line_offset, run_leaders,
+    shared_font_system, visual_runs, watermark_buffer, BoxPaint, CanvasBlock, CanvasDoc,
+    InlineAnchor, InlineAnchorKind, InstalledFonts, MarkupView, OffsetMap, ParaBlock,
+    VisualLineMetric, DELETED_COLOR, INK,
 };
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
@@ -137,6 +139,17 @@ pub fn stroke_line_pt(
     width_pt: f32,
     rgb_color: [u8; 3],
 ) {
+    stroke_dashed(surface, (x0, y0, x1, y1), width_pt, rgb_color, None);
+}
+
+/// [`stroke_line_pt`] broken into the dashes of `dash`.
+fn stroke_dashed(
+    surface: &mut Surface<'_>,
+    (x0, y0, x1, y1): (f32, f32, f32, f32),
+    width_pt: f32,
+    [r, g, b]: [u8; 3],
+    dash: Option<StrokeDash>,
+) {
     if width_pt <= 0.0 {
         return;
     }
@@ -147,13 +160,43 @@ pub fn stroke_line_pt(
         return;
     };
     surface.set_fill(None);
-    surface.set_stroke(Some(stroke_color(
-        rgb_color[0],
-        rgb_color[1],
-        rgb_color[2],
-        width_pt,
-    )));
+    surface.set_stroke(Some(Stroke {
+        dash,
+        ..stroke_color(r, g, b, width_pt)
+    }));
     surface.draw_path(&path);
+}
+
+/// Strokes a level or upright border of OOXML `style` along `line` pt: `dashed` and `dotted`
+/// broken into dashes and dots, `double` as two lines `width_pt` apart, any other solid.
+fn border_line_pt(
+    surface: &mut Surface<'_>,
+    line: (f32, f32, f32, f32),
+    width_pt: f32,
+    color: [u8; 3],
+    style: &str,
+) {
+    let (x0, y0, x1, y1) = line;
+    if style == "double" {
+        let (dx, dy) = if y0 == y1 {
+            (0., width_pt)
+        } else {
+            (width_pt, 0.)
+        };
+        for s in [-1., 1.] {
+            let line = (x0 + s * dx, y0 + s * dy, x1 + s * dx, y1 + s * dy);
+            stroke_dashed(surface, line, width_pt, color, None);
+        }
+        return;
+    }
+    let unit = width_pt.max(1.);
+    let array = match style {
+        "dashed" => vec![4. * unit, 2. * unit],
+        "dotted" => vec![unit, unit],
+        _ => Vec::new(),
+    };
+    let dash = (!array.is_empty()).then_some(StrokeDash { array, offset: 0. });
+    stroke_dashed(surface, line, width_pt, color, dash);
 }
 
 /// Draws one shaped `cosmic-text` `LayoutRun` onto `surface` at document origin `(ox_px, oy_px)`
@@ -252,17 +295,23 @@ fn draw_run(
     Ok(())
 }
 
-/// Converts raw image bytes (PNG, JPEG, WebP) or pre-decoded RGBA pixels into a `krilla::image::Image`.
+/// Converts raw image bytes or pre-decoded RGBA pixels into a `krilla::image::Image`. PNG, JPEG
+/// and WebP bytes are embedded as they are, decoded only when the PDF is written.
 pub fn krilla_image(
     raw: Option<(&[u8], &str)>,
     rgba: Option<(&[u8], u32, u32)>,
 ) -> Result<KrillaImage> {
     if let Some((bytes, ext)) = raw {
         let (w, h) = validate_image_header(bytes)?;
-        if matches!(ext, "jpg" | "jpeg") {
-            if let Ok(img) = KrillaImage::from_jpeg(Data::from(bytes.to_vec()), true) {
-                return Ok(img);
-            }
+        let data = || Data::from(bytes.to_vec());
+        let lazy = match ext {
+            "png" => KrillaImage::from_png(data(), false),
+            "jpg" | "jpeg" => KrillaImage::from_jpeg(data(), true),
+            "webp" => KrillaImage::from_webp(data(), false),
+            _ => Err(String::new()),
+        };
+        if let Ok(img) = lazy {
+            return Ok(img);
         }
         if rgba.is_none() {
             let pixels = crate::canvas::image::decode_validated(bytes)?;
@@ -278,38 +327,6 @@ pub fn krilla_image(
         return Ok(KrillaImage::from_rgba8(pixels.to_vec(), w, h));
     }
     bail!("unsupported or missing image data for PDF export")
-}
-
-/// Draws `image` in `rect` px, which is relative to `origin` px. An image whose bytes the
-/// document does not hold prints nothing.
-fn draw_image_item(
-    surface: &mut Surface<'_>,
-    image: &ImageItem,
-    rect: (i32, i32, i32, i32),
-    origin: (f32, f32),
-) -> Result<()> {
-    let raw = image.source.as_ref();
-    let raw = raw.map(|(bytes, ext)| (bytes.as_slice(), ext.as_str()));
-    let pixels = image.pixels.as_ref();
-    let pixels = pixels.map(|p| (p.rgba.as_slice(), p.width, p.height));
-    let image = match krilla_image(raw, pixels) {
-        Ok(image) => image,
-        Err(err) if matches!(err.downcast_ref(), Some(image::ImageError::Limits(_))) => {
-            return Err(err)
-        }
-        Err(_) => return Ok(()), // Missing or unsupported resource.
-    };
-    let at = |v: i32, origin: f32| (origin + v as f32) * PX_TO_PT;
-    let (w, h) = (rect.2 as f32 * PX_TO_PT, rect.3 as f32 * PX_TO_PT);
-    draw_image_pt(
-        surface,
-        image,
-        at(rect.0, origin.0),
-        at(rect.1, origin.1),
-        w,
-        h,
-    );
-    Ok(())
 }
 
 /// Draws `image` into the destination rectangle `(x_pt, y_pt, w_pt, h_pt)` on `surface`.
@@ -329,7 +346,11 @@ pub fn draw_image_pt(
     surface.pop();
 }
 
+/// Links `rect_pt` to `uri`; a target other than `http`, `https` or `mailto` gets no link.
 pub fn add_uri_link(page: &mut Page<'_>, rect_pt: Rect, uri: String) {
+    if !bitefoundry_runtime::safe_text::is_openable_url(&uri) {
+        return;
+    }
     page.add_annotation(
         LinkAnnotation::new(rect_pt, Target::Action(Action::Link(LinkAction::new(uri)))).into(),
     );
@@ -404,8 +425,9 @@ struct Painter<'a> {
     cache: &'a mut PdfFontCache,
     /// Rectangle in points and target of each link on the page.
     links: Vec<(Rect, String)>,
-    /// Text watermark behind every page.
-    watermark: Option<&'a WatermarkSpec>,
+    /// The PDF image of each picture by the address of its bytes, which are kept so that no
+    /// other picture takes that address: a picture shown many times is embedded once.
+    images: HashMap<*const Vec<u8>, (Arc<Vec<u8>>, KrillaImage)>,
     /// How tracked changes print.
     markup: MarkupView,
     ink: Color,
@@ -430,10 +452,48 @@ impl Painter<'_> {
         }
     }
 
-    /// Draws the watermark about the centre of `sheet`, turned up to the right when it is
+    /// Draws `image` in `rect` px, which is relative to `origin` px. An image whose bytes the
+    /// document does not hold prints nothing.
+    fn image(
+        &mut self,
+        surface: &mut Surface<'_>,
+        image: &ImageItem,
+        rect: (i32, i32, i32, i32),
+        origin: (f32, f32),
+    ) -> Result<()> {
+        let source = image.source.as_ref();
+        let made = source.and_then(|(bytes, _)| self.images.get(&Arc::as_ptr(bytes)));
+        let made = match made {
+            Some((_, made)) => Ok(made.clone()),
+            None => {
+                let raw = source.map(|(bytes, ext)| (bytes.as_slice(), ext.as_str()));
+                let pixels = image.pixels.as_ref();
+                krilla_image(raw, pixels.map(|p| (p.rgba.as_slice(), p.width, p.height)))
+            }
+        };
+        let made = match made {
+            Ok(made) => made,
+            Err(err) if matches!(err.downcast_ref(), Some(image::ImageError::Limits(_))) => {
+                return Err(err)
+            }
+            Err(_) => return Ok(()), // Missing or unsupported resource.
+        };
+        if let Some((bytes, _)) = source {
+            let kept = (bytes.clone(), made.clone());
+            self.images.entry(Arc::as_ptr(bytes)).or_insert(kept);
+        }
+        let at = |v: i32, origin: f32| (origin + v as f32) * PX_TO_PT;
+        let (w, h) = (rect.2 as f32 * PX_TO_PT, rect.3 as f32 * PX_TO_PT);
+        let (x, y) = (at(rect.0, origin.0), at(rect.1, origin.1));
+        draw_image_pt(surface, made, x, y, w, h);
+        Ok(())
+    }
+
+    /// Draws the watermark of `sheet` about its centre, turned up to the right when it is
     /// diagonal. It is drawn before the page's own content, which so lies over it.
     fn watermark(&mut self, surface: &mut Surface<'_>, sheet: &PageSheet) -> Result<()> {
-        let Some(mark) = self.watermark.filter(|m| !m.text.trim().is_empty()) else {
+        let mark = sheet.watermark.as_ref();
+        let Some(mark) = mark.filter(|m| !m.text.trim().is_empty()) else {
             return Ok(());
         };
         let page = (sheet.width_px as f32, sheet.height_px as f32);
@@ -601,7 +661,7 @@ impl Painter<'_> {
             let shaped = (&para.buffer, para.visual_lines.as_slice());
             self.text(surface, shaped, src, 0..usize::MAX, at)?;
             for image in &para.images {
-                draw_image_item(surface, image, image.rect, at)?;
+                self.image(surface, image, image.rect, at)?;
             }
         }
         Ok(())
@@ -705,12 +765,7 @@ impl Painter<'_> {
                     for (image, &(ix, iy, iw, ih)) in p.images.iter().zip(&para.image_rects) {
                         let top = para.y_offset_px + iy - t.row_ys[row];
                         if iw > 0 && ih > 0 && top < clip.1 && top + ih > clip.0 {
-                            draw_image_item(
-                                surface,
-                                image,
-                                (ix, iy, iw, ih),
-                                (x as f32, y as f32),
-                            )?;
+                            self.image(surface, image, (ix, iy, iw, ih), (x as f32, y as f32))?;
                         }
                     }
                 }
@@ -736,19 +791,21 @@ impl Painter<'_> {
                 at += 1;
                 at <= first_link || (y0..y1).contains(&((rect.top() + rect.bottom()) / 2.0))
             });
-            // The cell's own border, else the table's: its outer one on the table's edge and
-            // its inside one between cells. An edge the document says nothing about has none.
+            // Each side its own: the cell's border, else its style's, else the table's: its
+            // outer one on the table's edge and its inside one between cells. An edge the
+            // document says nothing about has none.
             let stroke = |own: Edge, inside: Edge, outer: bool| {
-                let of_cell = cell.borders.as_ref();
-                let of_cell = of_cell.or_else(|| styled.and_then(|s| s.borders.as_ref()));
-                let of_cell = of_cell.and_then(|b| own(b).as_ref());
+                let of_cell = cell.borders.as_ref().and_then(|b| own(b).as_ref());
+                let of_style = styled.and_then(|s| s.borders.as_ref());
+                let of_cell = of_cell.or_else(|| of_style.and_then(|b| own(b).as_ref()));
                 let of_table = src.borders.as_ref();
                 let of_table =
                     of_table.and_then(|b| if outer { own(b) } else { inside(b) }.as_ref());
                 let spec = of_cell.or(of_table)?;
                 let width = spec.size_eighths_pt.map_or(0.5, |s| s as f32 / 8.0);
                 let color = spec.color.as_deref().and_then(hex_rgb).unwrap_or(LINE_RGB);
-                (!matches!(spec.style.as_str(), "none" | "nil")).then_some((width, color))
+                let style = spec.style.as_str();
+                (!matches!(style, "none" | "nil")).then_some((width, color, style))
             };
             let cols = t.col_xs.len();
             let starts = f.row_start == row && clip.0 == 0;
@@ -779,9 +836,9 @@ impl Painter<'_> {
                     (x1, y0, x1, y1),
                 ),
             ];
-            for (edge, shown, (ax, ay, bx, by)) in edges {
-                if let Some((width, color)) = edge.filter(|_| shown) {
-                    stroke_line_pt(surface, ax, ay, bx, by, width, color);
+            for (edge, shown, line) in edges {
+                if let Some((width, color, style)) = edge.filter(|_| shown) {
+                    border_line_pt(surface, line, width, color, style);
                 }
             }
         }
@@ -806,29 +863,31 @@ impl Painter<'_> {
     fn floats(&mut self, surface: &mut Surface<'_>, sheet: &PageSheet, behind: bool) -> Result<()> {
         for float in sheet.floats.iter().filter(|f| f.behind_doc == behind) {
             if let Some(image) = &float.image {
-                draw_image_item(surface, image, float.rect_px, (0., 0.))?;
+                self.image(surface, image, float.rect_px, (0., 0.))?;
             }
             if !float.textbox {
                 continue;
             }
-            let fill = float.fill_rgb.unwrap_or([0xFF; 3]);
-            let line = float.border_rgb.unwrap_or(LINE_RGB);
+            let (fill, line) = (float.fill_rgb, float.border_rgb.unwrap_or(LINE_RGB));
             self.boxed_story(surface, float.rect_px, fill, line, &float.textbox_paras)?;
         }
         Ok(())
     }
 
-    /// Draws a box at `rect` px with its fill and outline, and its text [`FLOAT_PAD_PX`] inside.
+    /// Draws a box at `rect` px with its fill, if it has one, and outline, and its text
+    /// [`FLOAT_PAD_PX`] inside.
     fn boxed_story(
         &mut self,
         surface: &mut Surface<'_>,
         (x, y, w, h): (i32, i32, i32, i32),
-        [r, g, b]: [u8; 3],
+        fill: Option<[u8; 3]>,
         line: [u8; 3],
         paras: &[ResolvedStoryPara],
     ) -> Result<()> {
         let pt = |v: i32| v as f32 * PX_TO_PT;
-        fill_rect_pt(surface, pt(x), pt(y), pt(w), pt(h), [r, g, b, 0xFF]);
+        if let Some([r, g, b]) = fill {
+            fill_rect_pt(surface, pt(x), pt(y), pt(w), pt(h), [r, g, b, 0xFF]);
+        }
         let (x0, y0, x1, y1) = (pt(x), pt(y), pt(x + w), pt(y + h));
         for (ax, ay, bx, by) in [
             (x0, y0, x1, y0),
@@ -839,7 +898,9 @@ impl Painter<'_> {
             stroke_line_pt(surface, ax, ay, bx, by, PX_TO_PT, line);
         }
         let ink = self.ink;
-        self.ink = PaperPalette::LIGHT.ink_on(Some([r, g, b, 255]));
+        if let Some([r, g, b]) = fill {
+            self.ink = PaperPalette::LIGHT.ink_on(Some([r, g, b, 255]));
+        }
         self.story(surface, paras, (x + FLOAT_PAD_PX, y + FLOAT_PAD_PX))?;
         self.ink = ink;
         Ok(())
@@ -930,7 +991,7 @@ impl Painter<'_> {
                     // A floating drawing is drawn with the floats of its page.
                     let images = images.take(*image_end).skip(*image_start);
                     for (image, rect) in images.filter(|(_, rect)| rect.2 > 0) {
-                        draw_image_item(surface, image, *rect, (x, y))?;
+                        self.image(surface, image, *rect, (x, y))?;
                     }
                 }
                 PageSliceKind::Table {
@@ -962,13 +1023,8 @@ impl Painter<'_> {
             paint_math_box_pdf(surface, self.fonts, self.cache, &eq.math_box, at, self.ink)?;
         }
         for chart in &sheet.charts {
-            self.boxed_story(
-                surface,
-                chart.rect_px,
-                CHART_FILL_RGB,
-                LINE_RGB,
-                &chart.paras,
-            )?;
+            let fill = Some(CHART_FILL_RGB);
+            self.boxed_story(surface, chart.rect_px, fill, LINE_RGB, &chart.paras)?;
         }
         for &(x, y0, y1) in &sheet.column_separators {
             let (x, y0, y1) = (
@@ -1023,8 +1079,9 @@ impl Painter<'_> {
     }
 }
 
-/// The headings of the body as PDF bookmarks, each under the nearest heading of a lower level
-/// before it; a heading without text gets none. `None` for a document without headings.
+/// The headings of the body and of its tables as PDF bookmarks, each under the nearest heading
+/// of a lower level before it; a heading without text gets none. `None` for a document without
+/// headings.
 fn outline(layout: &PageLayout, blocks: &[CanvasBlock]) -> Option<Outline> {
     let (mut out, mut open) = (Outline::new(), Vec::<(u8, OutlineNode)>::new());
     let mut any = false;
@@ -1037,30 +1094,55 @@ fn outline(layout: &PageLayout, blocks: &[CanvasBlock]) -> Option<Outline> {
             }
         }
     };
+    let mut add = |page: usize, level: u8, text: &str, y: i32| {
+        if text.trim().is_empty() {
+            return;
+        }
+        close(&mut open, &mut out, level);
+        let top = Point::from_xy(0.0, y as f32 * PX_TO_PT);
+        let node = OutlineNode::new(text.trim().to_string(), XyzDestination::new(page, top));
+        open.push((level, node));
+        any = true;
+    };
+    // A heading in a cell is listed on the page its first line is on, once.
+    let mut listed = HashSet::new();
     for (page, sheet) in layout.pages.iter().enumerate() {
         for slice in &sheet.slices {
-            let PageSliceKind::Paragraph {
-                block_idx,
-                is_first: true,
-                ..
-            } = &slice.kind
-            else {
-                continue;
-            };
-            let Some(CanvasBlock::Paragraph(p)) = blocks.get(*block_idx) else {
-                continue;
-            };
-            let (Some(level), text) = (p.heading_level, &layout.paras[block_idx].text) else {
-                continue;
-            };
-            if text.trim().is_empty() {
-                continue;
+            match &slice.kind {
+                PageSliceKind::Paragraph {
+                    block_idx,
+                    is_first: true,
+                    ..
+                } => {
+                    let Some(CanvasBlock::Paragraph(p)) = blocks.get(*block_idx) else {
+                        continue;
+                    };
+                    if let Some(level) = p.heading_level {
+                        add(page, level, &layout.paras[block_idx].text, slice.y_px);
+                    }
+                }
+                PageSliceKind::Table {
+                    block_idx, rows, ..
+                } => {
+                    let table = layout.tables.get(block_idx);
+                    let (Some(t), Some(CanvasBlock::Table(src))) = (table, blocks.get(*block_idx))
+                    else {
+                        continue;
+                    };
+                    for part in rows {
+                        let y = slice.y_px + part.slice_y_offset;
+                        let top = y - part.clip_y_start - t.row_ys[part.row_idx];
+                        let band = y..y + part.clip_y_end - part.clip_y_start;
+                        t.visit_band(src, (slice.x_px, top), band, &mut |p, _, _, y, clip| {
+                            let level = p.heading_level.filter(|_| clip.contains(&y));
+                            if let Some(level) = level.filter(|_| listed.insert(p.id)) {
+                                add(page, level, &p.text(), y);
+                            }
+                        });
+                    }
+                }
+                PageSliceKind::Paragraph { .. } => {}
             }
-            close(&mut open, &mut out, level);
-            let top = Point::from_xy(0.0, slice.y_px as f32 * PX_TO_PT);
-            let node = OutlineNode::new(text.trim().to_string(), XyzDestination::new(page, top));
-            open.push((level, node));
-            any = true;
         }
     }
     close(&mut open, &mut out, 0);
@@ -1105,7 +1187,7 @@ pub fn export_pdf_range_as(
     markup: MarkupView,
     pages: Option<&str>,
 ) -> Result<PdfExportOutcome> {
-    let (mut doc, _) = CanvasDoc::try_from_docx(FontSystem::new(), docx, 600.0)?;
+    let (mut doc, _) = CanvasDoc::try_from_docx(shared_font_system(), docx, 600.0)?;
     let paths = (source_path, output_path);
     let cache = &mut PdfFontCache::default();
     export_draft(
@@ -1185,7 +1267,7 @@ impl PdfExporter {
     ) -> Result<PdfExportOutcome> {
         let fonts = self.fonts.take().unwrap_or_else(|| {
             self.cache = PdfFontCache::default();
-            FontSystem::new()
+            shared_font_system()
         });
         let (mut canvas, _) = CanvasDoc::try_from_docx(fonts, docx, 602.0)?;
         let (fonts, blocks) = (&mut canvas.fonts, &canvas.blocks);
@@ -1237,7 +1319,7 @@ fn export_draft(
         fonts,
         cache,
         links: Vec::new(),
-        watermark: docx.watermark(),
+        images: HashMap::new(),
         ink: INK,
         markup,
     };
@@ -1306,7 +1388,7 @@ fn pdf_cell_emits_only_visible_lines_at_their_visual_baselines() {
         fonts: &mut canvas.fonts,
         cache: &mut PdfFontCache::default(),
         links: Vec::new(),
-        watermark: None,
+        images: HashMap::new(),
         ink: INK,
         markup,
     };
@@ -1361,7 +1443,7 @@ fn wrapped_note_mark_only_prints_on_the_actual_final_slice() {
         fonts: &mut fonts,
         cache: &mut PdfFontCache::default(),
         links: Vec::new(),
-        watermark: None,
+        images: HashMap::new(),
         ink: INK,
         markup: MarkupView::NoMarkup,
     };

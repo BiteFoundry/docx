@@ -942,10 +942,10 @@ impl App {
         self.write_document(path);
     }
     fn write_document(&mut self, path: PathBuf) {
-        let path = match ops::PathScope::default().resolve(&path.to_string_lossy()) {
+        let path = match ops::PathScope::default().resolve_write(&path.to_string_lossy()) {
             Ok(p) => p,
             Err(e) => {
-                self.status = Some(e.to_string());
+                self.status = Some(format!("{e:#}"));
                 return;
             }
         };
