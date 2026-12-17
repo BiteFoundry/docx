@@ -3,6 +3,8 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    fs,
+    io::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -196,12 +198,14 @@ pub fn resolve_merge_output_names(
     Ok(names)
 }
 
-/// Merges `template` once per record into `out_dir` (created when missing). Every record is
-/// merged in memory and every output path checked before the first file is written, so a batch
-/// with a record that cannot be merged writes nothing. With `pdf` or `pdf_only` each record is
-/// also written as a PDF named like its document; a PDF that cannot be written stops the batch
-/// at that record and the files of the records before it stay. `data` is the file the records
-/// came from, which no output may replace.
+/// Merges `template` once per record into `out_dir` (created when missing); a `.dotx` or
+/// `.dotm` template is first made a document, without macros. Every record is merged and every
+/// output path checked, then every document is staged in `out_dir`, before the first file is
+/// published, so a batch with a record that cannot be merged publishes nothing. Records are then
+/// published in order, each document before its PDF (with `pdf`; `pdf_only` publishes the PDF
+/// alone). A PDF that cannot be written stops the batch there: what was published before stays
+/// and the records after it are not published. `data` is the file the records came from, which
+/// no output may replace.
 pub fn run_merge(
     template: &Path,
     data: Option<&Path>,
@@ -244,12 +248,22 @@ pub(crate) fn merge_draft(
             ..EditOptions::default()
         },
     };
-    let docm = template
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("docm"));
-    let ext = if docm { "docm" } else { "docx" };
+    let has_ext = |want: &str| {
+        template
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(want))
+    };
+    let instantiated;
+    let doc = if has_ext("dotx") || has_ext("dotm") {
+        instantiated = doc.instantiate_template_in_memory(false, &opts.edit)?;
+        &instantiated
+    } else {
+        doc
+    };
+    let ext = if has_ext("docm") { "docm" } else { "docx" };
     let names = resolve_merge_output_names(records, params.name_field.as_deref(), ext)?;
-    let mut targets: Vec<PathBuf> = Vec::with_capacity(names.len());
+    // Names differ without case, so no two outputs, DOCX or PDF, are the same file.
+    let mut targets: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(names.len());
     for (i, name) in names.iter().enumerate() {
         let dst = out_dir.join(name);
         if dst.parent() != Some(out_dir) || dst.file_name().is_none_or(|f| f != name.as_str()) {
@@ -258,16 +272,30 @@ pub(crate) fn merge_draft(
                 i + 1
             );
         }
-        if same_file(&dst, template) || data.is_some_and(|d| same_file(&dst, d)) {
+        let pdf = dst.with_extension("pdf");
+        let input = |p: &Path| same_file(p, template) || data.is_some_and(|d| same_file(p, d));
+        if let Some(clash) = [&dst, &pdf].into_iter().find(|p| input(p)) {
             bail!(
                 "record {}: output {} is the template or the data file",
                 i + 1,
-                shown(&dst)
+                shown(clash)
             );
         }
-        doc.merge_record_bytes(&records[i], &opts)
+        doc.merge_record_validate(&records[i], &opts)
             .with_context(|| format!("record {}", i + 1))?;
-        targets.push(dst);
+        targets.push((dst, pdf));
+    }
+
+    // Staged copies are removed when dropped: on an error here, and for those not published.
+    fs::create_dir_all(out_dir).with_context(|| format!("cannot create {}", shown(out_dir)))?;
+    let mut staged = Vec::with_capacity(targets.len());
+    for (i, record) in records.iter().enumerate() {
+        let ctx = || format!("record {}", i + 1);
+        let (bytes, outcome) = doc.merge_record_bytes(record, &opts).with_context(ctx)?;
+        let mut file = tempfile::NamedTempFile::new_in(out_dir).with_context(ctx)?;
+        file.write_all(&bytes).with_context(ctx)?;
+        file.as_file().sync_all().with_context(ctx)?;
+        staged.push((file, outcome));
     }
 
     let mut result = MergeBatchResult {
@@ -277,18 +305,24 @@ pub(crate) fn merge_draft(
         total_mergefields: 0,
     };
     let mut exporter = want_pdf.then(PdfExporter::new);
-    for (i, (dst, record)) in targets.iter().zip(records).enumerate() {
+    for (i, ((dst, pdf_path), (file, outcome))) in targets.iter().zip(staged).enumerate() {
         let ctx = || format!("record {}", i + 1);
-        let (bytes, outcome) = doc.merge_record_bytes(record, &opts).with_context(ctx)?;
-        if !params.pdf_only {
-            ops::write_replacing(dst, &bytes).with_context(ctx)?;
-        }
+        let merged_path = if params.pdf_only {
+            file.path().to_path_buf()
+        } else {
+            file.persist(dst)
+                .map_err(|e| e.error)
+                .with_context(|| format!("cannot write {}", shown(dst)))?;
+            dst.clone()
+        };
         let mut pdf = None;
         if let Some(exporter) = exporter.as_mut() {
+            let bytes = fs::read(&merged_path).with_context(ctx)?;
             let merged = DocxDocument::from_bytes(bytes, OpcConfig::default()).with_context(ctx)?;
-            let path = dst.with_extension("pdf");
-            let mut written = exporter.export(&merged, &path, markup).with_context(ctx)?;
-            written.output = shown(&path);
+            let mut written = exporter
+                .export(&merged, pdf_path, markup)
+                .with_context(ctx)?;
+            written.output = shown(pdf_path);
             pdf = Some(written);
         }
         result.total_placeholders += outcome.placeholder_replacements;

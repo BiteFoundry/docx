@@ -104,6 +104,8 @@ struct FillBody {
     vars: BTreeMap<String, String>,
     #[serde(default)]
     force_unprotect: bool,
+    #[serde(default)]
+    strip_signatures: bool,
 }
 
 /// Without `from_template` a blank document; the two flags only apply to a template.
@@ -167,6 +169,8 @@ struct ExportBody {
     path: String,
     output_path: String,
     markup: Option<String>,
+    /// PDF only: 1-based pages such as `1,3-5`.
+    pages: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -245,6 +249,15 @@ fn write_path(state: &AppState, raw: &str) -> Result<PathBuf, ApiError> {
 fn output(state: &AppState, input: &str, raw: Option<&str>) -> Result<Option<PathBuf>, ApiError> {
     let dst = write_path(state, raw.unwrap_or(input))?;
     Ok(raw.map(|_| dst))
+}
+
+/// Runs a handler's document work on the blocking pool, off the async workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
 }
 
 /// `404` for a missing target, `400` for everything else the caller sent.
@@ -352,265 +365,320 @@ async fn http_search(
     State(state): State<AppState>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Vec<crate::index::SearchHit>>, ApiError> {
-    crate::index::search_default(
-        &query.q,
-        &state.scope,
-        query.dir.as_deref(),
-        query.limit.unwrap_or(20),
-    )
-    .map(Json)
-    .map_err(|e| {
-        if e.is::<OutsideRoot>() {
-            ApiError::forbidden(e.to_string())
-        } else {
-            op_error(e)
-        }
+    blocking(move || {
+        crate::index::search_default(
+            &query.q,
+            &state.scope,
+            query.dir.as_deref(),
+            query.limit.unwrap_or(20),
+        )
+        .map(Json)
+        .map_err(|e| {
+            if e.is::<OutsideRoot>() {
+                ApiError::forbidden(e.to_string())
+            } else {
+                op_error(e)
+            }
+        })
     })
+    .await
 }
 
 async fn http_outline(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<DocOutline>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::outline(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::outline(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_stats(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<DocStats>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::stats(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::stats(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_get(
     State(state): State<AppState>,
     Query(q): Query<GetQuery>,
 ) -> Result<Response, ApiError> {
-    let path = document(&state, &q.path)?;
-    let target = q.target.as_deref();
-    match q.format.as_deref() {
-        None | Some("json") if q.include_table_format => {
-            Ok(Json(ops::get_with_table_format(&path, target).map_err(op_error)?).into_response())
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        let target = q.target.as_deref();
+        match q.format.as_deref() {
+            None | Some("json") if q.include_table_format => Ok(Json(
+                ops::get_with_table_format(&path, target).map_err(op_error)?,
+            )
+            .into_response()),
+            None | Some("json") => {
+                Ok(Json(ops::get(&path, target).map_err(op_error)?).into_response())
+            }
+            Some("annotated_md") => {
+                let markdown = ops::get_annotated_markdown(&path, target).map_err(op_error)?;
+                Ok(([(CONTENT_TYPE, "text/markdown; charset=utf-8")], markdown).into_response())
+            }
+            Some(other) => Err(ApiError::bad_request(format!(
+                "format {other:?} is not json or annotated_md"
+            ))),
         }
-        None | Some("json") => Ok(Json(ops::get(&path, target).map_err(op_error)?).into_response()),
-        Some("annotated_md") => {
-            let markdown = ops::get_annotated_markdown(&path, target).map_err(op_error)?;
-            Ok(([(CONTENT_TYPE, "text/markdown; charset=utf-8")], markdown).into_response())
-        }
-        Some(other) => Err(ApiError::bad_request(format!(
-            "format {other:?} is not json or annotated_md"
-        ))),
-    }
+    })
+    .await
 }
 
 async fn http_diff(
     State(state): State<AppState>,
     Query(q): Query<DiffQuery>,
 ) -> Result<Json<DocDiff>, ApiError> {
-    let old = document(&state, &q.old)?;
-    let new = document(&state, &q.new)?;
-    Ok(Json(ops::diff(&old, &new).map_err(op_error)?))
+    blocking(move || {
+        let old = document(&state, &q.old)?;
+        let new = document(&state, &q.new)?;
+        Ok(Json(ops::diff(&old, &new).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_revisions(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Vec<RevisionItem>>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::revisions(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::revisions(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_comments(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Vec<CommentItem>>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::comments(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::comments(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_fill(
     State(state): State<AppState>,
     body: Result<Json<FillBody>, JsonRejection>,
 ) -> Result<Json<FillResult>, ApiError> {
-    if state.read_only {
-        return Err(ApiError::forbidden("server is running with --read-only"));
-    }
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let path = document(&state, &body.path)?;
-    let output = write_path(&state, &body.output_path)?;
-    Ok(Json(
-        ops::fill_with_options(&path, &output, &body.vars, body.force_unprotect)
-            .map_err(op_error)?,
-    ))
+    blocking(move || {
+        if state.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
+        }
+        let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+        let path = document(&state, &body.path)?;
+        let output = write_path(&state, &body.output_path)?;
+        let (force, strip) = (body.force_unprotect, body.strip_signatures);
+        Ok(Json(
+            ops::fill_with_options(&path, &output, &body.vars, force, strip).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_new(
     State(state): State<AppState>,
     body: Result<Json<NewBody>, JsonRejection>,
 ) -> Result<Json<NewResult>, ApiError> {
-    if state.read_only {
-        return Err(ApiError::forbidden("server is running with --read-only"));
-    }
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let output = write_path(&state, &body.output_path)?;
-    let result = match &body.from_template {
-        Some(raw) => ops::create_from_template(
-            &existing(&state, raw, "template")?,
-            &output,
-            body.strip_signatures,
-            body.force_unprotect,
-        ),
-        None => ops::create_new(&output),
-    };
-    Ok(Json(result.map_err(op_error)?))
+    blocking(move || {
+        if state.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
+        }
+        let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+        let output = write_path(&state, &body.output_path)?;
+        let result = match &body.from_template {
+            Some(raw) => ops::create_from_template(
+                &existing(&state, raw, "template")?,
+                &output,
+                body.strip_signatures,
+                body.force_unprotect,
+            ),
+            None => ops::create_new(&output),
+        };
+        Ok(Json(result.map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_set(
     State(state): State<AppState>,
     body: Result<Json<SetBody>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    if state.read_only {
-        return Err(ApiError::forbidden("server is running with --read-only"));
-    }
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let path = document(&state, &body.path)?;
-    let output = output(&state, &body.path, body.output_path.as_deref())?;
-    Ok(Json(
-        ops::set_paragraph(&path, output.as_deref(), body.params).map_err(op_error)?,
-    ))
+    blocking(move || {
+        if state.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
+        }
+        let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+        let path = document(&state, &body.path)?;
+        let output = output(&state, &body.path, body.output_path.as_deref())?;
+        Ok(Json(
+            ops::set_paragraph(&path, output.as_deref(), body.params).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_insert(
     State(state): State<AppState>,
     body: Result<Json<EditBody<InsertParagraphParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::insert_paragraph)
+    blocking(move || http_edit(&state, body, ops::insert_paragraph)).await
 }
 
 async fn http_delete(
     State(state): State<AppState>,
     body: Result<Json<EditBody<DeleteBlockParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::delete_block)
+    blocking(move || http_edit(&state, body, ops::delete_block)).await
 }
 
 async fn http_batch(
     State(state): State<AppState>,
     body: Result<Json<EditBody<BatchParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, |p, o, b| {
-        ops::batch_scoped(p, o, b, &state.scope)
+    blocking(move || {
+        http_edit(&state, body, |p, o, b| {
+            ops::batch_scoped(p, o, b, &state.scope)
+        })
     })
+    .await
 }
 
 async fn http_table(
     State(state): State<AppState>,
     body: Result<Json<TableBody>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    if state.read_only {
-        return Err(ApiError::forbidden("server is running with --read-only"));
-    }
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let path = document(&state, &body.path)?;
-    let output = output(&state, &body.path, body.output_path.as_deref())?;
-    Ok(Json(
-        ops::table_edit(&path, output.as_deref(), body.params).map_err(op_error)?,
-    ))
+    blocking(move || {
+        if state.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
+        }
+        let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+        let path = document(&state, &body.path)?;
+        let output = output(&state, &body.path, body.output_path.as_deref())?;
+        Ok(Json(
+            ops::table_edit(&path, output.as_deref(), body.params).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_image(
     State(state): State<AppState>,
     body: Result<Json<ImageBody>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    if state.read_only {
-        return Err(ApiError::forbidden("server is running with --read-only"));
-    }
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let path = document(&state, &body.path)?;
-    let output = output(&state, &body.path, body.output_path.as_deref())?;
-    let output = output.as_deref();
-    fn params<P: DeserializeOwned>(raw: Value) -> Result<P, ApiError> {
-        serde_json::from_value(raw).map_err(|e| ApiError::bad_request(e.to_string()))
-    }
-    let result = match body.action.as_deref() {
-        Some("resize") => {
-            ops::resize_image(&path, output, params::<ResizeImageParams>(body.params)?)
+    blocking(move || {
+        if state.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
         }
-        None | Some("insert" | "inline" | "replace") => {
-            let Some(image) = &body.image_path else {
-                return Err(ApiError::bad_request("missing field `image_path`"));
-            };
-            let image = existing(&state, image, "image")?;
-            let mut params = params::<InsertImageParams>(body.params)?;
-            params.action = match body.action.as_deref() {
-                Some("inline") => ops::ImageAction::Inline,
-                Some("replace") => ops::ImageAction::Replace,
-                _ => ops::ImageAction::Insert,
-            };
-            ops::insert_image(&path, &image, output, params)
+        let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+        let path = document(&state, &body.path)?;
+        let output = output(&state, &body.path, body.output_path.as_deref())?;
+        let output = output.as_deref();
+        fn params<P: DeserializeOwned>(raw: Value) -> Result<P, ApiError> {
+            serde_json::from_value(raw).map_err(|e| ApiError::bad_request(e.to_string()))
         }
-        Some(other) => Err(anyhow::anyhow!(
-            "action {other:?} is not insert, inline, replace or resize"
-        )),
-    };
-    Ok(Json(result.map_err(op_error)?))
+        let result = match body.action.as_deref() {
+            Some("resize") => {
+                ops::resize_image(&path, output, params::<ResizeImageParams>(body.params)?)
+            }
+            Some("delete") => ops::delete_image(&path, output, params(body.params)?),
+            None | Some("insert" | "inline" | "replace") => {
+                let Some(image) = &body.image_path else {
+                    return Err(ApiError::bad_request("missing field `image_path`"));
+                };
+                let image = existing(&state, image, "image")?;
+                let mut params = params::<InsertImageParams>(body.params)?;
+                params.action = match body.action.as_deref() {
+                    Some("inline") => ops::ImageAction::Inline,
+                    Some("replace") => ops::ImageAction::Replace,
+                    _ => ops::ImageAction::Insert,
+                };
+                ops::insert_image(&path, &image, output, params)
+            }
+            Some(other) => Err(anyhow::anyhow!(
+                "action {other:?} is not insert, inline, replace, resize or delete"
+            )),
+        };
+        Ok(Json(result.map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_compare(
     State(state): State<AppState>,
     body: Result<Json<CompareBody>, JsonRejection>,
 ) -> Result<Json<CompareResult>, ApiError> {
-    if state.read_only {
-        return Err(ApiError::forbidden("server is running with --read-only"));
-    }
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let old = document(&state, &body.old_path)?;
-    let new = document(&state, &body.new_path)?;
-    let output = write_path(&state, &body.output_path)?;
-    let (strip, force) = (body.strip_signatures, body.force_unprotect);
-    Ok(Json(
-        ops::compare(&old, &new, &output, body.author, strip, force).map_err(op_error)?,
-    ))
+    blocking(move || {
+        if state.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
+        }
+        let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+        let old = document(&state, &body.old_path)?;
+        let new = document(&state, &body.new_path)?;
+        let output = write_path(&state, &body.output_path)?;
+        let (strip, force) = (body.strip_signatures, body.force_unprotect);
+        Ok(Json(
+            ops::compare(&old, &new, &output, body.author, strip, force).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_review(
     State(state): State<AppState>,
     body: Result<Json<ReviewBody>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    if state.read_only {
-        return Err(ApiError::forbidden("server is running with --read-only"));
-    }
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let path = document(&state, &body.path)?;
-    let output = output(&state, &body.path, body.output_path.as_deref())?;
-    Ok(Json(
-        ops::review_revisions(&path, output.as_deref(), body.params).map_err(op_error)?,
-    ))
+    blocking(move || {
+        if state.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
+        }
+        let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+        let path = document(&state, &body.path)?;
+        let output = output(&state, &body.path, body.output_path.as_deref())?;
+        Ok(Json(
+            ops::review_revisions(&path, output.as_deref(), body.params).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_comment(
     State(state): State<AppState>,
     body: Result<Json<CommentBody>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    if state.read_only {
-        return Err(ApiError::forbidden("server is running with --read-only"));
-    }
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    let path = document(&state, &body.path)?;
-    let output = output(&state, &body.path, body.output_path.as_deref())?;
-    Ok(Json(
-        ops::edit_comments(&path, output.as_deref(), body.params).map_err(op_error)?,
-    ))
+    blocking(move || {
+        if state.read_only {
+            return Err(ApiError::forbidden("server is running with --read-only"));
+        }
+        let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+        let path = document(&state, &body.path)?;
+        let output = output(&state, &body.path, body.output_path.as_deref())?;
+        Ok(Json(
+            ops::edit_comments(&path, output.as_deref(), body.params).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_notes(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Vec<NoteItem>>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::notes_list(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::notes_list(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 /// The body of a POST route: `403` with `--read-only`, `400` when it is not what the route takes.
@@ -638,370 +706,443 @@ async fn http_style_upsert(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<ops::StyleParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::style_upsert)
+    blocking(move || http_edit(&state, body, ops::style_upsert)).await
 }
 
 async fn http_doc_defaults(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<DocDefaults>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::doc_defaults)
+    blocking(move || http_edit(&state, body, ops::doc_defaults)).await
 }
 
 async fn http_properties_set(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<ops::PropertiesParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::properties_set)
+    blocking(move || http_edit(&state, body, ops::properties_set)).await
 }
 
 async fn http_track_revisions_set(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<ops::TrackParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::track_revisions_set)
+    blocking(move || http_edit(&state, body, ops::track_revisions_set)).await
 }
 
 async fn http_protection_set(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<ops::ProtectionParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::protection_set)
+    blocking(move || http_edit(&state, body, ops::protection_set)).await
 }
 
 async fn http_bookmark_edit(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<ops::BookmarkParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::bookmark_edit)
+    blocking(move || http_edit(&state, body, ops::bookmark_edit)).await
 }
 
 async fn http_field_insert(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<ops::FieldParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::field_insert)
+    blocking(move || http_edit(&state, body, ops::field_insert)).await
 }
 
 async fn http_fields_update(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<ops::RefreshParams>>>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    http_edit(&state, body, ops::fields_update)
+    blocking(move || http_edit(&state, body, ops::fields_update)).await
 }
 
 async fn http_chart_update(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<ops::ChartParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, |p, o, b| {
-        ops::chart_update(p, o, b, &state.scope)
+    blocking(move || {
+        http_edit(&state, body, |p, o, b| {
+            ops::chart_update(p, o, b, &state.scope)
+        })
     })
+    .await
 }
 
 async fn http_chart_delete(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ops::Write<ops::TargetParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::chart_delete)
+    blocking(move || http_edit(&state, body, ops::chart_delete)).await
 }
 
 async fn http_page_setup_get(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        ops::page_setup_get(&document(&state, &q.path)?).map_err(op_error)?,
-    ))
+    blocking(move || {
+        Ok(Json(
+            ops::page_setup_get(&document(&state, &q.path)?).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_bookmarks(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Vec<bitefoundry_docx::BookmarkItem>>, ApiError> {
-    Ok(Json(
-        ops::bookmarks(&document(&state, &q.path)?).map_err(op_error)?,
-    ))
+    blocking(move || {
+        Ok(Json(
+            ops::bookmarks(&document(&state, &q.path)?).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_properties(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        ops::properties(&document(&state, &q.path)?).map_err(op_error)?,
-    ))
+    blocking(move || {
+        Ok(Json(
+            ops::properties(&document(&state, &q.path)?).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_note(
     State(state): State<AppState>,
     body: Result<Json<EditBody<Forced<NoteEditParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, |path, output, forced| {
-        ops::notes_edit_scoped(path, output, forced, &state.scope)
+    blocking(move || {
+        http_edit(&state, body, |path, output, forced| {
+            ops::notes_edit_scoped(path, output, forced, &state.scope)
+        })
     })
+    .await
 }
 
 async fn http_page_setup(
     State(state): State<AppState>,
     body: Result<Json<EditBody<PageSetupParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::page_setup)
+    blocking(move || http_edit(&state, body, ops::page_setup)).await
 }
 
 async fn http_header_footer(
     State(state): State<AppState>,
     body: Result<Json<EditBody<Forced<HeaderFooterParams>>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, |path, output, forced| {
-        ops::header_footer_scoped(path, output, forced, &state.scope)
+    blocking(move || {
+        http_edit(&state, body, |path, output, forced| {
+            ops::header_footer_scoped(path, output, forced, &state.scope)
+        })
     })
+    .await
 }
 
 async fn http_export_pdf(
     State(state): State<AppState>,
     body: Result<Json<ExportBody>, JsonRejection>,
 ) -> Result<Json<PdfExportOutcome>, ApiError> {
-    let body = writable(&state, body)?;
-    let path = document(&state, &body.path)?;
-    let output = write_path(&state, &body.output_path)?;
-    let markup = ops::markup_view(body.markup.as_deref()).map_err(op_error)?;
-    Ok(Json(
-        ops::export_pdf_as(&path, &output, markup).map_err(op_error)?,
-    ))
+    blocking(move || {
+        let body = writable(&state, body)?;
+        let path = document(&state, &body.path)?;
+        let output = write_path(&state, &body.output_path)?;
+        let markup = ops::markup_view(body.markup.as_deref()).map_err(op_error)?;
+        Ok(Json(
+            ops::export_pdf_as(&path, &output, markup, body.pages.as_deref()).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_render_png(
     State(state): State<AppState>,
     body: Result<Json<RenderBody>, JsonRejection>,
 ) -> Result<Json<RenderPagesOutcome>, ApiError> {
-    let body = writable(&state, body)?;
-    let path = document(&state, &body.path)?;
-    let out_dir = state
-        .scope
-        .resolve_write_dir(&body.out_dir)
-        .map_err(forbidden)?;
-    let markup = ops::markup_view(body.markup.as_deref()).map_err(op_error)?;
-    let pages = body.pages.as_deref();
-    Ok(Json(
-        ops::render_pages(&path, &out_dir, pages, markup).map_err(op_error)?,
-    ))
+    blocking(move || {
+        let body = writable(&state, body)?;
+        let path = document(&state, &body.path)?;
+        let out_dir = state
+            .scope
+            .resolve_write_dir(&body.out_dir)
+            .map_err(forbidden)?;
+        let markup = ops::markup_view(body.markup.as_deref()).map_err(op_error)?;
+        let pages = body.pages.as_deref();
+        Ok(Json(
+            ops::render_pages(&path, &out_dir, pages, markup).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_styles(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Response, ApiError> {
-    let path = document(&state, &q.path)?;
-    if q.detail {
-        return Ok(Json(ops::styles_detail(&path).map_err(op_error)?).into_response());
-    }
-    Ok(Json(ops::styles_list(&path).map_err(op_error)?).into_response())
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        if q.detail {
+            return Ok(Json(ops::styles_detail(&path).map_err(op_error)?).into_response());
+        }
+        Ok(Json(ops::styles_list(&path).map_err(op_error)?).into_response())
+    })
+    .await
 }
 
 async fn http_sanitize(
     State(state): State<AppState>,
     body: Result<Json<SanitizeBody>, JsonRejection>,
 ) -> Result<Json<SanitizeResult>, ApiError> {
-    let body = writable(&state, body)?;
-    let path = document(&state, &body.path)?;
-    let output = write_path(&state, &body.output_path)?;
-    Ok(Json(
-        ops::sanitize(&path, &output, body.params).map_err(op_error)?,
-    ))
+    blocking(move || {
+        let body = writable(&state, body)?;
+        let path = document(&state, &body.path)?;
+        let output = write_path(&state, &body.output_path)?;
+        Ok(Json(
+            ops::sanitize(&path, &output, body.params).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_import_md(
     State(state): State<AppState>,
     body: Result<Json<ImportMdBody>, JsonRejection>,
 ) -> Result<Json<ImportMdResult>, ApiError> {
-    let body = writable(&state, body)?;
-    let output = write_path(&state, &body.output_path)?;
-    let source = match &body.markdown_path {
-        Some(raw) => Some(existing(&state, raw, "Markdown file")?),
-        None => None,
-    };
-    Ok(Json(
-        ops::import_md_from(source.as_deref(), body.markdown.as_deref(), &output)
-            .map_err(op_error)?,
-    ))
+    blocking(move || {
+        let body = writable(&state, body)?;
+        let output = write_path(&state, &body.output_path)?;
+        let source = match &body.markdown_path {
+            Some(raw) => Some(existing(&state, raw, "Markdown file")?),
+            None => None,
+        };
+        Ok(Json(
+            ops::import_md_from(source.as_deref(), body.markdown.as_deref(), &output)
+                .map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_export_md(
     State(state): State<AppState>,
     Query(q): Query<ExportMdQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let path = document(&state, &q.path)?;
-    let result = ops::export_md(&path, q.revisions, None).map_err(op_error)?;
-    Ok(Json(result.keyed("markdown")))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        let result = ops::export_md(&path, q.revisions, None).map_err(op_error)?;
+        Ok(Json(result.keyed("markdown")))
+    })
+    .await
 }
 
 async fn http_export_md_file(
     State(state): State<AppState>,
     body: Result<Json<ExportMdBody>, JsonRejection>,
 ) -> Result<Json<ExportTextResult>, ApiError> {
-    let body = writable(&state, body)?;
-    let path = document(&state, &body.path)?;
-    let output = write_path(&state, &body.output_path)?;
-    Ok(Json(
-        ops::export_md(&path, body.revisions, Some(&output)).map_err(op_error)?,
-    ))
+    blocking(move || {
+        let body = writable(&state, body)?;
+        let path = document(&state, &body.path)?;
+        let output = write_path(&state, &body.output_path)?;
+        Ok(Json(
+            ops::export_md(&path, body.revisions, Some(&output)).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_export_rtf(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let path = document(&state, &q.path)?;
-    let result = ops::export_rtf(&path, None).map_err(op_error)?;
-    Ok(Json(result.keyed("rtf")))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        let result = ops::export_rtf(&path, None).map_err(op_error)?;
+        Ok(Json(result.keyed("rtf")))
+    })
+    .await
 }
 
 async fn http_export_rtf_file(
     State(state): State<AppState>,
     body: Result<Json<ExportBody>, JsonRejection>,
 ) -> Result<Json<ExportTextResult>, ApiError> {
-    let body = writable(&state, body)?;
-    let path = document(&state, &body.path)?;
-    let output = write_path(&state, &body.output_path)?;
-    Ok(Json(
-        ops::export_rtf(&path, Some(&output)).map_err(op_error)?,
-    ))
+    blocking(move || {
+        let body = writable(&state, body)?;
+        let path = document(&state, &body.path)?;
+        let output = write_path(&state, &body.output_path)?;
+        Ok(Json(
+            ops::export_rtf(&path, Some(&output)).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_fields(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<FieldsResult>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::fields(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::fields(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_merge(
     State(state): State<AppState>,
     body: Result<Json<MergeBody>, JsonRejection>,
 ) -> Result<Json<MergeBatchResult>, ApiError> {
-    let body = writable(&state, body)?;
-    let path = existing(&state, &body.path, "template")?;
-    let out_dir = state
-        .scope
-        .resolve_write_dir(&body.out_dir)
-        .map_err(forbidden)?;
-    let data = match &body.data_path {
-        Some(raw) => Some(existing(&state, raw, "data file")?),
-        None => None,
-    };
-    let records = body.records.as_ref().filter(|v| !v.is_null());
-    Ok(Json(
-        ops::merge(&path, data.as_deref(), records, &out_dir, &body.params).map_err(op_error)?,
-    ))
+    blocking(move || {
+        let body = writable(&state, body)?;
+        let path = existing(&state, &body.path, "template")?;
+        let out_dir = state
+            .scope
+            .resolve_write_dir(&body.out_dir)
+            .map_err(forbidden)?;
+        let data = match &body.data_path {
+            Some(raw) => Some(existing(&state, raw, "data file")?),
+            None => None,
+        };
+        let records = body.records.as_ref().filter(|v| !v.is_null());
+        Ok(Json(
+            ops::merge(&path, data.as_deref(), records, &out_dir, &body.params)
+                .map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_toc_update(
     State(state): State<AppState>,
     body: Result<Json<TocUpdateBody>, JsonRejection>,
 ) -> Result<Json<TocUpdateResult>, ApiError> {
-    let body = writable(&state, body)?;
-    let path = document(&state, &body.path)?;
-    let output = output(&state, &body.path, body.output_path.as_deref())?;
-    let (force, strip) = (body.force_unprotect, body.strip_signatures);
-    Ok(Json(
-        ops::toc_update(&path, output.as_deref(), force, strip).map_err(op_error)?,
-    ))
+    blocking(move || {
+        let body = writable(&state, body)?;
+        let path = document(&state, &body.path)?;
+        let output = output(&state, &body.path, body.output_path.as_deref())?;
+        let (force, strip) = (body.force_unprotect, body.strip_signatures);
+        Ok(Json(
+            ops::toc_update(&path, output.as_deref(), force, strip).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_toc_insert(
     State(state): State<AppState>,
     body: Result<Json<EditBody<TocInsertParams>>, JsonRejection>,
 ) -> Result<Json<TocInsertResult>, ApiError> {
-    let body = writable(&state, body)?;
-    let path = document(&state, &body.path)?;
-    let output = output(&state, &body.path, body.output_path.as_deref())?;
-    Ok(Json(
-        ops::toc_insert(&path, output.as_deref(), body.params).map_err(op_error)?,
-    ))
+    blocking(move || {
+        let body = writable(&state, body)?;
+        let path = document(&state, &body.path)?;
+        let output = output(&state, &body.path, body.output_path.as_deref())?;
+        Ok(Json(
+            ops::toc_insert(&path, output.as_deref(), body.params).map_err(op_error)?,
+        ))
+    })
+    .await
 }
 
 async fn http_sdts(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<SdtListResult>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::sdts(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::sdts(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_sdt_set(
     State(state): State<AppState>,
     body: Result<Json<EditBody<SdtSetParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::set_sdt)
+    blocking(move || http_edit(&state, body, ops::set_sdt)).await
 }
 
 async fn http_sdt_insert(
     State(state): State<AppState>,
     body: Result<Json<EditBody<SdtInsertParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::sdt_insert)
+    blocking(move || http_edit(&state, body, ops::sdt_insert)).await
 }
 
 async fn http_watermark(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<WatermarkResult>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::watermark(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::watermark(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_watermark_set(
     State(state): State<AppState>,
     body: Result<Json<EditBody<WatermarkParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::set_watermark)
+    blocking(move || http_edit(&state, body, ops::set_watermark)).await
 }
 
 async fn http_columns_set(
     State(state): State<AppState>,
     body: Result<Json<EditBody<ColumnsParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::set_columns)
+    blocking(move || http_edit(&state, body, ops::set_columns)).await
 }
 
 async fn http_textboxes(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<TextboxListResult>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::textboxes(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::textboxes(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_textbox_set(
     State(state): State<AppState>,
     body: Result<Json<EditBody<TextboxSetParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::set_textbox)
+    blocking(move || http_edit(&state, body, ops::set_textbox)).await
 }
 
 async fn http_equations(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<EquationsResult>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::equations(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::equations(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_charts(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> Result<Json<ChartsResult>, ApiError> {
-    let path = document(&state, &q.path)?;
-    Ok(Json(ops::charts(&path).map_err(op_error)?))
+    blocking(move || {
+        let path = document(&state, &q.path)?;
+        Ok(Json(ops::charts(&path).map_err(op_error)?))
+    })
+    .await
 }
 
 async fn http_equation_edit(
     State(state): State<AppState>,
     body: Result<Json<EditBody<EquationEditParams>>, JsonRejection>,
 ) -> Result<Json<EditResult>, ApiError> {
-    http_edit(&state, body, ops::edit_equation)
+    blocking(move || http_edit(&state, body, ops::edit_equation)).await
 }
 
 pub async fn run(host: String, port: u16, read_only: bool, root: Option<&Path>) -> Result<()> {

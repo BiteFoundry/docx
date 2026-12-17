@@ -210,6 +210,7 @@ fn cli_parses_the_v010_command_set() {
             output,
             json: true,
             force_unprotect: false,
+            strip_signatures: false,
         }) => {
             assert_eq!(template, Path::new("t.docx"));
             assert_eq!(data, Path::new("vars.json"));

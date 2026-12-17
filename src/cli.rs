@@ -474,6 +474,9 @@ pub struct ExportArgs {
     /// Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all marks insertions and deletions, original shows pre-edit text
     #[arg(long, value_parser = ["none", "simple", "all", "original"], default_value = "none")]
     pub markup: String,
+    /// Pages to export, 1-based, such as "1,3-5" (default: every page)
+    #[arg(long)]
+    pub pages: Option<String>,
     #[arg(long)]
     pub json: bool,
 }
@@ -1045,6 +1048,27 @@ pub struct SanitizeArgs {
     /// Remove digital signatures instead of refusing a signed document
     #[arg(long)]
     pub strip_signatures: bool,
+    /// Remove custom XML data parts; content controls bound to them keep their text
+    #[arg(long)]
+    pub remove_custom_xml: bool,
+    /// Remove printer settings
+    #[arg(long)]
+    pub remove_printer_settings: bool,
+    /// Remove the glossary document (building blocks, AutoText)
+    #[arg(long)]
+    pub remove_glossary: bool,
+    /// Remove ActiveX controls
+    #[arg(long)]
+    pub remove_active_x: bool,
+    /// Remove the link to the attached template
+    #[arg(long)]
+    pub remove_attached_template: bool,
+    /// Remove the document properties inside embedded Office files
+    #[arg(long)]
+    pub remove_embedded_properties: bool,
+    /// Empty the shown results of fields such as AUTHOR, TITLE and DOCPROPERTY
+    #[arg(long)]
+    pub clear_property_field_caches: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -1311,6 +1335,13 @@ pub enum ImageAction {
         #[arg(long)]
         height_mm: Option<f32>,
     },
+    /// Delete the image in paragraph <TARGET>
+    Delete {
+        target: String,
+        /// 0-based image in the paragraph
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+    },
 }
 
 fn parse_file(raw: &str) -> Result<PathBuf, ops::OutsideRoot> {
@@ -1388,6 +1419,9 @@ pub struct StyleArgs {
     /// JSON run formatting, or @FILE
     #[arg(long, value_parser = parse_json::<serde_json::Value>)]
     run_props: Option<serde_json::Value>,
+    /// JSON run properties to change, keeping the others, or @FILE
+    #[arg(long, conflicts_with = "run_props", value_parser = parse_json::<bitefoundry_docx::StyleRunPatch>)]
+    run_patch: Option<bitefoundry_docx::StyleRunPatch>,
 }
 
 #[derive(Debug, Args)]
@@ -1834,6 +1868,9 @@ pub enum Command {
         /// Fill a protected document anyway and remove its protection from the output
         #[arg(long)]
         force_unprotect: bool,
+        /// Remove digital signatures instead of refusing a signed document
+        #[arg(long)]
+        strip_signatures: bool,
         #[arg(long)]
         json: bool,
     },
@@ -2455,12 +2492,23 @@ pub async fn run(cli: Cli) -> Result<()> {
                     };
                     ops::resize_image(&file, output, params)?
                 }
+                ImageAction::Delete { target, index } => {
+                    let params = ops::DeleteImageParams {
+                        target,
+                        drawing_index: index,
+                        author,
+                        strip_signatures,
+                        force_unprotect,
+                    };
+                    ops::delete_image(&file, output, params)?
+                }
             };
             print_updated(&result, json)
         }
         Command::Export(args) => {
             let markup = ops::markup_view(Some(&args.markup))?;
-            let result = ops::export_pdf_as(&args.file, &args.output, markup)?;
+            let pages = args.pages.as_deref();
+            let result = ops::export_pdf_as(&args.file, &args.output, markup, pages)?;
             if args.json {
                 return print_json(&result);
             }
@@ -2642,6 +2690,13 @@ pub async fn run(cli: Cli) -> Result<()> {
                 accept_revisions: !a.keep_revisions,
                 force_unprotect: a.force_unprotect,
                 strip_signatures: a.strip_signatures,
+                remove_custom_xml: a.remove_custom_xml,
+                remove_printer_settings: a.remove_printer_settings,
+                remove_glossary: a.remove_glossary,
+                remove_active_x: a.remove_active_x,
+                remove_attached_template: a.remove_attached_template,
+                remove_embedded_properties: a.remove_embedded_properties,
+                clear_property_field_caches: a.clear_property_field_caches,
             };
             let result = ops::sanitize(&a.file, &a.output, params)?;
             if a.json {
@@ -2842,10 +2897,12 @@ pub async fn run(cli: Cli) -> Result<()> {
             data,
             output,
             force_unprotect,
+            strip_signatures,
             json,
         } => {
             let vars = ops::load_vars_file(&data)?;
-            let result = ops::fill_with_options(&template, &output, &vars, force_unprotect)?;
+            let (force, strip) = (force_unprotect, strip_signatures);
+            let result = ops::fill_with_options(&template, &output, &vars, force, strip)?;
             if json {
                 return print_json(&result);
             }
@@ -3053,6 +3110,7 @@ fn authoring(command: AuthoringCommand) -> Result<()> {
                             quick_format: a.quick_format,
                             para_props: a.para_props.map(Box::new),
                             run_props: a.run_props,
+                            run_patch: a.run_patch.map(Box::new),
                         },
                         json,
                         ops::style_upsert,
@@ -3448,6 +3506,7 @@ fn sdt(args: SdtArgs) -> Result<()> {
         text: a.text,
         strip_signatures: a.save.strip_signatures,
         force_unprotect: a.save.force_unprotect,
+        ..Default::default()
     };
     let result = ops::set_sdt(&args.file, a.save.output.as_deref(), params)?;
     print_updated(&result, a.save.json)

@@ -189,8 +189,8 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bitefoundry-docx"
-version = "0.19.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.19.1#3d9f97f306637e4300fd5f11c7a4c05a73ddf977"
+version = "0.20.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.0#41ce1a6b0b8362c17afd4e496209afe546256ea5"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
@@ -202,8 +202,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-mcp"
-version = "0.15.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+version = "0.15.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.3#10d33ffde557f7205e6110aa25557c1d38af3f1a"
 dependencies = [
  "serde",
  "serde_json",
@@ -213,8 +213,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-media"
-version = "0.15.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+version = "0.15.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.3#10d33ffde557f7205e6110aa25557c1d38af3f1a"
 dependencies = [
  "anyhow",
  "base64",
@@ -225,8 +225,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.19.1"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.19.1#3d9f97f306637e4300fd5f11c7a4c05a73ddf977"
+version = "0.20.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.20.0#41ce1a6b0b8362c17afd4e496209afe546256ea5"
 dependencies = [
  "quick-xml",
  "zip",
@@ -234,8 +234,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-pixel-ui"
-version = "0.15.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+version = "0.15.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.3#10d33ffde557f7205e6110aa25557c1d38af3f1a"
 dependencies = [
  "anyhow",
  "bitefoundry-media",
@@ -250,8 +250,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-runtime"
-version = "0.15.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+version = "0.15.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.3#10d33ffde557f7205e6110aa25557c1d38af3f1a"
 dependencies = [
  "anyhow",
  "open",
@@ -264,8 +264,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-serve"
-version = "0.15.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+version = "0.15.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.3#10d33ffde557f7205e6110aa25557c1d38af3f1a"
 dependencies = [
  "axum",
  "bitefoundry-mcp",
@@ -280,8 +280,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-sqlite"
-version = "0.15.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+version = "0.15.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.3#10d33ffde557f7205e6110aa25557c1d38af3f1a"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -289,8 +289,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-theme"
-version = "0.15.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+version = "0.15.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.3#10d33ffde557f7205e6110aa25557c1d38af3f1a"
 dependencies = [
  "crossterm",
  "dirs",
@@ -304,8 +304,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.15.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+version = "0.15.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.3#10d33ffde557f7205e6110aa25557c1d38af3f1a"
 dependencies = [
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
@@ -319,8 +319,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-mouse"
-version = "0.15.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.2#cec0ba186da79e2f7c3aafbb0e35169788a4c948"
+version = "0.15.3"
+source = "git+https://github.com/BiteFoundry/bitefoundry-kit?tag=v0.15.3#10d33ffde557f7205e6110aa25557c1d38af3f1a"
 dependencies = [
  "ratatui-core",
  "unicode-width",
@@ -898,15 +898,6 @@ name = "font-types"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b38ad915f6dadd993ced50848a8291a543bd41ca62bc10740d5e64e2ab4cfd7"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
-name = "font-types"
-version = "0.12.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
 dependencies = [
  "bytemuck",
 ]
@@ -2043,7 +2034,7 @@ checksum = "7b634fabf032fab15307ffd272149b622260f55974d9fad689292a5d33df02e5"
 dependencies = [
  "bytemuck",
  "core_maths",
- "font-types 0.11.3",
+ "font-types",
 ]
 
 [[package]]
@@ -2053,18 +2044,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4ed38b89c2c77ff968c524145ad65fb010f38af5c7a224b53b81d47ac2daa81"
 dependencies = [
  "bytemuck",
- "font-types 0.11.3",
-]
-
-[[package]]
-name = "read-fonts"
-version = "0.41.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
-dependencies = [
- "bytemuck",
- "font-types 0.12.7",
- "once_cell",
+ "font-types",
 ]
 
 [[package]]
@@ -2348,16 +2328,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "skrifa"
-version = "0.44.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
-dependencies = [
- "bytemuck",
- "read-fonts 0.41.0",
-]
-
-[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2467,7 +2437,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.42.1",
  "yazi",
  "zeno",
 ]
@@ -3114,7 +3084,7 @@ version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb731d4c4d93eacc69a1ad2f270f905788a98e4a3438267bcafbe08d3431c8d8"
 dependencies = [
- "font-types 0.11.3",
+ "font-types",
  "indexmap",
  "kurbo",
  "log",

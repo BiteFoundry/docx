@@ -9,7 +9,7 @@
 [![npm](https://img.shields.io/npm/v/@bitefoundry/docx?color=cb3837)](https://www.npmjs.com/package/@bitefoundry/docx)
 [![Tests](https://img.shields.io/badge/tests-665%20passing-10b981)](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml)
 [![MCP](https://img.shields.io/badge/MCP-58%20tools-3b82f6)](#mcp-58-tools)
-[![License](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-64748b)](https://github.com/BiteFoundry/docx/blob/main/LICENSE)
 
 [Website](https://bitefoundry.dev/docx) · [Install](#install) · [Studio Showcase](#studio-showcase) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [MCP (58 Tools)](#mcp-58-tools) · [HTTP API](#http-api) · [Security](#security-privacy-and-font-transparency)
 
@@ -18,7 +18,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/studio-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/studio-light.png">
-  <img alt="BiteFoundry docx HiDPI Pixel Studio running in the terminal" src="docs/assets/studio-light.png" width="100%">
+  <img alt="BiteFoundry docx HiDPI Pixel Studio running in the terminal" src="https://raw.githubusercontent.com/BiteFoundry/docx/main/docs/assets/studio-light.png" width="100%">
 </picture>
 
 *Real 1:1 HiDPI compositor output rendered directly inside the terminal over Kitty, Sixel, or iTerm2 graphics — press `F6` anytime to switch instantaneously to `--text-ui` without losing edits or cursor position.*
@@ -45,24 +45,24 @@
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/assets/studio-light.png" alt="Studio Light — ribbon, pixel ruler, 44dp icon rail, and HiDPI document" width="100%" />
+      <img src="https://raw.githubusercontent.com/BiteFoundry/docx/main/docs/assets/studio-light.png" alt="Studio Light — ribbon, pixel ruler, 44dp icon rail, and HiDPI document" width="100%" />
       <br />
       <strong>Studio Light</strong> — Top bar, Home ribbon, pixel ruler, 44dp icon rail with live badges, and HiDPI bilingual document.
     </td>
     <td width="50%">
-      <img src="docs/assets/studio-dark.png" alt="Studio Dark (Dark Paper) — obsidian chrome and #1B202C dark paper" width="100%" />
+      <img src="https://raw.githubusercontent.com/BiteFoundry/docx/main/docs/assets/studio-dark.png" alt="Studio Dark (Dark Paper) — obsidian chrome and #1B202C dark paper" width="100%" />
       <br />
       <strong>Studio Dark (Dark Paper)</strong> — Obsidian chrome + <code>#1B202C</code> dark paper mode toggled live via <code>Alt+D</code>.
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/assets/studio-table-grid.png" alt="Interactive Popovers and 10x8 Table Grid under the Insert ribbon" width="100%" />
+      <img src="https://raw.githubusercontent.com/BiteFoundry/docx/main/docs/assets/studio-table-grid.png" alt="Interactive Popovers and 10x8 Table Grid under the Insert ribbon" width="100%" />
       <br />
       <strong>Interactive Popovers &amp; 10×8 Table Grid</strong> — Live hover grid (<code>4 × 3</code> preview) and inline Insert ribbon controls.
     </td>
     <td width="50%">
-      <img src="docs/assets/studio-review.png" alt="Docked Comments and Tracked Changes review drawer alongside live page" width="100%" />
+      <img src="https://raw.githubusercontent.com/BiteFoundry/docx/main/docs/assets/studio-review.png" alt="Docked Comments and Tracked Changes review drawer alongside live page" width="100%" />
       <br />
       <strong>Comments &amp; Tracked Changes Drawer</strong> — Docked review threads, unread badges, and inline redline workflow.
     </td>
@@ -73,7 +73,7 @@
 <summary><strong>More Studio screenshots: Floating Color Swatches popover</strong></summary>
 <br />
 <p align="center">
-  <img src="docs/assets/studio-popover.png" alt="Floating visual Color Swatches popover anchored under the Text Color split button" width="90%" />
+  <img src="https://raw.githubusercontent.com/BiteFoundry/docx/main/docs/assets/studio-popover.png" alt="Floating visual Color Swatches popover anchored under the Text Color split button" width="90%" />
   <br />
   <em>Floating visual Color Swatches popover anchored directly under the Text Color split button with custom <code>#RRGGBB</code> input.</em>
 </p>
@@ -356,7 +356,7 @@ Body review covers insertions (`w:ins`), deletions (`w:del`), named move pairs (
 | `docx export-md <file> [-o <out.md>] [--revisions accepted\|original\|marked]` | Export clean GitHub-flavored Markdown |
 | `docx export-rtf <file> [-o <out.rtf>]` | Export standard RTF (with CJK/Unicode escapes) |
 
-**Rendering & export fidelity:** The Studio Canvas, `docx render`, and `docx export` share the same pagination and layout engine (`skrifa` OS/2 vertical metrics + `cosmic-text` shaping). They render nested tables inside table cells, ordered tables and inline images inside headers and footers (with part-local relationship isolation), inline images inside table cells, floating anchors (including table-anchored floats), and exact row-height clipping (`w:trHeight/@w:hRule="exact"`). Charts reserve their recorded EMU height and render as structured summary cards (chart type, title, categories, and up to 6 cached series × 8 values) rather than plotted vector graphics. PDF (`krilla`) and PNG output resolve locally installed OS system fonts with runtime fallback and continue cleanly with `.notdef` when no installed font covers a character. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the reproducible Open XML SDK, OPC byte-identity, and LibreOffice cross-verification baseline.
+**Rendering & export fidelity:** The Studio Canvas, `docx render`, and `docx export` share the same pagination and layout engine (`skrifa` OS/2 vertical metrics + `cosmic-text` shaping). They render nested tables inside table cells, ordered tables and inline images inside headers and footers (with part-local relationship isolation), inline images inside table cells, floating anchors (including table-anchored floats), and exact row-height clipping (`w:trHeight/@w:hRule="exact"`). Charts reserve their recorded EMU height and render as structured summary cards (chart type, title, categories, and up to 6 cached series × 8 values) rather than plotted vector graphics. PDF (`krilla`) and PNG output resolve locally installed OS system fonts with runtime fallback and continue cleanly with `.notdef` when no installed font covers a character. See [docs/BENCHMARKS.md](https://github.com/BiteFoundry/docx/blob/main/docs/BENCHMARKS.md) for the reproducible Open XML SDK, OPC byte-identity, and LibreOffice cross-verification baseline.
 
 ### Servers
 
@@ -413,4 +413,4 @@ The MCP server (`docx mcp` on stdio, or Streamable HTTP `POST /mcp` under `docx 
 
 ## License
 
-[MIT](LICENSE) · Built on [`bitefoundry-ooxml`](https://github.com/BiteFoundry/bitefoundry-ooxml) (`v0.12.0`) and [`bitefoundry-kit`](https://github.com/BiteFoundry/bitefoundry-kit) (`v0.12.1`) · Part of the [BiteFoundry Suite](https://bitefoundry.dev) ([bitefoundry.dev/docx](https://bitefoundry.dev/docx))
+[MIT](https://github.com/BiteFoundry/docx/blob/main/LICENSE) · Built on [`bitefoundry-ooxml`](https://github.com/BiteFoundry/bitefoundry-ooxml) (`v0.12.0`) and [`bitefoundry-kit`](https://github.com/BiteFoundry/bitefoundry-kit) (`v0.12.1`) · Part of the [BiteFoundry Suite](https://bitefoundry.dev) ([bitefoundry.dev/docx](https://bitefoundry.dev/docx))

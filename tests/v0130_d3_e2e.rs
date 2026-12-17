@@ -371,7 +371,7 @@ async fn v0130_canvas_to_exports_and_all_surfaces_roundtrip() {
         assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         let pdf_path = dir.path().join(format!("out-{label}.pdf"));
-        let pdf_out = ops::export_pdf_as(&doc_path, &pdf_path, markup).unwrap();
+        let pdf_out = ops::export_pdf_as(&doc_path, &pdf_path, markup, None).unwrap();
         assert!(pdf_out.pages >= 1);
         assert!(fs::read(&pdf_path).unwrap().starts_with(b"%PDF-"));
     }

@@ -56,7 +56,7 @@ use bitefoundry_tui_mouse::{
     ClickKind, ClickTracker, HitMap, HorizontalScrollbarGeom, HoverState, ScrollbarDrag,
     ScrollbarGeom,
 };
-use cosmic_text::{Action, Edit, FontSystem, Motion, Selection, SwashCache};
+use cosmic_text::{Action, Edit, Motion, Selection, SwashCache};
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -769,7 +769,8 @@ impl CanvasApp {
         );
         let width = vs.and_then(|v| v.web_width);
         let vt = viewport(term, launch.caps, layout.doc, 0, width);
-        let (mut doc, baseline) = CanvasDoc::from_docx(FontSystem::new(), &docx, vt.text_w);
+        let fonts = layout::shared_font_system();
+        let (mut doc, baseline) = CanvasDoc::from_docx(fonts, &docx, vt.text_w);
         // The edits of a tracked session count the deletions they leave in the file.
         let track = vs.is_some_and(|v| v.track_all_changes)
             || docx
@@ -8638,7 +8639,7 @@ impl CanvasApp {
                 (
                     look,
                     PageMarks {
-                        watermark: self.docx.watermark(),
+                        watermark: None,
                         control,
                     },
                 ),

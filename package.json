@@ -15,7 +15,8 @@
   "files": [
     "bin/docx.js",
     "scripts/postinstall.mjs",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=18"

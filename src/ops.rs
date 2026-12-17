@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt, fs,
     io::{ErrorKind, Read, Write as _},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -20,8 +20,9 @@ use bitefoundry_docx::{
     ParagraphAlign, ParagraphBorders, ParagraphIndent, ParagraphSpacing, PropChange,
     ProtectionKind, RevisionItem, RowHeight, SanitizeOutcome, SdtControl, SdtInsertKind, SdtLock,
     SdtOption, SdtValue, SectionBreakType, SectionColumns, StoryTarget, StyleParaProps,
-    StyleSummary, StyledRunInput, TabStop, TableData, TableFormat, TableLook, TableWidth,
-    TextDirection, TextboxItem, TocInfo, VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
+    StyleRunPatch, StyleSummary, StyledRunInput, TabStop, TableData, TableFormat, TableLook,
+    TableWidth, TextDirection, TextboxItem, TocInfo, VertAlign, WatermarkAction, WatermarkSpec,
+    WrapSide,
 };
 use bitefoundry_runtime::{
     canonicalize_existing_ancestor,
@@ -693,19 +694,21 @@ pub fn edit_comments(
 /// Replaces `{{key}}` placeholders and writes the result to `output`. The engine refuses an
 /// `output` that is the template itself and writes nothing when any token cannot be filled.
 pub fn fill(path: &Path, output: &Path, vars: &BTreeMap<String, String>) -> Result<FillResult> {
-    fill_with_options(path, output, vars, false)
+    fill_with_options(path, output, vars, false, false)
 }
 
 /// [`fill`] that, with `force_unprotect`, fills a protected document anyway and removes its
-/// protection from the output.
+/// protection from the output, and with `strip_signatures` fills a signed one without them.
 pub fn fill_with_options(
     path: &Path,
     output: &Path,
     vars: &BTreeMap<String, String>,
     force_unprotect: bool,
+    strip_signatures: bool,
 ) -> Result<FillResult> {
     let opts = EditOptions {
         force_unprotect,
+        strip_signatures,
         ..EditOptions::default()
     };
     let outcome = open(path)?.fill_save_with_options(output, vars, &opts)?;
@@ -1337,6 +1340,8 @@ pub struct StyleParams {
     pub quick_format: Option<bool>,
     pub para_props: Option<Box<StyleParaProps>>,
     pub run_props: Option<Value>,
+    /// Changes only the run properties it names, keeping the others; not with `run_props`.
+    pub run_patch: Option<Box<StyleRunPatch>>,
 }
 
 pub fn style_upsert(
@@ -1345,6 +1350,10 @@ pub fn style_upsert(
     write: Write<StyleParams>,
 ) -> Result<EditResult> {
     let p = write.params;
+    ensure!(
+        p.run_props.is_none() || p.run_patch.is_none(),
+        "pass run_props or run_patch, not both"
+    );
     let run_props = p
         .run_props
         .map(|mut raw| -> Result<_> {
@@ -1356,8 +1365,8 @@ pub fn style_upsert(
             ))
         })
         .transpose()?;
-    let edit = DocEdit::UpsertStyle {
-        style_id: p.style_id,
+    let mut edits = vec![DocEdit::UpsertStyle {
+        style_id: p.style_id.clone(),
         name: p.name,
         is_character: p.is_character,
         based_on: p.based_on,
@@ -1366,11 +1375,18 @@ pub fn style_upsert(
         quick_format: p.quick_format,
         para_props: p.para_props,
         run_props,
-    };
+    }];
+    if let Some(props) = p.run_patch {
+        edits.push(DocEdit::PatchStyleRun {
+            style_id: p.style_id,
+            is_character: p.is_character,
+            props,
+        });
+    }
     save_edit(
         path,
         output,
-        vec![edit],
+        edits,
         None,
         write.strip_signatures,
         write.force_unprotect,
@@ -1970,8 +1986,8 @@ impl BatchImage {
 pub struct BatchParams {
     /// Ordered edits. Paths refer to the document after all preceding steps.
     pub ops: Vec<Value>,
-    /// Track paragraph text and formatting, paragraph insertion and deletion, `delete_row` and
-    /// whole-table deletion; other table actions apply directly. Deleted paragraphs, rows and
+    /// Track paragraph text and formatting, paragraph insertion and deletion, `add_row`,
+    /// `delete_row` and whole-table deletion; other table actions apply directly. Deleted paragraphs, rows and
     /// tables stay in the XML until accepted, so later steps address them at the same paths.
     #[serde(default)]
     pub track_changes: bool,
@@ -2090,6 +2106,41 @@ pub fn insert_image(
     save_edit(path, output, vec![edit], author, strip, force, false)
 }
 
+/// One image deletion, as sent by `docx image delete`, MCP and HTTP.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeleteImageParams {
+    /// Paragraph that holds the image.
+    pub target: String,
+    /// 0-based image in that paragraph.
+    #[serde(default)]
+    pub drawing_index: usize,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub strip_signatures: bool,
+    #[serde(default)]
+    pub force_unprotect: bool,
+}
+
+/// Deletes image `drawing_index` of the paragraph `target` and saves to `output` (default: in
+/// place).
+pub fn delete_image(
+    path: &Path,
+    output: Option<&Path>,
+    params: DeleteImageParams,
+) -> Result<EditResult> {
+    let edit = DocEdit::DeleteImage {
+        path: params.target,
+        drawing_index: params.drawing_index,
+    };
+    let (author, strip, force) = (
+        params.author,
+        params.strip_signatures,
+        params.force_unprotect,
+    );
+    save_edit(path, output, vec![edit], author, strip, force, false)
+}
+
 fn mm_emu(mm: f64) -> Result<u64> {
     let emu = (mm * 36_000.).round();
     ensure!(
@@ -2145,13 +2196,19 @@ fn image_edit(image_path: &Path, params: InsertImageParams) -> Result<DocEdit> {
 /// Writes the document at `path` as a PDF to `output`. A signed document exports like any
 /// other: it is only read.
 pub fn export_pdf(path: &Path, output: &Path) -> Result<PdfExportOutcome> {
-    export_pdf_as(path, output, MarkupView::NoMarkup)
+    export_pdf_as(path, output, MarkupView::NoMarkup, None)
 }
 
-/// [`export_pdf`] with tracked changes printed as `markup` says.
-pub fn export_pdf_as(path: &Path, output: &Path, markup: MarkupView) -> Result<PdfExportOutcome> {
+/// [`export_pdf`] with tracked changes printed as `markup` says, of only the 1-based `pages`
+/// such as `1,3-5` when given.
+pub fn export_pdf_as(
+    path: &Path,
+    output: &Path,
+    markup: MarkupView,
+    pages: Option<&str>,
+) -> Result<PdfExportOutcome> {
     let docx = open(path)?;
-    let mut outcome = pdf::export_docx_to_pdf_with_markup(&docx, Some(path), output, markup)?;
+    let mut outcome = pdf::export_pdf_range_as(&docx, Some(path), output, markup, pages)?;
     outcome.output = shown(output);
     Ok(outcome)
 }
@@ -2238,17 +2295,56 @@ pub fn import_md(md_path: &Path, dst_docx: &Path) -> Result<ImportMdResult> {
         bail!("output {} is the Markdown file itself", shown(dst_docx));
     }
     let markdown = read_text(md_path)?;
-    import_md_str(&markdown, dst_docx)
+    let dir = match md_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    import_markdown(&markdown, Some(dir), dst_docx)
 }
 
 /// Writes Markdown text (GFM tables, footnotes, strikethrough) as a new document to `dst_docx`.
+/// An image stays a link to its file: no file is read.
 pub fn import_md_str(markdown: &str, dst_docx: &Path) -> Result<ImportMdResult> {
+    import_markdown(markdown, None, dst_docx)
+}
+
+/// With `base_dir`, an image at a relative path inside it is read into the document.
+fn import_markdown(
+    markdown: &str,
+    base_dir: Option<&Path>,
+    dst_docx: &Path,
+) -> Result<ImportMdResult> {
     let markdown = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
-    let doc = md_import::parse_markdown(markdown);
+    let image = |url: &str| base_dir.and_then(|dir| md_image(dir, url));
+    let doc = md_import::parse_markdown_with(markdown, &image);
     DocxDocument::from_markdown_doc_save(&doc, dst_docx)?;
     Ok(ImportMdResult {
         output: shown(dst_docx),
     })
+}
+
+/// The picture at the relative `url` inside `dir` with its extension, or `None` for a URL that
+/// is absolute, remote or leaves `dir`, a linked or missing file, or another format.
+fn md_image(dir: &Path, url: &str) -> Option<(Vec<u8>, String)> {
+    let raw = Path::new(url);
+    let relative = raw
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !relative || url.starts_with("//") || url.contains("://") {
+        return None;
+    }
+    path_scope::check_unlinked(&dir.join(raw), Some(dir)).ok()?;
+    let path = path_scope::PathScope::new(dir, true)
+        .ok()?
+        .resolve(raw, true)
+        .ok()?;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let picture = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+    );
+    picture.then_some(())?;
+    Some((read_bounded(&path, MAX_BINARY_BYTES).ok()?, ext))
 }
 
 /// [`import_md`] or [`import_md_str`], as MCP and HTTP send them: exactly one of the two.
@@ -2270,7 +2366,10 @@ pub fn export_md(
     revisions: MarkdownRevisionView,
     output: Option<&Path>,
 ) -> Result<ExportTextResult> {
-    let markdown = open(src_docx)?.to_clean_markdown(&CleanMarkdownOptions { revisions });
+    let markdown = open(src_docx)?.to_clean_markdown(&CleanMarkdownOptions {
+        revisions,
+        ..Default::default()
+    });
     let bytes = markdown.len();
     let Some(dst) = output else {
         return Ok(ExportTextResult {
@@ -3167,6 +3266,12 @@ pub fn sdts(path: &Path) -> Result<SdtListResult> {
 pub struct SdtSetParams {
     /// The control's path (`/body/sdt[1]`), `id:<w:id>` or `tag:<w:tag>`.
     pub selector: String,
+    /// `set` (default) writes the value; `delete` removes the control.
+    #[serde(default)]
+    pub action: SdtSetAction,
+    /// With `delete`: keep what the control holds in its place (default: true).
+    #[serde(default)]
+    pub keep_content: Option<bool>,
     #[serde(default)]
     pub checked: Option<bool>,
     #[serde(default)]
@@ -3183,6 +3288,14 @@ pub struct SdtSetParams {
     pub strip_signatures: bool,
     #[serde(default)]
     pub force_unprotect: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdtSetAction {
+    #[default]
+    Set,
+    Delete,
 }
 
 /// The value the value fields of `sdt set` and `sdt insert` name, or `None` without any.
@@ -3209,14 +3322,20 @@ fn sdt_value(
     }))
 }
 
-/// Sets the value of one content control and saves to `output` (default: in place).
+/// Sets the value of one content control, or deletes it, and saves to `output` (default: in
+/// place).
 pub fn set_sdt(path: &Path, output: Option<&Path>, params: SdtSetParams) -> Result<EditResult> {
     let (date, shown_as) = (params.date, params.display_text);
-    let value = sdt_value(params.checked, params.dropdown, date, shown_as, params.text)?
-        .context("pass exactly one of checked, dropdown, date and text")?;
-    let edit = DocEdit::SetSdtValue {
-        selector: params.selector,
-        value,
+    let value = sdt_value(params.checked, params.dropdown, date, shown_as, params.text)?;
+    let selector = params.selector;
+    let edit = match (params.action, value) {
+        (SdtSetAction::Set, Some(value)) => DocEdit::SetSdtValue { selector, value },
+        (SdtSetAction::Set, None) => bail!("pass exactly one of checked, dropdown, date and text"),
+        (SdtSetAction::Delete, None) => DocEdit::DeleteSdt {
+            selector,
+            keep_content: params.keep_content.unwrap_or(true),
+        },
+        (SdtSetAction::Delete, Some(_)) => bail!("delete takes no value"),
     };
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
     save_edit(path, output, vec![edit], None, strip, force, false)
