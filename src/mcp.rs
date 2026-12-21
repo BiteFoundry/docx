@@ -244,44 +244,23 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
 /// Derive each tagged step from its tool, excluding the document and save options.
 /// Stories (`story`) take the body's steps but those of charts, which only the body holds.
 fn ordered_steps(tools: &[McpToolDef], story: bool) -> Value {
-    let mut variants = Vec::new();
     let mut fields = json!({});
     let mut names = Vec::new();
-    for (op, tool, required) in [
-        ("set_paragraph", "docx_set_paragraph", &["target"][..]),
-        ("insert_paragraph", "docx_insert_paragraph", &[]),
-        ("delete_block", "docx_delete_block", &["target"]),
-        ("table", "docx_table_edit", &["action"]),
-        ("insert_image", "docx_image_insert", &["image_path"]),
-        (
-            "insert_inline_image",
-            "docx_image_insert",
-            &["target", "image_path"],
-        ),
-        (
-            "replace_image",
-            "docx_image_insert",
-            &["target", "image_path"],
-        ),
-        (
-            "resize_image",
-            "docx_image_insert",
-            &["target", "width_mm", "height_mm"],
-        ),
-        ("delete_image", "docx_image_insert", &["target"]),
-        (
-            "insert_field",
-            "docx_field_insert",
-            &["target", "instruction"],
-        ),
-        ("update_chart", "docx_chart_update", &["target"]),
-        ("delete_chart", "docx_chart_delete", &["target"]),
-        (
-            "add_bookmark",
-            "docx_bookmark_edit",
-            &["name", "start_path"],
-        ),
-        ("delete_bookmark", "docx_bookmark_edit", &["name"]),
+    for (op, tool) in [
+        ("set_paragraph", "docx_set_paragraph"),
+        ("insert_paragraph", "docx_insert_paragraph"),
+        ("delete_block", "docx_delete_block"),
+        ("table", "docx_table_edit"),
+        ("insert_image", "docx_image_insert"),
+        ("insert_inline_image", "docx_image_insert"),
+        ("replace_image", "docx_image_insert"),
+        ("resize_image", "docx_image_insert"),
+        ("delete_image", "docx_image_insert"),
+        ("insert_field", "docx_field_insert"),
+        ("update_chart", "docx_chart_update"),
+        ("delete_chart", "docx_chart_delete"),
+        ("add_bookmark", "docx_bookmark_edit"),
+        ("delete_bookmark", "docx_bookmark_edit"),
     ] {
         if story && matches!(op, "update_chart" | "delete_chart") {
             continue;
@@ -322,11 +301,6 @@ fn ordered_steps(tools: &[McpToolDef], story: bool) -> Value {
                 _ => true,
             }
         });
-        props
-            .as_object_mut()
-            .unwrap()
-            .values_mut()
-            .for_each(strip_descriptions);
         for key in props.as_object().unwrap().keys() {
             fields[key] = if key == "runs" {
                 props[key].clone()
@@ -334,39 +308,37 @@ fn ordered_steps(tools: &[McpToolDef], story: bool) -> Value {
                 json!({})
             };
         }
-        props["op"] = json!({"const":op});
         names.push(op);
-        variants.push(schema(props, &[&["op"], required].concat()));
     }
+    strip_descriptions(&mut fields["runs"]);
     fields["op"] = json!({"type":"string","enum":names});
-    let mut item = schema(fields, &["op"]);
-    item["oneOf"] = json!(variants);
-    json!({"type":"array","items":item})
+    let item = schema(fields, &["op"]);
+    json!({"type":"array","description":"In order: op + matching tool fields.","items":item})
 }
 
 impl DocxMcp {
     pub fn new(scope: PathScope) -> Self {
-        let path = json!({ "type": "string", "description": "Path to a .docx or .docm document" });
-        let output_path =
-            json!({ "type": "string", "description": "Save a copy here instead of in place" });
-        let author = json!({ "type": "string", "description": "Tracked-change author (default: OS user name)" });
+        let path = json!({ "type": "string", "description": "Input file" });
+        let output_path = json!({ "type": "string", "description": "Save copy here" });
+        let author = json!({ "type": "string", "description": "Tracked-change author" });
         let markup = json!({ "type": "string", "enum": ["none", "simple", "all", "original"], "default": "none", "description": "Tracked changes: none prints as if every change was accepted, simple adds a bar beside each changed paragraph, all marks insertions and deletions, original shows pre-edit text" });
         let strip_signatures = json!({
             "type": "boolean",
             "default": false,
-            "description": "Remove digital signatures instead of refusing a signed document"
+            "description": "Strip digital signatures"
         });
         let force_unprotect = json!({
             "type": "boolean",
             "default": false,
-            "description": "Edit a protected document anyway and remove its protection from the output"
+            "description": "Remove document protection"
         });
+        let border_shape = "Per side: {style, size_eighths_pt, color}";
         let border = json!({
             "type": "object",
             "properties": {
-                "style": { "type": "string", "description": "single, double, dashed, dotted, none, ..." },
-                "size_eighths_pt": { "type": "integer", "minimum": 0, "description": "Width in eighths of a point" },
-                "color": { "type": "string", "description": "RRGGBB or auto" }
+                "style": { "type": "string" },
+                "size_eighths_pt": { "type": "integer", "minimum": 0 },
+                "color": { "type": "string" }
             },
             "required": ["style"],
             "additionalProperties": false
@@ -410,7 +382,7 @@ impl DocxMcp {
                 "type": "object",
                 "properties": { "top": border, "bottom": border, "left": border, "right": border, "between": border },
                 "additionalProperties": false,
-                "description": "Borders side by side, instead of border_box"
+                "description": border_shape
             },
             "clear_borders": { "type": "boolean", "default": false },
             "tabs": {
@@ -452,10 +424,11 @@ impl DocxMcp {
             json!({"val_twips":integer,"rule":{"type":"string","enum":["auto","at_least","exact"]}}),
             &["val_twips"],
         );
-        let borders = schema(
+        let mut borders = schema(
             json!({"top":border,"bottom":border,"left":border,"right":border,"inside_h":border,"inside_v":border}),
             &[],
         );
+        borders["description"] = json!(border_shape);
         let table_props = json!({
             "align":string,
             "indent_dxa":integer,
@@ -472,10 +445,11 @@ impl DocxMcp {
             "height":height,
             "clear_height":boolean
         });
-        let page_borders = schema(
+        let mut page_borders = schema(
             json!({"top":border,"bottom":border,"left":border,"right":border,"offset_from":string,"display":string,"z_order":string,"space_pt":integer}),
             &[],
         );
+        page_borders["description"] = json!(border_shape);
         let line_numbering = schema(
             json!({"count_by":integer,"start":integer,"distance_twips":integer,"restart":string}),
             &[],
@@ -659,7 +633,7 @@ impl DocxMcp {
                             "description": "\"/body/p[2]\" or \"/body/tbl[1]/tr[1]/tc[2]/p[1]\" (1-based)"
                         },
                         "text": { "type": "string", "description": "New paragraph text; without it the existing text and its formatting are kept" },
-                        "output_path": { "type": "string", "description": "Save a copy here instead of in place" },
+                        "output_path": output_path,
                         "font": { "type": "string", "description": "Font family name, e.g. \"Batang\"" },
                         "size_pt": { "type": "number", "description": "Font size in points" },
                         "color": { "type": "string", "description": "Text color as RRGGBB" },

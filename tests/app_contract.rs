@@ -637,12 +637,13 @@ async fn mcp_exposes_fifty_eight_tools_and_read_only_hides_and_refuses_writes() 
             if let Some(items) = props[key].get("items") {
                 validate_schema_additional_properties(items).unwrap();
                 if key != "runs" {
-                    for branch in items["oneOf"].as_array().unwrap() {
-                        validate_schema_additional_properties(branch).unwrap();
-                        if let Some(run) = branch["properties"]["runs"].get("items") {
-                            validate_schema_additional_properties(run).unwrap();
-                        }
-                    }
+                    let fields = &items["properties"];
+                    assert!(!fields["op"]["enum"].as_array().unwrap().is_empty());
+                    let runs = &fields["runs"];
+                    assert_eq!(runs["type"], "array");
+                    assert_eq!(runs["items"]["required"], json!(["text"]));
+                    assert_eq!(runs["items"]["properties"]["text"]["type"], "string");
+                    validate_schema_additional_properties(&runs["items"]).unwrap();
                 }
             }
         }
