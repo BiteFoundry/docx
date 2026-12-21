@@ -149,7 +149,9 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         ),
         write(
             "docx_doc_defaults",
-            "Change the default run and paragraph formatting.",
+            "Set document-wide defaults for runs (font, east_asia_font, font_size_half_pt, color) \
+             and paragraphs (spacing, align). Save in place or to output_path. Use force_unprotect to remove \
+             protection and strip_signatures to remove digital signatures when required.",
             json!({
                 "font":string,
                 "east_asia_font":string,
@@ -168,7 +170,9 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         ),
         write(
             "docx_track_revisions_set",
-            "Set the saved document's track revisions preference.",
+            "Set enabled to true or false to turn tracking of future edits on or off in the saved document. \
+             Existing revisions remain pending. Save in place or to output_path. Use force_unprotect to \
+             remove protection and strip_signatures to remove digital signatures when required.",
             json!({"enabled":boolean}),
             &["path","enabled"],
         ),
@@ -198,7 +202,10 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         ),
         write(
             "docx_field_insert",
-            "Insert a field in a paragraph at a Unicode character offset.",
+            "Insert a field in the paragraph at target. Supply the field code in instruction (e.g. PAGE), \
+             optional display text in cached_result and an optional Unicode character offset in at_char. \
+             Save in place or to output_path. Use force_unprotect to remove protection and strip_signatures \
+             to remove digital signatures when required.",
             json!({"target":string,"instruction":string,"at_char":integer,"cached_result":string}),
             &["path","target","instruction"],
         ),
@@ -210,7 +217,9 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         ),
         write(
             "docx_chart_update",
-            "Update the chart cache and optionally replace its embedded workbook.",
+            "Update one chart using the required target path from docx_charts_list (e.g. /body/p[2]/chart[1]). \
+             Supply title, categories or series to refresh the chart cache. Only supply xlsx_path to replace \
+             the embedded workbook. Save in place or to output_path.",
             json!({
                 "target":string,
                 "title":string,
@@ -223,7 +232,9 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         ),
         write(
             "docx_chart_delete",
-            "Delete one chart by its target.",
+            "Delete one chart using its target path from docx_charts_list. Use docx_delete_block to remove \
+             an entire paragraph or table. Save in place or to output_path. Use force_unprotect to remove \
+             protection and strip_signatures to remove digital signatures when required.",
             json!({"target":string}),
             &["path","target"],
         ),
@@ -485,12 +496,16 @@ impl DocxMcp {
         let mut tools = vec![
             McpToolDef::read_only(
                 "docx_outline",
-                "Document summary: headings with paths, paragraph/table/revision/comment counts, digital-signature flag and, on a protected document, protection (kind, enforced, formatting). include_properties adds metadata, track_revisions and floating anchors.",
+                "Find headings and their paths before reading paragraphs with docx_get. Returns paragraph, table, \
+                 revision and comment counts, signature status and any protection settings (kind, enforced, formatting). \
+                 Set include_properties for metadata, track_revisions and floating anchors.",
                 schema(json!({"path":path,"include_properties":boolean}),&["path"]),
             ),
             McpToolDef::read_only(
                 "docx_get",
-                "Read the body or one element. Returns paragraphs with visible text, styled runs and inline insertions/deletions, and tables cell by cell; with format \"annotated_md\", compact Markdown annotated with target paths, tracked changes and comments",
+                "Read the whole body or one element by target path. JSON includes visible text, styled runs, \
+                 inline insertions and deletions, and tables cell by cell. Set format to annotated_md for compact \
+                 Markdown with paths, tracked changes and comments. Use docx_outline for headings or docx_stats for counts.",
                 schema(
                     json!({
                         "path": path,
@@ -507,22 +522,28 @@ impl DocxMcp {
             ),
             McpToolDef::read_only(
                 "docx_revisions_list",
-                "Tracked changes: id, kind (insert/delete/paragraph_mark_delete), author, date, paragraph path and text",
+                "List tracked changes to inspect pending edits before review. Each revision includes its id, kind \
+                 (insert, delete or paragraph_mark_delete), author, date, paragraph path and text. \
+                 Use docx_revisions_review to accept or reject changes by id or all at once.",
                 path_only(),
             ),
             McpToolDef::read_only(
                 "docx_comments_list",
-                "Comments: id, author, date, initials, text and the anchored paragraph path",
+                "List document comments to locate feedback and identify the paragraph each comment refers to. \
+                 Returns id, text, resolved status and available details such as author, date, initials and anchor_path. \
+                 In docx_comments_edit, pass the id as parent_id to reply or as id to resolve or delete.",
                 path_only(),
             ),
             McpToolDef::read_only(
                 "docx_stats",
-                "Counts: paragraphs, words, characters with and without spaces, Hangul characters and tables",
+                "Measure document length without returning the body text. Returns counts of paragraphs, \
+                 words, characters with and without spaces, Hangul characters and tables. Use docx_outline for heading paths.",
                 path_only(),
             ),
             McpToolDef::read_only(
                 "docx_diff",
-                "Paragraphs and table cells inserted, deleted or modified from old_path to new_path, each with its path and text",
+                "Compare old_path to new_path without writing a file. Returns inserted, deleted and modified \
+                 paragraphs and table cells with paths and text. Use docx_compare to save a redline with tracked changes.",
                 schema(
                     json!({
                         "old_path": { "type": "string", "description": "Original document" },
@@ -543,12 +564,15 @@ impl DocxMcp {
             ),
             McpToolDef::read_only(
                 "docx_export_md",
-                "The document body as clean GitHub-flavored Markdown without target paths: headings, lists, quotes, code blocks, pipe tables, links and footnotes. Returns markdown and its size in bytes",
+                "Convert the body to clean Markdown without target paths. Returns the text inline in markdown \
+                 with its size in bytes and writes no file to disk. Supports headings, lists, quotes, code blocks, \
+                 pipe tables, links and footnotes.",
                 schema(json!({ "path": path, "revisions": revisions }), &["path"]),
             ),
             McpToolDef::read_only(
                 "docx_export_rtf",
-                "The document as RTF with Korean text as Unicode escapes. Returns rtf and its size in bytes",
+                "Convert the document to RTF with Unicode escapes for Korean text. Returns the text inline in rtf \
+                 with its size in bytes and writes no file to disk.",
                 path_only(),
             ),
             McpToolDef::read_only(
@@ -583,7 +607,8 @@ impl DocxMcp {
             ),
             McpToolDef::read_only(
                 "docx_search",
-                "Search the existing local document index. An empty query lists recent files.",
+                "Find documents in the existing local index by query. An empty query lists recent files. \
+                 Use dir to narrow the search and limit to cap results. Pass a hit's path to docx_get to read the document.",
                 schema(json!({
                     "query": { "type": "string" },
                     "dir": { "type": "string", "description": "Restrict to this directory and its descendants" },
@@ -928,7 +953,8 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_export_md_file",
-                "Write the document body as clean GitHub-flavored Markdown to output_path, which must differ from path. Returns the bytes written",
+                "Write the body as clean Markdown to disk at output_path, which must differ from path. \
+                 Returns the output path and byte count. Use docx_export_md for inline text.",
                 schema(
                     json!({
                         "path": path,
@@ -940,7 +966,8 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_export_rtf_file",
-                "Write the document as RTF to output_path, which must differ from path. Returns the bytes written",
+                "Write the document as RTF to disk at output_path, which must differ from path. \
+                 Returns the output path and byte count. Use docx_export_rtf for inline text.",
                 schema(
                     json!({
                         "path": path,
@@ -1151,7 +1178,15 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_batch",
-                "Apply several edits in order and save once, in place or to output_path when given: all of them, or none when one fails (the error names it as ops[i]). Each item of ops is {\"op\": ...} plus that edit's own arguments: set_paragraph takes those of docx_set_paragraph, insert_paragraph those of docx_insert_paragraph, delete_block target, table those of docx_table_edit. Use insert_inline_image or replace_image with image_path and target, or update_chart with optional xlsx_path. path, output_path, track_changes, author, strip_signatures and force_unprotect go here once, not inside an op. An op's paths are those of the document as the ops before it left it; created_paths lists the new blocks in order. With track_changes, deleted paragraphs, rows and tables stay in the XML until accepted, so later ops address them at the same paths: two delete_row ops with at 2 mark row 2 once",
+                "Apply several edits in order and save once, in place or to output_path. If one fails, the error identifies \
+                 ops[i] and nothing is saved. For a single edit, use the corresponding tool directly. Each item in ops \
+                 takes an op name and that edit's arguments. For example, set_paragraph takes docx_set_paragraph arguments, \
+                 insert_paragraph takes docx_insert_paragraph arguments, delete_block takes target and table takes \
+                 docx_table_edit arguments. Use insert_inline_image or replace_image with image_path and target, or \
+                 update_chart with optional xlsx_path. Set path, output_path, track_changes, author, strip_signatures \
+                 and force_unprotect once at the top level. Each op uses paths as they exist after earlier edits. \
+                 created_paths lists new blocks in order. With track_changes, deleted paragraphs, rows and tables keep \
+                 their paths until accepted, so two delete_row ops with at set to 2 mark row 2 once.",
                 schema(
                     json!({
                         "path": path,
