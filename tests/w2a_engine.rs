@@ -350,10 +350,41 @@ async fn mcp_catalogue_marks_destructive_tools_and_keeps_steps_lean() {
         assert!(!ops_of(&story).contains(&chart.to_string()), "{chart}");
     }
     assert_eq!(steps("docx_notes_edit", "edits"), story);
-    for variant in body["oneOf"].as_array().unwrap() {
-        let text = variant.to_string();
-        assert!(!text.contains(r#""description":""#), "{text}");
+    for items in [&body, &story] {
+        let text = items["properties"]["runs"].to_string();
+        assert!(!text.contains(r#""description":"#), "{text}");
         assert!(!text.contains(r#""default":"#), "{text}");
+    }
+
+    let catalog = json!({"tools": bitefoundry_mcp::tool_catalog(tools, false)}).to_string();
+    println!("catalog: {} bytes", catalog.len());
+    assert!(catalog.len() <= 84_000, "{} bytes", catalog.len());
+    if let Some(python) = std::env::var_os("DOCX_TEST_TIKTOKEN_PYTHON") {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(python)
+            .arg("-c")
+            .arg("import sys, tiktoken; print(len(tiktoken.get_encoding('o200k_base').encode(sys.stdin.buffer.read().decode('utf8'))))")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(catalog.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let tokens: usize = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        println!("catalog: {tokens} o200k_base tokens");
+        assert!(tokens <= 20_000, "{tokens} tokens");
     }
 }
 
