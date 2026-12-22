@@ -7,7 +7,7 @@
 [![CI](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml/badge.svg)](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BiteFoundry/docx?color=2563eb)](https://github.com/BiteFoundry/docx/releases/latest)
 [![npm](https://img.shields.io/npm/v/@bitefoundry/docx?color=cb3837)](https://www.npmjs.com/package/@bitefoundry/docx)
-[![Tests](https://img.shields.io/badge/tests-781%20passing-10b981)](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-783%20passing-10b981)](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml)
 [![MCP](https://img.shields.io/badge/MCP-58%20tools-3b82f6)](#mcp-58-tools)
 [![License](https://img.shields.io/badge/license-MIT-64748b)](https://github.com/BiteFoundry/docx/blob/main/LICENSE)
 [![BiteFoundry/docx MCP server](https://glama.ai/mcp/servers/BiteFoundry/docx/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/docx)
@@ -36,7 +36,7 @@
 | **HiDPI Direct Glyph Rasterization** | Direct target-scale glyph rasterization with linear-light stem darkening, 1:1 Kitty band streaming, zero-dither Sixel palettes, and iTerm2 graphics — crisp at desktop and Retina densities. |
 | **OS/2 Metric-Faithful Pagination & EN/KR Typography** | `skrifa` OS/2 + `hhea` vertical line metrics, `f64` cumulative pagination, Canvas/PDF/PNG layout parity, and built-in 2-beolsik Hangul input (`F2` / `Shift+Space` / `--ko`) for bilingual documents. |
 | **Lossless Surgical OOXML + Digital Signature Guard** | Built on [`bitefoundry-ooxml`](https://github.com/BiteFoundry/bitefoundry-ooxml) (`v0.20.2`); mutates only targeted XML nodes while leaving untouched styles, headers, bookmarks, VBA macros (`.docm`), and OPC parts byte-intact, with strict signature and protection guards. |
-| **4 Interfaces in One ~15 MiB Binary** | Terminal Studio TUI, scriptable `--json` CLI, loopback HTTP API (`docx serve`), and 58-tool MCP server (`docx mcp`) in a single native Rust executable — zero Node, Python, or LibreOffice runtime dependencies, backed by `781` automated Rust tests. |
+| **4 Interfaces in One ~15 MiB Binary** | Terminal Studio TUI, scriptable `--json` CLI, loopback HTTP API (`docx serve`), and 58-tool MCP server (`docx mcp`) in a single native Rust executable — zero Node, Python, or LibreOffice runtime dependencies, backed by `783` automated Rust tests. |
 | **100% Local Offline & OS System Fonts Only** | Runs completely offline with zero telemetry, zero bundled fonts (rasterizes exclusively from locally installed OS system fonts via `fontdb` + `skrifa`), and strict `--root` / `--read-only` containment for AI agents. |
 
 ---
