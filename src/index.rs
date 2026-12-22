@@ -242,7 +242,7 @@ fn stored_path(row: &rusqlite::Row<'_>) -> rusqlite::Result<PathBuf> {
 
 fn serialize_path<S: serde::Serializer>(p: &Path, ser: S) -> Result<S::Ok, S::Error> {
     match p.to_str() {
-        Some(s) => ser.serialize_str(s),
+        Some(s) => ser.serialize_str(&bitefoundry_runtime::util::strip_verbatim_prefix(s)),
         None => p.as_os_str().serialize(ser),
     }
 }

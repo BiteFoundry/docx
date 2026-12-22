@@ -2083,12 +2083,22 @@ pub async fn run(cli: Cli) -> Result<()> {
                 limit,
                 json,
             } = *a;
-            let hits = crate::index::search_default(
+            let hits = match crate::index::search_default(
                 &query,
                 &ops::PathScope::default(),
                 dir.as_deref(),
                 limit,
-            )?;
+            ) {
+                Ok(hits) => hits,
+                Err(err) if bitefoundry_sqlite::is_corruption_error(&err) => {
+                    let saved = bitefoundry_sqlite::quarantine_corrupt_db(
+                        &crate::index::default_db_path(),
+                    )?;
+                    eprintln!("Corrupt index moved to {}", ops::shown(&saved));
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            };
             if json {
                 return print_json(&hits);
             }
