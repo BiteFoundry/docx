@@ -146,6 +146,57 @@ fn read_only_open_leaves_invalid_and_missing_databases_alone() {
 }
 
 #[test]
+fn cli_search_quarantines_corruption_after_directory_validation() {
+    let data = tempdir().unwrap();
+    let db = data.path().join("index.db");
+    drop(DocIndex::open(&db).unwrap());
+    let mut bytes = fs::read(&db).unwrap();
+    bytes[..4096].fill(0);
+    fs::write(&db, &bytes).unwrap();
+    let search = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_docx"))
+            .env("DOCX_DATA_DIR", data.path())
+            .args(["search", "한글", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!search(&["--dir", db.to_str().unwrap()]).status.success());
+    assert_eq!(fs::read(&db).unwrap(), bytes);
+    let out = search(&[]);
+    assert!(out.status.success(), "{:?}", out);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!([])
+    );
+    assert!(!db.exists());
+    let saved = fs::read_dir(data.path())
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+        .unwrap();
+    assert_eq!(fs::read(saved.path()).unwrap(), bytes);
+    assert!(String::from_utf8_lossy(&out.stderr).contains(saved.file_name().to_str().unwrap()));
+}
+
+#[test]
+fn search_json_strips_drive_and_unc_prefixes() {
+    for (path, expected) in [
+        (r"\\?\C:\foo\a.docx", r"C:\foo\a.docx"),
+        (r"\\?\UNC\srv\share\a.docx", r"\\srv\share\a.docx"),
+    ] {
+        let hit = docx_cli::index::SearchHit {
+            path: path.into(),
+            file_name: "a.docx".into(),
+            title: String::new(),
+            snippet: String::new(),
+            match_kind: MatchKind::Name,
+        };
+        assert_eq!(json!(hit)["path"], expected);
+    }
+}
+
+#[test]
 fn cli_search_status_scoped_clear_and_missing_index() {
     let tmp = tempdir().unwrap();
     let data = tmp.path().join("local-data");

@@ -12,7 +12,7 @@
 [![License](https://img.shields.io/badge/license-MIT-64748b)](https://github.com/BiteFoundry/docx/blob/main/LICENSE)
 [![BiteFoundry/docx MCP server](https://glama.ai/mcp/servers/BiteFoundry/docx/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/docx)
 
-[Website](https://bitefoundry.dev/docx) · [Install](#install) · [Studio Showcase](#studio-showcase) · [Benchmarks](docs/BENCHMARKS.md) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [MCP (58 Tools)](#mcp-58-tools) · [HTTP API](#http-api) · [Security](#security-privacy-and-font-transparency)
+[Website](https://bitefoundry.dev/docx) · [Install](#install) · [Studio Showcase](#studio-showcase) · [Benchmarks](https://github.com/BiteFoundry/docx/blob/main/docs/BENCHMARKS.md) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [MCP (58 Tools)](#mcp-58-tools) · [HTTP API](#http-api) · [Security](#security-privacy-and-font-transparency)
 
 <br />
 
