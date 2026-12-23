@@ -356,9 +356,44 @@ async fn mcp_catalogue_marks_destructive_tools_and_keeps_steps_lean() {
         assert!(!text.contains(r#""default":"#), "{text}");
     }
 
+    // All 15 tools lifted out of TDQS B/C keep 100% top-level parameter descriptions.
+    for name in [
+        "docx_properties_set",
+        "docx_style_upsert",
+        "docx_notes_list",
+        "docx_page_setup_get",
+        "docx_page_setup",
+        "docx_fields_update",
+        "docx_bookmarks_list",
+        "docx_sdt_list",
+        "docx_bookmark_edit",
+        "docx_charts_list",
+        "docx_fields_list",
+        "docx_watermark_get",
+        "docx_textbox_set",
+        "docx_equations_list",
+        "docx_textboxes_list",
+    ] {
+        let t = tool(name);
+        assert!(
+            t.description.contains("docx_"),
+            "{name} should name a sibling tool for routing guidance"
+        );
+        let props = t.input_schema["properties"].as_object().unwrap();
+        for (prop, schema) in props {
+            assert!(
+                schema
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "{name}.{prop} missing description"
+            );
+        }
+    }
+
     let catalog = json!({"tools": bitefoundry_mcp::tool_catalog(tools, false)}).to_string();
     println!("catalog: {} bytes", catalog.len());
-    assert!(catalog.len() <= 84_000, "{} bytes", catalog.len());
+    assert!(catalog.len() <= 92_000, "{} bytes", catalog.len());
     if let Some(python) = std::env::var_os("DOCX_TEST_TIKTOKEN_PYTHON") {
         use std::io::Write;
         use std::process::{Command, Stdio};
@@ -384,7 +419,7 @@ async fn mcp_catalogue_marks_destructive_tools_and_keeps_steps_lean() {
             .parse()
             .unwrap();
         println!("catalog: {tokens} o200k_base tokens");
-        assert!(tokens <= 20_000, "{tokens} tokens");
+        assert!(tokens <= 22_000, "{tokens} tokens");
     }
 }
 

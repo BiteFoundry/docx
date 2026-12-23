@@ -94,34 +94,73 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         json!({"left_twips":integer,"right_twips":integer,"first_line_twips":integer,"hanging_twips":integer}),
         &[],
     );
-    let para = schema(
+    let mut para = schema(
         json!({"align":string,"spacing":spacing,"indent":indent,"keep_next":boolean,"keep_lines":boolean,"page_break_before":boolean,"heading_level":integer}),
         &[],
     );
+    para["description"] = json!("Paragraph style formatting (align, spacing, indent, keep_next, keep_lines, page_break_before, heading_level); omitted fields stay unchanged");
     let mut run = schema(runs["items"]["properties"].clone(), &[]);
     run["properties"].as_object_mut().unwrap().remove("text");
-    let mut props = json!({"author": string, "clear_author": boolean});
-    for name in [
-        "title",
-        "creator",
-        "subject",
-        "description",
-        "keywords",
-        "last_modified_by",
-        "category",
-        "content_status",
-        "created",
-        "modified",
-        "revision",
+    run["description"] = json!("Full run formatting replacement (all run properties except text); mutually exclusive with run_patch");
+    let desc_prop = |ty: &str, desc: &str| json!({"type": ty, "description": desc});
+    let mut props = json!({
+        "author": desc_prop("string", "Alias for creator (document author)"),
+        "clear_author": desc_prop("boolean", "Remove creator/author"),
+    });
+    for (name, val_desc, clear_desc) in [
+        ("title", "Document title", "Remove title"),
+        (
+            "creator",
+            "Document author (same field as author)",
+            "Remove creator",
+        ),
+        ("subject", "Document subject", "Remove subject"),
+        (
+            "description",
+            "Document summary/comments",
+            "Remove description",
+        ),
+        (
+            "keywords",
+            "Comma- or space-separated keywords",
+            "Remove keywords",
+        ),
+        (
+            "last_modified_by",
+            "Last editor name",
+            "Remove last_modified_by",
+        ),
+        ("category", "Document category", "Remove category"),
+        (
+            "content_status",
+            "Workflow status (e.g. Draft, Final)",
+            "Remove content_status",
+        ),
+        (
+            "created",
+            "Creation timestamp (ISO-8601 UTC, e.g. 2026-01-31T09:00:00Z)",
+            "Remove created",
+        ),
+        (
+            "modified",
+            "Modified timestamp (ISO-8601 UTC, e.g. 2026-01-31T09:00:00Z)",
+            "Remove modified",
+        ),
+        (
+            "revision",
+            "Revision counter string (e.g. \"2\")",
+            "Remove revision",
+        ),
     ] {
-        props[name] = string.clone();
-        props[format!("clear_{name}")] = boolean.clone();
+        props[name] = desc_prop("string", val_desc);
+        props[format!("clear_{name}")] = desc_prop("boolean", clear_desc);
     }
     let series = schema(json!({"name":string,"values":strings}), &["values"]);
-    let run_patch = schema(
+    let mut run_patch = schema(
         json!({"bold":boolean,"italic":boolean,"underline":boolean,"strikethrough":boolean,"font":string,"east_asia_font":string,"font_size_half_pt":integer,"color":string,"highlight":string}),
         &[],
     );
+    run_patch["description"] = json!("Partial run formatting patch (merges named fields only); mutually exclusive with run_props");
     let write = |name: &str, description: &str, fields: Value, required: &[&str]| {
         McpToolDef::write(
             name,
@@ -132,18 +171,22 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
     vec![
         write(
             "docx_style_upsert",
-            "Create or update a paragraph or character style. run_props replaces its run formatting (run formatting without text); run_patch changes only the properties it names. Not both.",
+            "Create or update a paragraph or character style by style_id in a .docx/.docm document, saving in place or to output_path. \
+             Existing styles keep omitted properties; new styles default to paragraph unless is_character is true. \
+             Pass run_props to replace run formatting or run_patch to merge named fields (not both). Returns {output, ...}. \
+             Fails on protected or signed documents unless force_unprotect or strip_signatures is true. \
+             Use docx_styles_list to inspect existing styles first, or docx_doc_defaults for document-wide defaults.",
             json!({
-                "style_id":string,
-                "name":string,
-                "is_character":boolean,
-                "based_on":string,
-                "next":string,
-                "is_default":boolean,
-                "quick_format":boolean,
-                "para_props":para,
-                "run_props":run,
-                "run_patch":run_patch
+                "style_id": desc_prop("string", "Style identifier to create or update (e.g. Quote, CustomCode)"),
+                "name": desc_prop("string", "Human-readable display name"),
+                "is_character": desc_prop("boolean", "True for a character style; false (default) for a paragraph style"),
+                "based_on": desc_prop("string", "Parent style_id to inherit formatting from"),
+                "next": desc_prop("string", "Style_id applied to the following paragraph (paragraph styles only)"),
+                "is_default": desc_prop("boolean", "Mark as the default style of its kind"),
+                "quick_format": desc_prop("boolean", "Show in the Quick Styles gallery"),
+                "para_props": para,
+                "run_props": run,
+                "run_patch": run_patch
             }),
             &["path","style_id"],
         ),
@@ -164,7 +207,11 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         ),
         write(
             "docx_properties_set",
-            "Patch core properties. creator is the author. Use clear_title, clear_creator, etc. to remove individual fields.",
+            "Patch core OOXML metadata properties (title, creator/author, subject, description, keywords, category, content_status, \
+             last_modified_by, created/modified ISO-8601 UTC timestamps, revision) of a .docx/.docm document and save in place or to output_path. \
+             Omitted fields stay unchanged; creator and author target the same field; clear_* flags remove a field and take precedence over a value. \
+             Returns {output, ...}. Fails on protected or signed documents unless force_unprotect or strip_signatures is true. \
+             Use docx_outline with include_properties: true to read current properties, or docx_sanitize to strip all metadata.",
             props,
             &["path"],
         ),
@@ -189,14 +236,17 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         ),
         write(
             "docx_bookmark_edit",
-            "Add a bookmark at start_path or delete by name. Offsets count Unicode characters.",
+            "Add (action: \"add\") or delete (action: \"delete\") a named bookmark in a .docx/.docm document and save in place or to output_path. \
+             For add, start_path is required (e.g. /body/p[2]); start_char and end_char are optional 0-based Unicode character offsets (defaulting to the paragraph bounds), and end_path defaults to start_path. \
+             For delete, only name is needed. Returns {output, ...}. Fails on protected or signed documents unless force_unprotect or strip_signatures is true. \
+             Use docx_bookmarks_list first to inspect existing bookmark names and ranges.",
             json!({
-                "action":{"type":"string","enum":["add","delete"]},
-                "name":string,
-                "start_path":string,
-                "start_char":integer,
-                "end_path":string,
-                "end_char":integer
+                "action":{"type":"string","enum":["add","delete"],"description":"Operation: add a bookmark or delete by name"},
+                "name": desc_prop("string", "Bookmark name"),
+                "start_path": desc_prop("string", "add: start paragraph path (e.g. /body/p[2])"),
+                "start_char": desc_prop("integer", "add: 0-based Unicode char start offset (default: 0)"),
+                "end_path": desc_prop("string", "add: end paragraph path (default: start_path)"),
+                "end_char": desc_prop("integer", "add: 0-based Unicode char end offset (default: paragraph end)")
             }),
             &["path","action","name"],
         ),
@@ -211,7 +261,10 @@ fn authoring_tools(save: Value, runs: &Value) -> Vec<McpToolDef> {
         ),
         write(
             "docx_fields_update",
-            "Refresh cached results of supported fields and return the updated count.",
+            "Refresh cached display results of supported fields (DATE and plain REF bookmark references; locked or unsupported fields are skipped) \
+             in a .docx/.docm document and save in place or to output_path. Returns {output, updated} with the refreshed field count. \
+             Fails on protected or signed documents unless force_unprotect or strip_signatures is true. \
+             Use docx_fields_list to inspect fields first, docx_field_insert to add one, or docx_toc_update to rebuild a table of contents.",
             json!({}),
             &["path"],
         ),
@@ -450,22 +503,23 @@ impl DocxMcp {
             &[],
         );
         page_borders["description"] = json!(border_shape);
-        let line_numbering = schema(
+        let mut line_numbering = schema(
             json!({"count_by":integer,"start":integer,"distance_twips":integer,"restart":string}),
             &[],
         );
+        line_numbering["description"] = json!("Section line numbering (count_by, start, distance_twips, restart: new_page|new_section|continuous)");
         let decorations = json!({
-            "after":string,
-            "break_type":{"type":"string","enum":["next_page","next_column","continuous","odd_page","even_page"]},
-            "delete_section_break":boolean,
+            "after":{"type":"string","description":"Insert a section break after this block path (e.g. /body/p[2])"},
+            "break_type":{"type":"string","enum":["next_page","next_column","continuous","odd_page","even_page"],"description":"Kind of section break to insert with after"},
+            "delete_section_break":{"type":"boolean","description":"Remove the section break at section_index (requires section_index)"},
             "page_borders":page_borders,
-            "clear_page_borders":boolean,
-            "page_background":string,
-            "clear_page_background":boolean,
-            "vertical_align":string,
-            "clear_vertical_align":boolean,
+            "clear_page_borders":{"type":"boolean","description":"Remove section page borders"},
+            "page_background":{"type":"string","description":"Page background color as RRGGBB"},
+            "clear_page_background":{"type":"boolean","description":"Remove page background fill"},
+            "vertical_align":{"type":"string","description":"Page vertical alignment: top, center, both or bottom"},
+            "clear_vertical_align":{"type":"boolean","description":"Reset vertical alignment to default"},
             "line_numbering":line_numbering,
-            "clear_line_numbering":boolean
+            "clear_line_numbering":{"type":"boolean","description":"Remove section line numbering"}
         });
         let mut tools = vec![
             McpToolDef::read_only(
@@ -528,7 +582,7 @@ impl DocxMcp {
             ),
             McpToolDef::read_only(
                 "docx_notes_list",
-                "Footnotes and endnotes: kind, id, display mark, text and the paragraph path each is referred to from",
+                "List all footnotes and endnotes in a .docx/.docm document, returning {notes} with each note's kind, id, display mark, text and referring body paragraph path (empty when none exist). Use before docx_notes_edit to look up note ids; use docx_notes_edit to add, edit or delete notes.",
                 path_only(),
             ),
             McpToolDef::read_only(
@@ -551,32 +605,32 @@ impl DocxMcp {
             ),
             McpToolDef::read_only(
                 "docx_fields_list",
-                "Fields of the body, headers and footers (story part, paragraph path, kind such as page / date / ref / merge_field / toc, instruction and cached result) and toc: the switches, heading levels and entry count of the table of contents, or null without one",
+                "List all fields across the body, headers and footers of a .docx/.docm document, returning {fields, toc} with each field's story part, paragraph path, kind (page, date, ref, merge_field, toc, etc.), instruction and cached result, plus toc metadata (switches, heading levels and entry count, or null if absent). Use before docx_fields_update, docx_field_insert or docx_toc_update.",
                 path_only(),
             ),
             McpToolDef::read_only(
                 "docx_sdt_list",
-                "Content controls of the body: target path (the selector docx_sdt_set takes), id, tag, alias, kind (checkbox with checked, dropdown with options and selected_value, date with full_date and format, plain_text, rich_text), shown text, lock, data_bound and section_index",
+                "List all body content controls (SDTs) in a .docx/.docm document in document order, returning {sdts} with each control's target selector (for docx_sdt_set), id, tag, alias, kind (checkbox, dropdown, date, plain_text, rich_text) with kind-specific values, shown text, lock, data_bound and section_index (excludes headers/footers; empty when none exist). Use before docx_sdt_set to get selectors, or docx_sdt_insert to add new controls.",
                 path_only(),
             ),
             McpToolDef::read_only(
                 "docx_watermark_get",
-                "The text watermark behind the pages: watermark with text, font, color, diagonal and semitransparent, or null without one",
+                "Read the text watermark configured behind pages of a .docx/.docm document. Returns {watermark: {text, font, color, diagonal, semitransparent}} or {watermark: null} when absent. Use docx_watermark_set to add, replace or clear a watermark.",
                 path_only(),
             ),
             McpToolDef::read_only(
                 "docx_textboxes_list",
-                "Text boxes of the body: target path (the target docx_textbox_set takes), anchor_path of the paragraph that holds it, has_choice (DrawingML) and has_fallback (VML), active_branch, the text of each paragraph, fill_color and border_color. A box written as DrawingML with a VML fallback is one item",
+                "List all body text boxes in a .docx/.docm document in document order, returning {textboxes} with each box's target path (for docx_textbox_set), anchor_path, has_choice (DrawingML), has_fallback (VML), active_branch, paragraph texts, fill_color and border_color (DrawingML+VML fallback counts as one item; empty when none exist). Use before docx_textbox_set to look up targets for set or delete.",
                 path_only(),
             ),
             McpToolDef::read_only(
                 "docx_equations_list",
-                "Equations of the body and its tables: target path (the target docx_equation_edit takes for set), para_path of the paragraph that holds it, index in that paragraph, display (on a line of its own), latex, and nodes, the equation as a tree",
+                "List all math equations in the body and tables of a .docx/.docm document in document order, returning {equations} with target path (for docx_equation_edit), para_path, index, display flag, latex and parsed nodes tree (empty when none exist). Use before docx_equation_edit to get targets for set or delete.",
                 path_only(),
             ),
             McpToolDef::read_only(
                 "docx_charts_list",
-                "Charts of the body and its tables, from the data each chart caches: target path, para_path of the paragraph that holds it, chart_type (column, bar, line, pie, ...; several kinds joined with +), title, width_emu and height_emu, categories, and series with name and values",
+                "List all charts in the body and tables of a .docx/.docm document in document order from each chart's cached data, returning {charts} with target path, para_path, chart_type (multi-type joined with +), title, width_emu, height_emu, categories and series (empty when none exist). Use before docx_chart_update or docx_chart_delete to get the required target path.",
                 path_only(),
             ),
             McpToolDef::read_only(
@@ -589,8 +643,16 @@ impl DocxMcp {
                     "limit": { "type": "integer", "minimum": 0, "default": 20 }
                 }), &["query"]),
             ),
-            McpToolDef::read_only("docx_bookmarks_list","List named bookmarks and their ranges.",path_only()),
-            McpToolDef::read_only("docx_page_setup_get","Read sections, page decorations and background.",path_only()),
+            McpToolDef::read_only(
+                "docx_bookmarks_list",
+                "List all named bookmarks in a .docx/.docm document in document order, returning {bookmarks} with each bookmark's name and range (empty when none exist). Use before docx_bookmark_edit to inspect existing names or before linking to #bookmark in docx_set_paragraph.",
+                path_only(),
+            ),
+            McpToolDef::read_only(
+                "docx_page_setup_get",
+                "Read every section's page setup (paper size in twips, orientation, margins, headers/footers, page numbering, columns, borders, vertical alignment, line numbering) and page_background from a .docx/.docm document, returning {sections, page_background}. Use before docx_page_setup or docx_columns_set to inspect section indices and current layout; use docx_page_setup to modify them.",
+                path_only(),
+            ),
             McpToolDef::write(
                 "docx_fill",
                 "Replace {{key}} placeholders (including ones split across runs) and save to output_path, which must differ from path. Fails without writing if a placeholder crosses a tracked change, field, hyperlink or similar boundary. Returns each replacement's path and keys with no placeholder",
@@ -754,25 +816,28 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_page_setup",
-                "Change the paper, orientation, margins, first-page header and page numbering of one section and save in place, or to output_path when given. Only the given properties change",
+                "Configure one section's paper, orientation, margins, first-page header/footer, page numbering, page borders, background, vertical alignment or line numbering, or insert (after + break_type) or delete (delete_section_break + section_index) a section break in a .docx/.docm document. \
+                 Saves in place or to output_path; only supplied properties change (clear_* flags reset individual settings). Returns {output, ...}. \
+                 Fails on protected or signed documents unless force_unprotect or strip_signatures is true. \
+                 Use docx_page_setup_get to inspect section indices first, or docx_columns_set for multi-column layouts.",
                 schema(
                     merged(json!({
                         "path": path,
                         "section_index": { "type": "integer", "minimum": 0, "description": "0-based section (default: the last one)" },
-                        "paper": { "type": "string", "enum": ["a4", "letter", "a5", "legal"] },
-                        "landscape": { "type": "boolean" },
-                        "margin_top_mm": { "type": "number" },
-                        "margin_bottom_mm": { "type": "number" },
-                        "margin_left_mm": { "type": "number", "minimum": 0 },
-                        "margin_right_mm": { "type": "number", "minimum": 0 },
+                        "paper": { "type": "string", "enum": ["a4", "letter", "a5", "legal"], "description": "Standard paper size" },
+                        "landscape": { "type": "boolean", "description": "True for landscape, false for portrait" },
+                        "margin_top_mm": { "type": "number", "description": "Top margin in mm (negative fixes header distance)" },
+                        "margin_bottom_mm": { "type": "number", "description": "Bottom margin in mm (negative fixes footer distance)" },
+                        "margin_left_mm": { "type": "number", "minimum": 0, "description": "Left margin in mm" },
+                        "margin_right_mm": { "type": "number", "minimum": 0, "description": "Right margin in mm" },
                         "margin_header_mm": { "type": "number", "minimum": 0, "description": "Distance of the header from the top edge of the paper" },
                         "margin_footer_mm": { "type": "number", "minimum": 0, "description": "Distance of the footer from the bottom edge of the paper" },
-                        "margin_gutter_mm": { "type": "number", "minimum": 0 },
+                        "margin_gutter_mm": { "type": "number", "minimum": 0, "description": "Binding gutter margin in mm" },
                         "different_first_page": { "type": "boolean", "description": "Give the first page of the section its own header and footer" },
                         "page_num_start": { "type": "integer", "minimum": 0, "description": "Number of the section's first page" },
-                        "clear_page_num_start": { "type": "boolean", "default": false },
+                        "clear_page_num_start": { "type": "boolean", "default": false, "description": "Continue numbering from previous section" },
                         "page_num_fmt": { "type": "string", "description": "decimal, lowerRoman, upperRoman, lowerLetter or upperLetter" },
-                        "clear_page_num_fmt": { "type": "boolean", "default": false },
+                        "clear_page_num_fmt": { "type": "boolean", "default": false, "description": "Reset page number format to default" },
                         "strip_signatures": strip_signatures,
                         "force_unprotect": force_unprotect,
                         "output_path": output_path
@@ -1049,15 +1114,26 @@ impl DocxMcp {
             ),
             McpToolDef::write(
                 "docx_textbox_set",
-                "Insert a floating text box at target (width_mm and height_mm), delete it, or replace the text of one text box with paragraphs, in its DrawingML and its VML copy alike, and save in place, or to output_path when given. The shape around the text and the formatting of its first paragraph are kept",
+                "Insert, replace text in, or delete a floating text box in a .docx/.docm document and save in place or to output_path. \
+                 action \"set\" (default) replaces text in both DrawingML and VML using a target from docx_textboxes_list, keeping the shape and first-paragraph formatting. \
+                 action \"insert\" anchors a new box at the paragraph in target (requires width_mm, height_mm, paragraphs; optional x_mm, y_mm, wrap, wrap_side, fill_color, border_color). \
+                 action \"delete\" removes the box at target. Returns {output, ...}. \
+                 Fails on protected or signed documents unless force_unprotect or strip_signatures is true. \
+                 Use docx_textboxes_list first to find existing text box targets.",
                 schema(
                     json!({
                         "path": path,
-                        "target": { "type": "string", "description": "target from docx_textboxes_list such as \"/body/p[2]/txbx[1]\"" },
-                        "action":{"type":"string","enum":["insert","set","delete"]},
- "width_mm":{"type":"number"},"height_mm":{"type":"number"},"x_mm":{"type":"number"},"y_mm":{"type":"number"},
- "wrap":{"type":"string","enum":["none","top_and_bottom","square","tight","through","behind_text"]},"wrap_side":string,"fill_color":string,"border_color":string,
-                        "paragraphs": { "type": "array", "items": { "type": "string" }, "description": "Text of each paragraph" },
+                        "target": { "type": "string", "description": "set/delete: box path from docx_textboxes_list (e.g. /body/p[2]/txbx[1]); insert: anchor paragraph path (e.g. /body/p[2])" },
+                        "action":{"type":"string","enum":["insert","set","delete"],"description":"Operation: insert, set (default), or delete"},
+                        "width_mm":{"type":"number","description":"insert: box width in mm (required for insert)"},
+                        "height_mm":{"type":"number","description":"insert: box height in mm (required for insert)"},
+                        "x_mm":{"type":"number","description":"insert: horizontal offset in mm (default: 0)"},
+                        "y_mm":{"type":"number","description":"insert: vertical offset in mm (default: 0)"},
+                        "wrap":{"type":"string","enum":["none","top_and_bottom","square","tight","through","behind_text"],"description":"insert: text wrap mode (default: square)"},
+                        "wrap_side":{"type":"string","description":"insert: wrap side for square/tight/through (default: both_sides)"},
+                        "fill_color":{"type":"string","description":"insert: fill color as RRGGBB"},
+                        "border_color":{"type":"string","description":"insert: border color as RRGGBB"},
+                        "paragraphs": { "type": "array", "items": { "type": "string" }, "description": "insert/set: text of each paragraph in the box" },
                         "output_path": output_path,
                         "force_unprotect": force_unprotect,
                         "strip_signatures": strip_signatures
