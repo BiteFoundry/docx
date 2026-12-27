@@ -2,16 +2,16 @@
 //! section's own content width. The result does not depend on the terminal, the sidebar or the
 //! zoom, and the continuous canvas layout is left as it is.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
-    BodyBlock, CellFootprint, ChartSummary, DocEdit, DocxDocument, DocxError, EditOptions,
-    FloatingAnchor, FloatingWrap, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
-    InlineSegment, LineNumberRestart, NoteKind, PageBorderDisplay, PageBorderOffset,
-    PageBorderZOrder, PageFieldKind, PageVerticalAlign, ParagraphAlign, ParagraphData,
-    SectionBreakType, SectionSetup, StyledRunInput, TableData, VertAlign, WatermarkSpec, WrapSide,
+    BodyBlock, CellFootprint, ChartSummary, DocxDocument, FloatingAnchor, FloatingWrap,
+    HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, InlineSegment, LineNumberRestart,
+    NoteKind, PageBorderDisplay, PageBorderOffset, PageBorderZOrder, PageFieldKind,
+    PageVerticalAlign, ParagraphAlign, ParagraphData, SectionBreakType, SectionSetup,
+    StyledRunInput, TableData, VertAlign, WatermarkSpec, WrapSide,
 };
 use cosmic_text::{Buffer, Edit, FontSystem};
 
@@ -176,6 +176,9 @@ pub struct PaginatedPara {
     pub image_rects: Vec<(i32, i32, i32, i32)>,
     /// Line metrics in visual order.
     pub lines: Vec<ParaLineMetric>,
+    /// The lines with nothing on them but a page break, which no slice has: the byte each starts
+    /// at, its page and its place there.
+    pub(crate) bare_breaks: Vec<(usize, (usize, i32, i32))>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1370,6 +1373,7 @@ fn shape_para(
         total_h_px: p.height + shift,
         image_rects: rects,
         lines,
+        bare_breaks: Vec::new(),
         visual_lines,
         buffer,
     }
@@ -3725,6 +3729,7 @@ impl Flow<'_> {
             });
         };
         let mut open = (0, self.y);
+        let mut bare_breaks = Vec::new();
         let (mut i, mut attempted) = (0, None);
         while i < units.len() {
             let h = units[i].1;
@@ -3748,7 +3753,13 @@ impl Flow<'_> {
                 }
                 open = (i, self.y);
             }
-            if h == 0. && line.is_some() {
+            if let Some(line) = line.filter(|_| h == 0.) {
+                let place = (
+                    self.page().page_index,
+                    left + para.left_indent_px,
+                    q(self.y),
+                );
+                bare_breaks.push((line.byte_start, place));
                 i += 1;
                 open = (i, self.y);
                 continue;
@@ -3865,6 +3876,7 @@ impl Flow<'_> {
             self.y += f64::from(h);
         }
         close(self, open, units.len(), (left, &para, &units));
+        para.bare_breaks = bare_breaks;
         self.out.paras.insert(idx, para);
     }
 
@@ -4202,78 +4214,29 @@ struct Parted {
 }
 
 impl Parted {
-    /// The part the bookmark `name` starts in. The document has the text of a bookmark but not
-    /// where in its paragraph it starts: the text tells most places apart, probes the rest.
+    /// The part the bookmark `name` starts in.
     fn part_of(&self, docx: &DocxDocument, name: &str) -> Option<usize> {
         let mut own = docx.bookmarks().iter();
         let own = own.find(|b| b.name == name && b.story == docx.main_part())?;
         if own.start_path.as_ref() != Some(&self.path) {
             return None;
         }
-        let holds = |at: usize| {
-            let rest = &self.text[at..];
-            let beyond = own.text.strip_prefix(rest);
-            rest.starts_with(&own.text) || beyond.is_some_and(|more| more.starts_with('\n'))
-        };
-        // Each place it can start at: the characters before it as the engine counts them,
-        // which leaves out page breaks, and the part it is in.
-        let (mut chars, mut places) = (0, Vec::new());
-        let ends = self.text.char_indices().map(|(at, _)| at);
-        for at in ends.chain([self.text.len()]) {
-            let part = self.parts.partition_point(|p| p.0 <= at).saturating_sub(1);
-            places.push((chars, part, holds(at)));
-            chars += usize::from(!self.breaks.contains(&(at + 1)));
-        }
-        if places.iter().any(|p| p.2) {
-            places.retain(|p| p.2);
-        }
-        // An empty bookmark beside a page break counts as behind it.
-        let mut places: BTreeMap<usize, usize> = places.iter().map(|p| (p.0, p.1)).collect();
-        loop {
-            let mut pairs = places.iter().zip(places.iter().skip(1));
-            let Some(((&from, _), (&to, _))) = pairs.find(|(a, b)| a.1 != b.1) else {
-                return places.into_values().next();
-            };
-            let mut probes = (from..to).rev().map(|at| self.is_behind(docx, name, at));
-            // No bookmark goes inside a field: the character before it does as well.
-            let inside = |r: &Result<bool, DocxError>| {
-                matches!(r, Err(DocxError::TokenCrossesBoundary { .. }))
-            };
-            let behind = places.split_off(&to);
-            if probes.find(|r| !inside(r))?.ok()? {
-                places = behind;
-            }
-        }
-    }
-
-    /// Whether the bookmark `name` starts behind character `at`: bookmarks are listed in the
-    /// order they start, so one put there in memory tells.
-    fn is_behind(&self, docx: &DocxDocument, name: &str, at: usize) -> Result<bool, DocxError> {
-        const PROBE: &str = "_bf_probe";
-        let probe = DocEdit::AddBookmark {
-            name: PROBE.into(),
-            start_path: self.path.clone(),
-            start_char: Some(at),
-            end_path: None,
-            end_char: Some(at),
-        };
-        let opts = EditOptions {
-            strip_signatures: true,
-            force_unprotect: true,
-            ..EditOptions::default()
-        };
-        let (probed, _) = docx.apply_edits_in_memory(&[probe], &opts)?;
-        let nth = |name: &str| {
-            let mut all = probed.bookmarks().iter();
-            all.position(|b| b.name == name && b.story == probed.main_part())
-        };
-        Ok(nth(PROBE) < nth(name))
+        // The text between two page breaks holds the bookmark. The engine leaves the breaks
+        // out of its count of characters; the text of a cell does not show them.
+        let nth = own.page_breaks_before.min(self.breaks.len());
+        let from = nth.checked_sub(1).map_or(0, |i| self.breaks[i]);
+        let to = self.breaks.get(nth).map_or(self.text.len(), |end| end - 1);
+        let before = self.text[..from].chars().count() - nth;
+        let mut chars = self.text[from..to].char_indices();
+        let at = chars.nth(own.start_char?.saturating_sub(before));
+        let at = at.map_or(to, |(at, _)| from + at);
+        Some(self.parts.partition_point(|p| p.0 <= at).saturating_sub(1))
     }
 }
 
 impl PageLayout {
-    /// Moves the target of each bookmark further down a paragraph that a page break parts to
-    /// the part it starts in.
+    /// Moves the target of each bookmark in a paragraph that a page break parts to the part it
+    /// starts in.
     fn settle_bookmarks(&mut self, blocks: &[CanvasBlock], docx: &DocxDocument) {
         let mut all: Vec<Parted> = Vec::new();
         let marked = matches!(self.markup, MarkupView::All | MarkupView::Original);
@@ -4340,9 +4303,17 @@ impl PageLayout {
                 }
             }
         }
-        for para in all.iter().filter(|p| p.parts.len() > 1) {
+        for (idx, para) in &self.paras {
+            if let CanvasBlock::Paragraph(p) = &blocks[*idx] {
+                for &(at, place) in para.bare_breaks.iter().filter(|_| wanted(p)) {
+                    add(p, &para.buffer, &para.offsets.breaks, at, place);
+                }
+            }
+        }
+        for para in all.iter_mut().filter(|p| p.parts.len() > 1) {
+            para.parts.sort_by_key(|part| part.0);
             for name in &para.names {
-                if let Some(part) = para.part_of(docx, name).filter(|part| *part > 0) {
+                if let Some(part) = para.part_of(docx, name) {
                     let place = para.parts[part].1;
                     self.bookmark_targets.insert(name.clone(), place);
                 }
