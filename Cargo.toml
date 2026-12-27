@@ -30,7 +30,7 @@ anyhow = "1"
 arboard = { version = "3.6", default-features = false }
 axum = "0.8"
 base64 = "0.22"
-bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.21.2", features = ["serde", "tui"] }
+bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.22.0", features = ["serde", "tui"] }
 bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.16.2" }
 bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.16.2", default-features = false }
 bitefoundry-pixel-ui = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.16.2" }

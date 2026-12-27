@@ -189,14 +189,15 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bitefoundry-docx"
-version = "0.21.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.21.2#ea3145b8b5f06ef58874de3599bafe34062bf4f2"
+version = "0.22.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#77d08890f70b47807e4747821edc67919937f0cd"
 dependencies = [
  "bitefoundry-opc",
  "bitefoundry-theme",
  "bitefoundry-xlsx",
  "quick-xml",
  "ratatui",
+ "regex",
  "serde",
  "unicode-width",
 ]
@@ -227,10 +228,11 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-opc"
-version = "0.21.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.21.2#ea3145b8b5f06ef58874de3599bafe34062bf4f2"
+version = "0.22.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#77d08890f70b47807e4747821edc67919937f0cd"
 dependencies = [
  "quick-xml",
+ "serde",
  "zip",
 ]
 
@@ -335,8 +337,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-xlsx"
-version = "0.21.2"
-source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.21.2#ea3145b8b5f06ef58874de3599bafe34062bf4f2"
+version = "0.22.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-ooxml?tag=v0.22.0#77d08890f70b47807e4747821edc67919937f0cd"
 dependencies = [
  "bitefoundry-opc",
  "flate2",
@@ -2210,6 +2212,18 @@ checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]
