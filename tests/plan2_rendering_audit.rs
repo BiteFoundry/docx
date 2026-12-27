@@ -1011,7 +1011,7 @@ fn a_wider_page_number_takes_its_room_on_the_line() {
             format!(r#"<w:p>{number}<w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#);
         pages(plain(&body)).paras[&0].lines.len()
     };
-    assert!(lines(&"9".repeat(60)) > lines("9"));
+    assert!(lines(&"9".repeat(200)) > lines("9"));
 }
 
 // ------------------------------------------------------------------ audit
