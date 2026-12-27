@@ -29,7 +29,6 @@ pub mod undo;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::hash::Hash;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12049,13 +12048,13 @@ impl HeldCursor {
     fn moved(&self, was: &[BlockText], now: &[BlockText]) -> Option<(isize, isize)> {
         let at = self.focus.block();
         let from = self.doc_anchor.map_or(at, |(block, _)| block);
-        let by = moved_together(&places(was, now, |block| block.table, like_block), from, at)?;
+        let by = moved_together(&align(was, now, block_cost).1, from, at)?;
         let Focus::Cell { row, .. } = self.focus else {
             return Some((by, 0));
         };
         let (from, to) = self.cells.map_or((row, row), |c| (c.from.0, c.to.0));
         let rows = &now[at.checked_add_signed(by)?].rows;
-        let rows = places(&was[at].rows, rows, |_| true, like_row);
+        let rows = align(&was[at].rows, rows, row_cost).1;
         Some((by, moved_together(&rows, from, to)?))
     }
 }
@@ -12065,7 +12064,7 @@ type RowText = Vec<String>;
 
 /// What tells a block from the others: its paragraph style, and the text of its rows. A
 /// paragraph is one row of one cell.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq)]
 struct BlockText {
     table: bool,
     style: Option<String>,
@@ -12073,7 +12072,10 @@ struct BlockText {
 }
 
 fn block_texts(doc: &CanvasDoc) -> Vec<BlockText> {
-    let cell = |c: &table::TableCellBlock| c.paras.iter().map(|p| p.text() + "\n").collect();
+    let cell = |c: &table::TableCellBlock| {
+        let paras: Vec<String> = c.paras.iter().map(|p| p.text()).collect();
+        paras.join("\n")
+    };
     let row = |r: &table::TableRowBlock| r.cells.iter().map(cell).collect::<RowText>();
     let texts = doc.blocks.iter().map(|block| match block {
         CanvasBlock::Paragraph(p) => BlockText {
@@ -12091,128 +12093,86 @@ fn block_texts(doc: &CanvasDoc) -> Vec<BlockText> {
     texts.collect()
 }
 
-/// How much two rows have in common: the cells that read the same, the first one, which names
-/// the row, before any other. 0 is nothing.
-fn like_row(a: &RowText, b: &RowText) -> usize {
-    let same = a.iter().zip(b).enumerate().filter(|(_, (a, b))| a == b);
-    same.map(|(col, _)| if col == 0 { 3 } else { 2 }).sum()
+/// What it costs that a block or a table row changed, and that one came or went: two changes in
+/// place cost less than one that went and one that came.
+const CHANGED: u64 = 10_000_000;
+const CAME_OR_WENT: u64 = 10_100_000;
+
+/// What it costs that `a` became `b`, and whether it is still the same one.
+type Cost<T> = fn(&T, &T) -> (u64, bool);
+
+/// A row stays the same one while a cell of it reads the same. Every such cell counts alike, and
+/// between as many of them the longer text; a blank one tells nothing.
+fn row_cost(a: &RowText, b: &RowText) -> (u64, bool) {
+    if a == b {
+        return (0, true);
+    }
+    let same = a.iter().zip(b).filter(|(a, b)| a == b && !a.is_empty());
+    let (cells, chars) = same.fold((0, 0), |(cells, chars), (cell, _)| {
+        (cells + 1, chars + cell.chars().count() as u64)
+    });
+    let of = a.len().max(b.len()).max(1) as u64;
+    let alike = 9_000_000 * cells / of + chars.min(900) * 1_000;
+    (CHANGED - alike, cells > 0)
 }
 
-/// As [`like_row`] for blocks: paragraphs are the same or not, any two tables are alike.
-fn like_block(a: &BlockText, b: &BlockText) -> usize {
-    if a.table && b.table {
-        let rows = a.rows.iter().zip(&b.rows);
-        1 + rows.map(|(a, b)| like_row(a, b)).sum::<usize>()
+/// A paragraph stays the same one while its text does, also in another style. Any two tables may
+/// be the same one, the likelier the less their rows changed.
+fn block_cost(a: &BlockText, b: &BlockText) -> (u64, bool) {
+    if a == b {
+        (0, true)
+    } else if a.table && b.table {
+        let rows = (a.rows.len() + b.rows.len()) as u64;
+        (align(&a.rows, &b.rows, row_cost).0 / (2 * rows), true)
+    } else if a.table || b.table {
+        (2 * CAME_OR_WENT, false)
     } else {
-        usize::from(a == b)
+        (CHANGED, a.rows == b.rows)
     }
 }
 
-/// The pairs of `a` and `b`, in order, that have the most in common, and of those the ones that
-/// moved the least.
-fn most_alike<T>(a: &[(usize, &T)], b: &[(usize, &T)], like: Like<T>) -> Vec<(usize, usize)> {
-    let width = b.len() + 1;
-    // The best score of what is left from each item of `a` and of `b` on.
-    let mut best = vec![0_i64; (a.len() + 1) * width];
-    for (i, (from, was)) in a.iter().enumerate().rev() {
-        for (j, (to, now)) in b.iter().enumerate().rev() {
-            let at = i * width + j;
-            best[at] = best[at + 1].max(best[at + width]);
-            let alike = like(was, now) as i64;
-            if alike > 0 {
-                let score = (alike << 32) - from.abs_diff(*to) as i64;
-                best[at] = best[at].max(best[at + width + 1] + score);
-            }
-        }
-    }
-    let (mut i, mut j, mut pairs) = (0, 0, Vec::new());
-    while i < a.len() && j < b.len() {
-        let at = i * width + j;
-        if best[at] == best[at + width] {
-            i += 1;
-        } else if best[at] == best[at + 1] {
-            j += 1;
-        } else {
-            pairs.push((a[i].0, b[j].0));
-            (i, j) = (i + 1, j + 1);
-        }
-    }
-    pairs
-}
-
-type Like<T> = fn(&T, &T) -> usize;
-
-/// Where each item of `old` is in `new`. The same ones at both ends stay. As many between them on
-/// both sides were edited in place, so each can only be at its own index. Otherwise some came or
-/// went: those there only once are matched in order, then the most alike, and so on between
-/// these. An item that `edits` holds for may have changed and still be `like` it was.
-fn places<T: Eq + Hash>(
-    old: &[T],
-    new: &[T],
-    edits: fn(&T) -> bool,
-    like: Like<T>,
-) -> Vec<Option<usize>> {
+/// The cheapest way from `old` to `new`: its cost, and where each item of `old` is in `new`.
+/// Of ways that cost the same, the one that changes items in place.
+fn align<T: PartialEq>(old: &[T], new: &[T], cost: Cost<T>) -> (u64, Vec<Option<usize>>) {
     let same = |(a, b): &(&T, &T)| a == b;
     let head = old.iter().zip(new).take_while(same).count();
     let ends = old[head..].iter().rev().zip(new[head..].iter().rev());
     let tail = ends.take_while(same).count();
     let (a, b) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
     let mut to: Vec<_> = (0..head).map(Some).collect();
-    if a.len() == b.len() {
-        let pairs = a.iter().zip(b).enumerate();
-        to.extend(pairs.map(|(i, (a, b))| (like(a, b) > 0).then_some(head + i)));
-        to.extend((new.len() - tail..new.len()).map(Some));
-        return to;
-    }
-    // How often each item is in `a` and in `b`, and where in `b`.
-    let mut seen: HashMap<&T, (usize, usize, usize)> = HashMap::new();
-    a.iter()
-        .for_each(|item| seen.entry(item).or_default().0 += 1);
-    for (i, item) in b.iter().enumerate() {
-        let known = seen.entry(item).or_default();
-        (known.1, known.2) = (known.1 + 1, i);
-    }
-    let once = a
-        .iter()
-        .enumerate()
-        .filter_map(|(i, item)| match seen[item] {
-            (1, 1, at) => Some((i, at)),
-            _ => None,
-        });
-    // The longest run of them that kept its order.
-    let once: Vec<(usize, usize)> = once.collect();
-    let (mut ends, mut before) = (Vec::<usize>::new(), Vec::new());
-    for (i, &(_, at)) in once.iter().enumerate() {
-        let len = ends.partition_point(|&end| once[end].1 < at);
-        before.push(len.checked_sub(1).map(|shorter| ends[shorter]));
-        match ends.get_mut(len) {
-            Some(end) => *end = i,
-            None => ends.push(i),
+    let mut total = (a.len() + b.len()) as u64 * CAME_OR_WENT;
+    // With more than this, everything was rewritten.
+    if a.len() * b.len() <= 250_000 {
+        let width = b.len() + 1;
+        // The least cost of what is left from each item of `a` and of `b` on.
+        let mut left = vec![0; (a.len() + 1) * width];
+        for at in (0..left.len() - 1).rev() {
+            let (i, j) = (at / width, at % width);
+            let went = (i < a.len()).then(|| left[at + width] + CAME_OR_WENT);
+            let came = (j < b.len()).then(|| left[at + 1] + CAME_OR_WENT);
+            let both = went.and(came);
+            let stayed = both.map(|_| left[at + width + 1] + cost(&a[i], &b[j]).0);
+            left[at] = [went, came, stayed].into_iter().flatten().min().unwrap();
         }
-    }
-    let run = std::iter::successors(ends.last().copied(), |&i| before[i]);
-    let mut run: Vec<(usize, usize)> = run.map(|i| once[i]).collect();
-    run.reverse();
-    if run.is_empty() {
-        // Not those that cannot have a pair, which may be the whole document.
-        let may = |(_, item): &(usize, &T)| edits(item) || (seen[item].0 > 0 && seen[item].1 > 0);
-        let mine: Vec<_> = a.iter().enumerate().filter(may).collect();
-        let theirs: Vec<_> = b.iter().enumerate().filter(may).collect();
-        run = most_alike(&mine, &theirs, like);
-    }
-    if run.is_empty() {
-        to.resize(head + a.len(), None);
-    } else {
+        total = left[0];
         let (mut i, mut j) = (0, 0);
-        for (next, at) in run.into_iter().chain([(a.len(), b.len())]) {
-            let between = places(&a[i..next], &b[j..at], edits, like);
-            to.extend(between.into_iter().map(|to| Some(head + j + to?)));
-            to.extend((next < a.len()).then_some(Some(head + at)));
-            (i, j) = (next + 1, at + 1);
+        while i < a.len() && j < b.len() {
+            let at = i * width + j;
+            let (changed, is_same) = cost(&a[i], &b[j]);
+            if left[at] == left[at + width + 1] + changed {
+                to.push(is_same.then_some(head + j));
+                (i, j) = (i + 1, j + 1);
+            } else if left[at] == left[at + width] + CAME_OR_WENT {
+                to.push(None);
+                i += 1;
+            } else {
+                j += 1;
+            }
         }
     }
+    to.resize(head + a.len(), None);
     to.extend((new.len() - tail..new.len()).map(Some));
-    to
+    (total, to)
 }
 
 /// How far the items from `a` to `b` moved, when that is the same for all.
