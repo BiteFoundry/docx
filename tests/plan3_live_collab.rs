@@ -1239,6 +1239,102 @@ fn a_selection_in_an_edited_heading_does_not_jump_to_a_paragraph_that_reads_the_
 }
 
 #[test]
+fn a_selection_in_an_edited_paragraph_does_not_jump_when_another_comes_at_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", "Draft\n\nnotes\n\nDraft");
+    let (mut app, mut live) = (canvas(&path), live());
+    shift_right(&mut app, 3);
+    live.tick(&mut app);
+    assert_eq!(range(&path), (json!("/body/p[1]"), 0, 3, json!("Dra")));
+    replace(&path, "Final\n\nDraft\n\nDraft\n\nmore");
+    let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+    assert_eq!(refused, Err("not_found".into()));
+    let (at, start, end, _) = range(&path);
+    assert_eq!((at, start), (json!("/body/p[1]"), end));
+    app.key(KeyCode::Char('X'), KeyModifiers::SHIFT);
+    let shown = app.shown();
+    let (first, rest) = shown.split_once('|').unwrap();
+    assert_eq!(first.replacen('X', "", 1), "Final", "{shown}");
+    assert_eq!(rest, "Draft|Draft|more");
+}
+
+#[test]
+fn a_selection_stays_on_a_paragraph_that_only_changed_its_style() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", "Intro\n\nselected\n\nlast");
+    let (mut app, mut live) = (canvas(&path), live());
+    app.key(KeyCode::Down, NONE);
+    app.key(KeyCode::Home, NONE);
+    shift_right(&mut app, 3);
+    live.tick(&mut app);
+    let selected = (json!("/body/p[2]"), 0, 3, json!("sel"));
+    assert_eq!(range(&path), selected);
+    let style =
+        json!({ "op": "set_paragraph_style", "path": "/body/p[2]", "style_id": "Heading1" });
+    edit_file(&path, json!([style]));
+    let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+    assert_eq!(refused, Err("not_found".into()));
+    let style = app.doc.para(1).unwrap().style_id.clone();
+    assert_eq!(style.as_deref(), Some("Heading1"));
+    assert_eq!(range(&path), selected);
+}
+
+#[test]
+fn a_cell_selection_follows_the_row_and_the_table_with_the_most_in_common() {
+    let table = |rows: &[&str]| {
+        let rows: String = rows.iter().map(|row| format!("| {row} |\n")).collect();
+        format!("| No | Item | Price |\n|---|---|---|\n{rows}\nlast")
+    };
+    let cases = [
+        // Another row takes its number.
+        (
+            "1 | Table | 2",
+            table(&["1 | Chair | 2", "2 | Table | 2"]),
+            (1, 3),
+            "1 | Chair | 2, 2 | Xable | 2",
+        ),
+        // Blank cells do not make a row alike.
+        (
+            " | Table | ",
+            table(&[" | Chair | ", "1 | Table | 2"]),
+            (1, 3),
+            " | Chair | , 1 | Xable | 2",
+        ),
+        // A table like it comes above.
+        (
+            "1 | Table | 2",
+            table(&["1 | Chair | 2"]) + "\n\n" + &table(&["2 | Table | 2"]),
+            (2, 2),
+            "1 | Chair | 2, 2 | Xable | 2",
+        ),
+    ];
+    for (before, after, (tbl, tr), typed) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.docx", &table(&[before]));
+        let (mut app, mut live) = (canvas(&path), live());
+        live.tick(&mut app);
+        let cell = |tbl, tr| json!(format!("/body/tbl[{tbl}]/tr[{tr}]/tc[2]/p[1]"));
+        goto(&mut live, &mut app, cell(1, 2)).unwrap();
+        app.key(KeyCode::Home, NONE);
+        shift_right(&mut app, 1);
+        live.enter();
+        live.tick(&mut app);
+        assert_eq!(range(&path), (cell(1, 2), 0, 1, json!("T")));
+        replace(&path, &after);
+        let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+        assert_eq!(refused, Err("not_found".into()));
+        assert_eq!(range(&path), (cell(tbl, tr), 0, 1, json!("T")), "{after}");
+        app.key(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        let tables = (0..app.doc.blocks.len()).filter_map(|block| app.doc.table(block));
+        let rows = tables.flat_map(|table| &table.rows[1..]).map(|row| {
+            let cells = row.cells.iter().map(|cell| cell.paras[0].text());
+            cells.collect::<Vec<_>>().join(" | ")
+        });
+        assert_eq!(rows.collect::<Vec<_>>().join(", "), typed);
+    }
+}
+
+#[test]
 fn a_selection_stays_on_one_of_several_paragraphs_that_read_the_same() {
     // The blocks around them change, and more or fewer come above.
     for (after, at) in [
