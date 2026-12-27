@@ -35,6 +35,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
@@ -185,7 +189,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -829,10 +833,10 @@ async fn equations_are_listed_inserted_and_set_the_same_over_cli_mcp_and_http() 
     let dir = root_with(&COPIES);
     let (list, tool, route) = (
         ["equation", "list"],
-        "docx_equations_list",
+        "inspect/list_equations",
         "/api/equations",
     );
-    let (edit, post_to) = ("docx_equation_edit", "/api/equation");
+    let (edit, post_to) = ("edit/equation_edit", "/api/equation");
     let listed = read_all(dir.path(), &list, tool, route).await;
     assert_eq!(
         listed,
@@ -959,8 +963,8 @@ async fn read_only_lists_and_refuses_edits_and_root_keeps_every_path_inside() {
     }
     let original = fs::read(root.join("memo.docx")).unwrap();
     let handler = DocxMcp::new(PathScope::new(Some(&root)).unwrap());
-    let (tool, route) = ("docx_equations_list", "/api/equations");
-    let (edit, post_to) = ("docx_equation_edit", "/api/equation");
+    let (tool, route) = ("inspect/list_equations", "/api/equations");
+    let (edit, post_to) = ("edit/equation_edit", "/api/equation");
     let args = json!({ "action": "insert", "target": "/body/p[1]", "latex": "x^2" });
     let at = |args: &Value, key: &str, path: &str| {
         let mut args = args.clone();
@@ -1046,7 +1050,7 @@ async fn replacing_password_protection_requires_explicit_force_even_when_disable
     let handler = DocxMcp::new(scope);
     let (app, token) = hardened(dir.path(), false);
     let args = json!({"path":"memo.docx","kind":"comments"});
-    let reply = mcp_call(&handler, false, "docx_protection_set", args.clone()).await;
+    let reply = mcp_call(&handler, false, "edit/protection_set", args.clone()).await;
     assert!(
         tool_failed(&reply) && reply.to_string().contains("force_unprotect"),
         "{reply}"
@@ -1056,7 +1060,7 @@ async fn replacing_password_protection_requires_explicit_force_even_when_disable
     assert_eq!(fs::read(&file).unwrap(), original);
     let mut forced = args;
     forced["force_unprotect"] = json!(true);
-    mcp_ok(&handler, "docx_protection_set", forced).await;
+    mcp_ok(&handler, "edit/protection_set", forced).await;
     assert_eq!(
         ops::properties(&file).unwrap()["protection"]["kind"],
         "comments"

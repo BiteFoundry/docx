@@ -25,6 +25,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 // ------------------------------------------------------------------ helpers
 
 fn docx(args: &[&str]) -> Output {
@@ -97,7 +101,7 @@ fn sdt(doc: &Path, target: &str) -> Value {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -329,14 +333,19 @@ async fn toc_insert_writes_the_page_each_heading_is_on_the_same_on_cli_mcp_and_h
     let args = json!({ "after": "/body/p[1]" });
 
     let made = ok_json(&["toc", "insert", s(&cli), "--after", "/body/p[1]"]);
-    let by_tool = mcp_ok(&handler, "docx_toc_insert", with("mcp.docx", args.clone())).await;
+    let by_tool = mcp_ok(&handler, "edit/toc_insert", with("mcp.docx", args.clone())).await;
     let (status, by_route) = post(&app, &token, "/api/toc/insert", with("http.docx", args)).await;
     assert_eq!(status, StatusCode::OK, "{by_route}");
-    for (reply, doc) in [(&made, &cli), (&by_tool, &by_mcp), (&by_route, &by_http)] {
+    let toc = &by_tool["results"][0];
+    for (reply, toc, doc) in [
+        (&made, &made, &cli),
+        (&by_tool, toc, &by_mcp),
+        (&by_route, &by_route, &by_http),
+    ] {
         assert_eq!(Path::new(reply["output"].as_str().unwrap()), doc.as_path());
-        assert_eq!(reply["created_path"], "/body/p[2]", "{reply}");
-        assert_eq!(reply["entries"], 3, "{reply}");
-        assert_eq!(reply["converged"], true, "{reply}");
+        assert_eq!(toc["created_path"], "/body/p[2]", "{reply}");
+        assert_eq!(toc["entries"], 3, "{reply}");
+        assert_eq!(toc["converged"], true, "{reply}");
         assert_eq!(reply["signature_stripped"], false, "{reply}");
         assert_eq!(texts(doc), TOC);
         let fields = serde_json::to_value(ops::fields(doc).unwrap()).unwrap();
@@ -346,7 +355,8 @@ async fn toc_insert_writes_the_page_each_heading_is_on_the_same_on_cli_mcp_and_h
             "Alpha\t2\nBeta\t3\nGamma\t4"
         );
     }
-    assert_eq!(made["iterations"], by_tool["iterations"]);
+    assert_eq!(made["iterations"], toc["iterations"]);
+    assert_eq!(by_tool["created_paths"], json!(["/body/p[2]"]));
     assert_eq!(made["iterations"], by_route["iterations"]);
     assert!(ok(&["get", s(&cli), "/body"]).contains("Beta 3"));
 
@@ -364,7 +374,7 @@ async fn toc_insert_writes_the_page_each_heading_is_on_the_same_on_cli_mcp_and_h
     let before = fs::read(&cli).unwrap();
     let again = json!({ "path": "cli.docx" });
     assert!(err(&["toc", "insert", s(&cli)]).contains("already has a TOC field"));
-    let reply = mcp_call(&handler, false, "docx_toc_insert", again.clone()).await;
+    let reply = mcp_call(&handler, false, "edit/toc_insert", again.clone()).await;
     assert!(tool_failed(&reply), "{reply}");
     assert!(reply.to_string().contains("already has a TOC field"));
     let (status, reply) = post(&app, &token, "/api/toc/insert", again).await;
@@ -639,7 +649,7 @@ async fn sdt_insert_is_the_same_on_cli_mcp_and_http() {
     ];
     for ((flags, call), created) in flags.iter().zip(&calls).zip(created) {
         assert_eq!(insert_sdt(&cli, flags), created);
-        let made = mcp_ok(&handler, "docx_sdt_insert", with("mcp.docx", call.clone())).await;
+        let made = mcp_ok(&handler, "edit/sdt_insert", with("mcp.docx", call.clone())).await;
         assert_eq!(made["created_paths"], json!([created]), "{made}");
         let (status, made) = post(
             &app,
@@ -667,11 +677,11 @@ async fn sdt_insert_is_the_same_on_cli_mcp_and_http() {
         json!({}),
     ] {
         let args = with("mcp.docx", args);
-        let reply = mcp_call(&handler, false, "docx_sdt_insert", args.clone()).await;
+        let reply = mcp_call(&handler, false, "edit/sdt_insert", args.clone()).await;
         assert!(tool_failed(&reply), "{args}: {reply}");
     }
     let unknown = with("mcp.docx", json!({ "title": "Contents" }));
-    let reply = mcp_call(&handler, false, "docx_toc_insert", unknown).await;
+    let reply = mcp_call(&handler, false, "edit/toc_insert", unknown).await;
     assert!(tool_failed(&reply), "{reply}");
     assert_eq!(fs::read(&by_mcp).unwrap(), before);
 }
@@ -686,9 +696,9 @@ async fn toc_insert_and_sdt_insert_respect_read_only_and_root() {
     let (before, before_outside) = (fs::read(&doc).unwrap(), fs::read(&outside).unwrap());
     let handler = DocxMcp::new(PathScope::new(Some(&root)).unwrap());
     let calls = [
-        ("docx_toc_insert", "/api/toc/insert", json!({})),
+        ("edit/toc_insert", "/api/toc/insert", json!({})),
         (
-            "docx_sdt_insert",
+            "edit/sdt_insert",
             "/api/sdt/insert",
             json!({ "kind": "checkbox" }),
         ),
@@ -729,11 +739,12 @@ async fn toc_insert_and_sdt_insert_respect_read_only_and_root() {
     // inside the root both write, to output_path when given
     for (tool, route, args) in &calls {
         let mut args = with("a.docx", args.clone());
-        args["output_path"] = json!(format!("{tool}.docx"));
+        let output = format!("{}.docx", tool.replace('/', "-"));
+        args["output_path"] = json!(output);
         mcp_ok(&handler, tool, args.clone()).await;
         let (status, reply) = post(&app, &token, route, args).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
-        assert!(root.join(format!("{tool}.docx")).exists());
+        assert!(root.join(output).exists());
     }
     assert_eq!(fs::read(&doc).unwrap(), before);
 }

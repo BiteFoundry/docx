@@ -15,14 +15,14 @@ use bitefoundry_docx::{
     CleanMarkdownOptions, ColumnSpec, CommentItem, CompareOutcome, DocDefaults, DocDiff, DocEdit,
     DocOutline, DocStats, DocTarget, DocumentProtection, DocxDocument, EditOptions, EditOutcome,
     FieldItem, FillOutcome, FloatingWrap, GetContent, HeaderFooterAction, HeaderFooterKind,
-    HeaderFooterSlot, InlineSegment, LineNumbering, ListKind, ListSpec, MarkdownRevisionView,
-    MathEquation, NoteItem, NoteKind, PageBorders, PageNumberStyle, PageVerticalAlign,
-    ParagraphAlign, ParagraphBorders, ParagraphIndent, ParagraphSpacing, PropChange,
-    ProtectionKind, RevisionItem, RowHeight, SanitizeOutcome, SdtControl, SdtInsertKind, SdtLock,
-    SdtOption, SdtValue, SectionBreakType, SectionColumns, StoryTarget, StyleParaProps,
-    StyleRunPatch, StyleSummary, StyledRunInput, TabStop, TableData, TableFormat, TableLook,
-    TableWidth, TextDirection, TextboxItem, TocInfo, VertAlign, WatermarkAction, WatermarkSpec,
-    WrapSide,
+    HeaderFooterSlot, InlineSegment, LineNumbering, ListKind, ListSpec, MarkdownBuildOptions,
+    MarkdownDoc, MarkdownRevisionView, MathEquation, NoteItem, NoteKind, PageBorders,
+    PageNumberStyle, PageVerticalAlign, ParagraphAlign, ParagraphBorders, ParagraphIndent,
+    ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, RowHeight, SanitizeOutcome,
+    SdtControl, SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns,
+    StoryTarget, StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput, TabStop, TableData,
+    TableFormat, TableLook, TableWidth, TextDirection, TextboxItem, TocInfo, VertAlign,
+    WatermarkAction, WatermarkSpec, WrapSide,
 };
 use bitefoundry_runtime::{
     canonicalize_existing_ancestor,
@@ -573,13 +573,8 @@ pub struct ReviewRevisionsParams {
     pub force_unprotect: bool,
 }
 
-/// Accepts or rejects one tracked change, or all of them, and saves to `output` (default: in
-/// place).
-pub fn review_revisions(
-    path: &Path,
-    output: Option<&Path>,
-    params: ReviewRevisionsParams,
-) -> Result<EditResult> {
+/// The edit of a tracked-change review.
+fn revision_edit(params: ReviewRevisionsParams) -> Result<DocEdit> {
     let edit = match params.action {
         RevisionAction::Accept => DocEdit::AcceptRevision {
             id: need(params.id, "id")?,
@@ -590,15 +585,20 @@ pub fn review_revisions(
         RevisionAction::AcceptAll => DocEdit::AcceptAllRevisions,
         RevisionAction::RejectAll => DocEdit::RejectAllRevisions,
     };
-    save_edit(
-        path,
-        output,
-        vec![edit],
-        params.author,
-        params.strip_signatures,
-        params.force_unprotect,
-        false,
-    )
+    Ok(edit)
+}
+
+/// Accepts or rejects one tracked change, or all of them, and saves to `output` (default: in
+/// place).
+pub fn review_revisions(
+    path: &Path,
+    output: Option<&Path>,
+    mut params: ReviewRevisionsParams,
+) -> Result<EditResult> {
+    let author = params.author.take();
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edits = vec![revision_edit(params)?];
+    save_edit(path, output, edits, author, strip, force, false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -650,12 +650,8 @@ pub struct CommentEditParams {
     pub force_unprotect: bool,
 }
 
-/// Adds, replies to, resolves or deletes one comment and saves to `output` (default: in place).
-pub fn edit_comments(
-    path: &Path,
-    output: Option<&Path>,
-    params: CommentEditParams,
-) -> Result<EditResult> {
+/// The edit of a comment change.
+fn comment_edit(params: CommentEditParams) -> Result<DocEdit> {
     let edit = match params.action {
         CommentAction::Add => DocEdit::AddComment {
             start_path: need(after_path(params.target.as_deref())?, "target")?,
@@ -680,15 +676,19 @@ pub fn edit_comments(
             id: need(params.id, "id")?,
         },
     };
-    save_edit(
-        path,
-        output,
-        vec![edit],
-        params.author,
-        params.strip_signatures,
-        params.force_unprotect,
-        false,
-    )
+    Ok(edit)
+}
+
+/// Adds, replies to, resolves or deletes one comment and saves to `output` (default: in place).
+pub fn edit_comments(
+    path: &Path,
+    output: Option<&Path>,
+    mut params: CommentEditParams,
+) -> Result<EditResult> {
+    let author = params.author.take();
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edits = vec![comment_edit(params)?];
+    save_edit(path, output, edits, author, strip, force, false)
 }
 
 /// Replaces `{{key}}` placeholders and writes the result to `output`. The engine refuses an
@@ -1350,12 +1350,7 @@ pub struct StyleParams {
     pub run_patch: Option<Box<StyleRunPatch>>,
 }
 
-pub fn style_upsert(
-    path: &Path,
-    output: Option<&Path>,
-    write: Write<StyleParams>,
-) -> Result<EditResult> {
-    let p = write.params;
+fn style_edits(p: StyleParams) -> Result<Vec<DocEdit>> {
     ensure!(
         p.run_props.is_none() || p.run_patch.is_none(),
         "pass run_props or run_patch, not both"
@@ -1389,15 +1384,35 @@ pub fn style_upsert(
             props,
         });
     }
+    Ok(edits)
+}
+
+pub fn style_upsert(
+    path: &Path,
+    output: Option<&Path>,
+    write: Write<StyleParams>,
+) -> Result<EditResult> {
+    let (strip, force) = (write.strip_signatures, write.force_unprotect);
     save_edit(
         path,
         output,
-        edits,
+        style_edits(write.params)?,
         None,
-        write.strip_signatures,
-        write.force_unprotect,
+        strip,
+        force,
         false,
     )
+}
+
+fn doc_defaults_edit(p: DocDefaults) -> DocEdit {
+    DocEdit::SetDocDefaults {
+        font: p.font,
+        east_asia_font: p.east_asia_font,
+        font_size_half_pt: p.font_size_half_pt,
+        color: p.color,
+        spacing: p.spacing,
+        align: p.align,
+    }
 }
 
 pub fn doc_defaults(
@@ -1405,24 +1420,9 @@ pub fn doc_defaults(
     output: Option<&Path>,
     write: Write<DocDefaults>,
 ) -> Result<EditResult> {
-    let p = write.params;
-    let edit = DocEdit::SetDocDefaults {
-        font: p.font,
-        east_asia_font: p.east_asia_font,
-        font_size_half_pt: p.font_size_half_pt,
-        color: p.color,
-        spacing: p.spacing,
-        align: p.align,
-    };
-    save_edit(
-        path,
-        output,
-        vec![edit],
-        None,
-        write.strip_signatures,
-        write.force_unprotect,
-        false,
-    )
+    let (strip, force) = (write.strip_signatures, write.force_unprotect);
+    let edit = doc_defaults_edit(write.params);
+    save_edit(path, output, vec![edit], None, strip, force, false)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1454,14 +1454,8 @@ pub struct PropertiesParams {
     pub clear_revision: bool,
 }
 
-pub fn properties_set(
-    path: &Path,
-    output: Option<&Path>,
-    write: Write<PropertiesParams>,
-) -> Result<EditResult> {
-    let doc = open(path)?;
-    let opts = write.options();
-    let p = write.params;
+/// The core properties of `doc` with the changes of `p`.
+fn properties_edit(doc: &DocxDocument, p: PropertiesParams) -> DocEdit {
     let mut props = doc.core_properties();
     for (field, value, clear) in [
         (&mut props.title, p.title, p.clear_title),
@@ -1490,12 +1484,18 @@ pub fn properties_set(
             *field = value;
         }
     }
-    save_document(
-        &doc,
-        output.unwrap_or(path),
-        &[DocEdit::SetCoreProperties(props)],
-        &opts,
-    )
+    DocEdit::SetCoreProperties(props)
+}
+
+pub fn properties_set(
+    path: &Path,
+    output: Option<&Path>,
+    write: Write<PropertiesParams>,
+) -> Result<EditResult> {
+    let doc = open(path)?;
+    let opts = write.options();
+    let edit = properties_edit(&doc, write.params);
+    save_document(&doc, output.unwrap_or(path), &[edit], &opts)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1509,13 +1509,12 @@ pub struct ProtectionParams {
     pub formatting: bool,
 }
 
-pub fn protection_set(
-    path: &Path,
-    output: Option<&Path>,
-    write: Write<ProtectionParams>,
-) -> Result<EditResult> {
-    let opts = write.options();
-    let p = write.params;
+/// The edit that replaces the protection of `doc`, which needs `force_unprotect` when it has any.
+fn protection_edit(
+    doc: &DocxDocument,
+    p: ProtectionParams,
+    force_unprotect: bool,
+) -> Result<DocEdit> {
     let protection = match (p.kind, p.clear) {
         (Some(ProtectionKind::None), _) | (None, true) => None,
         (Some(kind), false) => Some(DocumentProtection {
@@ -1525,18 +1524,23 @@ pub fn protection_set(
         }),
         _ => bail!("specify a protection kind or clear"),
     };
-    let doc = open(path)?;
     // Password hashes aren't exposed by DocumentProtection. Require explicit
     // consent even for a disabled restriction that could still have a hash.
-    if doc.protection().is_some() && !write.force_unprotect {
+    if doc.protection().is_some() && !force_unprotect {
         bail!("replacing existing document protection requires force_unprotect");
     }
-    save_document(
-        &doc,
-        output.unwrap_or(path),
-        &[DocEdit::SetDocumentProtection { protection }],
-        &opts,
-    )
+    Ok(DocEdit::SetDocumentProtection { protection })
+}
+
+pub fn protection_set(
+    path: &Path,
+    output: Option<&Path>,
+    write: Write<ProtectionParams>,
+) -> Result<EditResult> {
+    let opts = write.options();
+    let doc = open(path)?;
+    let edit = protection_edit(&doc, write.params, write.force_unprotect)?;
+    save_document(&doc, output.unwrap_or(path), &[edit], &opts)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2095,6 +2099,264 @@ pub fn batch_scoped(
     )
 }
 
+/// One op of [`edit_steps`]: its name, and its parameters with the `action` among them.
+#[derive(Debug)]
+pub struct EditStep {
+    pub op: String,
+    pub params: Value,
+}
+
+/// Save options shared by every step of one [`edit_steps`] request.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct StepOptions {
+    /// Author of tracked changes and comments; defaults to [`default_author`].
+    pub author: Option<String>,
+    pub track_changes: bool,
+    pub strip_signatures: bool,
+    pub force_unprotect: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct StepsResult {
+    pub output: String,
+    #[serde(flatten)]
+    pub outcome: EditOutcome,
+    /// What the steps that report more than the counts above say, each with its `op_index`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<Value>,
+}
+
+/// Why [`edit_steps`] wrote nothing: `index` is the 0-based step that failed, or `None` when
+/// the document could not be opened or saved.
+#[derive(Debug)]
+pub struct StepError {
+    pub index: Option<usize>,
+    pub error: anyhow::Error,
+}
+
+/// Consecutive steps the engine takes as one batch, which lets them share a new list.
+#[derive(Default)]
+struct StepRun {
+    edits: Vec<DocEdit>,
+    /// Each step's index with the number of edits up to and including its own.
+    ends: Vec<(usize, usize)>,
+}
+
+impl StepRun {
+    fn push(&mut self, index: usize, edits: Vec<DocEdit>) {
+        self.edits.extend(edits);
+        self.ends.push((index, self.edits.len()));
+    }
+
+    /// Applies the steps to `doc` in memory and adds what they did to `total`.
+    fn apply(
+        &mut self,
+        doc: &mut DocxDocument,
+        opts: &EditOptions,
+        total: &mut EditOutcome,
+    ) -> Result<(), StepError> {
+        let Self { edits, ends } = std::mem::take(self);
+        if ends.is_empty() {
+            return Ok(());
+        }
+        let Err(whole) = doc.apply_edits_in_memory(&edits, opts).map(|(next, done)| {
+            *doc = next;
+            total.applied += done.applied;
+            total.tracked_revisions_added += done.tracked_revisions_added;
+            total.skipped_revisions += done.skipped_revisions;
+            total.created_paths.extend(done.created_paths);
+        }) else {
+            return Ok(());
+        };
+        // The engine does not name the edit it refused. Every prefix that reaches it fails too.
+        let upto = |end: usize| doc.apply_edits_in_memory(&edits[..end], opts);
+        let failed = ends.partition_point(|&(_, end)| upto(end).is_ok());
+        let (index, end) = ends[failed.min(ends.len() - 1)];
+        Err(StepError {
+            index: Some(index),
+            error: upto(end).err().unwrap_or(whole).into(),
+        })
+    }
+}
+
+/// The edits of one step on `doc`, which only some of the ops look at.
+fn step_edits(
+    doc: &DocxDocument,
+    step: &EditStep,
+    scope: &PathScope,
+    force_unprotect: bool,
+) -> Result<Vec<DocEdit>> {
+    fn from<T: serde::de::DeserializeOwned>(params: Value) -> Result<T> {
+        Ok(serde_json::from_value(params)?)
+    }
+    let mut p = step.params.clone();
+    Ok(vec![match step.op.as_str() {
+        "page_setup" => return page_setup_edits(from(p)?),
+        "style_upsert" => return style_edits(from(p)?),
+        "columns_set" => columns_edit(from(p)?)?,
+        "comments_edit" => comment_edit(from(p)?)?,
+        "doc_defaults" => doc_defaults_edit(from(p)?),
+        "equation_edit" => equation_edit(from(p)?)?,
+        "header_footer" => header_footer_edit(from(p)?, scope)?,
+        "notes_edit" => note_edit(from(p)?, scope)?,
+        "properties_set" => properties_edit(doc, from(p)?),
+        "protection_set" => protection_edit(doc, from(p)?, force_unprotect)?,
+        "resize_image" => resize_edit(doc, from(p)?)?,
+        "revisions_review" => revision_edit(from(p)?)?,
+        "sdt_insert" => sdt_insert_edit(from(p)?)?,
+        "sdt_set" => sdt_set_edit(from(p)?)?,
+        "textbox_set" => textbox_edit(from(p)?)?,
+        "track_revisions_set" => DocEdit::SetTrackRevisions {
+            enabled: from::<TrackParams>(p)?.enabled,
+        },
+        "watermark_set" => watermark_edit(from(p)?)?,
+        op => {
+            p["op"] = json!(op);
+            return batch_op_edits(from(p)?, scope);
+        }
+    }])
+}
+
+/// The steps that rewrite the document by other means than edits, with what each reports.
+fn step_rewrite(
+    doc: &DocxDocument,
+    step: &EditStep,
+    opts: &EditOptions,
+) -> Result<Option<(DocxDocument, Value)>> {
+    let reopen = |bytes| DocxDocument::from_bytes(bytes, bitefoundry_docx::OpcConfig::default());
+    Ok(Some(match step.op.as_str() {
+        "fill" => {
+            let vars = vars_from_json(&step.params["vars"])?;
+            let (bytes, outcome) = doc.fill_bytes_with_options(&vars, opts)?;
+            (reopen(bytes)?, serde_json::to_value(outcome)?)
+        }
+        "fields_update" => {
+            let (next, updated) = doc.update_fields_in_memory(opts)?;
+            (next, json!({ "updated": updated }))
+        }
+        "toc_update" => {
+            let (bytes, entries, iterations) = toc_update::converge_toc_bytes(doc, opts)?;
+            let result = json!({ "entries": entries, "iterations": iterations, "converged": true });
+            (reopen(bytes)?, result)
+        }
+        "toc_insert" => {
+            let p: TocInsertParams = serde_json::from_value(step.params.clone())?;
+            let edit = DocEdit::InsertToc {
+                after_path: after_path(p.after.as_deref())?,
+                min_level: p.min_level,
+                max_level: p.max_level,
+                use_hyperlinks: p.use_hyperlinks,
+            };
+            let (bytes, result) = toc_update::inserted_toc_bytes(doc, edit, opts)?;
+            let result = json!({
+                "created_path": result.created_path,
+                "entries": result.entries,
+                "iterations": result.iterations,
+                "converged": result.converged,
+            });
+            (reopen(bytes)?, result)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Applies `steps` in order in memory and saves the result once to `output` (default: in place),
+/// or writes nothing when any step fails. Paths refer to the document after the steps before.
+/// `force_unprotect` lifts the protection the file came with, not one a step sets.
+pub fn edit_steps(
+    path: &Path,
+    output: Option<&Path>,
+    steps: &[EditStep],
+    options: StepOptions,
+    scope: &PathScope,
+) -> Result<StepsResult, StepError> {
+    let whole = |error| StepError { index: None, error };
+    if let ([step], true) = (steps, options.track_changes) {
+        let action = step.params["action"].as_str().unwrap_or_default();
+        if step.op == "table" && !matches!(action, "add_row" | "delete_row") {
+            return Err(StepError {
+                index: Some(0),
+                error: anyhow::anyhow!(
+                    "tracked changes on table edits currently support add_row and delete_row only"
+                ),
+            });
+        }
+    }
+    let mut doc = open(path).map_err(whole)?;
+    let signed = doc.outline().digitally_signed;
+    let mut opts = EditOptions {
+        author: options.author.unwrap_or_else(default_author),
+        timestamp_utc: None,
+        strip_signatures: options.strip_signatures,
+        force_unprotect: options.force_unprotect,
+        track_all_changes: options.track_changes,
+    };
+    let (mut total, mut results) = (EditOutcome::default(), Vec::new());
+    let mut run = StepRun::default();
+    for (index, step) in steps.iter().enumerate() {
+        let at = |error| StepError {
+            index: Some(index),
+            error,
+        };
+        // These read the document or replace it whole, so the steps before must be in it.
+        let sets_protection = step.op == "protection_set";
+        if sets_protection
+            || matches!(
+                step.op.as_str(),
+                "fill"
+                    | "fields_update"
+                    | "toc_update"
+                    | "toc_insert"
+                    | "properties_set"
+                    | "resize_image"
+            )
+        {
+            run.apply(&mut doc, &opts, &mut total)?;
+        }
+        let untracked = EditOptions {
+            track_all_changes: false,
+            ..opts.clone()
+        };
+        if let Some((next, mut result)) = step_rewrite(&doc, step, &untracked).map_err(at)? {
+            doc = next;
+            total.applied += 1;
+            let created = result["created_path"].as_str().map(str::to_owned);
+            total.created_paths.extend(created);
+            result["op_index"] = json!(index);
+            result["op"] = json!(step.op);
+            results.push(result);
+            continue;
+        }
+        match step_edits(&doc, step, scope, opts.force_unprotect) {
+            Ok(edits) => run.push(index, edits),
+            Err(error) => {
+                // A step before this one that fails is the first failure.
+                run.apply(&mut doc, &opts, &mut total)?;
+                return Err(at(error));
+            }
+        }
+        if sets_protection {
+            run.apply(&mut doc, &opts, &mut total)?;
+            opts.force_unprotect = false;
+        }
+    }
+    run.apply(&mut doc, &opts, &mut total)?;
+    let save = EditOptions {
+        strip_signatures: options.strip_signatures,
+        ..EditOptions::default()
+    };
+    let output = output.unwrap_or(path);
+    doc.apply_edits_save(output, &[], &save)
+        .map_err(|e| whole(e.into()))?;
+    total.signature_stripped = signed && !doc.outline().digitally_signed;
+    Ok(StepsResult {
+        output: shown(output),
+        outcome: total,
+        results,
+    })
+}
+
 /// Inserts the image file at `image_path` as an inline picture and saves to `output` (default:
 /// in place).
 pub fn insert_image(
@@ -2301,11 +2563,7 @@ pub fn import_md(md_path: &Path, dst_docx: &Path) -> Result<ImportMdResult> {
         bail!("output {} is the Markdown file itself", shown(dst_docx));
     }
     let markdown = read_text(md_path)?;
-    let dir = match md_path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    import_markdown(&markdown, Some(dir), dst_docx)
+    import_markdown(&markdown, Some(md_dir(md_path)), dst_docx)
 }
 
 /// Writes Markdown text (GFM tables, footnotes, strikethrough) as a new document to `dst_docx`.
@@ -2320,12 +2578,43 @@ fn import_markdown(
     base_dir: Option<&Path>,
     dst_docx: &Path,
 ) -> Result<ImportMdResult> {
-    let markdown = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
-    let image = |url: &str| base_dir.and_then(|dir| md_image(dir, url));
-    let doc = md_import::parse_markdown_with(markdown, &image);
+    let doc = markdown_tree(markdown, base_dir);
     DocxDocument::from_markdown_doc_save(&doc, dst_docx)?;
     Ok(ImportMdResult {
         output: shown(dst_docx),
+    })
+}
+
+fn markdown_tree(markdown: &str, base_dir: Option<&Path>) -> MarkdownDoc {
+    let markdown = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let image = |url: &str| base_dir.and_then(|dir| md_image(dir, url));
+    md_import::parse_markdown_with(markdown, &image)
+}
+
+/// The directory relative images of the Markdown file `md_path` are read from.
+fn md_dir(md_path: &Path) -> &Path {
+    match md_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// Writes Markdown text, whose relative images are read from the directory of `md_path` when
+/// given, as a document to `output`, which must not exist yet. A table that ends the text also
+/// ends the document, without the empty paragraph [`import_md`] adds.
+pub fn create_from_markdown(
+    markdown: &str,
+    md_path: Option<&Path>,
+    output: &Path,
+) -> Result<NewResult> {
+    let options = MarkdownBuildOptions {
+        omit_trailing_empty_para_after_table: true,
+    };
+    let tree = markdown_tree(markdown, md_path.map(md_dir));
+    let bytes = DocxDocument::from_markdown_doc_bytes_with_options(&tree, &options)?;
+    write_new(output, &bytes)?;
+    Ok(NewResult {
+        output: shown(output),
     })
 }
 
@@ -2473,13 +2762,8 @@ fn mm_twips(mm: Option<f32>, name: &str, signed: bool) -> Result<Option<i32>> {
     }
 }
 
-/// Changes the paper, margins or page numbering of one section and saves to `output` (default:
-/// in place).
-pub fn page_setup(
-    path: &Path,
-    output: Option<&Path>,
-    params: PageSetupParams,
-) -> Result<EditResult> {
+/// The edits of a page setup change.
+fn page_setup_edits(params: PageSetupParams) -> Result<Vec<DocEdit>> {
     let mut edits = Vec::new();
     if params.delete_section_break {
         edits.push(DocEdit::DeleteSectionBreak {
@@ -2559,15 +2843,20 @@ pub fn page_setup(
         };
         edits.push(edit);
     }
-    save_edit(
-        path,
-        output,
-        edits,
-        params.author,
-        params.strip_signatures,
-        params.force_unprotect,
-        false,
-    )
+    Ok(edits)
+}
+
+/// Changes the paper, margins or page numbering of one section and saves to `output` (default:
+/// in place).
+pub fn page_setup(
+    path: &Path,
+    output: Option<&Path>,
+    mut params: PageSetupParams,
+) -> Result<EditResult> {
+    let author = params.author.take();
+    let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edits = page_setup_edits(params)?;
+    save_edit(path, output, edits, author, strip, force, false)
 }
 
 /// One header or footer change, as sent by `docx header`, `docx footer`, MCP and HTTP: exactly
@@ -2629,16 +2918,8 @@ pub fn header_footer_with(
     )
 }
 
-pub fn header_footer_scoped(
-    path: &Path,
-    output: Option<&Path>,
-    forced: Forced<HeaderFooterParams>,
-    scope: &PathScope,
-) -> Result<EditResult> {
-    let Forced {
-        params,
-        force_unprotect,
-    } = forced;
+/// The edit of a header or footer change; `scope` resolves the images of its ordered edits.
+fn header_footer_edit(params: HeaderFooterParams, scope: &PathScope) -> Result<DocEdit> {
     let sets = params.text.is_some() || params.page_numbers.is_some();
     let edit = if let Some(ops) = params.edits {
         if sets || params.clear || params.inherit || params.align.is_some() {
@@ -2671,7 +2952,21 @@ pub fn header_footer_scoped(
             action,
         }
     };
-    let (author, strip) = (params.author, params.strip_signatures);
+    Ok(edit)
+}
+
+pub fn header_footer_scoped(
+    path: &Path,
+    output: Option<&Path>,
+    forced: Forced<HeaderFooterParams>,
+    scope: &PathScope,
+) -> Result<EditResult> {
+    let Forced {
+        mut params,
+        force_unprotect,
+    } = forced;
+    let (author, strip) = (params.author.take(), params.strip_signatures);
+    let edit = header_footer_edit(params, scope)?;
     save_edit(
         path,
         output,
@@ -2747,16 +3042,8 @@ pub fn notes_edit_with(
     )
 }
 
-pub fn notes_edit_scoped(
-    path: &Path,
-    output: Option<&Path>,
-    forced: Forced<NoteEditParams>,
-    scope: &PathScope,
-) -> Result<EditResult> {
-    let Forced {
-        params,
-        force_unprotect,
-    } = forced;
+/// The edit of a note change; `scope` resolves the images of its ordered edits.
+fn note_edit(params: NoteEditParams, scope: &PathScope) -> Result<DocEdit> {
     let kind = params.kind;
     let edit = if let Some(ops) = params.edits {
         if params.text.is_some() || params.action != "edit" {
@@ -2787,7 +3074,21 @@ pub fn notes_edit_scoped(
             other => bail!("action {other:?} is not add, edit or delete"),
         }
     };
-    let (author, strip) = (params.author, params.strip_signatures);
+    Ok(edit)
+}
+
+pub fn notes_edit_scoped(
+    path: &Path,
+    output: Option<&Path>,
+    forced: Forced<NoteEditParams>,
+    scope: &PathScope,
+) -> Result<EditResult> {
+    let Forced {
+        mut params,
+        force_unprotect,
+    } = forced;
+    let (author, strip) = (params.author.take(), params.strip_signatures);
+    let edit = note_edit(params, scope)?;
     save_edit(
         path,
         output,
@@ -2822,16 +3123,12 @@ pub struct ResizeImageParams {
     pub force_unprotect: bool,
 }
 
-/// Resizes one inline image and saves to `output` (default: in place).
-pub fn resize_image(
-    path: &Path,
-    output: Option<&Path>,
-    params: ResizeImageParams,
-) -> Result<EditResult> {
+/// The edit that resizes an image of `doc`, whose size a side that is not given follows.
+fn resize_edit(doc: &DocxDocument, params: ResizeImageParams) -> Result<DocEdit> {
     let target = DocTarget::parse(&params.target)?;
     // The side that was not given follows the image's present aspect ratio: `new * other / of`.
     let keep_ratio = |new: u64, width_given: bool| -> Result<u64> {
-        let GetContent::Paragraph(p) = open(path)?.get(&target)? else {
+        let GetContent::Paragraph(p) = doc.get(&target)? else {
             bail!("{} is not a paragraph", params.target);
         };
         let size = p.segments.iter().find_map(|seg| match seg {
@@ -2860,15 +3157,29 @@ pub fn resize_image(
         (None, Some(h)) => (keep_ratio(h, false)?, h),
         (None, None) => bail!("pass width_mm, height_mm or both"),
     };
-    let edit = DocEdit::ResizeImage {
+    Ok(DocEdit::ResizeImage {
         path: target.to_path_string(),
         drawing_index: params.drawing_index,
         width_emu: width,
         height_emu: height,
+    })
+}
+
+/// Resizes one inline image and saves to `output` (default: in place).
+pub fn resize_image(
+    path: &Path,
+    output: Option<&Path>,
+    params: ResizeImageParams,
+) -> Result<EditResult> {
+    let opts = EditOptions {
+        author: params.author.clone().unwrap_or_else(default_author),
+        strip_signatures: params.strip_signatures,
+        force_unprotect: params.force_unprotect,
+        ..EditOptions::default()
     };
-    let (author, strip) = (params.author, params.strip_signatures);
-    let force = params.force_unprotect;
-    save_edit(path, output, vec![edit], author, strip, force, false)
+    let doc = open(path)?;
+    let edit = resize_edit(&doc, params)?;
+    save_document(&doc, output.unwrap_or(path), &[edit], &opts)
 }
 
 /// The fields of every story and the table of contents, when the document has one.
@@ -3017,12 +3328,8 @@ pub fn hex_rgb(raw: &str) -> Result<String> {
     Ok(hex.to_ascii_uppercase())
 }
 
-/// Sets or clears the text watermark and saves to `output` (default: in place).
-pub fn set_watermark(
-    path: &Path,
-    output: Option<&Path>,
-    params: WatermarkParams,
-) -> Result<EditResult> {
+/// The edit that sets or clears the watermark.
+fn watermark_edit(params: WatermarkParams) -> Result<DocEdit> {
     let action = match (params.text, params.clear) {
         (Some(_), true) => bail!("pass text or clear, not both"),
         (None, false) => bail!("pass text to set the watermark, or clear to remove it"),
@@ -3040,7 +3347,17 @@ pub fn set_watermark(
         section_index: params.section_index,
         action,
     };
+    Ok(edit)
+}
+
+/// Sets or clears the text watermark and saves to `output` (default: in place).
+pub fn set_watermark(
+    path: &Path,
+    output: Option<&Path>,
+    params: WatermarkParams,
+) -> Result<EditResult> {
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edit = watermark_edit(params)?;
     save_edit(path, output, vec![edit], None, strip, force, false)
 }
 
@@ -3065,12 +3382,8 @@ pub struct ColumnsParams {
     pub force_unprotect: bool,
 }
 
-/// Sets the text columns of a section and saves to `output` (default: in place).
-pub fn set_columns(
-    path: &Path,
-    output: Option<&Path>,
-    params: ColumnsParams,
-) -> Result<EditResult> {
+/// The edit that sets the columns of a section.
+fn columns_edit(params: ColumnsParams) -> Result<DocEdit> {
     let widths = params.widths_twips.unwrap_or_default();
     let space = params.space_twips.unwrap_or(720);
     if !widths.is_empty() && widths.len() != usize::from(params.num) {
@@ -3091,7 +3404,17 @@ pub fn set_columns(
             cols: widths.iter().enumerate().map(col).collect(),
         },
     };
+    Ok(edit)
+}
+
+/// Sets the text columns of a section and saves to `output` (default: in place).
+pub fn set_columns(
+    path: &Path,
+    output: Option<&Path>,
+    params: ColumnsParams,
+) -> Result<EditResult> {
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edit = columns_edit(params)?;
     save_edit(path, output, vec![edit], None, strip, force, false)
 }
 
@@ -3127,13 +3450,8 @@ pub struct TextboxSetParams {
     pub force_unprotect: bool,
 }
 
-/// Edits one text box in each branch it is written in, and saves to `output`
-/// (default: in place).
-pub fn set_textbox(
-    path: &Path,
-    output: Option<&Path>,
-    params: TextboxSetParams,
-) -> Result<EditResult> {
+/// The edit of a text box change.
+fn textbox_edit(params: TextboxSetParams) -> Result<DocEdit> {
     let target = params.target;
     let edit = match params.action.as_deref().unwrap_or("set") {
         "delete" => DocEdit::DeleteTextbox { target },
@@ -3174,7 +3492,18 @@ pub fn set_textbox(
         }
         other => bail!("unknown textbox action {other:?}"),
     };
+    Ok(edit)
+}
+
+/// Edits one text box in each branch it is written in, and saves to `output`
+/// (default: in place).
+pub fn set_textbox(
+    path: &Path,
+    output: Option<&Path>,
+    params: TextboxSetParams,
+) -> Result<EditResult> {
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edit = textbox_edit(params)?;
     save_edit(path, output, vec![edit], None, strip, force, false)
 }
 
@@ -3228,12 +3557,8 @@ pub struct EquationEditParams {
     pub force_unprotect: bool,
 }
 
-/// Inserts, replaces or deletes one equation and saves to `output` (default: in place).
-pub fn edit_equation(
-    path: &Path,
-    output: Option<&Path>,
-    params: EquationEditParams,
-) -> Result<EditResult> {
+/// The edit of an equation change.
+fn equation_edit(params: EquationEditParams) -> Result<DocEdit> {
     let (target, latex) = (params.target, params.latex);
     let edit = match (params.action, params.display) {
         (EquationAction::Insert, display) => DocEdit::InsertEquation {
@@ -3250,7 +3575,17 @@ pub fn edit_equation(
             bail!("display is for insert: set keeps the equation where it is")
         }
     };
+    Ok(edit)
+}
+
+/// Inserts, replaces or deletes one equation and saves to `output` (default: in place).
+pub fn edit_equation(
+    path: &Path,
+    output: Option<&Path>,
+    params: EquationEditParams,
+) -> Result<EditResult> {
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edit = equation_edit(params)?;
     save_edit(path, output, vec![edit], None, strip, force, false)
 }
 
@@ -3328,9 +3663,8 @@ fn sdt_value(
     }))
 }
 
-/// Sets the value of one content control, or deletes it, and saves to `output` (default: in
-/// place).
-pub fn set_sdt(path: &Path, output: Option<&Path>, params: SdtSetParams) -> Result<EditResult> {
+/// The edit that sets or deletes a content control.
+fn sdt_set_edit(params: SdtSetParams) -> Result<DocEdit> {
     let (date, shown_as) = (params.date, params.display_text);
     let value = sdt_value(params.checked, params.dropdown, date, shown_as, params.text)?;
     let selector = params.selector;
@@ -3343,7 +3677,14 @@ pub fn set_sdt(path: &Path, output: Option<&Path>, params: SdtSetParams) -> Resu
         },
         (SdtSetAction::Delete, Some(_)) => bail!("delete takes no value"),
     };
+    Ok(edit)
+}
+
+/// Sets the value of one content control, or deletes it, and saves to `output` (default: in
+/// place).
+pub fn set_sdt(path: &Path, output: Option<&Path>, params: SdtSetParams) -> Result<EditResult> {
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edit = sdt_set_edit(params)?;
     save_edit(path, output, vec![edit], None, strip, force, false)
 }
 
@@ -3393,13 +3734,8 @@ pub struct SdtInsertParams {
     pub force_unprotect: bool,
 }
 
-/// Adds one content control and saves to `output` (default: in place). The result's
-/// `created_paths` holds the control's path, the selector `sdt set` takes.
-pub fn sdt_insert(
-    path: &Path,
-    output: Option<&Path>,
-    params: SdtInsertParams,
-) -> Result<EditResult> {
+/// The edit that adds a content control.
+fn sdt_insert_edit(params: SdtInsertParams) -> Result<DocEdit> {
     let (options, format) = (params.options, params.date_format);
     let list = |combo_box| SdtInsertKind::Dropdown { options, combo_box };
     let kind = match params.kind.replace('-', "_").as_str() {
@@ -3434,7 +3770,18 @@ pub fn sdt_insert(
         lock,
         value: sdt_value(params.checked, params.dropdown, date, shown_as, params.text)?,
     };
+    Ok(edit)
+}
+
+/// Adds one content control and saves to `output` (default: in place). The result's
+/// `created_paths` holds the control's path, the selector `sdt set` takes.
+pub fn sdt_insert(
+    path: &Path,
+    output: Option<&Path>,
+    params: SdtInsertParams,
+) -> Result<EditResult> {
     let (strip, force) = (params.strip_signatures, params.force_unprotect);
+    let edit = sdt_insert_edit(params)?;
     save_edit(path, output, vec![edit], None, strip, force, false)
 }
 

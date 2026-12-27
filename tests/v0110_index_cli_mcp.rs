@@ -3,6 +3,7 @@ use std::{fs, path::Path, process::Command};
 use axum::{body::Body, http::Request};
 use docx_cli::{
     index::{default_db_path, DocIndex, MatchKind},
+    mcp,
     ops::{self, PathScope},
     serve,
 };
@@ -12,6 +13,10 @@ use serde_json::{json, Value};
 use tempfile::tempdir;
 use tower::ServiceExt;
 use unicode_normalization::UnicodeNormalization;
+
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
 
 fn write_doc(path: &Path, text: &str) {
     ops::import_md_str(text, path).unwrap();
@@ -295,7 +300,7 @@ async fn scoped_search_child() {
                 uri += &format!("&dir={dir}");
                 args["dir"] = dir.into();
             }
-            let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"docx_search","arguments":args}});
+            let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":mcp_request("inspect/search", args)});
             let rest = Request::get(uri).body(Body::empty()).unwrap();
             let mcp = Request::post("/mcp")
                 .header("content-type", "application/json")
@@ -379,6 +384,96 @@ async fn scoped_search_child() {
     drop(conn);
     fs::write(default_db_path(), "bad database").unwrap();
     search("", None, 400).await;
+}
+
+/// `docx_inspect` search with `--read-only` over stdio, then over HTTP.
+async fn read_only_hits(root: &Path, query: &str) -> [Value; 2] {
+    let scope = PathScope::new(Some(root)).unwrap();
+    let request = mcp_request("inspect/search", json!({ "query": query }));
+    let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": request });
+    let line = line.to_string();
+    let handler = mcp::DocxMcp::new(scope.clone());
+    let config = mcp::config(true);
+    let stdio = bitefoundry_mcp::handle_json_line(&line, &config, &handler).await;
+    let stdio = stdio.unwrap();
+    let post = Request::post("/mcp")
+        .header("content-type", "application/json")
+        .body(Body::from(line))
+        .unwrap();
+    let response = serve::build_router(scope, true).oneshot(post).await;
+    let http = response.unwrap().into_body().collect().await;
+    let http = http.unwrap().to_bytes();
+    [stdio.as_bytes(), &http[..]].map(|reply| {
+        let reply: Value = serde_json::from_slice(reply).unwrap();
+        reply["result"]["structuredContent"]["hits"].clone()
+    })
+}
+
+#[tokio::test]
+async fn read_only_search_adds_no_files_and_reads_an_active_wal() {
+    if std::env::var_os("DOCX_READ_ONLY_CHILD").is_none() {
+        let temp = tempdir().unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "read_only_search_adds_no_files_and_reads_an_active_wal",
+                "--nocapture",
+            ])
+            .env("DOCX_READ_ONLY_CHILD", "1")
+            // A name the database URI has to escape.
+            .env("DOCX_DATA_DIR", temp.path().join("data 100%?#한글"))
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        return;
+    }
+    let base = std::env::current_dir().unwrap();
+    let root = base.join("docs");
+    fs::create_dir(&root).unwrap();
+    write_doc(&root.join("first.docx"), "persimmon");
+    let db = default_db_path();
+    let data = db.parent().unwrap().to_owned();
+    let files = || {
+        let entries = fs::read_dir(&data).unwrap();
+        let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+
+    // No index: no hits, and nothing is made.
+    assert_eq!(
+        read_only_hits(&root, "persimmon").await,
+        [json!([]), json!([])]
+    );
+    assert!(!data.exists());
+
+    // Closed index: found, with the directory and the database as they were.
+    drop({
+        let index = DocIndex::open_default().unwrap();
+        index.scan_root(&root, None).unwrap();
+        index
+    });
+    let (before, bytes) = (files(), fs::read(&db).unwrap());
+    assert_eq!(before, ["index.db"]);
+    for hits in read_only_hits(&root, "persimmon").await {
+        assert_eq!(hits[0]["file_name"], "first.docx", "{hits}");
+    }
+    assert_eq!(files(), before);
+    assert_eq!(fs::read(&db).unwrap(), bytes);
+
+    // Open index: what was committed to its WAL is found, and neither file changes.
+    let index = DocIndex::open_default().unwrap();
+    write_doc(&root.join("second.docx"), "butterscotch");
+    index.upsert_file(&root.join("second.docx")).unwrap();
+    let wal = data.join("index.db-wal");
+    let bytes = (fs::read(&db).unwrap(), fs::read(&wal).unwrap());
+    assert!(!bytes.1.is_empty());
+    for hits in read_only_hits(&root, "butterscotch").await {
+        assert_eq!(hits[0]["file_name"], "second.docx", "{hits}");
+    }
+    assert_eq!((fs::read(&db).unwrap(), fs::read(&wal).unwrap()), bytes);
+    drop(index);
 }
 
 #[test]

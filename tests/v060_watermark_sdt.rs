@@ -29,6 +29,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
@@ -233,7 +237,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -585,7 +589,7 @@ async fn a_watermark_is_set_replaced_and_cleared_the_same_over_cli_mcp_and_http(
         read_all(
             dir.path(),
             &["watermark", "get"],
-            "docx_watermark_get",
+            "inspect/get_watermark",
             "/api/watermark",
         )
     };
@@ -597,7 +601,7 @@ async fn a_watermark_is_set_replaced_and_cleared_the_same_over_cli_mcp_and_http(
         write_all(
             dir.path(),
             &set,
-            "docx_watermark_set",
+            "edit/watermark_set",
             "/api/watermark",
             args
         )
@@ -630,7 +634,7 @@ async fn a_watermark_is_set_replaced_and_cleared_the_same_over_cli_mcp_and_http(
         write_all(
             dir.path(),
             &set,
-            "docx_watermark_set",
+            "edit/watermark_set",
             "/api/watermark",
             args
         )
@@ -666,7 +670,7 @@ async fn a_watermark_is_set_replaced_and_cleared_the_same_over_cli_mcp_and_http(
             !write_all(
                 dir.path(),
                 &cli,
-                "docx_watermark_set",
+                "edit/watermark_set",
                 "/api/watermark",
                 args
             )
@@ -679,7 +683,7 @@ async fn a_watermark_is_set_replaced_and_cleared_the_same_over_cli_mcp_and_http(
         json!({ "path": "mcp.docx", "text": "X", "clear": true }),
         json!({ "path": "mcp.docx", "text": "X", "angle": 30 }),
     ] {
-        let reply = mcp_call(&handler, false, "docx_watermark_set", args).await;
+        let reply = mcp_call(&handler, false, "edit/watermark_set", args).await;
         assert!(tool_failed(&reply), "{reply}");
     }
     assert_eq!(fs::read(dir.path().join("cli.docx")).unwrap(), before);
@@ -690,7 +694,7 @@ async fn a_watermark_is_set_replaced_and_cleared_the_same_over_cli_mcp_and_http(
         write_all(
             dir.path(),
             &clear,
-            "docx_watermark_set",
+            "edit/watermark_set",
             "/api/watermark",
             args
         )
@@ -846,7 +850,7 @@ fn the_pdf_paints_the_watermark_first_on_every_page_turned_and_translucent() {
 #[tokio::test]
 async fn controls_are_listed_and_set_the_same_over_cli_mcp_and_http() {
     let dir = root_with(&COPIES);
-    let list = || read_all(dir.path(), &["sdt", "list"], "docx_sdt_list", "/api/sdt");
+    let list = || read_all(dir.path(), &["sdt", "list"], "inspect/list_sdt", "/api/sdt");
     let listed = list().await;
     let targets: Vec<&str> = listed["sdts"]
         .as_array()
@@ -876,7 +880,7 @@ async fn controls_are_listed_and_set_the_same_over_cli_mcp_and_http() {
     ];
     for (cli, args) in sets {
         assert!(
-            write_all(dir.path(), &cli, "docx_sdt_set", "/api/sdt", args).await,
+            write_all(dir.path(), &cli, "edit/sdt_set", "/api/sdt", args).await,
             "{cli:?}"
         );
     }
@@ -936,7 +940,7 @@ async fn controls_are_listed_and_set_the_same_over_cli_mcp_and_http() {
     ];
     for (cli, args) in refused {
         assert!(
-            !write_all(dir.path(), &cli, "docx_sdt_set", "/api/sdt", args).await,
+            !write_all(dir.path(), &cli, "edit/sdt_set", "/api/sdt", args).await,
             "{cli:?}"
         );
     }
@@ -1063,17 +1067,17 @@ async fn read_only_reads_and_refuses_writes_and_root_keeps_every_path_inside() {
     let original = fs::read(root.join("form.docx")).unwrap();
     let handler = DocxMcp::new(PathScope::new(Some(&root)).unwrap());
     let reads = [
-        ("docx_sdt_list", "/api/sdt"),
-        ("docx_watermark_get", "/api/watermark"),
+        ("inspect/list_sdt", "/api/sdt"),
+        ("inspect/get_watermark", "/api/watermark"),
     ];
     let writes = [
         (
-            "docx_sdt_set",
+            "edit/sdt_set",
             "/api/sdt",
             json!({ "selector": "tag:agree", "checked": true }),
         ),
         (
-            "docx_watermark_set",
+            "edit/watermark_set",
             "/api/watermark",
             json!({ "text": "CONFIDENTIAL" }),
         ),

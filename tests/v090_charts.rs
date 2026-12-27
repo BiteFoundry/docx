@@ -31,6 +31,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 // ------------------------------------------------------------------ fixtures
 
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
@@ -125,7 +129,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -473,7 +477,7 @@ async fn charts_are_listed_the_same_over_cli_mcp_and_http() {
     let from_cli = cli_json(&["charts", s(&file), "--json"]);
     let from_mcp = mcp_ok(
         &handler,
-        "docx_charts_list",
+        "inspect/list_charts",
         json!({ "path": "report.docx" }),
     )
     .await;
@@ -521,9 +525,9 @@ async fn the_chart_list_is_read_only_and_held_to_the_root() {
     let listed = handle_json_line(&list, &mcp::config(true), &handler)
         .await
         .unwrap();
-    assert!(listed.contains("docx_charts_list"), "{listed}");
+    assert!(listed.contains("list_charts"), "{listed}");
     let args = json!({ "path": "report.docx" });
-    let reply = mcp_call(&handler, true, "docx_charts_list", args).await;
+    let reply = mcp_call(&handler, true, "inspect/list_charts", args).await;
     assert!(!tool_failed(&reply), "{reply}");
     assert!(titled(&reply["result"]["structuredContent"]), "{reply}");
     let (status, body) = get(&app, &token, "/api/charts?path=report.docx").await;
@@ -532,17 +536,14 @@ async fn the_chart_list_is_read_only_and_held_to_the_root() {
 
     // A path outside the root is refused, and so is a field the tool does not take.
     let args = json!({ "path": "../outside.docx" });
-    let reply = mcp_call(&handler, false, "docx_charts_list", args).await;
+    let reply = mcp_call(&handler, false, "inspect/list_charts", args).await;
     assert!(tool_failed(&reply), "{reply}");
     let (status, body) = get(&app, &token, "/api/charts?path=../outside.docx").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     let args = json!({ "path": "report.docx", "limit": 1 });
-    let reply = mcp_call(&handler, false, "docx_charts_list", args).await;
+    let reply = mcp_call(&handler, false, "inspect/list_charts", args).await;
     assert!(tool_failed(&reply), "{reply}");
-    let tool = handler
-        .tools()
-        .iter()
-        .find(|t| t.name == "docx_charts_list");
+    let tool = handler.tools().iter().find(|t| t.name == "docx_inspect");
     let schema = serde_json::to_value(&tool.unwrap().input_schema).unwrap();
     assert_eq!(schema["additionalProperties"], false, "{schema}");
 }

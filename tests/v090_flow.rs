@@ -31,6 +31,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 // ------------------------------------------------------------------ fixtures
 
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
@@ -412,7 +416,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(false), handler)
@@ -488,11 +492,11 @@ async fn set_all(root: &Path, cli: &[&str], flags: Value) -> (String, [bool; 3])
         json!({ "path": path, "ops": [op] })
     };
     ok(&[&["set", s(&root.join("cli.docx")), target], cli].concat());
-    let reply = mcp_call(&handler, "docx_set_paragraph", with("mcp.docx")).await;
+    let reply = mcp_call(&handler, "edit/set_paragraph", with("mcp.docx")).await;
     assert!(!tool_failed(&reply), "{reply}");
     let (status, body) = post(&app, &token, "/api/set", with("http.docx")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let reply = mcp_call(&handler, "docx_batch", batch("batch.docx")).await;
+    let reply = mcp_call(&handler, "edit/batch", batch("batch.docx")).await;
     assert!(!tool_failed(&reply), "{reply}");
     let ops = batch("")["ops"].to_string();
     ok(&["batch", s(&root.join("batch_cli.docx")), "--ops", &ops]);
@@ -531,7 +535,7 @@ async fn the_three_flags_are_set_the_same_over_cli_mcp_http_and_batch() {
     let handler = DocxMcp::new(PathScope::new(Some(root)).unwrap());
     let before = fs::read(root.join("mcp.docx")).unwrap();
     let args = json!({ "path": "mcp.docx", "target": "/body/p[1]", "keep_with_next": true });
-    let reply = mcp_call(&handler, "docx_set_paragraph", args).await;
+    let reply = mcp_call(&handler, "edit/set_paragraph", args).await;
     assert!(tool_failed(&reply), "{reply}");
     assert_eq!(fs::read(root.join("mcp.docx")).unwrap(), before);
 }

@@ -16,6 +16,10 @@ use image::{ImageFormat, RgbaImage};
 use serde_json::json;
 use tempfile::tempdir;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 #[test]
 fn only_one_creator_wins() {
     let dir = tempdir().unwrap();
@@ -96,7 +100,7 @@ async fn linked_ancestor_is_readable_but_not_writable() {
     let app = docx_cli::serve::build_router(scope, false);
     let args = json!({"path":"alias/input.docx","out_dir":"alias/"});
     let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-        "params":{"name":"docx_render_pages","arguments":args}});
+        "params":mcp_request("export/png", args.clone())});
     for (uri, body) in [("/api/render/png", args), ("/mcp", rpc)] {
         let req = Request::post(uri)
             .header("content-type", "application/json")

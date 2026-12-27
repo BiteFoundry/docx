@@ -33,6 +33,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 const CONTRACT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/contract_kr.docx"
@@ -249,7 +253,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -446,7 +450,7 @@ async fn fields_are_listed_the_same_over_cli_mcp_and_http() {
     let reply = mcp_call(
         &handler,
         true,
-        "docx_fields_list",
+        "inspect/list_fields",
         json!({ "path": "letter.docx" }),
     )
     .await;
@@ -458,7 +462,7 @@ async fn fields_are_listed_the_same_over_cli_mcp_and_http() {
 
     let report = mcp_ok(
         &handler,
-        "docx_fields_list",
+        "inspect/list_fields",
         json!({ "path": "report.docx" }),
     )
     .await;
@@ -476,7 +480,7 @@ async fn fields_are_listed_the_same_over_cli_mcp_and_http() {
     let escaped = mcp_call(
         &handler,
         false,
-        "docx_fields_list",
+        "inspect/list_fields",
         json!({ "path": "../x.docx" }),
     )
     .await;
@@ -629,7 +633,7 @@ async fn merge_writes_one_document_per_record_over_cli_mcp_and_http() {
     };
     let from_file = mcp_ok(
         &handler,
-        "docx_merge",
+        "edit/merge",
         json!({ "path": "letter.docx", "data_path": "people.json", "out_dir": "mcp" }),
     )
     .await;
@@ -639,7 +643,7 @@ async fn merge_writes_one_document_per_record_over_cli_mcp_and_http() {
         serde_json::from_str(&fs::read_to_string(root.join("people.json")).unwrap()).unwrap();
     let inline = json!({ "path": "letter.docx", "records": people, "out_dir": "inline" });
     assert_eq!(
-        totals(&mcp_ok(&handler, "docx_merge", inline.clone()).await),
+        totals(&mcp_ok(&handler, "edit/merge", inline.clone()).await),
         totals(&cli)
     );
     assert_merged(&root.join("inline"));
@@ -664,7 +668,7 @@ async fn merge_writes_one_document_per_record_over_cli_mcp_and_http() {
     both["out_dir"] = json!("both");
     let neither = json!({ "path": "letter.docx", "out_dir": "both" });
     for args in [both, neither] {
-        let reply = mcp_call(&handler, false, "docx_merge", args.clone()).await;
+        let reply = mcp_call(&handler, false, "edit/merge", args.clone()).await;
         assert!(
             reply
                 .to_string()
@@ -851,7 +855,7 @@ async fn toc_update_converges_when_its_entries_push_a_heading_to_the_next_page()
     let handler = DocxMcp::new(PathScope::new(Some(root)).unwrap());
     let args = json!({ "path": "report.docx", "output_path": "mcp.docx" });
     assert_eq!(
-        same(&mcp_ok(&handler, "docx_toc_update", args).await),
+        same(&mcp_ok(&handler, "edit/toc_update", args).await["results"][0]),
         same(&cli)
     );
     assert_eq!(toc_pages(&root.join("mcp.docx")), after);
@@ -932,7 +936,7 @@ async fn toc_update_refuses_a_document_without_a_toc_and_leaves_files_alone() {
     let reply = mcp_call(
         &handler,
         false,
-        "docx_toc_update",
+        "edit/toc_update",
         json!({ "path": "contract.docx" }),
     )
     .await;
@@ -969,8 +973,8 @@ async fn read_only_refuses_merge_and_toc_update_and_root_keeps_every_path_inside
     let handler = DocxMcp::new(PathScope::new(Some(&root)).unwrap());
     let (app, token) = hardened(&root, true);
     for (tool, route, args) in [
-        ("docx_merge", "/api/merge", &merge),
-        ("docx_toc_update", "/api/toc/update", &toc),
+        ("edit/merge", "/api/merge", &merge),
+        ("edit/toc_update", "/api/toc/update", &toc),
     ] {
         let blocked = mcp_call(&handler, true, tool, args.clone()).await;
         assert!(tool_failed(&blocked), "{tool}: {blocked}");
@@ -984,32 +988,32 @@ async fn read_only_refuses_merge_and_toc_update_and_root_keeps_every_path_inside
     let (app, token) = hardened(&root, false);
     let escapes = [
         (
-            "docx_merge",
+            "edit/merge",
             "/api/merge",
             json!({ "path": "../letter.docx", "data_path": "people.csv", "out_dir": "out" }),
         ),
         (
-            "docx_merge",
+            "edit/merge",
             "/api/merge",
             json!({ "path": "letter.docx", "data_path": "../people.csv", "out_dir": "out" }),
         ),
         (
-            "docx_merge",
+            "edit/merge",
             "/api/merge",
             json!({ "path": "letter.docx", "data_path": "people.csv", "out_dir": "../out" }),
         ),
         (
-            "docx_merge",
+            "edit/merge",
             "/api/merge",
             json!({ "path": "letter.docx", "data_path": "people.csv", "out_dir": dir.path().join("abs") }),
         ),
         (
-            "docx_toc_update",
+            "edit/toc_update",
             "/api/toc/update",
             json!({ "path": "../report.docx" }),
         ),
         (
-            "docx_toc_update",
+            "edit/toc_update",
             "/api/toc/update",
             json!({ "path": "report.docx", "output_path": "../out.docx" }),
         ),
@@ -1030,6 +1034,6 @@ async fn read_only_refuses_merge_and_toc_update_and_root_keeps_every_path_inside
     // unknown arguments are refused, as the schemas say
     let extra = json!({ "path": "report.docx", "pages": 3 });
     assert!(tool_failed(
-        &mcp_call(&handler, false, "docx_toc_update", extra).await
+        &mcp_call(&handler, false, "edit/toc_update", extra).await
     ));
 }

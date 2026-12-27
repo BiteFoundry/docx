@@ -210,6 +210,26 @@ pub fn update_toc(src: &Path, dst: &Path, opts: &EditOptions) -> Result<TocUpdat
     })
 }
 
+/// `doc` with the table of contents `edit` ([`DocEdit::InsertToc`]) adds, filled as [`update_toc`]
+/// does, and the result to report, whose `output` is left empty.
+pub(crate) fn inserted_toc_bytes(
+    doc: &DocxDocument,
+    edit: DocEdit,
+    opts: &EditOptions,
+) -> Result<(Vec<u8>, TocInsertResult)> {
+    let (inserted, outcome) = doc.apply_edits_in_memory(&[edit], opts)?;
+    let (bytes, entries, iterations) = converge_toc_bytes(&inserted, opts)?;
+    let result = TocInsertResult {
+        output: String::new(),
+        created_path: outcome.created_paths.concat(),
+        entries,
+        iterations,
+        converged: true,
+        signature_stripped: outcome.signature_stripped,
+    };
+    Ok((bytes, result))
+}
+
 /// Adds a table of contents for heading levels `min_level` to `max_level` after the block at
 /// `after_path` (`None`: at the start of the body), fills it as [`update_toc`] does and saves
 /// to `dst` (which may be `src`). Any failure leaves `dst` untouched.
@@ -228,15 +248,8 @@ pub fn insert_toc(
         max_level,
         use_hyperlinks,
     };
-    let (inserted, outcome) = ops::open(src)?.apply_edits_in_memory(&[edit], opts)?;
-    let (bytes, entries, iterations) = converge_toc_bytes(&inserted, opts)?;
+    let (bytes, mut result) = inserted_toc_bytes(&ops::open(src)?, edit, opts)?;
     ops::write_replacing(dst, &bytes)?;
-    Ok(TocInsertResult {
-        output: shown(dst),
-        created_path: outcome.created_paths.concat(),
-        entries,
-        iterations,
-        converged: true,
-        signature_stripped: outcome.signature_stripped,
-    })
+    result.output = shown(dst);
+    Ok(result)
 }

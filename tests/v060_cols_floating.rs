@@ -35,6 +35,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 // ------------------------------------------------------------------ fixtures
 
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
@@ -456,7 +460,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -927,7 +931,7 @@ async fn columns_are_set_the_same_over_cli_mcp_and_http() {
 
     let cli = ["columns", "--num", "2", "--sep", "--space-mm", "10"];
     let args = json!({ "num": 2, "sep": true, "space_twips": 567 });
-    assert!(write_all(dir.path(), &cli, "docx_columns_set", "/api/columns", args).await);
+    assert!(write_all(dir.path(), &cli, "edit/columns_set", "/api/columns", args).await);
     let two = all();
     assert_eq!(
         (two.num, two.equal_width, two.space_twips, two.sep),
@@ -947,7 +951,7 @@ async fn columns_are_set_the_same_over_cli_mcp_and_http() {
         "0",
     ];
     let args = json!({ "num": 2, "widths_twips": [2835, 5669], "section_index": 0 });
-    assert!(write_all(dir.path(), &cli, "docx_columns_set", "/api/columns", args).await);
+    assert!(write_all(dir.path(), &cli, "edit/columns_set", "/api/columns", args).await);
     let uneven = all();
     assert!(!uneven.equal_width && !uneven.sep);
     let widths: Vec<(u32, u32)> = uneven
@@ -972,7 +976,7 @@ async fn columns_are_set_the_same_over_cli_mcp_and_http() {
         ),
     ];
     for (cli, args) in refused {
-        assert!(!write_all(dir.path(), &cli, "docx_columns_set", "/api/columns", args).await);
+        assert!(!write_all(dir.path(), &cli, "edit/columns_set", "/api/columns", args).await);
     }
     assert_eq!(
         COPIES.map(|name| fs::read(dir.path().join(name)).unwrap()),
@@ -1008,7 +1012,7 @@ async fn text_boxes_are_listed_and_set_the_same_over_cli_mcp_and_http() {
         let from_cli = cli_json(&["textbox", s(&file), "list", "--json"]);
         let from_mcp = mcp_ok(
             &handler,
-            "docx_textboxes_list",
+            "inspect/list_textboxes",
             json!({ "path": "mcp.docx" }),
         )
         .await;
@@ -1043,7 +1047,7 @@ async fn text_boxes_are_listed_and_set_the_same_over_cli_mcp_and_http() {
         "textbox", "set", BOX_TARGET, "--text", "New one", "--text", "New two",
     ];
     let args = json!({ "target": BOX_TARGET, "paragraphs": ["New one", "New two"] });
-    assert!(write_all(dir.path(), &cli, "docx_textbox_set", "/api/textbox", args).await);
+    assert!(write_all(dir.path(), &cli, "edit/textbox_set", "/api/textbox", args).await);
     assert_eq!(
         list().await["textboxes"][0]["paragraphs"],
         json!(["New one", "New two"])
@@ -1062,7 +1066,7 @@ async fn text_boxes_are_listed_and_set_the_same_over_cli_mcp_and_http() {
     let before = COPIES.map(|name| fs::read(dir.path().join(name)).unwrap());
     let cli = ["textbox", "set", "/body/p[1]/txbx[1]", "--text", "x"];
     let args = json!({ "target": "/body/p[1]/txbx[1]", "paragraphs": ["x"] });
-    assert!(!write_all(dir.path(), &cli, "docx_textbox_set", "/api/textbox", args).await);
+    assert!(!write_all(dir.path(), &cli, "edit/textbox_set", "/api/textbox", args).await);
     let bare = docx(&[
         "textbox",
         s(&dir.path().join("cli.docx")),
@@ -1092,11 +1096,11 @@ async fn read_only_reads_and_refuses_writes_and_root_keeps_every_path_inside() {
     }
     let original = fs::read(root.join("doc.docx")).unwrap();
     let handler = DocxMcp::new(PathScope::new(Some(&root)).unwrap());
-    let (read_tool, read_route) = ("docx_textboxes_list", "/api/textboxes");
+    let (read_tool, read_route) = ("inspect/list_textboxes", "/api/textboxes");
     let writes = [
-        ("docx_columns_set", "/api/columns", json!({ "num": 2 })),
+        ("edit/columns_set", "/api/columns", json!({ "num": 2 })),
         (
-            "docx_textbox_set",
+            "edit/textbox_set",
             "/api/textbox",
             json!({ "target": BOX_TARGET, "paragraphs": ["changed"] }),
         ),
@@ -1124,9 +1128,8 @@ async fn read_only_reads_and_refuses_writes_and_root_keeps_every_path_inside() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert!(names.contains(&read_tool));
+    assert_eq!(names, ["docx_help", "docx_get", "docx_inspect"]);
     for (tool, route, args) in &writes {
-        assert!(!names.contains(tool), "{tool} is listed");
         let args = at(args, "path", "doc.docx");
         let blocked = mcp_call(&handler, true, tool, args.clone()).await;
         assert!(tool_failed(&blocked), "{tool}: {blocked}");

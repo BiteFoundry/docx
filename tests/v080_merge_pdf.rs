@@ -25,6 +25,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 // ------------------------------------------------------------------ helpers
 
 fn docx(args: &[&str]) -> Output {
@@ -41,7 +45,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -419,7 +423,7 @@ async fn merge_to_pdf_is_the_same_over_cli_mcp_and_http() {
     };
 
     let both = json!({ "pdf": true, "markup": "all" });
-    let mcp = mcp_ok(&handler, "docx_merge", args("mcp", both.clone())).await;
+    let mcp = mcp_ok(&handler, "edit/merge", args("mcp", both.clone())).await;
     let (status, http) = post(&app, &token, "/api/merge", args("http", both)).await;
     assert_eq!(status, StatusCode::OK, "{http}");
     for (reply, out) in [(&mcp, "mcp"), (&http, "http")] {
@@ -430,7 +434,7 @@ async fn merge_to_pdf_is_the_same_over_cli_mcp_and_http() {
     }
 
     let only = json!({ "pdf_only": true, "markup": "simple" });
-    let mcp = mcp_ok(&handler, "docx_merge", args("mcp-only", only.clone())).await;
+    let mcp = mcp_ok(&handler, "edit/merge", args("mcp-only", only.clone())).await;
     let (status, http) = post(&app, &token, "/api/merge", args("http-only", only)).await;
     assert_eq!(status, StatusCode::OK, "{http}");
     for (reply, out) in [(&mcp, "mcp-only"), (&http, "http-only")] {
@@ -442,15 +446,20 @@ async fn merge_to_pdf_is_the_same_over_cli_mcp_and_http() {
 
     // markup without a PDF to print it in, and a markup that is not one
     let refused = [
-        (json!({ "markup": "all" }), "markup goes with pdf"),
+        (
+            json!({ "markup": "all" }),
+            "markup goes with pdf",
+            "markup goes with pdf",
+        ),
         (
             json!({ "pdf": true, "markup": "red" }),
+            "params.markup: ",
             "is not none, simple or all",
         ),
     ];
-    for (extra, why) in refused {
-        let reply = mcp_call(&handler, false, "docx_merge", args("bad", extra.clone())).await;
-        assert!(reply.to_string().contains(why), "{reply}");
+    for (extra, said, why) in refused {
+        let reply = mcp_call(&handler, false, "edit/merge", args("bad", extra.clone())).await;
+        assert!(reply.to_string().contains(said), "{reply}");
         let (status, body) = post(&app, &token, "/api/merge", args("bad", extra)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.to_string().contains(why), "{body}");
@@ -468,7 +477,7 @@ async fn read_only_and_root_hold_for_a_merge_to_pdf() {
     }
     let handler = DocxMcp::new(PathScope::new(Some(&root)).unwrap());
     let inside = json!({ "path": "letter.docx", "data_path": "people.json", "out_dir": "out", "pdf_only": true });
-    let blocked = mcp_call(&handler, true, "docx_merge", inside.clone()).await;
+    let blocked = mcp_call(&handler, true, "edit/merge", inside.clone()).await;
     assert!(tool_failed(&blocked), "{blocked}");
     let (app, token) = hardened(&root, true);
     let (status, body) = post(&app, &token, "/api/merge", inside.clone()).await;
@@ -477,7 +486,7 @@ async fn read_only_and_root_hold_for_a_merge_to_pdf() {
 
     let mut outside = inside;
     outside["out_dir"] = json!("../out");
-    let escaped = mcp_call(&handler, false, "docx_merge", outside.clone()).await;
+    let escaped = mcp_call(&handler, false, "edit/merge", outside.clone()).await;
     assert!(escaped.to_string().contains("outside --root"), "{escaped}");
     let (app, token) = hardened(&root, false);
     let (status, body) = post(&app, &token, "/api/merge", outside).await;

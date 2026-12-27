@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 const FILE: &str = "list.docx";
 const P: &str = "/body/p[1]";
 
@@ -52,12 +56,19 @@ impl Api {
     }
     async fn call(&self, name: &str, mut args: Value) -> Value {
         args["path"] = json!(FILE);
-        let result = self
-            .mcp
-            .call_tool(name, args.clone())
+        self.mcp(name, args.clone())
             .await
-            .unwrap_or_else(|e| panic!("{name} {args}: {e:?}"));
-        result.structured_content.unwrap()
+            .unwrap_or_else(|e| panic!("{name} {args}: {e}"))
+    }
+    /// The structured result of one tool call, or the text of its error.
+    async fn mcp(&self, name: &str, args: Value) -> Result<Value, String> {
+        let request = mcp_request(name, args);
+        let tool = request["name"].as_str().unwrap();
+        match self.mcp.call_tool(tool, request["arguments"].clone()).await {
+            Ok(output) if !output.is_error => Ok(output.structured_content.unwrap()),
+            Ok(output) => Err(output.text),
+            Err(e) => Err(format!("{e:?}")),
+        }
     }
     async fn http(&self, route: &str, body: Option<Value>) -> Value {
         let req = if let Some(mut body) = body {
@@ -120,7 +131,7 @@ async fn styles_defaults_and_partial_metadata_survive_reopening() {
         ],
     );
     api.call(
-        "docx_style_upsert",
+        "edit/style_upsert",
         json!({"style_id":"Hanging","para_props":{"align":"right"}}),
     )
     .await;
@@ -130,14 +141,15 @@ async fn styles_defaults_and_partial_metadata_survive_reopening() {
     )
     .await;
     cli(root, &["styles", "defaults", FILE, "--font", "TestFont"]);
-    api.call("docx_doc_defaults", json!({"font_size_half_pt":26}))
+    api.call("edit/doc_defaults", json!({"font_size_half_pt":26}))
         .await;
     api.http("styles/defaults", Some(json!({"color":"ABCDEF"})))
         .await;
     let detail = cli(root, &["styles", "list", FILE, "--detail"]);
     assert_eq!(
         detail,
-        api.call("docx_styles_list", json!({"detail":true})).await
+        api.call("inspect/list_styles", json!({"detail":true}))
+            .await
     );
     assert_eq!(detail, api.http("styles?detail=true", None).await);
     assert_eq!(detail["styles"], cli(root, &["styles", FILE]));
@@ -175,7 +187,7 @@ async fn styles_defaults_and_partial_metadata_survive_reopening() {
             date,
         ],
     );
-    api.call("docx_properties_set", json!({"title":"Second"}))
+    api.call("edit/properties_set", json!({"title":"Second"}))
         .await;
     api.http("properties", Some(json!({"clear_subject":true})))
         .await;
@@ -190,7 +202,7 @@ async fn styles_defaults_and_partial_metadata_survive_reopening() {
     assert_eq!(props["created"], date);
     assert_eq!(props["modified"], date);
     assert_eq!(
-        api.call("docx_outline", json!({"include_properties":true}))
+        api.call("inspect/outline", json!({"include_properties":true}))
             .await["core_properties"],
         *props
     );
@@ -205,7 +217,7 @@ async fn protection_and_saved_tracking_require_explicit_changes() {
     let api = Api::new(root);
     cli(root, &["track-revisions", "set", FILE, "--enabled", "true"]);
     assert_eq!(cli(root, &["info", FILE])["track_revisions"], true);
-    api.call("docx_track_revisions_set", json!({"enabled":false}))
+    api.call("edit/track_revisions_set", json!({"enabled":false}))
         .await;
     assert_eq!(api.http("properties", None).await["track_revisions"], false);
     api.http("track-revisions", Some(json!({"enabled":true})))
@@ -216,15 +228,12 @@ async fn protection_and_saved_tracking_require_explicit_changes() {
         json!({"path":FILE,"clear":true}),
         json!({"path":FILE,"kind":"comments"}),
     ] {
-        assert!(api
-            .mcp
-            .call_tool("docx_protection_set", args)
-            .await
-            .is_err());
+        let error = api.mcp("edit/protection_set", args).await.unwrap_err();
+        assert!(error.contains("requires force_unprotect"), "{error}");
     }
     assert_eq!(original, fs::read(root.join(FILE)).unwrap());
     api.call(
-        "docx_protection_set",
+        "edit/protection_set",
         json!({"kind":"comments","force_unprotect":true}),
     )
     .await;
@@ -262,11 +271,11 @@ async fn bookmarks_and_field_refresh_work_on_drafts_and_files() {
     let marks = cli(root, &["bookmarks", "list", FILE]);
     assert_eq!(
         marks,
-        api.call("docx_bookmarks_list", json!({})).await["bookmarks"]
+        api.call("inspect/list_bookmarks", json!({})).await["bookmarks"]
     );
     assert_eq!(marks, api.http("bookmarks", None).await);
     api.call(
-        "docx_bookmark_edit",
+        "edit/bookmark",
         json!({"action":"add","name":"Other","start_path":P}),
     )
     .await;
@@ -299,10 +308,10 @@ async fn bookmarks_and_field_refresh_work_on_drafts_and_files() {
     assert_eq!(doc.fields()[0].cached_result, "stale");
     assert_eq!(cli(root, &["fields", "update", FILE])["updated"], 1);
     let field = json!({"target":second,"instruction":"REF Word","cached_result":"stale"});
-    api.call("docx_field_insert", field.clone()).await;
+    api.call("edit/insert_field", field.clone()).await;
     api.http("fields/update", Some(json!({}))).await;
     api.http("fields/insert", Some(field)).await;
-    api.call("docx_fields_update", json!({})).await;
+    api.call("edit/fields_update", json!({})).await;
     let fields = cli(root, &["fields", FILE]);
     let fields = fields["fields"].as_array().unwrap();
     assert_eq!(fields.len(), 3);
@@ -341,9 +350,9 @@ async fn page_decorations_sections_and_rich_story_edits() {
         Some(json!({"section_index":0,"delete_section_break":true})),
     )
     .await;
-    api.call("docx_page_setup",json!({"page_background":"112233","vertical_align":"center","line_numbering":{"count_by":2,"start":1,"restart":"new_page"},"page_borders":{"top":{"style":"single","color":"112233"}}})).await;
+    api.call("edit/page_setup",json!({"page_background":"112233","vertical_align":"center","line_numbering":{"count_by":2,"start":1,"restart":"new_page"},"page_borders":{"top":{"style":"single","color":"112233"}}})).await;
     let page = cli(root, &["page-setup", "get", FILE]);
-    assert_eq!(page, api.call("docx_page_setup_get", json!({})).await);
+    assert_eq!(page, api.call("inspect/get_page_setup", json!({})).await);
     assert_eq!(page, api.http("page-setup", None).await);
     assert_eq!(page["sections"].as_array().unwrap().len(), 1);
     let section = &page["sections"][0];
@@ -373,12 +382,12 @@ async fn page_decorations_sections_and_rich_story_edits() {
         ],
     );
     api.call(
-        "docx_header_footer",
+        "edit/header_footer",
         json!({"kind":"header","edits":edits("hdr","MCP")}),
     )
     .await;
     api.call(
-        "docx_notes_edit",
+        "edit/notes_edit",
         json!({"id":id,"action":"edit","edits":edits("footnote","MCP")}),
     )
     .await;
@@ -442,7 +451,7 @@ async fn physical_table_formats_and_run_and_list_options() {
         "korean_counting",
         "decimal_enclosed_circle",
     ] {
-        api.call("docx_insert_paragraph",json!({"after":P,"list":kind,"list_start":0,"runs":[{"text":"test","double_strike":true,"letter_spacing_twips":15}]})).await;
+        api.call("edit/insert_paragraph",json!({"after":P,"list":kind,"list_start":0,"runs":[{"text":"test","double_strike":true,"letter_spacing_twips":15}]})).await;
     }
     cli(
         root,
@@ -468,7 +477,7 @@ async fn physical_table_formats_and_run_and_list_options() {
             "80",
         ],
     );
-    api.call("docx_table_edit",json!({"action":"row_props","target":table,"row":1,"height":{"rule":"exact","val_twips":500}})).await;
+    api.call("edit/table",json!({"action":"row_props","target":table,"row":1,"height":{"rule":"exact","val_twips":500}})).await;
     api.http("table",Some(json!({"action":"style_cell","cell_path":"/body/tbl[1]/tr[1]/tc[1]","margins":{"top":0},"text_direction":"tb_rl","no_wrap":true}))).await;
     let doc = ops::open(&root.join(FILE)).unwrap();
     let formats = ops::load_body_table_formats(&doc).unwrap();
@@ -486,22 +495,21 @@ async fn physical_table_formats_and_run_and_list_options() {
         fmt
     );
     assert_eq!(
-        api.call("docx_get", json!({"include_table_format":true}))
-            .await["table_formats"],
+        api.call("get", json!({"include_table_format":true})).await["table_formats"],
         fmt
     );
     assert_eq!(
         api.http("get?include_table_format=true", None).await["table_formats"],
         fmt
     );
-    api.call("docx_table_edit",json!({"action":"merge","target":table,"start_row":1,"end_row":1,"start_col":1,"end_col":2})).await;
+    api.call("edit/table",json!({"action":"merge","target":table,"start_row":1,"end_row":1,"start_col":1,"end_col":2})).await;
     api.call(
-        "docx_table_edit",
+        "edit/table",
         json!({"action":"add_col","target":table,"at":2}),
     )
     .await;
     api.call(
-        "docx_table_edit",
+        "edit/table",
         json!({"action":"delete_col","target":table,"at":2}),
     )
     .await;
@@ -521,7 +529,7 @@ async fn gif_replacement_textboxes_comments_and_equation_deletion() {
         &["image", FILE, "inline", P, "pic.gif", "--at-char", "1"],
     );
     api.call(
-        "docx_image_insert",
+        "edit/image",
         json!({"action":"replace","target":P,"image_path":"pic.gif"}),
     )
     .await;
@@ -531,7 +539,7 @@ async fn gif_replacement_textboxes_comments_and_equation_deletion() {
     )
     .await;
     api.call(
-        "docx_comments_edit",
+        "edit/comments_edit",
         json!({"action":"add","target":P,"text":"draft"}),
     )
     .await;
@@ -543,7 +551,7 @@ async fn gif_replacement_textboxes_comments_and_equation_deletion() {
     assert_eq!(api.http("comments", None).await[0]["text"], "approved");
     cli(root, &["equation", FILE, "insert", P, "--latex", "x"]);
     let eq = cli(root, &["equation", FILE, "list"])["equations"][0]["target"].clone();
-    api.call("docx_equation_edit", json!({"action":"delete","target":eq}))
+    api.call("edit/equation_edit", json!({"action":"delete","target":eq}))
         .await;
     assert_eq!(api.http("equations", None).await["equations"], json!([]));
     for wrap in ["tight", "through", "behind_text"] {
@@ -585,11 +593,8 @@ async fn original_markup_on_pdf_png_and_merge() {
         root,
         &["render", FILE, "--out-dir", "cli", "--markup", "original"],
     );
-    api.call(
-        "docx_render_pages",
-        json!({"out_dir":"mcp","markup":"original"}),
-    )
-    .await;
+    api.call("export/png", json!({"out_dir":"mcp","markup":"original"}))
+        .await;
     api.http(
         "render/png",
         Some(json!({"out_dir":"http","markup":"original"})),
@@ -603,7 +608,7 @@ async fn original_markup_on_pdf_png_and_merge() {
         &["export", FILE, "-o", "cli.pdf", "--markup", "original"],
     );
     api.call(
-        "docx_export_pdf",
+        "export/pdf",
         json!({"output_path":"mcp.pdf","markup":"original"}),
     )
     .await;
@@ -629,7 +634,7 @@ async fn original_markup_on_pdf_png_and_merge() {
     );
     let records = json!([{"name":"Kim"}]);
     api.call(
-        "docx_merge",
+        "edit/merge",
         json!({"records":records,"out_dir":"merge-mcp","pdf_only":true,"markup":"original"}),
     )
     .await;
@@ -676,8 +681,7 @@ async fn missing_charts_never_write_a_copy_or_change_the_source() {
         assert!(!out.status.success());
         assert!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"].is_object());
         let err = api
-            .mcp
-            .call_tool(&format!("docx_chart_{action}"), body.clone())
+            .mcp(&format!("edit/{action}_chart"), body.clone())
             .await
             .unwrap_err();
         assert!(format!("{err:?}").contains("chart"), "{err:?}");
@@ -704,29 +708,26 @@ async fn explicit_run_resets_count_as_formatting_and_no_signatures_are_stripped_
     ] {
         edit["path"] = json!(FILE);
         edit["target"] = json!(P);
-        let error = api
-            .mcp
-            .call_tool("docx_set_paragraph", edit)
-            .await
-            .unwrap_err();
+        let error = api.mcp("edit/set_paragraph", edit).await.unwrap_err();
         assert!(format!("{error:?}").contains("need text"), "{error:?}");
     }
     let file = root.join(FILE);
     fs::copy("tests/fixtures/signed_doc.docx", &file).unwrap();
     let original = fs::read(&file).unwrap();
     for (tool, params) in [
-        ("docx_properties_set", json!({"path":FILE,"title":"New"})),
+        ("edit/properties_set", json!({"path":FILE,"title":"New"})),
         (
-            "docx_track_revisions_set",
+            "edit/track_revisions_set",
             json!({"path":FILE,"enabled":true}),
         ),
         (
-            "docx_protection_set",
+            "edit/protection_set",
             json!({"path":FILE,"kind":"read_only","force_unprotect":true}),
         ),
-        ("docx_fields_update", json!({"path":FILE})),
+        ("edit/fields_update", json!({"path":FILE})),
     ] {
-        assert!(api.mcp.call_tool(tool, params).await.is_err(), "{tool}");
+        let error = api.mcp(tool, params).await.unwrap_err();
+        assert!(error.contains("signed"), "{tool}: {error}");
         assert_eq!(fs::read(&file).unwrap(), original);
     }
 }
