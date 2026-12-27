@@ -9,7 +9,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// For each block of the file as a save would write it, whether it is a table and its 1-based
 /// number among the blocks of its kind, with the [`CanvasApp::structure`] it was worked out for.
-pub(super) type PathNumbers = (u64, HashMap<BlockId, (bool, usize)>);
+type Numbers = HashMap<BlockId, (bool, usize)>;
+pub(super) type PathNumbers = (u64, Numbers);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Story {
@@ -93,21 +94,21 @@ impl CanvasApp {
         self.path_in(at, &self.path_numbers().1)
     }
 
-    fn path_in(&self, at: Focus, numbers: &HashMap<BlockId, (bool, usize)>) -> String {
+    /// A picture brought back by undo after save can have its own new paragraph.
+    fn own_number<'a>(&self, at: Focus, numbers: &'a Numbers) -> Option<&'a (bool, usize)> {
+        let Focus::Image { image_idx, .. } = at else {
+            return None;
+        };
+        let image = self.doc.para(at.block())?.images.get(image_idx)?;
+        numbers.get(&image.id)
+    }
+
+    fn path_in(&self, at: Focus, numbers: &Numbers) -> String {
         let Some(block) = self.doc.blocks.get(at.block()) else {
             return String::new();
         };
-        let position = |id| numbers.get(&id);
-        // A picture brought back by undo after save can have its own new paragraph.
-        let own = match at {
-            Focus::Image { image_idx, .. } => self
-                .doc
-                .para(at.block())
-                .and_then(|p| p.images.get(image_idx))
-                .and_then(|i| position(i.id)),
-            _ => None,
-        };
-        let &(table, n) = own.or_else(|| position(block.id())).unwrap();
+        let own = self.own_number(at, numbers);
+        let &(table, n) = own.or_else(|| numbers.get(&block.id())).unwrap();
         let path = format!("/body/{}[{n}]", if table { "tbl" } else { "p" });
         let (CanvasBlock::Table(table), Focus::Cell { row, col, para, .. }) = (block, at) else {
             return path;
@@ -250,13 +251,27 @@ impl CanvasApp {
             slices.push((self.focus(), self.caret(), self.caret()));
         }
         let numbers = &self.path_numbers().1;
+        let mut paras = Vec::new();
+        crate::tui::paragraphs(self.docx.blocks(), &mut paras);
+        let ids = paras.into_iter();
+        let ids = ids.filter_map(|p| Some((p.path.as_str(), p.para_id.as_ref()?)));
+        let ids: HashMap<_, _> = ids.collect();
+        let id_of = |at| {
+            let saved = self.doc.para_at(at)?.orig_path.as_deref()?;
+            ids.get(saved)
+                .filter(|_| self.own_number(at, numbers).is_none())
+        };
         let (mut ranges, mut preview) = (Vec::new(), Vec::new());
         for (at, start, end) in slices {
-            ranges.push(serde_json::json!({
+            let mut range = serde_json::json!({
                 "target": self.path_in(at, numbers),
                 "start_char": self.at_char(at, start),
                 "end_char": self.at_char(at, end),
-            }));
+            });
+            if let Some(id) = id_of(at) {
+                range["para_id"] = serde_json::json!(id);
+            }
+            ranges.push(range);
             let text = self.doc.para_at(at).map(|p| p.text());
             preview.push(text.and_then(|t| Some(t.get(start..end)?.to_owned())));
         }

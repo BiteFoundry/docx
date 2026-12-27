@@ -32,7 +32,8 @@ pub const INSTRUCTIONS: &str = "Work on ISO/IEC 29500 (.docx / .docm) documents.
      write PDF, PNG, Markdown or RTF files with docx_export. Call docx_help for the operations, and \
      docx_help(op) for the parameters and an example before the first use of one. Paths inside a \
      document are 1-based, such as /body/p[2]; read them again after an edit that adds or removes \
-     blocks. Send edits that belong together in one docx_edit: they are saved once, or not at all.";
+     blocks. A paragraph with a para_id keeps the path /body/p[@paraId=1A2B3C4D]. Send edits that \
+     belong together in one docx_edit: they are saved once, or not at all.";
 
 /// Cheap to clone: each tool call runs on the blocking pool with its own handle.
 #[derive(Clone)]
@@ -76,14 +77,14 @@ fn tool_defs(catalog: &OpCatalog) -> Vec<McpToolDef> {
             "Read the text of a document or of one element: runs, tracked changes and tables cell by cell as JSON, or compact Markdown with paths as annotated_md. For headings and their paths use docx_inspect outline",
             fields("path! target format include_table_format", json!({
                 "path": string,
-                "target": text("e.g. /body/p[2], /body/tbl[1] or /body/tbl[1]/tr[1]/tc[2] (default: /body)"),
+                "target": text("e.g. /body/p[2], /body/p[@paraId=1A2B3C4D], /body/tbl[1] or /body/tbl[1]/tr[1]/tc[2] (default: /body)"),
                 "format": { "type": "string", "enum": ["json", "annotated_md"] },
                 "include_table_format": boolean
             })),
         )),
         repeatable(McpToolDef::read_only(
             "docx_inspect",
-            "Read anything about a document without writing: outline, properties, lists of revisions, comments, styles and objects, diff of two documents, search of the local index, page images (preview), quality checks (audit), inline Markdown or RTF, the selection in an open Studio. E.g. {\"op\":\"outline\",\"path\":\"a.docx\"}",
+            "Read anything about a document without writing: outline, properties, lists of revisions, comments, styles and objects, diff of two documents, search of the local index, page images (preview), quality checks (audit), structural check (validate), XML of a part (raw), inline Markdown or RTF, the selection in an open Studio. E.g. {\"op\":\"outline\",\"path\":\"a.docx\"}",
             fields("op! action path dir params", json!({
                 "op": { "type": "string", "enum": op_names(catalog, |mode| mode == OpMode::ReadOnly) },
                 "action": string,
@@ -463,6 +464,11 @@ impl DocxMcp {
                     ops::export_md(&path, view, None)?.keyed("markdown")
                 }
                 "audit" => json!(ops::audit(&path)?),
+                "raw" => {
+                    let params = serde_json::from_value(p.clone())?;
+                    json!(ops::raw(&path, &params, self.max_output_chars)?)
+                }
+                "validate" => json!(ops::validate(&path)?),
                 "export_rtf" => ops::export_rtf(&path, None)?.keyed("rtf"),
                 op => anyhow::bail!("{op} has no reader"),
             })
