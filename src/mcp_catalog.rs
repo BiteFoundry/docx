@@ -5,10 +5,12 @@ use bitefoundry_mcp::{OpCatalog, OpMode, OpSpec};
 use serde_json::{json, Map, Value};
 
 /// Body edits that also work inside a header, footer or note, where charts do not go.
-pub(crate) const STORY_OPS: [&str; 12] = [
+pub(crate) const STORY_OPS: [&str; 14] = [
     "set_paragraph",
     "insert_paragraph",
     "delete_block",
+    "replace",
+    "format_span",
     "table",
     "insert_image",
     "insert_inline_image",
@@ -23,6 +25,9 @@ pub(crate) const STORY_OPS: [&str; 12] = [
 /// The formatting of a run, without its text and shading.
 const RUN: &str = "font size_pt color bold italic underline strike double_strike underline_style \
      letter_spacing_twips east_asia_font char_style hyperlink highlight vert_align caps small_caps";
+/// What can be changed of a run while the rest of its formatting stays.
+const RUN_PATCH: &str =
+    "bold italic underline strikethrough font east_asia_font font_size_half_pt color highlight";
 const LIST: &str = "align style list list_start list_level list_num_id";
 
 fn typed(kind: &str, description: &str) -> Value {
@@ -89,7 +94,7 @@ fn field(name: &str) -> Value {
         "strip_signatures" => typed("boolean", "Allow a digitally signed document and remove its signatures"),
         "force_unprotect" => typed("boolean", "Allow a protected document and remove its protection"),
         "allow_macro_loss" => typed("boolean", "Accept that a .dotm template loses its macros"),
-        "target" => typed("string", "1-based path, e.g. /body/p[2], /body/tbl[1] or /body/tbl[1]/tr[1]/tc[2]/p[1]"),
+        "target" => typed("string", "1-based path, e.g. /body/p[2], /body/tbl[1] or /body/tbl[1]/tr[1]/tc[2]/p[1]; /body/p[@paraId=1A2B3C4D] is the paragraph with that para_id wherever it is"),
         "after" => typed("string", "Block to insert after, e.g. /body/p[2] (default: start of the body)"),
         "font" => typed("string", "Font family name"),
         "size_pt" => typed("number", "Font size in points"),
@@ -213,6 +218,8 @@ fn edit(name: &str, category: &str, summary: &str, params: Value, example: Value
     }
 }
 
+const XPATH: &str = "Element paths with positions from 1 and attribute values, e.g. /w:document/w:body/w:p[2], //w:p[@w14:paraId='1A2B3C4D'] or (//a:blip)[1]";
+
 fn read_specs() -> Vec<OpSpec> {
     let none = || fields("", Value::Null);
     let list = |op: &str, summary: &str| read(op, "read", summary, none(), json!({}));
@@ -301,8 +308,21 @@ fn read_specs() -> Vec<OpSpec> {
         ),
         read("export_rtf", "export", "The document as RTF text, writing no file", none(), json!({})),
         preview,
-        list("selection", "What is selected in the docx Studio that has the document open: ranges of target, start_char and end_char (0-based, end excluded) with text_preview. With dirty the Studio has unsaved edits, and paths are those on its screen"),
+        list("selection", "What is selected in the docx Studio that has the document open: ranges of target, para_id if the paragraph has one, start_char and end_char (0-based, end excluded) with text_preview. With dirty the Studio has unsaved edits, and paths are those on its screen"),
         read("audit", "read", "Quality checks: empty paragraphs in a row, unfilled placeholders, skipped heading levels, broken style bases, clipped pictures, empty or stale fields, missing alternative text and glyphs, charts not drawn, and how full the cover and last page are", none(), json!({})),
+        list("validate", "Structural check, also of a file that does not open: valid, and errors with part, code and message"),
+        read(
+            "raw",
+            "raw",
+            "XML of a part, or of the elements xpath selects. next_offset is the offset to go on from when there is more",
+            fields("part_path! xpath offset limit", json!({
+                "part_path": typed("string", "Name in the package, e.g. word/document.xml, word/styles.xml or word/_rels/document.xml.rels"),
+                "xpath": typed("string", XPATH),
+                "offset": { "type": "integer", "minimum": 0, "description": "Characters to skip" },
+                "limit": { "type": "integer", "minimum": 1, "description": "Characters to return (default: as many as fit)" }
+            })),
+            json!({ "part_path": "word/document.xml", "xpath": "/w:document/w:body/w:p[2]" }),
+        ),
     ]
 }
 
@@ -313,6 +333,16 @@ fn paragraph_specs() -> Vec<OpSpec> {
         .expect("list kinds")
         .push(json!("none"));
     list["description"] = json!("Make it a list item; none takes it out of its list");
+    let search = |own: Value| {
+        let mut all = json!({
+            "regex": typed("boolean", "find is a regular expression (default false)"),
+            "case_sensitive": typed("boolean", "Default true"),
+            "match_index": { "type": "integer", "minimum": 0, "description": "Only this match, from 0 (default: every match)" }
+        });
+        let own = own.as_object().expect("schemas").clone();
+        all.as_object_mut().expect("schemas").extend(own);
+        all
+    };
     let points = |min: f64, max: f64| json!({ "type": "number", "minimum": min, "maximum": max });
     vec![
         edit(
@@ -340,7 +370,7 @@ fn paragraph_specs() -> Vec<OpSpec> {
         edit(
             "insert_paragraph",
             "content",
-            "Insert a paragraph; its path is in created_paths, for set_paragraph to add spacing, borders or tabs",
+            "Insert a paragraph; its path is in created_paths, and in created_para_id_paths one that stays right when later ops move it, for set_paragraph to add spacing, borders or tabs",
             fields(&format!("after text runs {RUN} run_shading heading_level {LIST}"), Value::Null),
             json!({ "after": "/body/p[2]", "text": "Next steps", "heading_level": 2 }),
         ),
@@ -359,6 +389,29 @@ fn paragraph_specs() -> Vec<OpSpec> {
                 "vars": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Value of each key" }
             })),
             json!({ "vars": { "name": "Kim" } }),
+        ),
+        edit(
+            "replace",
+            "content",
+            "Replace text inside paragraphs, also across runs, keeping all other formatting, bookmarks and comments; refused where it would break a field or a locked content control",
+            fields("find! replace! scope_path regex case_sensitive match_index", search(json!({
+                "find": typed("string", "Text to look for within each paragraph"),
+                "replace": typed("string", "New text; with regex $1 and ${name} are groups and $$ is $"),
+                "scope_path": typed("string", "Paragraph, table or cell to look in (default: everywhere)")
+            }))),
+            json!({ "find": "30 days", "replace": "45 days", "scope_path": "/body/p[2]", "match_index": 0 }),
+        ),
+        edit(
+            "format_span",
+            "content",
+            "Format some characters of a paragraph: the matches of find, or start_char to end_char (one or the other), which take the values of docx_inspect selection",
+            fields("target! style! find regex case_sensitive match_index start_char end_char", search(json!({
+                "style": fields(RUN_PATCH, Value::Null),
+                "find": typed("string", "Text to format"),
+                "start_char": { "type": "integer", "minimum": 0, "description": "0-based, in Unicode characters" },
+                "end_char": { "type": "integer", "minimum": 1, "description": "The character after the last one" }
+            }))),
+            json!({ "target": "/body/p[2]", "find": "margin", "match_index": 1, "style": { "bold": true } }),
         ),
     ]
 }
@@ -714,8 +767,6 @@ fn layout_specs() -> Vec<OpSpec> {
 
 fn document_specs() -> Vec<OpSpec> {
     let string = json!({ "type": "string" });
-    let run =
-        "bold italic underline strikethrough font east_asia_font font_size_half_pt color highlight";
     let (mut names, mut props) = (String::new(), json!({}));
     for (name, text) in [
         ("title", "Title"),
@@ -749,7 +800,7 @@ fn document_specs() -> Vec<OpSpec> {
                 "quick_format": typed("boolean", "Show in the style gallery"),
                 "para_props": fields("align spacing indent keep_next keep_lines page_break_before heading_level", json!({ "align": string, "heading_level": { "type": "integer" } })),
                 "run_props": fields(&format!("{RUN} shading"), Value::Null),
-                "run_patch": fields(run, Value::Null)
+                "run_patch": fields(RUN_PATCH, Value::Null)
             })),
             json!({ "style_id": "Quote", "run_patch": { "italic": true } }),
         ),
@@ -773,6 +824,62 @@ fn document_specs() -> Vec<OpSpec> {
             json!({ "kind": "read_only" }),
         ),
     ]
+}
+
+/// Edits of the package below the document model.
+fn raw_specs() -> Vec<OpSpec> {
+    let part = |text: &str| typed("string", text);
+    let mut specs = vec![
+        edit(
+            "add_part",
+            "raw",
+            "Add a part and the relationship of parent_part to it, whose rel_id is in added_parts; a later raw_set writes it with attr_value_from_op",
+            fields("parent_part! part_path! content_type! rel_type! bytes_base64!", json!({
+                "parent_part": part("Part that refers to it, e.g. word/document.xml; empty for the package"),
+                "part_path": part("Name in the package, e.g. word/media/logo.png"),
+                "content_type": part("e.g. image/png"),
+                "rel_type": part("Relationship type URI"),
+                "bytes_base64": part("Content as base64")
+            })),
+            Value::Null,
+        ),
+        edit(
+            "raw_set",
+            "raw",
+            "Change the one element xpath selects in the XML of a part. set_attr takes attr_name and either attr_value or attr_value_from_op, the actions that insert take xml_fragment",
+            fields("part_path! xpath! action! xml_fragment attr_name attr_value attr_value_from_op", json!({
+                "part_path": part("Name in the package, e.g. word/document.xml"),
+                "xpath": part(XPATH),
+                "action": choice(&["append", "prepend", "insert_before", "insert_after", "replace", "remove", "set_attr"]),
+                "xml_fragment": part("One or more elements"),
+                "attr_name": part("e.g. r:embed"),
+                "attr_value": { "type": "string" },
+                "attr_value_from_op": { "type": "integer", "minimum": 0, "description": "0-based index in ops of the add_part whose rel_id is the value" }
+            })),
+            Value::Null,
+        ),
+    ];
+    // A picture of the document shown from a new file.
+    let request = json!({ "path": "report.docx", "ops": [
+        { "op": "add_part", "params": {
+            "parent_part": "word/document.xml",
+            "part_path": "word/media/logo.png",
+            "content_type": "image/png",
+            "rel_type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+            "bytes_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        } },
+        { "op": "raw_set", "params": {
+            "part_path": "word/document.xml",
+            "xpath": "(//a:blip)[1]",
+            "action": "set_attr",
+            "attr_name": "r:embed",
+            "attr_value_from_op": 0
+        } }
+    ] });
+    for spec in &mut specs {
+        spec.full_request_example = request.clone();
+    }
+    specs
 }
 
 /// The edits that are the only item of their request.
@@ -871,6 +978,7 @@ pub fn catalog() -> OpCatalog {
         reference_specs(),
         layout_specs(),
         document_specs(),
+        raw_specs(),
         standalone_specs(),
     ];
     OpCatalog::new("docx", specs.concat())

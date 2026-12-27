@@ -658,7 +658,7 @@ async fn mcp_exposes_six_portable_tools_and_read_only_hides_and_refuses_writes()
                 "docx_edit",
                 "docx_export",
             ][..],
-            6_500,
+            6_900,
         ),
         (true, &["docx_help", "docx_get", "docx_inspect"], 2_500),
     ] {
@@ -1277,6 +1277,8 @@ async fn edits_need_consent_for_protection_signatures_and_what_cannot_be_undone(
         json!([text]),
         json!([{ "op": "fill", "params": { "vars": {} } }]),
         json!([{ "op": "toc_insert" }]),
+        json!([{ "op": "raw_set", "params": { "part_path": "word/document.xml", "xpath": "//w:body/w:p[1]", "action": "remove" } }]),
+        json!([{ "op": "replace", "params": { "find": "e", "replace": "a" } }]),
     ] {
         let refused = raw_call(
             &handler,

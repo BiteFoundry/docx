@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use bitefoundry_docx::{DocTarget, DocxDocument};
+use bitefoundry_docx::{DocTarget, DocxDocument, DocxError};
 use bitefoundry_runtime::{
     live_watch::{ExternalChangeTracker, LiveWatcher},
     watch::FileStamp,
@@ -125,8 +125,13 @@ pub(crate) fn reload_question(external: bool) -> &'static str {
     }
 }
 
-/// Path of the paragraph at `target`, or of the first one inside it.
+/// Path of the paragraph at `target`, which may name it by its `paraId`, or of the first one
+/// inside it.
 pub(crate) fn resolve_target(doc: &DocxDocument, target: &str) -> Result<String, &'static str> {
+    let target = &doc.resolve_para_id(target).map_err(|err| match err {
+        DocxError::TargetNotFound(_) => "not_found",
+        _ => "invalid_target",
+    })?;
     DocTarget::parse(target).map_err(|_| "invalid_target")?;
     let inside = format!("{target}/");
     let mut paras = Vec::new();

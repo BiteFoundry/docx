@@ -2709,13 +2709,17 @@ impl Studio for App {
     fn selection(&self) -> serde_json::Value {
         let paras = self.paras();
         match self.cursor_index().and_then(|idx| paras.get(idx)) {
-            Some(p) => serde_json::json!({
-                "kind": "docx_range",
-                "ranges": [{
+            Some(p) => {
+                let mut range = serde_json::json!({
                     "target": p.path, "start_char": 0, "end_char": p.text.chars().count()
-                }],
-                "text_preview": p.text,
-            }),
+                });
+                if let Some(id) = &p.para_id {
+                    range["para_id"] = serde_json::json!(id);
+                }
+                serde_json::json!({
+                    "kind": "docx_range", "ranges": [range], "text_preview": p.text
+                })
+            }
             None => serde_json::json!({ "kind": "none", "reason": "no_cursor" }),
         }
     }

@@ -7,22 +7,24 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 /// What `sanitize` removes: the engine's options, as sent by `docx sanitize`, MCP and HTTP.
 pub use bitefoundry_docx::SanitizeOptions as SanitizeParams;
 use bitefoundry_docx::{
-    BodyBlock, BorderSpec, CellBorders, CellMargins, CellVAlign, ChartSeriesInput, ChartSummary,
-    CleanMarkdownOptions, ColumnSpec, CommentItem, CompareOutcome, DocDefaults, DocDiff, DocEdit,
-    DocOutline, DocStats, DocTarget, DocumentProtection, DocxDocument, EditOptions, EditOutcome,
-    FieldItem, FillOutcome, FloatingWrap, GetContent, HeaderFooterAction, HeaderFooterKind,
-    HeaderFooterSlot, InlineSegment, InsertChartSpec, LineNumbering, ListKind, ListSpec,
-    MarkdownBuildOptions, MarkdownDoc, MarkdownRevisionView, MathEquation, NoteItem, NoteKind,
-    PageBorders, PageNumberStyle, PageVerticalAlign, ParagraphAlign, ParagraphBorders,
-    ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, RowHeight,
-    SanitizeOutcome, SdtControl, SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionBreakType,
-    SectionColumns, StoryTarget, StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput,
-    TabStop, TableData, TableFormat, TableLook, TableWidth, TextDirection, TextboxItem, TocInfo,
-    VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
+    AddPart, AddedPart, BodyBlock, BorderSpec, CellBorders, CellMargins, CellVAlign,
+    ChartSeriesInput, ChartSummary, CleanMarkdownOptions, ColumnSpec, CommentItem, CompareOutcome,
+    DocDefaults, DocDiff, DocEdit, DocOutline, DocStats, DocTarget, DocumentProtection,
+    DocxDocument, EditOptions, EditOutcome, FieldItem, FillOutcome, FloatingWrap, GetContent,
+    HeaderFooterAction, HeaderFooterKind, HeaderFooterSlot, InlineSegment, InsertChartSpec,
+    LineNumbering, ListKind, ListSpec, MarkdownBuildOptions, MarkdownDoc, MarkdownRevisionView,
+    MathEquation, NoteItem, NoteKind, PageBorders, PageNumberStyle, PageVerticalAlign,
+    ParagraphAlign, ParagraphBorders, ParagraphIndent, ParagraphSpacing, PropChange,
+    ProtectionKind, RawSet, RawXml, RevisionItem, RowHeight, SanitizeOutcome, SdtControl,
+    SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns, StoryTarget,
+    StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput, TabStop, TableData, TableFormat,
+    TableLook, TableWidth, TextDirection, TextboxItem, TocInfo, ValidationReport, VertAlign,
+    WatermarkAction, WatermarkSpec, WrapSide,
 };
 use bitefoundry_runtime::{
     canonicalize_existing_ancestor,
@@ -425,11 +427,73 @@ pub fn outline(path: &Path) -> Result<DocOutline> {
     Ok(open(path)?.outline().clone())
 }
 
+/// What `target` (default: the body) names in `doc`; `/body/p[@paraId=1A2B3C4D]` names the
+/// paragraph with that id.
+fn target_in(doc: &DocxDocument, target: Option<&str>) -> Result<DocTarget> {
+    let path = doc.resolve_para_id(target.unwrap_or(DEFAULT_TARGET))?;
+    Ok(DocTarget::parse(&path)?)
+}
+
+/// What kind of element an edit's target `raw` names, and its path for the engine. A
+/// `p[@paraId=...]` step stays as it is: the engine looks for the paragraph when it comes to the
+/// edit, after those before it.
+fn edit_target(raw: &str) -> Result<(DocTarget, String)> {
+    let raw = raw.trim();
+    let by_id = raw.split_once("/p[@");
+    if let Some((parent, (_, rest))) = by_id.and_then(|(p, step)| Some((p, step.split_once(']')?)))
+    {
+        let kind = DocTarget::parse(&format!("{parent}/p[1]{rest}"));
+        return Ok((kind.or_else(|_| DocTarget::parse(raw))?, raw.to_string()));
+    }
+    let target = DocTarget::parse(raw)?;
+    let path = target.to_path_string();
+    Ok((target, path))
+}
+
 /// Reads one semantic target (`/body`, `/body/p[2]`, `/body/tbl[1]/tr[1]/tc[2]`, ...).
 pub fn get(path: &Path, target: Option<&str>) -> Result<GetContent> {
     let doc = open(path)?;
-    let target = DocTarget::parse(target.unwrap_or(DEFAULT_TARGET))?;
-    Ok(doc.get(&target)?)
+    Ok(doc.get(&target_in(&doc, target)?)?)
+}
+
+/// Which XML `docx_inspect` raw returns.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawParams {
+    pub part_path: String,
+    #[serde(default)]
+    pub xpath: Option<String>,
+    /// Characters to skip and to return.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// The XML of a part or of the elements `xpath` selects, cut so that its JSON has at most
+/// `max_chars` characters; `next_offset` is where to go on.
+pub fn raw(path: &Path, params: &RawParams, max_chars: usize) -> Result<RawXml> {
+    let (offset, xpath) = (params.offset, params.xpath.as_deref());
+    let mut raw = open(path)?.raw_xml(&params.part_path, xpath, offset, params.limit)?;
+    // what the other fields take at most
+    let mut room = max_chars.saturating_sub(120);
+    let fitting = raw.xml.char_indices().enumerate().find(|(_, (_, c))| {
+        let escaped = matches!(c, '"' | '\\' | '\n' | '\r' | '\t');
+        let left = room.checked_sub(1 + usize::from(escaped));
+        room = left.unwrap_or(0);
+        left.is_none()
+    });
+    if let Some((chars, (at, _))) = fitting {
+        raw.xml.truncate(at);
+        raw.next_offset = Some(offset.unwrap_or(0) + chars);
+    }
+    Ok(raw)
+}
+
+/// Structural check of the file as it is, so that one that does not open is reported on too.
+pub fn validate(path: &Path) -> Result<ValidationReport> {
+    let limit = bitefoundry_docx::OpcConfig::default().max_compressed_bytes;
+    Ok(bitefoundry_docx::validate(&read_bounded(path, limit)?))
 }
 
 /// Direct formats are keyed by physical body paths, including nested tables.
@@ -439,8 +503,7 @@ pub fn load_body_table_formats(doc: &DocxDocument) -> Result<HashMap<String, Tab
 
 pub fn get_with_table_format(path: &Path, target: Option<&str>) -> Result<Value> {
     let doc = open(path)?;
-    let target = DocTarget::parse(target.unwrap_or(DEFAULT_TARGET))?;
-    let mut content = serde_json::to_value(doc.get(&target)?)?;
+    let mut content = serde_json::to_value(doc.get(&target_in(&doc, target)?)?)?;
     content["table_formats"] = serde_json::to_value(load_body_table_formats(&doc)?)?;
     Ok(content)
 }
@@ -502,8 +565,8 @@ pub fn styles_list(path: &Path) -> Result<Vec<StyleSummary>> {
 
 /// `get` as compact Markdown annotated with target paths, tracked changes and comments.
 pub fn get_annotated_markdown(path: &Path, target: Option<&str>) -> Result<String> {
-    let target = DocTarget::parse(target.unwrap_or(DEFAULT_TARGET))?;
-    Ok(open(path)?.to_annotated_markdown(&target)?)
+    let doc = open(path)?;
+    Ok(doc.to_annotated_markdown(&target_in(&doc, target)?)?)
 }
 
 /// Paragraphs and table cells inserted, deleted or modified from `old_path` to `new_path`.
@@ -802,7 +865,7 @@ pub fn set_paragraph(
 
 /// The edits of one `set`; the save options of `params` are not used.
 pub(crate) fn set_paragraph_edits(params: SetParagraphParams) -> Result<Vec<DocEdit>> {
-    let target = DocTarget::parse(&params.target)?;
+    let (target, path_string) = edit_target(&params.target)?;
     if !matches!(
         target,
         DocTarget::Paragraph(_)
@@ -833,7 +896,6 @@ pub(crate) fn set_paragraph_edits(params: SetParagraphParams) -> Result<Vec<DocE
         left_twips: Some(v as i32),
         ..ParagraphIndent::default()
     });
-    let path_string = target.to_path_string();
     let cleared = |value: &Option<String>, flag: bool| flag || value.as_deref() == Some("clear");
     let clear_shading = cleared(&params.shading, params.clear_shading);
     let shading = prop_change(params.shading, clear_shading);
@@ -1087,8 +1149,7 @@ pub struct DeleteBlockParams {
 
 /// The edit that removes the paragraph or table at `target`.
 pub(crate) fn delete_edit(target: &str) -> Result<DocEdit> {
-    let parsed = DocTarget::parse(target)?;
-    let path = parsed.to_path_string();
+    let (parsed, path) = edit_target(target)?;
     Ok(match parsed {
         DocTarget::Paragraph(_) | DocTarget::CellParagraph { .. } | DocTarget::Story {target: StoryTarget::Paragraph(_) | StoryTarget::CellParagraph {..}, ..} => {
             DocEdit::DeleteParagraph { path }
@@ -1275,7 +1336,7 @@ pub struct InsertImageParams {
 
 fn after_path(after: Option<&str>) -> Result<Option<String>> {
     Ok(match after {
-        Some(raw) => Some(DocTarget::parse(raw)?.to_path_string()),
+        Some(raw) => Some(edit_target(raw)?.1),
         None => None,
     })
 }
@@ -1979,6 +2040,28 @@ enum BatchOp {
     DeleteBlock {
         target: String,
     },
+    Replace {
+        scope_path: Option<String>,
+        find: String,
+        replace: String,
+        #[serde(default)]
+        regex: bool,
+        #[serde(default = "yes")]
+        case_sensitive: bool,
+        match_index: Option<usize>,
+    },
+    FormatSpan {
+        target: String,
+        style: StyleRunPatch,
+        find: Option<String>,
+        #[serde(default)]
+        regex: bool,
+        #[serde(default = "yes")]
+        case_sensitive: bool,
+        match_index: Option<usize>,
+        start_char: Option<usize>,
+        end_char: Option<usize>,
+    },
     Table(Box<TableEditParams>),
     InsertImage(BatchImage),
     InsertInlineImage(BatchImage),
@@ -2070,6 +2153,40 @@ fn batch_op_edits(op: BatchOp, scope: &PathScope) -> Result<Vec<DocEdit>> {
         BatchOp::InsertParagraph(params) => return insert_paragraph_edits(*params),
         BatchOp::Table(params) => return table_edit_edits(*params),
         BatchOp::DeleteBlock { target } => delete_edit(&target)?,
+        BatchOp::Replace {
+            scope_path,
+            find,
+            replace,
+            regex,
+            case_sensitive,
+            match_index,
+        } => DocEdit::ReplaceText {
+            scope_path,
+            find,
+            replace,
+            regex,
+            case_sensitive,
+            match_index,
+        },
+        BatchOp::FormatSpan {
+            target,
+            style,
+            find,
+            regex,
+            case_sensitive,
+            match_index,
+            start_char,
+            end_char,
+        } => DocEdit::FormatSpan {
+            target,
+            style,
+            find,
+            regex,
+            case_sensitive,
+            match_index,
+            start_char,
+            end_char,
+        },
         BatchOp::InsertImage(p) => p.edit(scope, ImageAction::Insert)?,
         BatchOp::InsertInlineImage(p) => p.edit(scope, ImageAction::Inline)?,
         BatchOp::ReplaceImage(p) => p.edit(scope, ImageAction::Replace)?,
@@ -2229,6 +2346,50 @@ fn next_list_id(doc: &DocxDocument) -> Result<i32> {
     }
 }
 
+/// The params of `add_part`.
+#[derive(Debug, Deserialize)]
+struct AddPartParams {
+    parent_part: String,
+    part_path: String,
+    content_type: String,
+    rel_type: String,
+    bytes_base64: String,
+}
+
+impl AddPartParams {
+    fn edit(self) -> Result<DocEdit> {
+        let bytes = BASE64.decode(self.bytes_base64.trim());
+        Ok(DocEdit::AddPart(AddPart {
+            parent_part: self.parent_part,
+            part_path: self.part_path,
+            content_type: self.content_type,
+            rel_type: self.rel_type,
+            bytes: bytes.context("bytes_base64 is not valid base64")?,
+        }))
+    }
+}
+
+/// A part an `add_part` step of an engine batch before this one added.
+struct EarlierPart {
+    /// Index of the step.
+    index: usize,
+    added: AddedPart,
+    /// The relationship that leads to the part, as written.
+    rel: Option<String>,
+}
+
+/// The relationship of `added` as `doc` has it.
+fn rel_xml(doc: &DocxDocument, added: &AddedPart) -> Option<String> {
+    let (dir, name) = match added.parent_part.rsplit_once('/') {
+        Some((dir, name)) => (format!("{dir}/"), name),
+        None => (String::new(), added.parent_part.as_str()),
+    };
+    let xpath = format!("/Relationships/Relationship[@Id='{}']", added.rel_id);
+    let rels = format!("{dir}_rels/{name}.rels");
+    let found = doc.raw_xml(&rels, Some(&xpath), None, None).ok()?;
+    (found.matches == 1).then_some(found.xml)
+}
+
 /// Consecutive steps the engine takes as one batch.
 #[derive(Default)]
 struct StepRun {
@@ -2238,6 +2399,8 @@ struct StepRun {
     /// The real list behind each negative `num_id` of the request, which the engine itself
     /// forgets after a batch.
     lists: HashMap<i32, i32>,
+    /// Added by the batches before and not deleted since.
+    parts: Vec<EarlierPart>,
 }
 
 impl StepRun {
@@ -2282,6 +2445,59 @@ impl StepRun {
         Ok(())
     }
 
+    /// The edit of a `raw_set` step. Its `attr_value_from_op` counts the steps of the request,
+    /// the engine's the edits of its batch; what a batch before added is written as a plain value.
+    fn raw_set(&self, params: Value) -> Result<DocEdit> {
+        let mut op: RawSet = serde_json::from_value(params)?;
+        let Some(from) = op.attr_value_from_op else {
+            return Ok(DocEdit::RawSet(op));
+        };
+        let here = self.ends.iter().find(|(index, _)| *index == from);
+        let here = here.map(|(_, end)| end - 1);
+        if let Some(at) = here.filter(|at| matches!(self.edits[*at], DocEdit::AddPart(_))) {
+            op.attr_value_from_op = Some(at);
+            return Ok(DocEdit::RawSet(op));
+        }
+        let earlier = self.parts.iter().find(|part| part.index == from);
+        let Some(EarlierPart { added, .. }) = earlier else {
+            bail!("attr_value_from_op {from} is not an earlier add_part whose part is still there");
+        };
+        ensure!(
+            op.part_path
+                .trim_start_matches('/')
+                .eq_ignore_ascii_case(&added.parent_part),
+            "attr_value_from_op {from} has a relationship of {:?}, not of {:?}",
+            added.parent_part,
+            op.part_path
+        );
+        ensure!(
+            op.attr_value.is_none(),
+            "pass attr_value or attr_value_from_op, not both"
+        );
+        (op.attr_value, op.attr_value_from_op) = (Some(added.rel_id.clone()), None);
+        Ok(DocEdit::RawSet(op))
+    }
+
+    /// `error` of the edit `at`, with the step `attr_value_from_op` names and not its edit.
+    fn by_step(
+        error: anyhow::Error,
+        at: usize,
+        edits: &[DocEdit],
+        ends: &[(usize, usize)],
+    ) -> anyhow::Error {
+        let DocEdit::RawSet(RawSet {
+            attr_value_from_op: Some(from),
+            ..
+        }) = &edits[at]
+        else {
+            return error;
+        };
+        let step = ends.iter().find(|(_, end)| end - 1 == *from);
+        let step = step.map_or(*from, |(index, _)| *index);
+        let engine = format!("edit {at} (0-based): attr_value_from_op {from}");
+        anyhow!(format!("{error:#}").replace(&engine, &format!("attr_value_from_op {step}")))
+    }
+
     /// Applies the steps to `doc` in memory and adds what they did to `total`.
     fn apply(
         &mut self,
@@ -2291,6 +2507,9 @@ impl StepRun {
     ) -> Result<(), StepError> {
         let mut edits = std::mem::take(&mut self.edits);
         let ends = std::mem::take(&mut self.ends);
+        // a step that replaced the document whole may have come between
+        self.parts
+            .retain(|part| rel_xml(doc, &part.added) == part.rel);
         if ends.is_empty() {
             return Ok(());
         }
@@ -2301,6 +2520,24 @@ impl StepRun {
             total.tracked_revisions_added += done.tracked_revisions_added;
             total.skipped_revisions += done.skipped_revisions;
             total.created_paths.extend(done.created_paths);
+            total
+                .created_para_id_paths
+                .extend(done.created_para_id_paths);
+            self.parts
+                .retain(|part| rel_xml(doc, &part.added) == part.rel);
+            // of two steps that add the same part, the one before was deleted
+            let mut live = done.added_parts;
+            for &(index, end) in ends.iter().rev() {
+                let DocEdit::AddPart(op) = &edits[end - 1] else {
+                    continue;
+                };
+                let path = op.part_path.trim_start_matches('/');
+                if let Some(at) = live.iter().position(|added| added.part_path == path) {
+                    let added = live.swap_remove(at);
+                    let rel = rel_xml(doc, &added);
+                    self.parts.push(EarlierPart { index, added, rel });
+                }
+            }
         }) else {
             return Ok(());
         };
@@ -2310,7 +2547,12 @@ impl StepRun {
         let (index, end) = ends[failed.min(ends.len() - 1)];
         Err(StepError {
             index: Some(index),
-            error: upto(end).err().unwrap_or(whole).into(),
+            error: Self::by_step(
+                upto(end).err().unwrap_or(whole).into(),
+                end - 1,
+                &edits,
+                &ends,
+            ),
         })
     }
 }
@@ -2327,6 +2569,7 @@ fn step_edits(
     }
     let mut p = step.params.clone();
     Ok(vec![match step.op.as_str() {
+        "add_part" => from::<AddPartParams>(p)?.edit()?,
         "page_setup" => return page_setup_edits(from(p)?),
         "style_upsert" => return style_edits(from(p)?),
         "columns_set" => columns_edit(from(p)?)?,
@@ -2458,9 +2701,12 @@ pub fn edit_steps(
             index: Some(index),
             error,
         };
-        // These read the document or replace it whole, so the steps before must be in it.
+        // These read the document or replace it whole, so the steps before must be in it. An added
+        // part of a batch before is looked for after every step, as one could delete it and the
+        // next give its name and id to another.
         let sets_protection = step.op == "protection_set";
         if sets_protection
+            || !run.parts.is_empty()
             || rewrites(step)
             || matches!(step.op.as_str(), "properties_set" | "resize_image")
         {
@@ -2476,7 +2722,11 @@ pub fn edit_steps(
             results.push(result);
             continue;
         }
-        match step_edits(&doc, step, scope, opts.force_unprotect) {
+        let edits = match step.op.as_str() {
+            "raw_set" => run.raw_set(step.params.clone()).map(|edit| vec![edit]),
+            _ => step_edits(&doc, step, scope, opts.force_unprotect),
+        };
+        match edits {
             Ok(edits) => run.push(index, edits),
             Err(error) => {
                 // A step before this one that fails is the first failure.
@@ -2490,6 +2740,8 @@ pub fn edit_steps(
         }
     }
     run.apply(&mut doc, &opts, &mut total)?;
+    run.parts.sort_by_key(|part| part.index);
+    total.added_parts = run.parts.into_iter().map(|part| part.added).collect();
     let save = EditOptions {
         strip_signatures: options.strip_signatures,
         ..EditOptions::default()
@@ -3301,7 +3553,7 @@ pub struct ResizeImageParams {
 
 /// The edit that resizes an image of `doc`, whose size a side that is not given follows.
 fn resize_edit(doc: &DocxDocument, params: ResizeImageParams) -> Result<DocEdit> {
-    let target = DocTarget::parse(&params.target)?;
+    let target = target_in(doc, Some(&params.target))?;
     // The side that was not given follows the image's present aspect ratio: `new * other / of`.
     let keep_ratio = |new: u64, width_given: bool| -> Result<u64> {
         let GetContent::Paragraph(p) = doc.get(&target)? else {
