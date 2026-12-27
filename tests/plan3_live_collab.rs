@@ -1259,6 +1259,71 @@ fn a_selection_in_an_edited_paragraph_does_not_jump_when_another_comes_at_the_en
 }
 
 #[test]
+fn a_selection_in_a_paragraph_edited_in_place_does_not_follow_its_words_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", "Draft\n\nnotes\n\nreview\n\nDraft");
+    let (mut app, mut live) = (canvas(&path), live());
+    shift_right(&mut app, 3);
+    live.tick(&mut app);
+    assert_eq!(range(&path), (json!("/body/p[1]"), 0, 3, json!("Dra")));
+    let texts = [
+        set_text(1, "Final"),
+        set_text(2, "Draft"),
+        set_text(3, "notes"),
+    ];
+    edit_file(&path, json!(texts));
+    let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+    assert_eq!(refused, Err("not_found".into()));
+    let (at, start, end, _) = range(&path);
+    assert_eq!((at, start), (json!("/body/p[1]"), end));
+    app.key(KeyCode::Char('X'), KeyModifiers::SHIFT);
+    let shown = app.shown();
+    let (first, rest) = shown.split_once('|').unwrap();
+    assert_eq!(first.replacen('X', "", 1), "Final", "{shown}");
+    assert_eq!(rest, "Draft|notes|Draft");
+}
+
+#[test]
+fn a_selection_in_a_long_document_outlives_edits_at_both_ends() {
+    let long: Vec<String> = (1..=501).map(|i| format!("Paragraph {i}")).collect();
+    // The paragraph selected, what the first two are then, and what comes at the end.
+    let kept = (json!("/body/p[250]"), 0, 3, json!("Par"));
+    for (nth, second, more) in [
+        (250, "Paragraph 2", None),
+        (250, "Paragraph 2", Some("Appended")),
+        // The next paragraph takes the words of the one selected.
+        (1, "Paragraph 1", Some("Appended")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.docx", &long.join("\n\n"));
+        let (mut app, mut live) = (canvas(&path), live());
+        live.tick(&mut app);
+        let here = json!(format!("/body/p[{nth}]"));
+        goto(&mut live, &mut app, here.clone()).unwrap();
+        app.key(KeyCode::Home, NONE);
+        shift_right(&mut app, 3);
+        live.enter();
+        live.tick(&mut app);
+        assert_eq!(range(&path), (here.clone(), 0, 3, json!("Par")));
+        let mut after = long.clone();
+        after[0] = "First".into();
+        after[1] = second.into();
+        after[500] = "Last".into();
+        after.extend(more.map(String::from));
+        replace(&path, &after.join("\n\n"));
+        let refused = goto(&mut live, &mut app, json!("/body/p[999]"));
+        assert_eq!(refused, Err("not_found".into()));
+        assert_eq!(app.shown(), after.join("|"));
+        let now = range(&path);
+        if nth == 250 {
+            assert_eq!(now, kept, "{more:?}");
+        } else {
+            assert_eq!((now.0, now.1), (here, now.2), "{more:?}");
+        }
+    }
+}
+
+#[test]
 fn a_selection_stays_on_a_paragraph_that_only_changed_its_style() {
     let dir = tempfile::tempdir().unwrap();
     let path = file(&dir, "a.docx", "Intro\n\nselected\n\nlast");
@@ -1419,6 +1484,50 @@ fn a_cell_selection_follows_its_row_when_another_cell_of_it_changes() {
             Some(row) => assert_eq!(now, (cell(row), was.1, was.2, was.3), "{after:?}"),
             None => assert_eq!(now.1, now.2, "{after:?}"),
         }
+    }
+}
+
+#[test]
+fn a_cell_selection_follows_the_name_of_its_row_and_not_a_longer_price() {
+    let table = |rows: &[&str]| {
+        let rows: String = rows.iter().map(|row| format!("| {row} |\n")).collect();
+        format!("| Item | Price |\n|---|---|\n{rows}\nlast")
+    };
+    for (before, after, typed) in [
+        (
+            "Table | 129.00",
+            ["Chair | 129.00", "Table | 139.00"],
+            "Xable | 139.00",
+        ),
+        // Two words count alike, and the first column decides.
+        (
+            "Table | mahogany",
+            ["Chair | mahogany", "Table | oak"],
+            "Xable | oak",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.docx", &table(&[before]));
+        let (mut app, mut live) = (canvas(&path), live());
+        live.tick(&mut app);
+        let cell = |row| json!(format!("/body/tbl[1]/tr[{row}]/tc[1]/p[1]"));
+        goto(&mut live, &mut app, cell(2)).unwrap();
+        app.key(KeyCode::Home, NONE);
+        shift_right(&mut app, 1);
+        live.enter();
+        live.tick(&mut app);
+        assert_eq!(range(&path), (cell(2), 0, 1, json!("T")));
+        replace(&path, &table(&after));
+        let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+        assert_eq!(refused, Err("not_found".into()));
+        assert_eq!(range(&path), (cell(3), 0, 1, json!("T")), "{after:?}");
+        app.key(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        let rows = (0..app.doc.blocks.len()).find_map(|block| app.doc.table(block));
+        let rows = rows.unwrap().rows[1..].iter().map(|row| {
+            let cells = row.cells.iter().map(|cell| cell.paras[0].text());
+            cells.collect::<Vec<_>>().join(" | ")
+        });
+        assert_eq!(rows.collect::<Vec<_>>(), [after[0], typed]);
     }
 }
 

@@ -29,6 +29,7 @@ pub mod undo;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12064,7 +12065,7 @@ type RowText = Vec<String>;
 
 /// What tells a block from the others: its paragraph style, and the text of its rows. A
 /// paragraph is one row of one cell.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, Hash)]
 struct BlockText {
     table: bool,
     style: Option<String>,
@@ -12101,19 +12102,23 @@ const CAME_OR_WENT: u64 = 10_100_000;
 /// What it costs that `a` became `b`, and whether it is still the same one.
 type Cost<T> = fn(&T, &T) -> (u64, bool);
 
-/// A row stays the same one while a cell of it reads the same. Every such cell counts alike, and
-/// between as many of them the longer text; a blank one tells nothing.
+/// A row stays the same one while a cell of it reads the same. One with letters names the row, and
+/// counts as three with only numbers; between rows that count alike the first such column does. A
+/// blank cell tells nothing.
 fn row_cost(a: &RowText, b: &RowText) -> (u64, bool) {
     if a == b {
         return (0, true);
     }
-    let same = a.iter().zip(b).filter(|(a, b)| a == b && !a.is_empty());
-    let (cells, chars) = same.fold((0, 0), |(cells, chars), (cell, _)| {
-        (cells + 1, chars + cell.chars().count() as u64)
-    });
-    let of = a.len().max(b.len()).max(1) as u64;
-    let alike = 9_000_000 * cells / of + chars.min(900) * 1_000;
-    (CHANGED - alike, cells > 0)
+    let same = |(a, b): &(&String, &String)| a == b && !a.trim().is_empty();
+    let Some(first) = a.iter().zip(b).position(|cells| same(&cells)) else {
+        return (CHANGED, false);
+    };
+    let named = |cell: &String| cell.chars().any(char::is_alphabetic);
+    let cells = a.iter().zip(b).filter(same);
+    let points: u64 = cells.map(|(cell, _)| if named(cell) { 3 } else { 1 }).sum();
+    let of = a.len().max(b.len()) as u64;
+    let alike = 3_000_000 * points / of + 100 * (of - first as u64);
+    (CHANGED - alike, true)
 }
 
 /// A paragraph stays the same one while its text does, also in another style. Any two tables may
@@ -12131,9 +12136,43 @@ fn block_cost(a: &BlockText, b: &BlockText) -> (u64, bool) {
     }
 }
 
+/// The items that `a` and `b` each have once, as many as kept their order. One that moved unlike
+/// those next to it is left out: another item may only have taken its text.
+fn anchors<T: Eq + Hash>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
+    // How often each item is in `a` and in `b`, and where in `b`.
+    let mut seen: HashMap<&T, (usize, usize, usize)> = HashMap::new();
+    for item in a {
+        seen.entry(item).or_default().0 += 1;
+    }
+    for (at, item) in b.iter().enumerate() {
+        let known = seen.entry(item).or_default();
+        (known.1, known.2) = (known.1 + 1, at);
+    }
+    let once = a.iter().enumerate().map(|(i, item)| (i, seen[item]));
+    let once = once.filter(|(_, (mine, theirs, _))| (*mine, *theirs) == (1, 1));
+    let once: Vec<(usize, usize)> = once.map(|(i, (.., at))| (i, at)).collect();
+    let (mut ends, mut before) = (Vec::<usize>::new(), Vec::new());
+    for (i, &(_, at)) in once.iter().enumerate() {
+        let len = ends.partition_point(|&end| once[end].1 < at);
+        before.push(len.checked_sub(1).map(|shorter| ends[shorter]));
+        match ends.get_mut(len) {
+            Some(end) => *end = i,
+            None => ends.push(i),
+        }
+    }
+    let run = std::iter::successors(ends.last().copied(), |&i| before[i]);
+    let mut run: Vec<(usize, usize)> = run.map(|i| once[i]).collect();
+    run.reverse();
+    let alike = |x: usize, y: usize| run[x].1 + run[y].0 == run[y].1 + run[x].0;
+    let kept = (0..run.len())
+        .filter(|&n| (n > 0 && alike(n - 1, n)) || (n + 1 < run.len() && alike(n, n + 1)));
+    kept.map(|n| run[n]).collect()
+}
+
 /// The cheapest way from `old` to `new`: its cost, and where each item of `old` is in `new`.
-/// Of ways that cost the same, the one that changes items in place.
-fn align<T: PartialEq>(old: &[T], new: &[T], cost: Cost<T>) -> (u64, Vec<Option<usize>>) {
+/// Of ways that cost the same, the one that changes items in place. As many items on both sides
+/// were all changed in place.
+fn align<T: Eq + Hash>(old: &[T], new: &[T], cost: Cost<T>) -> (u64, Vec<Option<usize>>) {
     let same = |(a, b): &(&T, &T)| a == b;
     let head = old.iter().zip(new).take_while(same).count();
     let ends = old[head..].iter().rev().zip(new[head..].iter().rev());
@@ -12141,8 +12180,27 @@ fn align<T: PartialEq>(old: &[T], new: &[T], cost: Cost<T>) -> (u64, Vec<Option<
     let (a, b) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
     let mut to: Vec<_> = (0..head).map(Some).collect();
     let mut total = (a.len() + b.len()) as u64 * CAME_OR_WENT;
-    // With more than this, everything was rewritten.
-    if a.len() * b.len() <= 250_000 {
+    if a.len() == b.len() {
+        let costs = a.iter().zip(b).map(|(a, b)| cost(a, b));
+        let (costs, same): (Vec<u64>, Vec<bool>) = costs.unzip();
+        total = costs.iter().sum();
+        to.extend((head..).zip(same).map(|(at, same)| same.then_some(at)));
+    } else if a.len() * b.len() > 250_000 {
+        // Too many to compare each with each: only those between the ones that stayed. With none
+        // of these, everything was rewritten.
+        let run = anchors(a, b);
+        if !run.is_empty() {
+            total = 0;
+            let (mut i, mut j) = (0, 0);
+            for (next, at) in run.into_iter().chain([(a.len(), b.len())]) {
+                let (cost, between) = align(&a[i..next], &b[j..at], cost);
+                total += cost;
+                to.extend(between.into_iter().map(|to| Some(head + j + to?)));
+                to.extend((next < a.len()).then_some(Some(head + at)));
+                (i, j) = (next + 1, at + 1);
+            }
+        }
+    } else {
         let width = b.len() + 1;
         // The least cost of what is left from each item of `a` and of `b` on.
         let mut left = vec![0; (a.len() + 1) * width];
