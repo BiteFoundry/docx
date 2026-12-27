@@ -780,6 +780,9 @@ pub fn paint_top_with(
         bar.ribbon(&input, &mut result.overflow, &mut result.mixed);
     }
     bar.keytips(input.state, start);
+    if let Some(notice) = &input.snapshot.banner {
+        bar.banner(input.layout.banner, notice);
+    }
     result
 }
 
@@ -812,6 +815,18 @@ impl Bar<'_, '_> {
         self.ctx
             .surf
             .fill_circle(start + offset, cy, radius * 0.55, p.surface_elevated);
+    }
+
+    /// A notice across the row `r`.
+    fn banner(&mut self, r: Rect, notice: &str) {
+        let (b, p) = (self.px(r), self.ctx.palette);
+        if r.is_empty() {
+            return;
+        }
+        self.font = BarFonts::new(self.cell, b[3] as u32);
+        self.ctx.surf.fill_rect(b, p.accent_soft);
+        self.ctx.surf.fill_rect([b[0], b[1], 3., b[3]], p.dirty_dot);
+        self.text(inset(b, 8., 0.), notice, p.ink, false);
     }
 
     fn status_button(&mut self, r: Rect, control: S, label: &str) {

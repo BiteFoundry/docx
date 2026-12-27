@@ -120,14 +120,23 @@ fn values_on(
 /// `doc` with its fields refreshed: `SEQ`, `DATE` and `REF` first, then the page numbers and the
 /// table of contents if it has one. Fails on page numbers that do not settle.
 pub fn refreshed(doc: &DocxDocument, opts: &EditOptions) -> Result<(DocxDocument, RefreshOutcome)> {
-    let toc = TocPlan::of(doc);
     let mut values = LayoutFieldValues::default();
     let mut fonts = font_system()?;
     for iterations in 1..=MAX_PASSES {
         let (candidate, fields) = doc.refresh_layout_fields_in_memory(&values, opts)?;
         let (canvas, layout) = lay_out(&candidate, fonts);
         let mut next = values_on(doc, &candidate, (&canvas.blocks, &layout));
-        if let Some(toc) = &toc {
+        // The headings read as the refreshed fields in them leave them. A rewritten table of
+        // contents moves them, so they are taken from `doc` with everything else refreshed.
+        let titled = match values.toc_entries {
+            Some(_) => {
+                let mut others = values.clone();
+                others.toc_entries = None;
+                Some(doc.refresh_layout_fields_in_memory(&others, opts)?.0)
+            }
+            None => None,
+        };
+        if let Some(toc) = TocPlan::of(titled.as_ref().unwrap_or(&candidate)) {
             next.toc_entries = Some(toc.entries_on(&candidate, &layout)?);
         }
         if next == values {

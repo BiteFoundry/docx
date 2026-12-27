@@ -6,15 +6,15 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use bitefoundry_docx::{
     BodyBlock, ChartDetails, DocxDocument, EditOptions, FieldItem, FieldKind, InlineSegment,
-    ParagraphData,
+    LayoutFieldValues, ParagraphData,
 };
 use serde::Serialize;
 
 use crate::{
     canvas::{
         chart_render::is_drawn,
-        layout::{runs_from_segments, CanvasBlock, MarkupView},
-        paginate::{PageSheet, PageSliceKind},
+        layout::{page_field_kind, runs_from_segments, CanvasBlock, MarkupView},
+        paginate::{PageLayout, PageSheet, PageSliceKind},
     },
     field_refresh, fonts, render_png,
 };
@@ -80,7 +80,7 @@ pub fn audit(doc: &DocxDocument) -> Result<AuditReport> {
     if let Some(missing) = missing {
         audit.add(missing.code, None, missing.to_string());
     }
-    let fill = |page: Option<&PageSheet>| page.map_or(0., |p| fill(p, &canvas.blocks));
+    let fill = |page: Option<&PageSheet>| page.map_or(0., |p| fill(p, &layout, &canvas.blocks));
     Ok(AuditReport {
         pages: layout.pages.len(),
         page_fill: PageFill {
@@ -164,33 +164,71 @@ fn may_be_empty(field: &FieldItem) -> bool {
     silent.contains(&keyword.as_str()) || (keyword == "SEQ" && hidden)
 }
 
+/// For work on a copy that is never saved, whatever protects the document.
+fn in_memory() -> EditOptions {
+    EditOptions {
+        strip_signatures: true,
+        force_unprotect: true,
+        ..EditOptions::default()
+    }
+}
+
 /// The fields of `doc` without those inside a table of contents, which is compared as a whole.
 fn outer_fields(doc: &DocxDocument) -> Vec<&FieldItem> {
+    let all = doc.fields();
+    let is_toc = |f: &FieldItem| matches!(f.kind, FieldKind::Toc { .. });
+    if !all.iter().any(is_toc) {
+        return all.iter().collect();
+    }
     let mut order = HashMap::new();
     paragraphs(doc.blocks(), &mut |p| {
         order.insert(p.path.as_str(), order.len());
     });
-    let mut toc_end = None;
+    let at = |path: &str| order.get(path).copied();
+    // A refresh leaves the page numbers inside a table of contents alone, so other values for
+    // all of them tell which are behind its end in the paragraph it ends in.
+    let numbers = |f: &FieldItem| {
+        page_field_kind(&f.kind).is_some() || matches!(f.kind, FieldKind::PageRef { .. })
+    };
+    let mut trial = LayoutFieldValues::default();
+    for (i, field) in all.iter().enumerate().filter(|(_, f)| numbers(f)) {
+        trial.fields.insert(i, format!("{}+", field.cached_result));
+    }
+    let tried = doc.refresh_layout_fields_in_memory(&trial, &in_memory());
+    let tried = tried.ok().map(|(doc, _)| doc);
+    let kept = |i: usize| {
+        let now = tried.as_ref().and_then(|doc| doc.fields().get(i));
+        now.is_none_or(|now| now.cached_result == all[i].cached_result)
+    };
     let mut out = Vec::new();
-    for field in doc.fields() {
-        let at = |path: &str| order.get(path).copied();
-        if toc_end.is_some() && field.story == doc.main_part() && at(&field.start_path) <= toc_end {
+    let mut next = 0;
+    while let Some(field) = all.get(next) {
+        out.push(field);
+        next += 1;
+        if !is_toc(field) {
             continue;
         }
-        if matches!(field.kind, FieldKind::Toc { .. }) {
-            toc_end = at(&field.end_path);
-        }
-        out.push(field);
+        let end = at(&field.end_path);
+        let near = |f: &&FieldItem| f.story == field.story && at(&f.start_path) <= end;
+        let near = all[next..].iter().take_while(near).count();
+        let inside = |i: &usize| {
+            let f = &all[*i];
+            let before = at(&f.start_path).zip(end).is_some_and(|(at, end)| at < end);
+            before || (numbers(f) && !f.locked && kept(*i))
+        };
+        next = (next..next + near).rfind(inside).map_or(next, |i| i + 1);
     }
     out
 }
 
 /// How far down its text area the content of `page` reaches, empty paragraphs aside.
-fn fill(page: &PageSheet, blocks: &[CanvasBlock]) -> f64 {
+fn fill(page: &PageSheet, layout: &PageLayout, blocks: &[CanvasBlock]) -> f64 {
     let (_, top, _, height) = page.content_rect_px;
     let filled = |kind: &PageSliceKind| match &blocks[kind.block_idx()] {
+        // The text as laid out has the results of the page fields too.
         CanvasBlock::Paragraph(p) => {
-            !p.text().trim().is_empty() || !p.images.is_empty() || p.list.is_some()
+            let shown = &layout.paras[&kind.block_idx()].text;
+            !shown.trim().is_empty() || !p.images.is_empty() || p.list.is_some()
         }
         CanvasBlock::Table(_) => true,
     };
@@ -366,15 +404,11 @@ impl Audit<'_> {
         if fields.is_empty() {
             return;
         }
-        let in_memory = EditOptions {
-            strip_signatures: true,
-            force_unprotect: true,
-            ..EditOptions::default()
-        };
-        let fresh = match field_refresh::refreshed(self.doc, &in_memory) {
+        let fresh = match field_refresh::refreshed(self.doc, &in_memory()) {
             Ok((doc, _)) => Some(doc),
             Err(err) => {
-                self.add("field_cache_stale", None, err.to_string());
+                let message = format!("the fields cannot be compared: {err}");
+                self.add("field_not_evaluated", None, message);
                 None
             }
         };
@@ -384,22 +418,24 @@ impl Audit<'_> {
             .map(|f| f.cached_result.as_str())
             .collect();
         for (i, field) in fields.into_iter().enumerate() {
-            let (code, instruction) = match field.cached_result.trim() {
-                "" if may_be_empty(field) => continue,
-                "" => ("field_not_evaluated", field.raw_instr.trim()),
-                _ => ("field_cache_stale", field.raw_instr.trim()),
-            };
-            let now = fresh.get(i).filter(|now| **now != field.cached_result);
-            let message = match (code, now, field.kind.clone()) {
-                ("field_not_evaluated", ..) => format!("{instruction} has no stored result"),
-                (_, Some(_), FieldKind::Toc { .. }) => {
-                    format!("{instruction} no longer matches the headings and their pages")
+            let instruction = field.raw_instr.trim();
+            let (code, message) = if field.cached_result.trim().is_empty() {
+                if may_be_empty(field) {
+                    continue;
                 }
-                (_, Some(now), _) => {
-                    format!("{instruction} stores {}, now {now}", field.cached_result)
-                }
-                _ if field.dirty && !field.locked => format!("{instruction} is marked out of date"),
-                _ => continue,
+                let message = format!("{instruction} has no stored result");
+                ("field_not_evaluated", message)
+            } else {
+                let Some(now) = fresh.get(i).filter(|now| **now != field.cached_result) else {
+                    continue;
+                };
+                let message = match field.kind {
+                    FieldKind::Toc { .. } => {
+                        format!("{instruction} no longer matches the headings and their pages")
+                    }
+                    _ => format!("{instruction} stores {}, now {now}", field.cached_result),
+                };
+                ("field_cache_stale", message)
             };
             self.add_in(&field.story, code, &field.start_path, message);
         }

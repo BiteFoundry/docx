@@ -104,6 +104,8 @@ pub struct RibbonSnapshot {
     pub active_rail: Option<RailItem>,
     pub legacy_ctrl_equals_subscript: bool,
     pub status_notice: Option<String>,
+    /// The notice of the row under the bars.
+    pub banner: Option<String>,
     pub unread_comments: usize,
     pub unread_revisions: usize,
 }
@@ -159,6 +161,7 @@ impl Default for RibbonSnapshot {
             active_rail: None,
             legacy_ctrl_equals_subscript: false,
             status_notice: None,
+            banner: None,
             unread_comments: 0,
             unread_revisions: 0,
         }

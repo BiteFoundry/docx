@@ -57,6 +57,7 @@ fn reserved_tracks_and_overlay_do_not_consume_the_same_cells_twice() {
         Layout {
             tab_bar: r(0, 0, 120, 1),
             ribbon: r(0, 1, 120, 1),
+            banner: Rect::ZERO,
             ruler: r(4, 2, 115, 1),
             rail: r(0, 2, 4, 32),
             drawer: Rect::ZERO,

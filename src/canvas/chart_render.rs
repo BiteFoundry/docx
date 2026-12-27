@@ -211,14 +211,18 @@ impl Sketch<'_> {
     fn label(&mut self, text: &str, px: f32, (x, y): (f32, f32), at: At, room: f32) {
         let mut text = text.replace(['\r', '\n'], " ");
         let mut width = self.width(&text, px);
-        while width > room && text.pop().is_some() {
-            while text.ends_with(['…', ' ']) {
-                text.pop();
-            }
-            if text.is_empty() {
+        if width > room {
+            let kept = |end: usize| text[..end].trim_end_matches(['…', ' ']);
+            let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+            let fit = ends.partition_point(|&end| {
+                let cut = format!("{}…", kept(end));
+                self.width(&cut, px) <= room
+            });
+            let kept = fit.checked_sub(1).map_or("", |last| kept(ends[last]));
+            if kept.is_empty() {
                 return;
             }
-            text.push('…');
+            text = format!("{kept}…");
             width = self.width(&text, px);
         }
         let x = match at {
