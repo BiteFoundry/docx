@@ -172,6 +172,36 @@ impl CanvasApp {
         })
     }
 
+    /// The selection as character ranges of paragraphs, or the caret as an empty range.
+    pub(super) fn selection_ranges(&self) -> serde_json::Value {
+        let none = |reason: &str| serde_json::json!({ "kind": "none", "reason": reason });
+        if self.editing_story.is_some() {
+            return none("editing_story");
+        }
+        if self.doc.blocks.is_empty() {
+            return none("empty_document");
+        }
+        let mut slices = self.selected_slices();
+        if slices.is_empty() {
+            slices.push((self.focus(), self.caret(), self.caret()));
+        }
+        let (_, order) = layout::diff_and_order(&self.baseline, &self.doc, self.track_all_changes);
+        let (mut ranges, mut preview) = (Vec::new(), Vec::new());
+        for (at, start, end) in slices {
+            ranges.push(serde_json::json!({
+                "target": self.path_in_order(at, &order),
+                "start_char": self.at_char(at, start),
+                "end_char": self.at_char(at, end),
+            }));
+            let text = self.doc.para_at(at).map(|p| p.text());
+            preview.push(text.and_then(|t| Some(t.get(start..end)?.to_owned())));
+        }
+        let preview: Vec<String> = preview.into_iter().flatten().collect();
+        serde_json::json!({
+            "kind": "docx_range", "ranges": ranges, "text_preview": preview.join("\n")
+        })
+    }
+
     pub(super) fn live_doc(&self) -> Result<DocxDocument> {
         let diff = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         let opts = self.edit_options();

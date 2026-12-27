@@ -301,6 +301,7 @@ fn read_specs() -> Vec<OpSpec> {
         ),
         read("export_rtf", "export", "The document as RTF text, writing no file", none(), json!({})),
         preview,
+        list("selection", "What is selected in the docx Studio that has the document open: ranges of target, start_char and end_char (0-based, end excluded) with text_preview. With dirty the Studio has unsaved edits, and paths are those on its screen"),
         read("audit", "read", "Quality checks: empty paragraphs in a row, unfilled placeholders, skipped heading levels, broken style bases, clipped pictures, empty or stale fields, missing alternative text and glyphs, charts not drawn, and how full the cover and last page are", none(), json!({})),
     ]
 }
@@ -849,6 +850,13 @@ fn standalone_specs() -> Vec<OpSpec> {
             fields("dir!", json!({ "dir": typed("string", "Directory to index") })),
             fields("depth", json!({ "depth": { "type": "integer", "minimum": 1, "description": "Levels to scan; 1 is the files of dir alone (default: all)" } })),
             json!({ "dir": "contracts", "ops": [{ "op": "index" }] }),
+        ),
+        alone(
+            "goto",
+            "Move the cursor of the docx Studio that has the document open to target. Writes nothing; refused while the user has unsaved edits or is in the middle of an action",
+            fields("path!", Value::Null),
+            fields("target!", Value::Null),
+            json!({ "path": "report.docx", "ops": [{ "op": "goto", "params": { "target": "/body/p[2]" } }] }),
         ),
     ]
 }

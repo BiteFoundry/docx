@@ -186,7 +186,7 @@ On pixel-capable terminals, **`F6`** carries the document, unsaved edits, and cu
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / save as |
 | `Ctrl+P` | Export current document to PDF |
 | `Ctrl+Shift+P` / `F9` | Command palette: find and run any command by name |
-| `F10` | Reload the document from disk after another program changed it |
+| `F10` | Reload the document from disk. A file that another program changed reloads by itself; with unsaved edits, `F10` asks: `R` reloads, `K` keeps your edits |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+B` `Ctrl+I` `Ctrl+U` / `Ctrl+Shift+X` (`Alt+S`) | Bold, italic, underline, strikethrough |
 | `Ctrl+L` `Ctrl+E` `Ctrl+R` `Ctrl+J` | Align left, centre, right, justify |
@@ -226,7 +226,7 @@ On pixel-capable terminals, **`F6`** carries the document, unsaved edits, and cu
 | `o` / `c` / `v` | Toggle Outline / Comments / Revisions. Pick an entry with `↑ ↓` and press `Enter` to jump to it |
 | `a` / `r` / `x` / `d` in Comments | Add at the current paragraph, reply, resolve or reopen, or delete |
 | `a` / `x`, `A` / `X` in Revisions | Accept / reject the selected revision, or accept / reject all |
-| `Ctrl+S` / `F10` | Save / reload. If the file changed on disk, saving asks whether to overwrite or reload |
+| `Ctrl+S` / `F10` | Save / reload. A file that another program changed reloads by itself; with unsaved edits, `R` reloads and `K` keeps your edits, and saving asks before it overwrites the file |
 | `/`, `n` / `N` | Search (`Enter` jumps, `Esc` clears), next / previous match |
 | `F6` / `?` / `q` | Switch to Pixel Studio / Help / Quit (press `q` twice to discard edits) |
 
@@ -244,7 +244,7 @@ Runtime failures exit `1`. With `--json`, command errors are printed to stdout a
 
 | Command | What It Does |
 | :--- | :--- |
-| `docx [file] [--text-ui] [--ko] [--author <name>]` | Launch the Pixel Studio or Text Editor |
+| `docx [file] [--text-ui] [--ko] [--author <name>] [--no-bridge]` | Launch the Pixel Studio or Text Editor (`--no-bridge`: local agents cannot read the selection or move the cursor) |
 | `docx outline <file> [--json]` | Headings, counts, digital-signature, and protection status |
 | `docx get <file> [path] [--text\|--json\|--annotated-md]` | Read the body or one target element (`--md` alias for `--annotated-md`) |
 | `docx set <file> <path> [--text ...\|--runs <JSON>] [...]` | Update text, runs, style, shading, borders, tabs, spacing, or list properties |
@@ -262,7 +262,7 @@ Runtime failures exit `1`. With `--json`, command errors are printed to stdout a
 
 | Command | What It Does |
 | :--- | :--- |
-| `docx [file] [--text-ui] [--ko] [--author <name>]` / `docx open <file>` | Open the interactive Studio / Text editor |
+| `docx [file] [--text-ui] [--ko] [--author <name>] [--no-bridge]` / `docx open <file>` | Open the interactive Studio / Text editor |
 | `docx index [dir] [--depth <N>] [--status\|--clear [--all]]` | Index local documents for search, inspect index counts, or clear the index |
 | `docx search <query> [--dir <dir>] [--limit <N>] [--json]` | Search indexed names, paths, and document text |
 | `docx info <file> [--json]` | Read document properties, track-revisions state, protection, and floating drawing anchors |
@@ -399,13 +399,13 @@ An agent reads the operation list from `docx_help` and asks for the schema of th
 }
 ```
 
-- **`docx_inspect` operations:** `info`, `outline`, `stats`, `search`, `diff`, `list_revisions`, `list_comments`, `list_notes`, `list_styles`, `list_fields`, `list_sdt`, `list_textboxes`, `list_equations`, `list_charts`, `list_bookmarks`, `get_watermark`, `get_page_setup`, `export_md`, `export_rtf`, `preview` (page metadata, or PNG images with `inline_image` or `grid`), `audit`
+- **`docx_inspect` operations:** `info`, `outline`, `stats`, `search`, `diff`, `list_revisions`, `list_comments`, `list_notes`, `list_styles`, `list_fields`, `list_sdt`, `list_textboxes`, `list_equations`, `list_charts`, `list_bookmarks`, `get_watermark`, `get_page_setup`, `export_md`, `export_rtf`, `preview` (page metadata, or PNG images with `inline_image` or `grid`), `audit`, `selection` (what is selected in the Studio that has the file open)
 - **`docx_edit` operations that share a request:**
   - *Content and tables:* `set_paragraph`, `insert_paragraph`, `delete_block`, `fill`, `table`
   - *Objects and controls:* `insert_image`, `insert_inline_image`, `replace_image`, `resize_image`, `delete_image`, `chart` (`insert`), `update_chart`, `delete_chart`, `textbox_set`, `equation_edit`, `sdt_set`, `sdt_insert`
   - *References and review:* `insert_field`, `fields_update`, `fields` (`refresh`), `toc_insert`, `toc_update`, `add_bookmark`, `delete_bookmark`, `notes_edit`, `revisions_review`, `comments_edit`
   - *Layout and document:* `page_setup`, `header_footer`, `columns_set`, `watermark_set`, `style_upsert`, `doc_defaults`, `properties_set`, `track_revisions_set`, `protection_set`
-- **`docx_edit` operations that go alone:** `compare`, `sanitize` (needs `confirm: true`), `merge`, `index`
+- **`docx_edit` operations that go alone:** `compare`, `sanitize` (needs `confirm: true`), `merge`, `index`, `goto` (moves the cursor of the Studio that has the file open; writes nothing)
 
 A `.dotm` template that would lose its macros needs `allow_macro_loss: true` in `docx_new` and `merge`. The 58 tools of 0.18 and earlier are gone; the CLI and `/api/*` are unchanged.
 

@@ -45,6 +45,8 @@ use canvas::{
     dialog::{DialogKind as D, DialogOutcome, DialogResult, FormDialog, SignedSaveChoice},
 };
 
+const CHANGED: &str = "File changed on disk — F10 reloads · [R] Reload · [K] Keep my edits";
+
 const ACTION_MENU: &[(Cmd, &str)] = &[
     (Cmd::SaveCopy, "Save Copy"),
     (Cmd::ExportMarkdown, "Export Markdown"),
@@ -72,6 +74,7 @@ use crate::{
     },
     index::DocIndex,
     ops,
+    studio_collab::{self, DiskTracker, LiveStudio, Studio},
 };
 
 const fn action(
@@ -397,7 +400,7 @@ struct Prompt {
 }
 
 /// Every paragraph of `blocks` in document order, table cells and nested tables included.
-fn paragraphs<'a>(blocks: &'a [BodyBlock], out: &mut Vec<&'a ParagraphData>) {
+pub(crate) fn paragraphs<'a>(blocks: &'a [BodyBlock], out: &mut Vec<&'a ParagraphData>) {
     for block in blocks {
         match block {
             BodyBlock::Paragraph(p) => out.push(p),
@@ -534,6 +537,7 @@ pub struct App {
     /// The file as last read or written, carried across `F6` with the canvas view state.
     disk_stamp: Option<FileStamp>,
     external_change: bool,
+    disk: DiskTracker,
 }
 
 fn file_name(path: &Path) -> String {
@@ -613,6 +617,7 @@ impl App {
             read_only: None,
             disk_stamp: None,
             external_change: false,
+            disk: DiskTracker::default(),
             name,
             originally_signed: doc.outline().digitally_signed,
             doc,
@@ -648,6 +653,8 @@ impl App {
         view: Option<&canvas::CanvasViewState>,
     ) {
         self.path = path;
+        let carried = view.map(|view| &view.disk);
+        self.disk = DiskTracker::carried(carried, self.path.as_deref(), &self.doc, self.dirty);
         if let Some(view) = view {
             if let Some(tokens) = builtin_theme(&view.theme_id) {
                 self.theme_id.clone_from(&view.theme_id);
@@ -747,13 +754,16 @@ impl App {
         self.state.reveal_selected();
     }
 
-    /// Puts the cursor on the paragraph at `path`, or the first one inside it.
-    fn select_at(&mut self, path: &str) {
+    /// Puts the cursor on the paragraph at `path`, or the first one inside it; `false` when there
+    /// is none.
+    fn select_at(&mut self, path: &str) -> bool {
         let inside = format!("{path}/");
         let found = |p: &&ParagraphData| p.path == path || p.path.starts_with(&inside);
-        if let Some(idx) = self.paras().iter().position(found) {
+        let idx = self.paras().iter().position(found);
+        if let Some(idx) = idx {
             self.set_cursor(idx);
         }
+        idx.is_some()
     }
 
     /// Applies `edit` as one undo step. When the engine refuses it (a protected document, a
@@ -932,6 +942,7 @@ impl App {
                 self.state = DocViewState::new();
                 self.set_cursor(0);
                 self.disk_stamp = FileStamp::capture(path);
+                self.disk = DiskTracker::new(Some(path), self.doc.source_bytes());
                 self.undo.clear();
                 self.redo.clear();
                 self.dirty = false;
@@ -971,7 +982,7 @@ impl App {
             return self.open_prompt(PromptKind::SaveAs);
         };
         self.check_external_change();
-        if self.external_change {
+        if self.external_change || self.disk.save_conflicts() {
             self.confirm = Some(Confirm::OverwriteExternal);
         } else {
             self.save_to(path);
@@ -1020,6 +1031,7 @@ impl App {
             Ok(()) => {
                 self.dirty = false;
                 self.disk_stamp = FileStamp::capture(&path);
+                self.disk = DiskTracker::new(Some(&path), self.doc.source_bytes());
                 self.external_change = false;
                 self.originally_signed = self.doc.outline().digitally_signed;
                 self.name = file_name(&path);
@@ -1035,47 +1047,77 @@ impl App {
 
     /// Report the first change since the document was opened, saved or reloaded.
     pub fn check_external_change(&mut self) -> bool {
-        if self.external_change {
-            return false;
-        }
-        let Some(now) = self.path.as_deref().and_then(FileStamp::capture) else {
-            return false;
-        };
-        if Some(now) != self.disk_stamp {
-            self.disk_stamp = Some(now);
-            self.external_change = true;
-            self.status = Some("File changed on disk — F10 reloads".into());
-            return true;
-        }
-        false
+        self.look_at_disk(false)
     }
 
-    fn reload(&mut self, confirmed: bool) {
+    fn look_at_disk(&mut self, forced: bool) -> bool {
+        let path = self.path.as_deref();
+        let Some(changed) = self.disk.check(path, &mut self.disk_stamp, forced) else {
+            return false;
+        };
+        if changed {
+            self.status = Some(CHANGED.into());
+        }
+        std::mem::replace(&mut self.external_change, changed) || changed
+    }
+
+    fn keep_my_edits(&mut self) {
+        self.disk.keep_my_edits();
+        self.external_change = false;
+        self.status = Some(studio_collab::KEPT.into());
+    }
+
+    /// Whether the next key or the mouse release belongs to something begun here: a prompt, a
+    /// menu or dialog, the help, the file list or a drag. The other drawers do not count.
+    pub fn has_active_interaction(&self) -> bool {
+        self.prompt.is_some()
+            || self.confirm.is_some()
+            || self.search_input.is_some()
+            || self.help
+            || self.file_picker.is_some()
+            || self.menu.is_some()
+            || self.form_dialog.is_some()
+            || self.theme_picker.is_some()
+            || self.divider.is_dragging()
+    }
+
+    /// Reads the file again with the scroll position and the cursor kept. A file that does not
+    /// open leaves the document as it is; `false` when nothing was reloaded.
+    fn reload(&mut self, confirmed: bool) -> bool {
         let Some(path) = &self.path else {
             self.status = Some("Nothing to reload: the document has no file yet".into());
-            return;
+            return false;
         };
         if self.dirty && !confirmed {
             self.confirm = Some(Confirm::ReloadConfirm);
-            return;
+            return false;
         }
         match ops::open(path) {
             Ok(doc) => {
                 self.disk_stamp = FileStamp::capture(path);
+                self.disk = DiskTracker::new(Some(path), doc.source_bytes());
                 self.status = Some(format!("Reloaded {}", ops::shown(path)));
                 let idx = self.cursor_index().unwrap_or(0);
                 self.print_files.clear();
                 self.inspect(None);
                 self.originally_signed = doc.outline().digitally_signed;
                 self.doc = doc;
-                self.set_cursor(self.cursor_index().unwrap_or(idx));
+                if self.cursor_index().is_none() {
+                    let paras = self.paras();
+                    let at = idx.min(paras.len().saturating_sub(1));
+                    self.cursor_path = paras.get(at).map(|p| p.path.clone());
+                }
                 self.clamp_drawer();
                 self.undo.clear();
                 self.redo.clear();
                 self.dirty = false;
                 self.external_change = false;
+                true
             }
-            Err(err) => self.status = Some(format!("Reload failed: {err:#}")),
+            Err(err) => {
+                self.status = Some(format!("Reload failed: {err:#}"));
+                false
+            }
         }
     }
 
@@ -1608,13 +1650,23 @@ impl App {
             }
             match (confirm, key.code) {
                 (Confirm::OpenConfirm(path), KeyCode::Char('y' | 'Y')) => self.open_file(&path),
-                (Confirm::ReloadConfirm, KeyCode::Char('y' | 'Y')) => self.reload(true),
+                (Confirm::ReloadConfirm, KeyCode::Char('y' | 'Y')) => {
+                    self.reload(true);
+                }
+                (Confirm::ReloadConfirm, KeyCode::Char('r' | 'R')) if self.external_change => {
+                    self.reload(true);
+                }
+                (Confirm::ReloadConfirm, KeyCode::Char('k' | 'K')) if self.external_change => {
+                    self.keep_my_edits();
+                }
                 (Confirm::OverwriteExternal, KeyCode::Char('o' | 'O')) => {
                     if let Some(path) = self.path.clone() {
                         self.save_to(path);
                     }
                 }
-                (Confirm::OverwriteExternal, KeyCode::F(10)) => self.reload(false),
+                (Confirm::OverwriteExternal, KeyCode::F(10)) => {
+                    self.reload(false);
+                }
                 (Confirm::OverwriteSaveAs(path), KeyCode::Char('y' | 'Y')) => {
                     self.write_document(path, false)
                 }
@@ -1712,6 +1764,17 @@ impl App {
         if edits && self.read_only.is_some() {
             return;
         }
+        // Capitals only: `r` replies in the comments and `k` moves the cursor.
+        if self.external_change && self.read_only.is_none() && !ctrl {
+            match key.code {
+                KeyCode::Char('R') => {
+                    self.reload(false);
+                    return;
+                }
+                KeyCode::Char('K') => return self.keep_my_edits(),
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('s') if ctrl => self.save_in_place(),
             KeyCode::Char('z') if ctrl => self.undo_redo(true),
@@ -1724,7 +1787,9 @@ impl App {
             }
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::F(6) if self.can_switch_canvas => self.switch_to_canvas = true,
-            KeyCode::F(10) => self.reload(false),
+            KeyCode::F(10) => {
+                self.reload(false);
+            }
             KeyCode::Char('?') => self.help = true,
             KeyCode::F(9) => {
                 self.menu = Some(ShellMenu {
@@ -1866,6 +1931,8 @@ impl App {
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => self.paste(&text),
             Event::Resize(..) => self.reset_dividers(),
+            // The release of a drag is not reported to a terminal without the focus.
+            Event::FocusLost => self.divider.cancel(),
             _ => {}
         }
     }
@@ -2060,7 +2127,9 @@ impl App {
                         }
                     }
                     Some(DocHit::Hyperlink(target)) => self.follow_link(&target),
-                    Some(DocHit::BlockPath(path)) => self.select_at(&path),
+                    Some(DocHit::BlockPath(path)) => {
+                        self.select_at(&path);
+                    }
                     None => {}
                 }
             }
@@ -2475,7 +2544,7 @@ impl App {
             let text = match confirm {
                 Confirm::OpenConfirm(path) => open_confirmation(path),
                 Confirm::ReloadConfirm => {
-                    " Unsaved edits — press y to reload from disk, any other key to keep".into()
+                    studio_collab::reload_question(self.external_change).into()
                 }
                 Confirm::OverwriteExternal => {
                     " File changed on disk — o overwrite, F10 reload, Esc cancel".into()
@@ -2497,7 +2566,8 @@ impl App {
             return None;
         }
         let mut x = footer.x;
-        if let Some(status) = self.status.as_ref().or(self.read_only.as_ref()) {
+        let notice = self.status.as_deref().or(self.read_only.as_deref());
+        if let Some(status) = notice.or(self.external_change.then_some(CHANGED)) {
             let text = format!(" {}", sanitize_terminal_inline(status));
             x = buf
                 .set_stringn(footer.x, footer.y, &text, width, fs.accent)
@@ -2589,29 +2659,83 @@ impl App {
     }
 }
 
+impl Studio for App {
+    fn file(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+    fn unsaved(&self) -> bool {
+        self.dirty
+    }
+    fn busy(&self) -> Option<&'static str> {
+        if self.dirty {
+            Some("dirty")
+        } else {
+            self.has_active_interaction()
+                .then_some("active_interaction")
+        }
+    }
+    /// The paragraph with the cursor.
+    fn selection(&self) -> serde_json::Value {
+        let paras = self.paras();
+        match self.cursor_index().and_then(|idx| paras.get(idx)) {
+            Some(p) => serde_json::json!({
+                "kind": "docx_range",
+                "ranges": [{
+                    "target": p.path, "start_char": 0, "end_char": p.text.chars().count()
+                }],
+                "text_preview": p.text,
+            }),
+            None => serde_json::json!({ "kind": "none", "reason": "no_cursor" }),
+        }
+    }
+    fn check_file(&mut self) -> bool {
+        self.look_at_disk(true)
+    }
+    fn changed_on_disk(&self) -> bool {
+        self.external_change
+    }
+    fn reload_file(&mut self) -> bool {
+        self.reload(false)
+    }
+    fn go_to(&mut self, target: &str) -> Result<String, &'static str> {
+        let path = studio_collab::resolve_target(&self.doc, target)?;
+        self.select_at(&path).then_some(path).ok_or("not_found")
+    }
+    fn say(&mut self, status: String) {
+        self.status = Some(status);
+    }
+}
+
 /// Runs the text editor until quit or `F6`.
-fn run_text(app: &mut App, _guard: &TerminalGuard) -> Result<()> {
+fn run_text(app: &mut App, _guard: &TerminalGuard, live: &mut LiveStudio) -> Result<()> {
     let mut terminal = open_resilient_stdout()?;
     terminal.clear()?;
     let mut burst = PasteBurstDetector::new();
     let mut needs_draw = true;
+    live.enter();
     while !app.quit && !app.switch_to_canvas {
         needs_draw |= app.poll_file_scan();
         if needs_draw {
             terminal.draw(|frame| app.draw(frame))?;
         }
+        // Keys that have arrived act on the document they were typed for.
+        if burst.is_empty() && !event::poll(Duration::ZERO)? && live.tick(app) {
+            needs_draw = true;
+            continue;
+        }
         // Without framing, a d arriving after the Enter timeout is indistinguishable from a command.
         let timeout = Duration::from_millis(if !burst.is_empty() {
             16
-        } else if app.file_scan_active() {
-            100
         } else {
-            1000
+            studio_collab::IDLE_POLL_MS
         });
         let event = event::poll(timeout)?.then(event::read).transpose()?;
         if event.is_none() && burst.is_empty() {
-            needs_draw = app.check_external_change();
+            needs_draw = false;
             continue;
+        }
+        if let Some(event) = &event {
+            live.observe(event);
         }
         if cfg!(windows) {
             app.dispatch_unframed(&mut burst, event);
@@ -2651,6 +2775,7 @@ pub fn apply_text_return_to_view_state(
     vs.originally_signed = app.originally_signed;
     vs.track_all_changes = app.track_all_changes;
     (vs.disk_stamp, vs.external_change) = (app.disk_stamp, app.external_change);
+    vs.disk.clone_from(&app.disk);
     vs.cursor_path.clone_from(&app.cursor_path);
 }
 
@@ -2663,7 +2788,8 @@ pub fn run_interactive(
     author: String,
     hangul_mode: bool,
 ) -> Result<()> {
-    run_interactive_with_protocol(path, force_text_ui, author, hangul_mode, Default::default())
+    let protocol = Default::default();
+    run_interactive_with_protocol(path, force_text_ui, author, hangul_mode, protocol, true)
 }
 
 pub fn run_interactive_with_protocol(
@@ -2672,6 +2798,7 @@ pub fn run_interactive_with_protocol(
     author: String,
     mut hangul_mode: bool,
     protocol: ImageProtocolPreference,
+    agent_bridge: bool,
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(
@@ -2711,6 +2838,7 @@ pub fn run_interactive_with_protocol(
     let mut view_state: Option<canvas::CanvasViewState> = None;
     // Why the canvas edits could not be applied for the text editor, when they could not.
     let mut text_refused = None;
+    let mut live = LiveStudio::new(agent_bridge);
     loop {
         if in_canvas {
             let launch = CanvasLaunch {
@@ -2722,7 +2850,8 @@ pub fn run_interactive_with_protocol(
                 dirty,
                 view_state: view_state.take(),
             };
-            match canvas::run_canvas_with_guard(doc, launch, index.clone(), &guard, tmux)? {
+            let index = index.clone();
+            match canvas::run_canvas_with_guard(doc, launch, index, &guard, tmux, &mut live)? {
                 CanvasExit::Quit => return Ok(()),
                 CanvasExit::SwitchToText {
                     doc: returned,
@@ -2768,7 +2897,7 @@ pub fn run_interactive_with_protocol(
                 app.pixel_notice();
             }
             loop {
-                run_text(&mut app, &guard)?;
+                run_text(&mut app, &guard, &mut live)?;
                 if !app.switch_to_canvas {
                     return Ok(());
                 }

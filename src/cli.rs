@@ -43,6 +43,9 @@ pub struct Cli {
     /// Start the canvas in Hangul (2-beolsik) input mode
     #[arg(long)]
     pub ko: bool,
+    /// Do not let local agents read the selection or move the cursor of this editor
+    #[arg(long)]
+    pub no_bridge: bool,
     /// Directory of font files to draw text with besides the installed fonts (default:
     /// BITEFOUNDRY_FONT_DIR)
     #[arg(long, global = true, value_name = "DIR")]
@@ -1034,6 +1037,9 @@ pub struct NewArgs {
     /// Start the canvas in Hangul (2-beolsik) input mode
     #[arg(long)]
     pub ko: bool,
+    /// Do not let local agents read the selection or move the cursor of this editor
+    #[arg(long)]
+    pub no_bridge: bool,
     /// --from: remove digital signatures instead of refusing a signed template
     #[arg(long, requires = "from")]
     pub strip_signatures: bool,
@@ -1830,6 +1836,9 @@ pub enum Command {
         /// Start the canvas in Hangul (2-beolsik) input mode
         #[arg(long)]
         ko: bool,
+        /// Do not let local agents read the selection or move the cursor of this editor
+        #[arg(long)]
+        no_bridge: bool,
     },
     /// Create a blank document, or one made from a template with --from, and open it; without a
     /// file, open an untitled blank document
@@ -2105,7 +2114,8 @@ pub async fn run(cli: Cli) -> Result<()> {
     let author = |name: Option<String>| name.unwrap_or_else(ops::default_author);
     let Some(command) = cli.command else {
         let file = cli.file.as_deref();
-        return open_editor(file, cli.text_ui, author(cli.author), cli.ko, cli.protocol);
+        let (author, bridge) = (author(cli.author), !cli.no_bridge);
+        return open_editor(file, cli.text_ui, author, cli.ko, cli.protocol, bridge);
     };
     match command {
         Command::Index(a) => {
@@ -2182,7 +2192,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             protocol,
             author: name,
             ko,
-        } => open_editor(Some(&file), text_ui, author(name), ko, protocol),
+            no_bridge,
+        } => open_editor(Some(&file), text_ui, author(name), ko, protocol, !no_bridge),
         Command::New(args) => {
             let NewArgs {
                 file,
@@ -2192,6 +2203,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 protocol,
                 author: name,
                 ko,
+                no_bridge,
                 strip_signatures,
                 force_unprotect,
                 json,
@@ -2211,7 +2223,8 @@ pub async fn run(cli: Cli) -> Result<()> {
                     None if from.is_some() => bail!("`docx new --from` needs an output file"),
                     _ => {}
                 }
-                return open_editor(file.as_deref(), text_ui, author(name), ko, protocol);
+                let (file, author) = (file.as_deref(), author(name));
+                return open_editor(file, text_ui, author, ko, protocol, !no_bridge);
             }
             let Some(file) = file else {
                 bail!("`docx new --no-open` and `docx new --json` need an output file");
