@@ -28,6 +28,8 @@ pub mod table;
 pub mod undo;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -641,6 +643,8 @@ pub struct CanvasApp {
     pub status: String,
     pixels: PixelCompositor,
     summary: ChromeSummary,
+    /// What the top bar in `pixels` was drawn from, and where it can be clicked.
+    top_drawn: (String, Vec<(Rect, ChromeHit)>),
     pub toolbar_mode: ToolbarMode,
     theme_entry_dark: bool,
     zoom_drag: Option<Rect>,
@@ -776,6 +780,16 @@ fn viewport(
 
 impl CanvasApp {
     pub fn new(docx: DocxDocument, launch: CanvasLaunch, term: (u16, u16)) -> Self {
+        Self::replacing(None, docx, launch, term)
+    }
+
+    /// As [`Self::new`] in place of `old`, whose fonts, glyphs and shaped text it takes over.
+    fn replacing(
+        mut old: Option<&mut Self>,
+        docx: DocxDocument,
+        launch: CanvasLaunch,
+        term: (u16, u16),
+    ) -> Self {
         let vs = launch.view_state.as_ref();
         let layout = CanvasLayoutRects::compute_pixel(
             term.0,
@@ -787,15 +801,35 @@ impl CanvasApp {
         );
         let width = vs.and_then(|v| v.web_width);
         let vt = viewport(term, launch.caps, layout.doc, 0, width);
-        let fonts = layout::shared_font_system();
-        let (mut doc, baseline) = CanvasDoc::from_docx(fonts, &docx, vt.text_w);
+        let pages = old.as_mut().and_then(|old| old.paginated.take());
+        let mut shaped = match (&old, pages) {
+            (Some(old), Some(pages)) => pages.plain_paras(&old.doc.blocks),
+            _ => HashMap::new(),
+        };
+        let (mut doc, baseline, taken) = match &mut old {
+            Some(old) => CanvasDoc::replacing(&mut old.doc, &docx, vt.text_w),
+            None => {
+                let fonts = layout::shared_font_system();
+                let (doc, baseline) = CanvasDoc::from_docx(fonts, &docx, vt.text_w);
+                (doc, baseline, Vec::new())
+            }
+        };
         // The edits of a tracked session count the deletions they leave in the file.
         let track = vs.is_some_and(|v| v.track_all_changes)
             || docx
                 .protection()
                 .is_some_and(|p| p.enforced && matches!(p.kind, ProtectionKind::TrackedChanges));
-        doc.apply_edits_with(&launch.pending_edits, track);
-        let families = font_families(doc.fonts.db());
+        if !launch.pending_edits.is_empty() {
+            doc.apply_edits_with(&launch.pending_edits, track);
+        }
+        let (families, swash, swash_scale) = match old {
+            Some(old) => (
+                std::mem::take(&mut old.families),
+                std::mem::replace(&mut old.swash, SwashCache::new()),
+                old.swash_scale,
+            ),
+            None => (font_families(doc.fonts.db()), SwashCache::new(), 0),
+        };
         let active = (0..doc.blocks.len())
             .find(|&i| doc.para(i).is_some())
             .unwrap_or(0);
@@ -828,8 +862,8 @@ impl CanvasApp {
             path: launch.path,
             author: launch.author,
             caps: launch.caps,
-            swash: SwashCache::new(),
-            swash_scale: 0,
+            swash,
+            swash_scale,
             ui_swash: SwashCache::new(),
             ui_text_cache: TextShapeCache::new(),
             ui_font_gen: 0,
@@ -895,6 +929,7 @@ impl CanvasApp {
             status: "F1 help".to_string(),
             pixels: PixelCompositor::default(),
             summary: ChromeSummary::default(),
+            top_drawn: Default::default(),
             toolbar_mode: ToolbarMode::Compact,
             theme_entry_dark: false,
             zoom_drag: None,
@@ -951,6 +986,11 @@ impl CanvasApp {
             strip_drag: false,
             exit: None,
         };
+        if !taken.is_empty() && !shaped.is_empty() {
+            let ready = taken.iter();
+            let ready = ready.filter_map(|(now, was)| Some((*now, shaped.remove(was)?)));
+            app.paginate(ready.collect());
+        }
         if let Some(vs) = launch.view_state {
             app.toolbar_mode = vs.toolbar_mode;
             app.apply_theme(vs.theme_id, Some(vs.dark_paper));
@@ -964,7 +1004,9 @@ impl CanvasApp {
             app.fit_page_anchor = vs.fit_page_anchor;
             app.originally_signed |= vs.originally_signed;
             app.hangul_mode = vs.hangul_mode;
-            app.doc.set_markup(vs.markup);
+            if app.doc.markup != vs.markup {
+                app.doc.set_markup(vs.markup);
+            }
             app.panel = vs.drawer;
             if app.panel == Some(Panel::Files) {
                 app.set_panel(Some(Panel::Files));
@@ -1814,16 +1856,21 @@ impl CanvasApp {
         }
     }
 
-    /// Puts the cursor and the selection back as `held` has them, `by` blocks further down.
-    fn put_cursor(&mut self, held: &HeldCursor, by: isize) {
+    /// Puts the cursor and the selection back as `held` has them, `by` blocks and table rows
+    /// further down.
+    fn put_cursor(&mut self, held: &HeldCursor, by: (isize, isize)) {
         let Some(focus) = moved_by(held.focus, by) else {
             return;
         };
         self.set_focus(focus);
         self.doc_anchor = held
             .doc_anchor
-            .and_then(|(block, at)| Some((block.checked_add_signed(by)?, at)));
-        self.cells = held.cells;
+            .and_then(|(block, at)| Some((block.checked_add_signed(by.0)?, at)));
+        self.cells = held.cells.map(|cells| CellRange {
+            from: (cells.from.0.saturating_add_signed(by.1), cells.from.1),
+            to: (cells.to.0.saturating_add_signed(by.1), cells.to.1),
+            ..cells
+        });
         self.reselect(held.caret, held.anchor.map(|anchor| (anchor, held.caret)));
         self.sync_style();
     }
@@ -3008,18 +3055,18 @@ impl CanvasApp {
     // ---- print view ---------------------------------------------------------------------------
 
     fn ensure_paginated(&mut self) {
-        if self.view_mode == ViewMode::Paginated || self.zoom_mode == ZoomMode::FitPage {
-            let Self {
-                doc,
-                docx,
-                paginated,
-                ..
-            } = self;
-            paginated.get_or_insert_with(|| {
-                let docx = (&*docx, &doc.charts);
-                paginate::paginate_with(&mut doc.fonts, &doc.blocks, docx, doc.markup)
-            });
+        let shown = self.view_mode == ViewMode::Paginated || self.zoom_mode == ZoomMode::FitPage;
+        if shown && self.paginated.is_none() {
+            self.paginate(HashMap::new());
         }
+    }
+
+    /// Lays the pages out, with the paragraphs `ready` shaped, by block.
+    fn paginate(&mut self, ready: HashMap<usize, paginate::PaginatedPara>) {
+        let Self { doc, docx, .. } = self;
+        let docx = (&*docx, &doc.charts);
+        let pages = paginate::paginate_with(&mut doc.fonts, &doc.blocks, docx, doc.markup, ready);
+        self.paginated = Some(pages);
     }
 
     fn print_view(&mut self) -> Option<PageView> {
@@ -4479,7 +4526,7 @@ impl CanvasApp {
             (Some(Prompt::Quit), KeyCode::Char('d' | 'D')) => self.exit = Some(ExitRequest::Quit),
             (Some(Prompt::Quit), KeyCode::Esc) => {}
             (Some(Prompt::Quit), _) => self.prompt = Some(Prompt::Quit),
-            (Some(_), KeyCode::Esc) => self.quit_after_save = false,
+            (Some(_), KeyCode::Esc) => self.cancel_save(),
             (Some(Prompt::OpenConfirm(path)), KeyCode::Char('y' | 'Y'))
                 if (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
             {
@@ -4507,7 +4554,7 @@ impl CanvasApp {
                 }
             }
             (Some(Prompt::OverwriteExternal), KeyCode::F(10)) => {
-                self.quit_after_save = false;
+                self.cancel_save();
                 self.reload_from_disk();
             }
             (Some(Prompt::OverwriteSaveAs(path)), KeyCode::Char('y' | 'Y')) => {
@@ -4519,9 +4566,7 @@ impl CanvasApp {
                     Prompt::ReloadConfirm | Prompt::OverwriteExternal | Prompt::OverwriteSaveAs(_),
                 ),
                 _,
-            ) => {
-                self.quit_after_save = false;
-            }
+            ) => self.cancel_save(),
             (Some(Prompt::SaveAs(name)), KeyCode::Enter) => {
                 if name.trim().is_empty() {
                     self.prompt = Some(Prompt::SaveAs(name));
@@ -5086,6 +5131,7 @@ impl CanvasApp {
                 .is_some_and(|p| crate::ops::same_file(p, &dst))
         {
             if !self.dirty() {
+                self.disk.saving_as = false;
                 self.status = "Signed original unchanged".into();
                 return;
             }
@@ -5107,7 +5153,7 @@ impl CanvasApp {
             }
         };
         if let Some(path) = self.path.clone().filter(|p| crate::ops::same_file(p, &dst)) {
-            self.disk.reopened = true;
+            self.disk.saving_as = true;
             return self.save_in_place(path);
         }
         if std::fs::symlink_metadata(&dst).is_ok() {
@@ -5121,6 +5167,7 @@ impl CanvasApp {
 
     /// Writes the document to `dst`; with `new_file`, only when nothing is there yet.
     fn write_document(&mut self, dst: PathBuf, new_file: bool) {
+        let saving_as = std::mem::take(&mut self.disk.saving_as);
         self.end_composition();
         let edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         let opts = self.edit_options();
@@ -5176,6 +5223,7 @@ impl CanvasApp {
                 }
                 self.path = Some(dst);
                 self.disk_stamp = self.path.as_deref().and_then(FileStamp::capture);
+                self.disk.saving_as = saving_as;
                 self.disk.track(self.path.as_deref(), &bytes);
                 self.external_change = false;
                 self.clamp_focus();
@@ -5229,6 +5277,11 @@ impl CanvasApp {
         }
     }
 
+    /// The question before a save was answered with no: nothing waits for that save any more.
+    fn cancel_save(&mut self) {
+        (self.quit_after_save, self.disk.saving_as) = (false, false);
+    }
+
     /// Quits when the save that `S` of the quit prompt asked for went through.
     fn quit_if_saved(&mut self) {
         if std::mem::take(&mut self.quit_after_save) && !self.dirty() {
@@ -5266,12 +5319,12 @@ impl CanvasApp {
         self.relayout((self.vt.term_w, self.vt.term_h));
         let reading = self.reading;
         let scalar = self.at_char(self.focus(), self.caret());
-        let (held, blocks) = (self.hold_cursor(), self.doc.blocks.len());
         let text = |app: &Self, at: Option<Focus>| Some(app.doc.para_at(at?)?.text());
         let selected = self.selected_slices().into_iter();
         let selected: Vec<_> = selected
             .map(|(at, ..)| (at, text(self, Some(at))))
             .collect();
+        let held = (!selected.is_empty()).then(|| (self.hold_cursor(), block_texts(&self.doc)));
         let view = CanvasViewState {
             disk_stamp: None,
             external_change: false,
@@ -5285,6 +5338,8 @@ impl CanvasApp {
         let old = self.replace_document(docx, path, view, "Reloaded from disk".into());
         // The screen still shows the old frame: the next one sends only what differs from it.
         self.pixels = old.pixels;
+        self.top_drawn = old.top_drawn;
+        self.summary = old.summary;
         self.chrome = old.chrome;
         self.last_overlay_rects = old.last_overlay_rects;
         self.force_full = old.force_full;
@@ -5292,16 +5347,12 @@ impl CanvasApp {
         (self.ui_text_cache, self.ui_font_gen) = (old.ui_text_cache, old.ui_font_gen);
         self.reading = reading;
         self.place_scalar(scalar);
-        // A selection stays on its paragraphs, also when others came or went above them.
-        if !selected.is_empty() {
-            let (old, new) = (blocks as isize, self.doc.blocks.len() as isize);
-            let unchanged = |by: &isize| {
+        // A selection stays on its paragraphs, also when others came or went above them, and goes
+        // when they were changed, also when others read the same.
+        if let Some((held, was)) = held {
+            let by = held.moved(&was, &block_texts(&self.doc)).filter(|by| {
                 let same = |(at, was): &(Focus, _)| text(self, moved_by(*at, *by)) == *was;
                 selected.iter().all(same)
-            };
-            let by = [0, new - old].into_iter().find(unchanged).or_else(|| {
-                let mut places = (-old..new).filter(unchanged);
-                places.next().filter(|_| places.next().is_none())
             });
             if let Some(by) = by {
                 self.put_cursor(&held, by);
@@ -5327,7 +5378,8 @@ impl CanvasApp {
             dirty: false,
             view_state: Some(view),
         };
-        let mut app = Self::new(docx, launch, (self.vt.term_w, self.vt.term_h));
+        let term = (self.vt.term_w, self.vt.term_h);
+        let mut app = Self::replacing(Some(self), docx, launch, term);
         app.desktop_enabled = self.desktop_enabled;
         app.show_mini_bar = self.show_mini_bar;
         app.ruler_unit = self.ruler_unit;
@@ -7356,7 +7408,7 @@ impl CanvasApp {
     fn dialog_result(&mut self, out: DialogOutcome) {
         match out {
             DialogOutcome::Pending => return,
-            DialogOutcome::Cancelled => self.quit_after_save = false,
+            DialogOutcome::Cancelled => self.cancel_save(),
             DialogOutcome::Submitted(result) => {
                 if let Err(e) = self.apply_form(*result) {
                     self.status = e.clone();
@@ -7556,9 +7608,9 @@ impl CanvasApp {
                             &path,
                         )
                         .map_err(|e| e.to_string())?;
-                        self.quit_after_save = false;
+                        self.cancel_save();
                     }
-                    dialog::SignedSaveChoice::Cancel => self.quit_after_save = false,
+                    dialog::SignedSaveChoice::Cancel => self.cancel_save(),
                 }
                 return Ok(());
             }
@@ -9371,6 +9423,9 @@ impl CanvasApp {
             && !self.force_full
             && !self.copy_toast
             && self.osc52.is_none();
+        // Forgotten unless the top bar is drawn: another layout may clear its pixels.
+        let (drawn, drawn_hits) = std::mem::take(&mut self.top_drawn);
+        let top = std::mem::take(&mut self.summary.bars.top);
         if !bars_only && !self.pixels.layout(&l, cell, &palette) {
             return (buf, cuts);
         }
@@ -9426,7 +9481,27 @@ impl CanvasApp {
             let hits = &mut self.hits;
             let result = &mut self.summary;
             let safe_height = px.region(Top).safe_height(protocol);
-            if !l.tab_bar.is_empty() {
+            // All that the top bar shows. It stays as it is drawn while that is the same.
+            let shown = RibbonSnapshot {
+                words: 0,
+                chars: 0,
+                ..snap.clone()
+            };
+            let state = RibbonState {
+                overflow: Vec::new(),
+                ..self.ribbon.clone()
+            };
+            let look = (cell, safe_height, self.ui_font_gen, self.toolbar_mode);
+            let shown = format!("{:?}", (l, palette, look, hover, shown, state));
+            if drawn == shown {
+                result.bars.top = top;
+                self.ribbon.overflow.clone_from(&result.bars.top.overflow);
+                for (rect, hit) in &drawn_hits {
+                    hits.push(*rect, hit.clone());
+                }
+                self.top_drawn = (drawn, drawn_hits);
+            } else if !l.tab_bar.is_empty() {
+                let from = hits.len();
                 result.bars.top = bars::paint_top_with(
                     ctx!(px.region_mut(Top).surface()),
                     (&mut self.ui_text_cache, self.ui_font_gen),
@@ -9442,6 +9517,7 @@ impl CanvasApp {
                     },
                 );
                 self.ribbon.overflow.clone_from(&result.bars.top.overflow);
+                self.top_drawn = (shown, hits.entries()[from..].to_vec());
             }
             let safe_height = px.region(Status).safe_height(protocol);
             if !l.status.is_empty() {
@@ -9881,6 +9957,7 @@ impl CanvasApp {
                 .pixels
                 .layout(&self.layout, self.cell_px(), &self.studio_palette())
             {
+                self.top_drawn = Default::default();
                 return Ok(());
             }
             self.paint();
@@ -10483,7 +10560,7 @@ impl Studio for CanvasApp {
                 }
             }
             went = Err(if there { "not_visible" } else { "not_found" });
-            app.put_cursor(&held.0, 0);
+            app.put_cursor(&held.0, (0, 0));
             app.object = held.1;
             (app.scroll_x_px, app.vt.scroll_y_px, app.fit_page_anchor) = scroll;
             app.clamp_scroll();
@@ -11961,11 +12038,117 @@ struct HeldCursor {
     cells: Option<CellRange>,
 }
 
-/// `at` in the block `by` blocks further down.
-fn moved_by(mut at: Focus, by: isize) -> Option<Focus> {
+impl HeldCursor {
+    /// How many blocks and table rows further down the selection is, from the texts of the
+    /// blocks before and after a reload; `None` when it did not stay in one piece.
+    fn moved(&self, was: &[BlockText], now: &[BlockText]) -> Option<(isize, isize)> {
+        let at = self.focus.block();
+        let from = self.doc_anchor.map_or(at, |(block, _)| block);
+        let by = moved_together(&places(was, now, |block| block.0), from, at)?;
+        let Focus::Cell { row, .. } = self.focus else {
+            return Some((by, 0));
+        };
+        let (from, to) = self.cells.map_or((row, row), |c| (c.from.0, c.to.0));
+        let rows = &now[at.checked_add_signed(by)?].1;
+        let rows = places(&was[at].1, rows, |_| true);
+        Some((by, moved_together(&rows, from, to)?))
+    }
+}
+
+/// Whether a block is a table, and the text of each of its rows or of the paragraph.
+type BlockText = (bool, Vec<String>);
+
+fn block_texts(doc: &CanvasDoc) -> Vec<BlockText> {
+    let cell = |c: &table::TableCellBlock| c.paras.iter().map(|p| p.text() + "\n").collect();
+    let row = |r: &table::TableRowBlock| r.cells.iter().map(cell).collect::<Vec<String>>();
+    let texts = doc.blocks.iter().map(|block| match block {
+        CanvasBlock::Paragraph(p) => (false, vec![p.text()]),
+        CanvasBlock::Table(t) => (true, t.rows.iter().map(|r| row(r).join("\t")).collect()),
+    });
+    texts.collect()
+}
+
+/// Where each item of `old` is in `new`: the same ones at both ends, then those between that are
+/// there only once, in order, and so on between these. An item that `edits` holds for may also
+/// have changed, where as many of them are left on both sides.
+fn places<T: Eq + Hash>(old: &[T], new: &[T], edits: fn(&T) -> bool) -> Vec<Option<usize>> {
+    let same = |(a, b): &(&T, &T)| a == b;
+    let head = old.iter().zip(new).take_while(same).count();
+    let ends = old[head..].iter().rev().zip(new[head..].iter().rev());
+    let tail = ends.take_while(same).count();
+    let (a, b) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
+    let mut to: Vec<_> = (0..head).map(Some).collect();
+    // How often each item is in `a` and in `b`, and where in `b`.
+    let mut seen: HashMap<&T, (usize, usize, usize)> = HashMap::new();
+    a.iter()
+        .for_each(|item| seen.entry(item).or_default().0 += 1);
+    for (i, item) in b.iter().enumerate() {
+        let known = seen.entry(item).or_default();
+        (known.1, known.2) = (known.1 + 1, i);
+    }
+    let once = a
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| match seen[item] {
+            (1, 1, at) => Some((i, at)),
+            _ => None,
+        });
+    // The longest run of them that kept its order.
+    let once: Vec<(usize, usize)> = once.collect();
+    let (mut ends, mut before) = (Vec::<usize>::new(), Vec::new());
+    for (i, &(_, at)) in once.iter().enumerate() {
+        let len = ends.partition_point(|&end| once[end].1 < at);
+        before.push(len.checked_sub(1).map(|shorter| ends[shorter]));
+        match ends.get_mut(len) {
+            Some(end) => *end = i,
+            None => ends.push(i),
+        }
+    }
+    let run = std::iter::successors(ends.last().copied(), |&i| before[i]);
+    let mut run: Vec<(usize, usize)> = run.map(|i| once[i]).collect();
+    run.reverse();
+    if run.is_empty() {
+        let left = |items: &[T]| -> Vec<usize> {
+            (0..items.len()).filter(|&i| edits(&items[i])).collect()
+        };
+        let (mine, theirs) = (left(a), left(b));
+        to.resize(head + a.len(), None);
+        for (i, at) in mine
+            .iter()
+            .zip(&theirs)
+            .filter(|_| mine.len() == theirs.len())
+        {
+            to[head + i] = Some(head + at);
+        }
+    } else {
+        let (mut i, mut j) = (0, 0);
+        for (next, at) in run.into_iter().chain([(a.len(), b.len())]) {
+            let between = places(&a[i..next], &b[j..at], edits);
+            to.extend(between.into_iter().map(|to| Some(head + j + to?)));
+            to.extend((next < a.len()).then_some(Some(head + at)));
+            (i, j) = (next + 1, at + 1);
+        }
+    }
+    to.extend((new.len() - tail..new.len()).map(Some));
+    to
+}
+
+/// How far the items from `a` to `b` moved, when that is the same for all.
+fn moved_together(places: &[Option<usize>], a: usize, b: usize) -> Option<isize> {
+    let by = |i: usize| Some((*places.get(i)?)? as isize - i as isize);
+    let first = by(a)?;
+    let mut all = a.min(b)..=a.max(b);
+    all.all(|i| by(i) == Some(first)).then_some(first)
+}
+
+/// `at` in the block `by.0` blocks further down, in a table `by.1` rows further down.
+fn moved_by(mut at: Focus, by: (isize, isize)) -> Option<Focus> {
+    if let Focus::Cell { row, .. } = &mut at {
+        *row = row.checked_add_signed(by.1)?;
+    }
     let (Focus::Paragraph(block) | Focus::Cell { block, .. } | Focus::Image { block, .. }) =
         &mut at;
-    *block = block.checked_add_signed(by)?;
+    *block = block.checked_add_signed(by.0)?;
     Some(at)
 }
 

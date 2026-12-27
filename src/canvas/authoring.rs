@@ -183,21 +183,22 @@ impl CanvasApp {
         self.path_numbers.borrow()
     }
 
-    /// Whether the text or format of the paragraph with the caret differs from the file.
+    /// Whether the text or format of the paragraph with the caret differs from the file, as that
+    /// of a paragraph which is not in the file does.
     pub(super) fn para_edited(&self) -> bool {
         let Some(p) = self.para() else {
             return false;
         };
         let mut saved = self.baseline.blocks.iter();
         let Some(block) = saved.find(|b| b.id == self.doc.blocks[self.active].id()) else {
-            return false;
+            return true;
         };
         let cells = block.table.iter().flat_map(|t| &t.rows);
         let cells = cells.flat_map(|row| &row.cells).flat_map(|c| &c.paras);
         let mut cells = cells.filter(|old| old.id == p.id).map(|old| &old.runs);
         let old = block.para.as_ref().map(|old| &old.runs);
         old.or_else(|| cells.next())
-            .is_some_and(|old| *old != p.runs)
+            .is_none_or(|old| *old != p.runs)
     }
 
     // Drawing indexes include non-picture drawings. Subtract only drawings the
