@@ -765,6 +765,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "axum",
+ "base64",
  "bitefoundry-docx",
  "bitefoundry-mcp",
  "bitefoundry-media",
@@ -796,6 +797,7 @@ dependencies = [
  "tokio",
  "tower",
  "unicode-normalization",
+ "unicode-script",
  "unicode-width",
 ]
 

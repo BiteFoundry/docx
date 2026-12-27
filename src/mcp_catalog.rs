@@ -1,5 +1,6 @@
 //! The operations of `docx_inspect` and `docx_edit`: schemas, help text and examples.
 
+use bitefoundry_docx::ChartKind;
 use bitefoundry_mcp::{OpCatalog, OpMode, OpSpec};
 use serde_json::{json, Map, Value};
 
@@ -243,6 +244,24 @@ fn read_specs() -> Vec<OpSpec> {
     diff.root_requirements = none();
     diff.full_request_example =
         json!({ "op": "diff", "params": { "old_path": "v1.docx", "new_path": "v2.docx" } });
+    let mut pages = fields(
+        "page pages dpi grid inline_image markup",
+        json!({
+            "page": { "type": "integer", "minimum": 1, "description": "One page; not with pages" },
+            "pages": typed("string", "Pages in the order to show them, e.g. 3,1-2 (default: all); not with page"),
+            "dpi": { "type": "integer", "minimum": 1, "description": "Resolution (default 150)" },
+            "grid": { "anyOf": [{ "type": "string", "enum": ["auto"] }, { "type": "integer", "minimum": 1 }], "description": "One contact sheet with this many columns, always returned as an image" },
+            "inline_image": typed("boolean", "Return the pages as PNG images; without it only their sizes")
+        }),
+    );
+    pages["not"] = json!({ "required": ["page", "pages"] });
+    let preview = read(
+        "preview",
+        "export",
+        "See pages as they print, as PNG images in the reply; writes no file. page and pages exclude each other",
+        pages,
+        json!({ "pages": "1-4", "grid": 2 }),
+    );
     vec![
         list("info", "Title, author, dates and other properties, whether changes are tracked, and floating anchors"),
         read(
@@ -281,6 +300,8 @@ fn read_specs() -> Vec<OpSpec> {
             json!({ "revisions": "marked" }),
         ),
         read("export_rtf", "export", "The document as RTF text, writing no file", none(), json!({})),
+        preview,
+        read("audit", "read", "Quality checks: empty paragraphs in a row, unfilled placeholders, skipped heading levels, broken style bases, clipped pictures, empty or stale fields, missing alternative text and glyphs, charts not drawn, and how full the cover and last page are", none(), json!({})),
     ]
 }
 
@@ -455,6 +476,28 @@ fn object_specs() -> Vec<OpSpec> {
             })),
             json!({ "target": "/body/p[2]/chart[1]", "title": "Sales" }),
         ),
+        edit(
+            "chart/insert",
+            "objects",
+            "Add a chart in line at a character position of a paragraph (default: its end), its data in an embedded workbook",
+            fields("target! position kind! title series! show_legend x_axis_title y_axis_title show_data_labels width_emu height_emu", json!({
+                "position": { "type": "integer", "minimum": 0 },
+                "kind": choice(&ChartKind::ALL.map(ChartKind::as_str)),
+                "title": typed("string", "Chart title"),
+                "series": list_of(fields("name! categories x_values values!", json!({
+                    "categories": strings,
+                    "x_values": { "type": "array", "items": { "type": "string" }, "description": "scatter: X of each value" },
+                    "values": strings
+                })), "Numbers as decimal text; an empty one leaves a gap"),
+                "show_legend": typed("boolean", "Default false"),
+                "x_axis_title": typed("string", "Of the category axis; not for pie"),
+                "y_axis_title": typed("string", "Of the value axis; not for pie"),
+                "show_data_labels": typed("boolean", "Show each value"),
+                "width_emu": { "type": "integer", "minimum": 1, "description": "Default 5486400 (6 inches)" },
+                "height_emu": { "type": "integer", "minimum": 1, "description": "Default 3200400 (3.5 inches)" }
+            })),
+            json!({ "target": "/body/p[2]", "kind": "column", "title": "Sales", "show_legend": true, "series": [{ "name": "2026", "categories": ["Q1", "Q2"], "values": ["10", "12.5"] }] }),
+        ),
         edit("delete_chart", "objects", "Delete a chart", fields("target!", Value::Null), json!({ "target": "/body/p[2]/chart[1]" })),
         edit("textbox_set/insert", "objects", "Anchor a new text box at a paragraph", fields("target! width_mm! height_mm! paragraphs! x_mm y_mm wrap wrap_side fill_color border_color", textbox.clone()), json!({ "target": "/body/p[1]", "width_mm": 60, "height_mm": 20, "paragraphs": ["Note"] })),
         edit("textbox_set/set", "objects", "Replace the text of a text box", fields("target! paragraphs!", textbox.clone()), json!({ "target": "/body/p[2]/txbx[1]", "paragraphs": ["Note"] })),
@@ -513,6 +556,7 @@ fn reference_specs() -> Vec<OpSpec> {
     vec![
         edit("insert_field", "references", "Insert a field such as PAGE in target", fields("target! instruction! at_char cached_result", Value::Null), json!({ "target": "/body/p[1]", "instruction": "PAGE" })),
         edit("fields_update", "references", "Refresh the shown results of DATE and plain REF fields; results holds the count", fields("", Value::Null), json!({})),
+        edit("fields/refresh", "references", "Write the page numbers of the laid-out document into PAGE, NUMPAGES, SECTIONPAGES, PAGEREF and SEQ, DATE and REF fields and the table of contents; put it after the edits that move text; results holds the counts", fields("", Value::Null), json!({})),
         edit("toc_insert", "references", "Add a table of contents with page numbers", fields("after min_level max_level use_hyperlinks", json!({ "min_level": heading(), "max_level": heading(), "use_hyperlinks": { "type": "boolean" } })), json!({ "after": "/body/p[1]", "max_level": 3 })),
         edit("toc_update", "references", "Rebuild the entries and page numbers of the table of contents; put it after the edits that move text", fields("", Value::Null), json!({})),
         edit("add_bookmark", "references", "Bookmark a range (default: the paragraph start_path)", fields("name! start_path! start_char end_path end_char", json!({

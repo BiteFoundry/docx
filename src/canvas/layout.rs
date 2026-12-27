@@ -7,10 +7,10 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
     BodyBlock, BorderSpec, CellBorders, CellFormat, CellVAlign, DocEdit, DocStats, DocTarget,
-    DocxDocument, DocxError, InlineSegment, ListKind, ListMarker, ListSpec, ParagraphAlign,
-    ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange, RevisionKind,
-    RowHeight, StyledRunInput, TabAlign, TabLeader, TabStop, TableCellData, TableCellResolvedStyle,
-    TableData, TableFormat, TableWidth, VertAlign, WatermarkSpec,
+    DocxDocument, DocxError, InlineSegment, ListKind, ListMarker, ListSpec, PageFieldKind,
+    ParagraphAlign, ParagraphBorders, ParagraphData, ParagraphIndent, ParagraphSpacing, PropChange,
+    RevisionKind, RowHeight, StyledRunInput, TabAlign, TabLeader, TabStop, TableCellData,
+    TableCellResolvedStyle, TableData, TableFormat, TableWidth, VertAlign, WatermarkSpec,
 };
 use cosmic_text::skrifa::{
     instance::{LocationRef, Size},
@@ -22,7 +22,8 @@ use cosmic_text::{
     Family, FontSystem, LayoutRun, LineEnding, Metrics, Selection, Shaping, Style, Weight,
 };
 
-use super::image::{CachedImagePayload, ImageItem, IMAGE_GAP};
+use super::chart_render::{chart_figure, ChartFigure};
+use super::image::{CachedImagePayload, ImageItem, EMU_PER_PX, IMAGE_GAP};
 use super::math_layout::{layout_equation, MathBox};
 use super::paginate::{
     chart_lines, first_text_px, story_para, ResolvedStoryPara, EQUATION_PAD_PX, FLOAT_PAD_PX,
@@ -47,10 +48,15 @@ const DEFAULT_FAMILIES: [&str; 7] = [
     "DejaVu Sans",
 ];
 
-/// A font system over the fonts of the host, which are found and read once per process.
+/// A font system over the fonts of the host and of `--font-dir`, which are found and read once
+/// per process.
 pub fn shared_font_system() -> FontSystem {
     static SYSTEM: OnceLock<(String, fontdb::Database)> = OnceLock::new();
-    let (locale, db) = SYSTEM.get_or_init(|| FontSystem::new().into_locale_and_db());
+    let (locale, db) = SYSTEM.get_or_init(|| {
+        let (locale, mut db) = FontSystem::new().into_locale_and_db();
+        crate::fonts::load_font_dir(&mut db);
+        (locale, db)
+    });
     FontSystem::new_with_locale_and_db(locale.clone(), db.clone())
 }
 
@@ -1502,6 +1508,11 @@ impl OffsetMap {
         to + (at - from)
     }
 
+    /// `len` bytes that the pages show at `shown` and the editable text does not have at `at`.
+    pub(super) fn drawn(&mut self, at: usize, shown: usize, len: usize) {
+        self.changes.push((at, shown, 0, len));
+    }
+
     pub(super) fn page_break(&mut self, at: usize) {
         let feed_pos = at + self.feeds.len();
         let end = self.translate(feed_pos, false) + 1;
@@ -1527,6 +1538,12 @@ pub enum InlineAnchorKind {
     Image {
         image_idx: usize,
     },
+    /// A `PAGE`, `NUMPAGES` or `SECTIONPAGES` field: its index among the fields of the document
+    /// and its stored result, which the pages show.
+    PageField {
+        index: usize,
+        text: String,
+    },
 }
 
 /// Something in a paragraph that is not text and takes no place in its runs.
@@ -1537,11 +1554,65 @@ pub struct InlineAnchor {
     pub kind: InlineAnchorKind,
 }
 
-/// The page breaks, note references and images of `segments`, in document order.
-fn inline_anchors(segments: &[InlineSegment]) -> Vec<InlineAnchor> {
+/// Index and stored result of each page field of a paragraph, by its path.
+type PageFields = HashMap<String, Vec<Option<(usize, String)>>>;
+
+/// The fields behind the page fields of the body, which the reader gives without their results.
+fn page_fields(docx: &DocxDocument) -> PageFields {
+    fn visit(
+        blocks: &[BodyBlock],
+        left: &mut Vec<(usize, PageFieldKind, &bitefoundry_docx::FieldItem)>,
+        out: &mut PageFields,
+    ) {
+        for block in blocks {
+            match block {
+                BodyBlock::Paragraph(p) => {
+                    for seg in &p.segments {
+                        let InlineSegment::PageField { field } = seg else {
+                            continue;
+                        };
+                        // One in a block control has the path of the body.
+                        let own = |f: &str| f == p.path || f == "/body";
+                        let own = left
+                            .iter()
+                            .position(|(_, kind, f)| kind == field && own(&f.start_path));
+                        let own = own.map(|at| left.remove(at));
+                        let own = own.map(|(index, _, f)| (index, f.cached_result.clone()));
+                        out.entry(p.path.clone()).or_default().push(own);
+                    }
+                }
+                BodyBlock::Table(t) => {
+                    let cells = t.rows.iter().flat_map(|row| &row.cells);
+                    cells.for_each(|cell| visit(&cell.blocks, left, out));
+                }
+            }
+        }
+    }
+    let fields = docx.fields().iter().enumerate();
+    let own = fields.filter(|(_, f)| f.story == docx.main_part());
+    let mut left = own
+        .filter_map(|(i, f)| Some((i, page_field_kind(&f.kind)?, f)))
+        .collect();
+    let mut out = PageFields::new();
+    visit(docx.blocks(), &mut left, &mut out);
+    out
+}
+
+pub(crate) fn page_field_kind(kind: &bitefoundry_docx::FieldKind) -> Option<PageFieldKind> {
+    Some(match kind {
+        bitefoundry_docx::FieldKind::Page => PageFieldKind::Page,
+        bitefoundry_docx::FieldKind::NumPages => PageFieldKind::NumPages,
+        bitefoundry_docx::FieldKind::SectionPages => PageFieldKind::SectionPages,
+        _ => return None,
+    })
+}
+
+/// The page breaks, note references, images and page fields of `p`, in document order.
+fn inline_anchors(p: &ParagraphData, fields: &PageFields) -> Vec<InlineAnchor> {
     let (mut byte_offset, mut images) = (0, 0);
+    let mut fields = fields.get(&p.path).into_iter().flatten();
     let mut anchors = Vec::new();
-    for seg in segments {
+    for seg in &p.segments {
         let kind = match seg {
             InlineSegment::Text { text, .. } | InlineSegment::Inserted { text, .. } => {
                 byte_offset += text.len();
@@ -1551,7 +1622,14 @@ fn inline_anchors(segments: &[InlineSegment]) -> Vec<InlineAnchor> {
                 byte_offset += 1;
                 continue;
             }
-            InlineSegment::Deleted { .. } | InlineSegment::PageField { .. } => continue,
+            InlineSegment::Deleted { .. } => continue,
+            InlineSegment::PageField { .. } => match fields.next() {
+                Some(Some((index, text))) => InlineAnchorKind::PageField {
+                    index: *index,
+                    text: text.clone(),
+                },
+                _ => continue,
+            },
             InlineSegment::PageBreak => InlineAnchorKind::PageBreak,
             InlineSegment::NoteRef {
                 note_kind,
@@ -1668,7 +1746,7 @@ fn mark_style(mark: &bitefoundry_docx::ParagraphMarkStyle) -> StyledRunInput {
 
 /// One editable paragraph: `runs` is the data that gets saved, `editor` is its laid-out cache.
 pub struct ParaBlock {
-    pub(super) web_objects: Vec<WebObject>,
+    pub(crate) web_objects: Vec<WebObject>,
     pub id: BlockId,
     pub orig_path: Option<String>,
     pub heading_level: Option<u8>,
@@ -1693,6 +1771,9 @@ pub struct ParaBlock {
     pub flow: ParaFlow,
     /// Where the file has page breaks, note references and images in the text, as loaded.
     pub inline_anchors: Vec<InlineAnchor>,
+    /// On a copy for the pages: the results of its page fields, and where `runs` holds them.
+    pub(super) field_texts: Vec<String>,
+    pub(super) drawn: OffsetMap,
     pub runs: Vec<StyledRunInput>,
     /// Text defaults from the table style of the cell the paragraph is in. They are only drawn
     /// and never reach `runs`.
@@ -1866,6 +1947,8 @@ impl ParaBlock {
                 widow_control: true,
             },
             inline_anchors: Vec::new(),
+            field_texts: Vec::new(),
+            drawn: OffsetMap::default(),
             runs,
             cell_style: None,
             editor: Editor::new(buffer),
@@ -1936,6 +2019,7 @@ impl ParaBlock {
         let (mut edit, mut display) = (0, 0);
         let mut runs = Vec::new();
         let mut changing = false;
+        let mut fields = self.field_texts.iter();
         for seg in segments {
             let (n, m, part) = match seg {
                 InlineSegment::Inserted { text, .. } if original => (text.len(), 0, None),
@@ -1949,6 +2033,11 @@ impl ParaBlock {
                         ..Default::default()
                     }),
                 ),
+                InlineSegment::PageField { .. } if fields.len() > 0 => {
+                    let text = fields.next().cloned().unwrap_or_default();
+                    let look = self.runs.first().unwrap_or(&self.empty_style).clone();
+                    (0, text.len(), Some(StyledRunInput { text, ..look }))
+                }
                 other => {
                     let mut part = runs_from_segments(std::slice::from_ref(other));
                     if let Some(run) = part.first_mut() {
@@ -3358,7 +3447,10 @@ pub enum RestoreDelta {
 
 /// The editable document: ordered blocks plus the font system that lays them out.
 pub struct CanvasDoc {
-    web_sources: HashMap<String, Vec<WebSource>>,
+    web_sources: ObjectSources,
+    page_fields: PageFields,
+    /// The charts among the objects, for the pages.
+    pub(super) charts: ObjectSources,
     behind_images: Vec<(String, usize)>,
     pub fonts: FontSystem,
     pub blocks: Vec<CanvasBlock>,
@@ -3411,6 +3503,8 @@ impl CanvasDoc {
         let mut doc = Self {
             fonts,
             web_sources: HashMap::new(),
+            page_fields: HashMap::new(),
+            charts: HashMap::new(),
             behind_images: vec![],
             blocks: Vec::new(),
             text_w,
@@ -3454,6 +3548,7 @@ impl CanvasDoc {
             }
             Ok(())
         }
+        self.page_fields = page_fields(docx);
         self.formats.clear();
         // One pass over the main part reads the format of every body table.
         self.table_format_error = docx
@@ -3489,17 +3584,10 @@ impl CanvasDoc {
                 .or_default()
                 .push(WebSource::Equation(eq.clone()));
         }
-        for chart in docx.charts() {
-            self.web_sources
-                .entry(chart.para_path.clone())
-                .or_default()
-                .push(WebSource::Card {
-                    kind: ObjectKind::Chart,
-                    target: chart.target.clone(),
-                    lines: chart_lines(chart),
-                    width: chart.width_emu.map(|emu| (emu / 9525) as i32),
-                    behind: false,
-                });
+        self.charts = chart_sources(docx);
+        for (path, charts) in &self.charts {
+            let own = self.web_sources.entry(path.clone()).or_default();
+            own.extend(charts.iter().cloned());
         }
         self.behind_images.clear();
         for a in docx
@@ -3699,7 +3787,7 @@ impl CanvasDoc {
             block.revision_segments.clone_from(&p.segments);
         }
         block.comment_ids.clone_from(&p.comment_ids);
-        block.inline_anchors = inline_anchors(&p.segments);
+        block.inline_anchors = inline_anchors(p, &self.page_fields);
         block
     }
 
@@ -3714,7 +3802,7 @@ impl CanvasDoc {
         let mut saved = SavedProps::default();
         let para = |saved: &mut SavedProps, id: BlockId, p: &ParagraphData, pitch| {
             saved.paras.insert(id, SavedPara::new(p, pitch));
-            let anchors = inline_anchors(&p.segments);
+            let anchors = inline_anchors(p, &self.page_fields);
             if !anchors.is_empty() {
                 saved.anchors.insert(id, anchors);
             }
@@ -5394,7 +5482,96 @@ pub(super) fn behind(a: &bitefoundry_docx::FloatingAnchor) -> bool {
     matches!(a.wrap, FloatingWrap::BehindText) || (a.wrap == FloatingWrap::None && a.behind_doc)
 }
 
+/// A chart of the document: its data and, for a kind that is not drawn, the lines of its card.
+pub(super) struct ChartSource {
+    /// Empty for one that no edit addresses.
+    target: String,
+    data: bitefoundry_docx::ChartDetails,
+    lines: Vec<String>,
+}
+
+pub(super) type ObjectSources = HashMap<String, Vec<WebSource>>;
+
+/// The charts of `docx` by the paragraph that holds them.
+pub(super) fn chart_sources(docx: &DocxDocument) -> ObjectSources {
+    let mut out = ObjectSources::new();
+    for data in docx.chart_details().unwrap_or_default() {
+        let target = data.target.clone().unwrap_or_default();
+        let lines = match docx.charts().iter().find(|c| c.target == target) {
+            Some(chart) => chart_lines(chart),
+            None => {
+                let kinds: Vec<&str> = data.plots.iter().map(|p| p.kind.as_str()).collect();
+                let series = data.plots.iter().flat_map(|p| &p.series);
+                let named = |s: &bitefoundry_docx::ChartPlotSeries| bitefoundry_docx::ChartSeries {
+                    name: s.name.clone(),
+                    ..Default::default()
+                };
+                chart_lines(&bitefoundry_docx::ChartSummary {
+                    chart_type: kinds.join("+"),
+                    title: data.title.clone(),
+                    series: series.map(named).collect(),
+                    ..Default::default()
+                })
+            }
+        };
+        let source = ChartSource {
+            target,
+            lines,
+            data,
+        };
+        let path = source.data.para_path.clone();
+        let source = WebSource::Chart(std::sync::Arc::new(source));
+        out.entry(path).or_default().push(source);
+    }
+    out
+}
+
+impl ChartSource {
+    /// The chart in a column `width` px wide, at its own size or shrunk to fit it.
+    pub(super) fn place(&self, fonts: &mut FontSystem, width: i32) -> WebObject {
+        let chart = &self.data;
+        let px = |emu: i64| (emu as f64 / EMU_PER_PX as f64).min(f64::from(MAX_PAGE_PX));
+        let natural = chart.width_emu.map_or(f64::from(width), px).max(1.);
+        let scale = (f64::from(width) / natural).min(1.);
+        let w = ((natural * scale).round() as i32).max(1);
+        let own = chart
+            .height_emu
+            .map(|v| ((px(v) * scale).round() as i32).max(1));
+        let size = (w, own.unwrap_or(w * 7 / 12).max(1));
+        let mut object = WebObject {
+            rect: (0, 0, size.0, size.1),
+            kind: ObjectKind::Chart,
+            target: self.target.clone(),
+            behind: false,
+            math: None,
+            figure: chart_figure(fonts, chart, size),
+            paras: vec![],
+        };
+        if object.figure.is_none() {
+            let (mut paras, card_h) = card_paras(fonts, &self.lines, w, true);
+            let h = own.unwrap_or(card_h);
+            let (mut size, mut used) = (DEFAULT_HALF_PT, card_h);
+            while used > h && size > 1 {
+                size -= 1;
+                used = 2 * FLOAT_PAD_PX;
+                for p in &mut paras {
+                    let mut runs = std::mem::take(&mut p.runs);
+                    runs[0].font_size_half_pt = Some(size);
+                    *p = story_para(fonts, runs, p.align, w - 2 * FLOAT_PAD_PX);
+                    p.y_offset_px = used - 2 * FLOAT_PAD_PX;
+                    used += p.height_px;
+                }
+            }
+            object.rect.3 = h;
+            object.paras = paras;
+        }
+        object
+    }
+}
+
+#[derive(Clone)]
 pub(super) enum WebSource {
+    Chart(std::sync::Arc<ChartSource>),
     Equation(bitefoundry_docx::MathEquation),
     Card {
         kind: ObjectKind,
@@ -5405,22 +5582,20 @@ pub(super) enum WebSource {
     },
 }
 
-pub(super) struct WebObject {
+pub(crate) struct WebObject {
     pub rect: PxRect,
     pub kind: ObjectKind,
-    target: String,
+    pub target: String,
     behind: bool,
     pub math: Option<MathBox>,
+    /// What a chart of a 2D kind draws; any other one shows `paras` as its card.
+    pub figure: Option<ChartFigure>,
     pub paras: Vec<ResolvedStoryPara>,
 }
 
 impl ParaBlock {
     // Continuous view stacks objects below their host, like inline pictures.
-    pub(super) fn place_objects(
-        &mut self,
-        fonts: &mut FontSystem,
-        sources: &HashMap<String, Vec<WebSource>>,
-    ) {
+    pub(super) fn place_objects(&mut self, fonts: &mut FontSystem, sources: &ObjectSources) {
         self.web_objects.clear();
         let Some(items) = self.orig_path.as_ref().and_then(|p| sources.get(p)) else {
             return;
@@ -5445,8 +5620,14 @@ impl ParaBlock {
                         target: eq.target.clone(),
                         behind: false,
                         math: Some(math),
+                        figure: None,
                         paras: vec![],
                     }
+                }
+                WebSource::Chart(chart) => {
+                    let mut object = chart.place(fonts, width);
+                    object.rect.1 = top;
+                    object
                 }
                 WebSource::Card {
                     kind,
@@ -5463,6 +5644,7 @@ impl ParaBlock {
                         target: target.clone(),
                         behind: *behind,
                         math: None,
+                        figure: None,
                         paras,
                     }
                 }

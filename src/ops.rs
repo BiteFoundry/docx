@@ -15,14 +15,14 @@ use bitefoundry_docx::{
     CleanMarkdownOptions, ColumnSpec, CommentItem, CompareOutcome, DocDefaults, DocDiff, DocEdit,
     DocOutline, DocStats, DocTarget, DocumentProtection, DocxDocument, EditOptions, EditOutcome,
     FieldItem, FillOutcome, FloatingWrap, GetContent, HeaderFooterAction, HeaderFooterKind,
-    HeaderFooterSlot, InlineSegment, LineNumbering, ListKind, ListSpec, MarkdownBuildOptions,
-    MarkdownDoc, MarkdownRevisionView, MathEquation, NoteItem, NoteKind, PageBorders,
-    PageNumberStyle, PageVerticalAlign, ParagraphAlign, ParagraphBorders, ParagraphIndent,
-    ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, RowHeight, SanitizeOutcome,
-    SdtControl, SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns,
-    StoryTarget, StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput, TabStop, TableData,
-    TableFormat, TableLook, TableWidth, TextDirection, TextboxItem, TocInfo, VertAlign,
-    WatermarkAction, WatermarkSpec, WrapSide,
+    HeaderFooterSlot, InlineSegment, InsertChartSpec, LineNumbering, ListKind, ListSpec,
+    MarkdownBuildOptions, MarkdownDoc, MarkdownRevisionView, MathEquation, NoteItem, NoteKind,
+    PageBorders, PageNumberStyle, PageVerticalAlign, ParagraphAlign, ParagraphBorders,
+    ParagraphIndent, ParagraphSpacing, PropChange, ProtectionKind, RevisionItem, RowHeight,
+    SanitizeOutcome, SdtControl, SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionBreakType,
+    SectionColumns, StoryTarget, StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput,
+    TabStop, TableData, TableFormat, TableLook, TableWidth, TextDirection, TextboxItem, TocInfo,
+    VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
 use bitefoundry_runtime::{
     canonicalize_existing_ancestor,
@@ -33,11 +33,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
+    audit::{self, AuditReport},
     canvas::layout::MarkupView,
-    md_import,
+    field_refresh, md_import,
     merge_cli::{self, MergeBatchResult, MergeParams},
     pdf::{self, PdfExportOutcome},
-    render_png::{self, RenderPagesOutcome},
+    render_png::{self, Preview, PreviewOptions, RenderPagesOutcome},
     toc_update::{self, TocInsertResult, TocUpdateResult},
 };
 
@@ -1653,6 +1654,26 @@ pub fn fields_update(
     Ok(json!({"output":shown(output),"updated":count}))
 }
 
+/// Writes the numbers of the laid-out pages into the fields of `path` and saves to `output`
+/// (default: in place), once and only when they settle; see [`field_refresh::refreshed`].
+pub fn fields_refresh(
+    path: &Path,
+    output: Option<&Path>,
+    write: Write<RefreshParams>,
+) -> Result<Value> {
+    let output = output.unwrap_or(path);
+    let (doc, outcome) = field_refresh::refreshed(&open(path)?, &write.options())?;
+    write_replacing(output, &doc.to_zip_bytes()?)?;
+    let mut result = json!(outcome);
+    result["output"] = json!(shown(output));
+    Ok(result)
+}
+
+/// The quality checks of [`audit::audit`] on the document at `path`.
+pub fn audit(path: &Path) -> Result<AuditReport> {
+    audit::audit(&open(path)?)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChartParams {
@@ -1692,6 +1713,40 @@ pub fn chart_update(
         path,
         output,
         vec![write.params.edit(scope)?],
+        None,
+        write.strip_signatures,
+        write.force_unprotect,
+        false,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChartInsertParams {
+    pub target: String,
+    pub position: Option<usize>,
+    #[serde(flatten)]
+    pub spec: InsertChartSpec,
+}
+
+impl ChartInsertParams {
+    fn edit(self) -> DocEdit {
+        DocEdit::InsertChart {
+            target: self.target,
+            position: self.position,
+            spec: self.spec,
+        }
+    }
+}
+
+pub fn chart_insert(
+    path: &Path,
+    output: Option<&Path>,
+    write: Write<ChartInsertParams>,
+) -> Result<EditResult> {
+    save_edit(
+        path,
+        output,
+        vec![write.params.edit()],
         None,
         write.strip_signatures,
         write.force_unprotect,
@@ -2275,6 +2330,7 @@ fn step_edits(
         "page_setup" => return page_setup_edits(from(p)?),
         "style_upsert" => return style_edits(from(p)?),
         "columns_set" => columns_edit(from(p)?)?,
+        "chart" => from::<ChartInsertParams>(p)?.edit(),
         "comments_edit" => comment_edit(from(p)?)?,
         "doc_defaults" => doc_defaults_edit(from(p)?),
         "equation_edit" => equation_edit(from(p)?)?,
@@ -2299,7 +2355,13 @@ fn step_edits(
 }
 
 /// The steps [`step_rewrite`] takes, none of which can record what it changes.
-const REWRITES: [&str; 4] = ["fill", "fields_update", "toc_update", "toc_insert"];
+const REWRITES: [&str; 5] = [
+    "fill",
+    "fields",
+    "fields_update",
+    "toc_update",
+    "toc_insert",
+];
 
 /// The steps that rewrite the document by other means than edits, with what each reports.
 fn step_rewrite(
@@ -2317,6 +2379,10 @@ fn step_rewrite(
         "fields_update" => {
             let (next, updated) = doc.update_fields_in_memory(opts)?;
             (next, json!({ "updated": updated }))
+        }
+        "fields" => {
+            let (doc, outcome) = field_refresh::refreshed(doc, opts)?;
+            (doc, json!(outcome))
         }
         "toc_update" => {
             let (bytes, entries, iterations) = toc_update::converge_toc_bytes(doc, opts)?;
@@ -2592,6 +2658,34 @@ pub fn render_pages(
         page.path = shown(Path::new(&page.path));
     }
     Ok(outcome)
+}
+
+/// The pages of the document at `path` as images in memory; see [`render_png::preview`].
+pub fn preview(path: &Path, options: &PreviewOptions, draw: bool) -> Result<Preview> {
+    render_png::preview(&open(path)?, options, draw)
+}
+
+#[derive(Debug, Serialize)]
+pub struct GridExport {
+    pub output: String,
+    pub bytes_written: usize,
+    #[serde(flatten)]
+    pub preview: Preview,
+}
+
+/// Writes the pages that `options` name side by side to the PNG file `output`.
+pub fn export_grid(path: &Path, output: &Path, options: &PreviewOptions) -> Result<GridExport> {
+    if same_file(path, output) {
+        bail!("output {} is the document itself", shown(output));
+    }
+    let preview = preview(path, options, true)?;
+    let png = preview.images.first().context("no pages to draw")?;
+    write_replacing(output, png)?;
+    Ok(GridExport {
+        output: shown(output),
+        bytes_written: png.len(),
+        preview,
+    })
 }
 
 #[derive(Debug, Serialize)]

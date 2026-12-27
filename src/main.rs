@@ -10,7 +10,9 @@ use docx_cli::cli::{self, Cli};
 
 fn main() -> ExitCode {
     // Usage errors exit 1 like every other failure; help and version exit 0.
-    let cli = match Cli::try_parse() {
+    let args = cli::startup_args(std::env::args_os());
+    let multi_thread = needs_multi_thread_runtime(&args, &["--font-dir"], &["serve"]);
+    let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(err) => {
             let _ = err.print();
@@ -22,7 +24,6 @@ fn main() -> ExitCode {
         }
     };
     let json = cli.wants_json();
-    let multi_thread = needs_multi_thread_runtime(std::env::args_os(), &[], &["serve"]);
     match run_with_adaptive_runtime(multi_thread, move || cli::run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

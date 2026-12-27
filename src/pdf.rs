@@ -30,12 +30,12 @@ use krilla::text::{Font as KrillaFont, GlyphId, KrillaGlyph, Tag};
 use krilla::{Data, Document};
 use serde::Serialize;
 
+use crate::canvas::chart_render::ChartFigure;
 use crate::canvas::image::{validate_dimensions, validate_image_header, ImageItem};
 use crate::canvas::layout::{
-    decorations, glyph_highlight, glyph_shading, line_bytes, line_offset, run_leaders,
-    shared_font_system, visual_runs, watermark_buffer, BoxPaint, CanvasBlock, CanvasDoc,
-    InlineAnchor, InlineAnchorKind, InstalledFonts, MarkupView, OffsetMap, ParaBlock,
-    VisualLineMetric, DELETED_COLOR, INK,
+    decorations, glyph_highlight, glyph_shading, line_bytes, line_offset, run_leaders, visual_runs,
+    watermark_buffer, BoxPaint, CanvasBlock, CanvasDoc, InlineAnchor, InlineAnchorKind,
+    InstalledFonts, MarkupView, OffsetMap, ParaBlock, VisualLineMetric, DELETED_COLOR, INK,
 };
 use crate::canvas::math_layout::paint_math_box_pdf;
 use crate::canvas::paginate::{
@@ -44,6 +44,7 @@ use crate::canvas::paginate::{
 };
 use crate::canvas::render::{legible, PaperPalette};
 use crate::canvas::table::TableBlock;
+use crate::fonts::{font_system, missing_glyphs, MissingGlyphs};
 
 /// CSS pixels (96 dpi) to PDF points (72 dpi).
 pub const PX_TO_PT: f32 = 0.75;
@@ -53,6 +54,9 @@ pub struct PdfExportOutcome {
     pub output: String,
     pub pages: usize,
     pub bytes_written: usize,
+    /// The text on those pages that no font has a glyph for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<MissingGlyphs>,
 }
 
 /// Caches `krilla::text::Font` instances per `(fontdb::ID, weight)` across all pages so each
@@ -768,6 +772,14 @@ impl Painter<'_> {
                             self.image(surface, image, (ix, iy, iw, ih), (x as f32, y as f32))?;
                         }
                     }
+                    for chart in &para.charts {
+                        let (ix, iy, w, h) = chart.rect;
+                        let top = para.y_offset_px + iy - t.row_ys[row];
+                        if top < clip.1 && top + h > clip.0 {
+                            let rect = (x + ix, y + iy, w, h);
+                            self.chart(surface, rect, chart.figure.as_ref(), &chart.paras)?;
+                        }
+                    }
                 }
                 // Of each row of a nested table, the part on this part of the row that holds it.
                 let band = (t.row_ys[row] + clip.0, t.row_ys[row] + clip.1);
@@ -876,6 +888,34 @@ impl Painter<'_> {
 
     /// Draws a box at `rect` px with its fill, if it has one, and outline, and its text
     /// [`FLOAT_PAD_PX`] inside.
+    /// A chart in `rect` px as vectors on white, or else its card.
+    fn chart(
+        &mut self,
+        surface: &mut Surface<'_>,
+        rect: (i32, i32, i32, i32),
+        figure: Option<&ChartFigure>,
+        card: &[ResolvedStoryPara],
+    ) -> Result<()> {
+        let Some(figure) = figure else {
+            return self.boxed_story(surface, rect, Some(CHART_FILL_RGB), LINE_RGB, card);
+        };
+        self.boxed_story(surface, rect, Some([0xFF; 3]), LINE_RGB, &[])?;
+        let at = (rect.0 as f32, rect.1 as f32);
+        for shape in &figure.shapes {
+            let Some(path) = shape.pdf_path(at, PX_TO_PT) else {
+                continue;
+            };
+            let [r, g, b] = shape.color;
+            let line = shape.stroke_px;
+            surface.set_fill(line.is_none().then(|| fill_color(r, g, b)));
+            surface.set_stroke(line.map(|w| stroke_color(r, g, b, w * PX_TO_PT)));
+            surface.draw_path(&path);
+        }
+        surface.set_stroke(None);
+        let ink = PaperPalette::LIGHT.ink_on(Some([0xFF; 4]));
+        paint_math_box_pdf(surface, self.fonts, self.cache, &figure.text, at, ink)
+    }
+
     fn boxed_story(
         &mut self,
         surface: &mut Surface<'_>,
@@ -1023,8 +1063,7 @@ impl Painter<'_> {
             paint_math_box_pdf(surface, self.fonts, self.cache, &eq.math_box, at, self.ink)?;
         }
         for chart in &sheet.charts {
-            let fill = Some(CHART_FILL_RGB);
-            self.boxed_story(surface, chart.rect_px, fill, LINE_RGB, &chart.paras)?;
+            self.chart(surface, chart.rect_px, chart.figure.as_ref(), &chart.paras)?;
         }
         for &(x, y0, y1) in &sheet.column_separators {
             let (x, y0, y1) = (
@@ -1187,7 +1226,7 @@ pub fn export_pdf_range_as(
     markup: MarkupView,
     pages: Option<&str>,
 ) -> Result<PdfExportOutcome> {
-    let (mut doc, _) = CanvasDoc::try_from_docx(shared_font_system(), docx, 600.0)?;
+    let (mut doc, _) = CanvasDoc::try_from_docx(font_system()?, docx, 600.0)?;
     let paths = (source_path, output_path);
     let cache = &mut PdfFontCache::default();
     export_draft(
@@ -1265,10 +1304,13 @@ impl PdfExporter {
         out: &Path,
         markup: MarkupView,
     ) -> Result<PdfExportOutcome> {
-        let fonts = self.fonts.take().unwrap_or_else(|| {
-            self.cache = PdfFontCache::default();
-            shared_font_system()
-        });
+        let fonts = match self.fonts.take() {
+            Some(fonts) => fonts,
+            None => {
+                self.cache = PdfFontCache::default();
+                font_system()?
+            }
+        };
         let (mut canvas, _) = CanvasDoc::try_from_docx(fonts, docx, 602.0)?;
         let (fonts, blocks) = (&mut canvas.fonts, &canvas.blocks);
         let result = export_draft(
@@ -1353,6 +1395,7 @@ fn export_draft(
         output: output_path.display().to_string(),
         pages: layout.pages.len(),
         bytes_written: bytes.len(),
+        warnings: missing_glyphs(painter.fonts, &layout, blocks, &layout.pages),
     })
 }
 

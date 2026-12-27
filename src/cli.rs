@@ -1,12 +1,13 @@
 //! Command-line interface: argument parsing and the text / `--json` printers.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use bitefoundry_docx::{
-    CellVAlign, DiffKind, EditOutcome, FieldKind, FillOutcome, HeaderFooterKind, HeaderFooterSlot,
-    MarkdownRevisionView, NoteKind, PageNumberStyle, ParagraphAlign, RevisionKind, SdtKind,
-    SdtOption, TabAlign, TabLeader, TabStop, VertAlign,
+    CellVAlign, ChartKind, DiffKind, EditOutcome, FieldKind, FillOutcome, HeaderFooterKind,
+    HeaderFooterSlot, InsertChartSpec, MarkdownRevisionView, NoteKind, PageNumberStyle,
+    ParagraphAlign, RevisionKind, SdtKind, SdtOption, TabAlign, TabLeader, TabStop, VertAlign,
 };
 use bitefoundry_media::ImageProtocolPreference;
 use bitefoundry_runtime::sanitize_terminal_inline;
@@ -14,7 +15,8 @@ use clap::{Args, Parser, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::{
-    mcp, merge_cli::MergeParams, ops, serve, tui::run_interactive_with_protocol as open_editor,
+    fonts::MissingGlyphs, mcp, merge_cli::MergeParams, ops, serve,
+    tui::run_interactive_with_protocol as open_editor,
 };
 
 const PROTOCOLS: &str = "auto|kitty|sixel|iterm2|halfblock";
@@ -41,8 +43,27 @@ pub struct Cli {
     /// Start the canvas in Hangul (2-beolsik) input mode
     #[arg(long)]
     pub ko: bool,
+    /// Directory of font files to draw text with besides the installed fonts (default:
+    /// BITEFOUNDRY_FONT_DIR)
+    #[arg(long, global = true, value_name = "DIR")]
+    pub font_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+/// `args` with a `--font-dir` written before the subcommand moved behind it, where the parser
+/// takes the options that commands share.
+pub fn startup_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = args.into_iter().collect();
+    let taken = match args.get(1).and_then(|arg| arg.to_str()) {
+        Some("--font-dir") if args.len() > 3 => 2,
+        Some(arg) if arg.starts_with("--font-dir=") => 1,
+        _ => return args,
+    };
+    let end = args.iter().position(|arg| arg == "--");
+    let end = end.unwrap_or(args.len());
+    args[1..end].rotate_left(taken);
+    args
 }
 
 fn parse_vert_align(raw: &str) -> Result<VertAlign> {
@@ -1477,6 +1498,8 @@ pub enum ChartsAction {
         #[arg(value_parser = parse_file)]
         file: PathBuf,
     },
+    /// Add a 2D chart in line in a paragraph, with its data in an embedded workbook
+    Insert(Box<ChartInsertArgs>),
     Update {
         #[command(flatten)]
         save: WriteArgs,
@@ -1499,6 +1522,40 @@ pub enum ChartsAction {
         #[arg(long)]
         target: String,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct ChartInsertArgs {
+    #[command(flatten)]
+    save: WriteArgs,
+    /// Paragraph of the body or of a table cell, e.g. /body/p[2]
+    #[arg(long)]
+    target: String,
+    /// Character position in the paragraph (default: its end)
+    #[arg(long)]
+    position: Option<usize>,
+    /// bar, column, line, area, pie or scatter
+    #[arg(long, value_parser = parse_choice::<ChartKind>)]
+    kind: ChartKind,
+    #[arg(long)]
+    title: Option<String>,
+    /// JSON array of {name, categories, x_values, values} objects, the numbers as strings
+    #[arg(long)]
+    series: String,
+    /// Show the legend
+    #[arg(long)]
+    legend: bool,
+    #[arg(long)]
+    x_axis_title: Option<String>,
+    #[arg(long)]
+    y_axis_title: Option<String>,
+    /// Show each point's value next to it
+    #[arg(long)]
+    data_labels: bool,
+    #[arg(long)]
+    width_emu: Option<u64>,
+    #[arg(long)]
+    height_emu: Option<u64>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1893,6 +1950,15 @@ pub enum Command {
     /// Word MERGEFIELD fields across body, tables, headers and footers; --pdf also writes each
     /// as a PDF, --pdf-only the PDFs alone
     Merge(Box<MailMergeArgs>),
+    /// Write the page numbers of the laid-out document into its fields and table of contents
+    Refresh(TocUpdateArgs),
+    /// Check a document before it goes out: placeholders, headings, styles, pictures, fields, fonts
+    Audit {
+        #[arg(value_parser = parse_file)]
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Table of contents: docx toc update <FILE> | insert <FILE> [--after <TARGET>]
     Toc {
         #[command(subcommand)]
@@ -1963,6 +2029,8 @@ impl Cli {
         match &self.command {
             Some(
                 Command::Outline { json: true, .. }
+                | Command::Audit { json: true, .. }
+                | Command::Refresh(TocUpdateArgs { json: true, .. })
                 | Command::Stats { json: true, .. }
                 | Command::Get { json: true, .. }
                 | Command::Diff(DiffArgs { json: true, .. })
@@ -2033,6 +2101,7 @@ impl Cli {
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
+    crate::fonts::set_font_dir(cli.font_dir)?;
     let author = |name: Option<String>| name.unwrap_or_else(ops::default_author);
     let Some(command) = cli.command else {
         let file = cli.file.as_deref();
@@ -2543,6 +2612,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 result.pages,
                 result.bytes_written
             );
+            print_warnings(&result.warnings);
             Ok(())
         }
         Command::Render(args) => {
@@ -2558,6 +2628,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 result.total_pages,
                 clean(&result.out_dir)
             );
+            print_warnings(&result.warnings);
             Ok(())
         }
         Command::ImportMd(args) => {
@@ -2965,6 +3036,37 @@ pub async fn run(cli: Cli) -> Result<()> {
             println!("Merged {count} documents into {dir}");
             Ok(())
         }
+        Command::Refresh(args) => {
+            let write = ops::Write {
+                params: ops::RefreshParams {},
+                strip_signatures: args.strip_signatures,
+                force_unprotect: args.force_unprotect,
+            };
+            let result = ops::fields_refresh(&args.file, args.output.as_deref(), write)?;
+            if args.json {
+                return print_json(&result);
+            }
+            let (output, passes) = (&result["output"], &result["iterations"]);
+            let output = clean(output.as_str().unwrap_or_default());
+            println!(
+                "Refreshed {output}: {} fields in {passes} passes",
+                result["updated"]
+            );
+            Ok(())
+        }
+        Command::Audit { file, json } => {
+            let report = ops::audit(&file)?;
+            if json {
+                return print_json(&report);
+            }
+            report.to_string().lines().for_each(|line| {
+                println!(
+                    "{}",
+                    line.split('\t').map(clean).collect::<Vec<_>>().join("\t")
+                );
+            });
+            Ok(())
+        }
         Command::Toc {
             action: TocAction::Update(args),
         } => {
@@ -3189,6 +3291,24 @@ fn authoring(command: AuthoringCommand) -> Result<()> {
             let file = match action {
                 None => file.context("charts needs a file or subcommand")?,
                 Some(ChartsAction::List { file }) => file,
+                Some(ChartsAction::Insert(args)) => {
+                    let params = ops::ChartInsertParams {
+                        target: args.target,
+                        position: args.position,
+                        spec: InsertChartSpec {
+                            kind: args.kind,
+                            title: args.title,
+                            series: parse_json(&args.series)?,
+                            show_legend: args.legend,
+                            x_axis_title: args.x_axis_title,
+                            y_axis_title: args.y_axis_title,
+                            show_data_labels: args.data_labels,
+                            width_emu: args.width_emu,
+                            height_emu: args.height_emu,
+                        },
+                    };
+                    return args.save.apply(params, json, ops::chart_insert);
+                }
                 Some(ChartsAction::Update {
                     save,
                     target,
@@ -3626,6 +3746,13 @@ fn print_comments(file: &Path, json: bool) -> Result<()> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// The warnings of a rendering, beside the plain-text report on stdout.
+fn print_warnings(warnings: &[MissingGlyphs]) {
+    for w in warnings {
+        eprintln!("warning: {}; {}", clean(&w.to_string()), clean(&w.hint));
+    }
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<()> {

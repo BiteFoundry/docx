@@ -1,5 +1,5 @@
 //! v0.9.0 charts: the charts of a document listed the same over CLI, MCP and HTTP with
-//! `--read-only` and `--root` enforced, and the summary card of each chart of a body
+//! `--read-only` and `--root` enforced, and the summary card of each 3D chart of a body
 //! paragraph on the pages of the print view, the PNG and the PDF. The charts are ASCII, so every
 //! glyph is there whatever fonts the host has.
 
@@ -437,6 +437,17 @@ fn sales() -> String {
     )
 }
 
+/// `xml` as a 3D chart, which shows as a card.
+fn solid(xml: String) -> String {
+    xml.replace("barChart", "bar3DChart")
+}
+
+/// "intro", a paragraph "figure" holding the 3D sales chart, and "tail".
+fn solid_report() -> Vec<u8> {
+    let body = [para("intro"), chart_para("figure", 1), para("tail")].concat();
+    document(&body, &[solid(sales())])
+}
+
 /// "intro", a paragraph "figure" holding the sales chart, and "tail", written into `dir`.
 fn report(dir: &Path, name: &str) -> PathBuf {
     let body = [para("intro"), chart_para("figure", 1), para("tail")].concat();
@@ -552,8 +563,7 @@ async fn the_chart_list_is_read_only_and_held_to_the_root() {
 
 #[test]
 fn a_chart_has_a_card_below_its_paragraph_as_wide_as_the_chart() {
-    let dir = tempfile::tempdir().unwrap();
-    let layout = pages(fs::read(report(dir.path(), "report.docx")).unwrap());
+    let layout = pages(solid_report());
     assert_eq!(cards(&layout), [[SALES_CARD.map(str::to_string).to_vec()]]);
     let page = &layout.pages[0];
     let (x, y, w, h) = page.charts[0].rect_px;
@@ -582,8 +592,8 @@ fn a_card_lists_six_series_and_eight_values_and_counts_the_rest() {
         .replace("2743200", "3048000");
     // The third part is not a chart part at all: a chart that cannot be read.
     let parts = [
-        chart_xml("Many", &cats, &many),
-        chart_xml("", &[], &[]),
+        solid(chart_xml("Many", &cats, &many)),
+        solid(chart_xml("", &[], &[])),
         String::new(),
     ];
     let bytes = document(&body, &parts);
@@ -606,7 +616,7 @@ fn a_card_that_does_not_fit_the_page_starts_on_the_next() {
     let moved = (1..80).find_map(|n| {
         let mut body: String = (0..n).map(|i| para(&format!("line {i}"))).collect();
         body += &chart_para("figure", 1);
-        let layout = pages(document(&body, &[sales()]));
+        let layout = pages(document(&body, &[solid(sales())]));
         let held = |p: &docx_cli::canvas::paginate::PageSheet| {
             let figure = |s: &docx_cli::canvas::paginate::PageSlice| {
                 matches!(s.kind, PageSliceKind::Paragraph { block_idx, .. } if block_idx == n)
@@ -630,22 +640,35 @@ fn a_card_that_does_not_fit_the_page_starts_on_the_next() {
 }
 
 #[test]
-fn a_chart_in_a_table_cell_is_listed_and_has_no_card() {
+fn a_chart_in_a_table_cell_is_listed_and_takes_room_there() {
     let cell = format!(
         "<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>",
         chart_para("in a cell", 1)
     );
-    let bytes = document(&[para("intro"), cell, para("tail")].concat(), &[sales()]);
-    let docx = DocxDocument::from_bytes(bytes.clone(), Default::default()).unwrap();
-    assert_eq!(docx.charts().len(), 1);
-    assert_eq!(cards(&pages(bytes)), [Vec::<Vec<String>>::new()]);
+    let body = [para("intro"), cell, para("tail")].concat();
+    for chart in [sales(), solid(sales())] {
+        let bytes = document(&body, &[chart]);
+        let docx = DocxDocument::from_bytes(bytes.clone(), Default::default()).unwrap();
+        assert_eq!(docx.charts().len(), 1);
+        let layout = pages(bytes);
+        assert_eq!(cards(&layout), [Vec::<Vec<String>>::new()]);
+        let page = &layout.pages[0];
+        let [hit] = &page.objects[..] else {
+            panic!("one chart on the page")
+        };
+        assert_eq!(hit.engine_target, docx.charts()[0].target);
+        let (_, y, w, h) = hit.rect_doc_px;
+        let table = &page.slices[1];
+        assert!(w == 384 && y > table.y_px && y + h <= table.y_px + table.h_px);
+    }
 }
 
 #[test]
 fn the_card_is_painted_in_the_png_and_its_text_is_in_the_pdf() {
     let dir = tempfile::tempdir().unwrap();
-    let file = report(dir.path(), "report.docx");
-    let layout = pages(fs::read(&file).unwrap());
+    let file = dir.path().join("report.docx");
+    fs::write(&file, solid_report()).unwrap();
+    let layout = pages(solid_report());
     let (x, y, w, h) = layout.pages[0].charts[0].rect_px;
 
     let out_dir = dir.path().join("png");
