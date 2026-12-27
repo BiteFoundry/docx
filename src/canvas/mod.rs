@@ -65,6 +65,7 @@ use ratatui::{buffer::Buffer, layout::Rect};
 use unicode_width::UnicodeWidthStr;
 
 use crate::index::DocIndex;
+use crate::studio_collab::{self, DiskTracker, LiveStudio, Studio};
 use bitefoundry_theme::{ThemePickerOutcome, ThemePickerState};
 use bitefoundry_tui_chrome::{
     frame, render_confirm_modal_with_layout, terminal, ConfirmModalLayout, ConfirmSpec,
@@ -138,6 +139,7 @@ pub struct CanvasViewState {
     /// `F6` round-trip does not measure the file again and lose the warning.
     pub disk_stamp: Option<FileStamp>,
     pub external_change: bool,
+    pub disk: DiskTracker,
 }
 
 impl Default for CanvasViewState {
@@ -169,6 +171,7 @@ impl Default for CanvasViewState {
             track_all_changes: false,
             disk_stamp: None,
             external_change: false,
+            disk: DiskTracker::default(),
         }
     }
 }
@@ -539,6 +542,7 @@ pub struct CanvasApp {
     disk_stamp: Option<FileStamp>,
     /// The file changed on disk since then; the status bar says so until a reload or a save.
     pub external_change: bool,
+    disk: DiskTracker,
     author: String,
     caps: TerminalGraphicsCaps,
     swash: SwashCache,
@@ -799,6 +803,9 @@ impl CanvasApp {
             }
             _ => (launch.path.as_deref().and_then(FileStamp::capture), false),
         };
+        let carried = launch.view_state.as_ref().map(|vs| &vs.disk);
+        let unsaved = launch.dirty || !launch.pending_edits.is_empty();
+        let disk = DiskTracker::carried(carried, launch.path.as_deref(), &docx, unsaved);
         let mut app = Self {
             desktop_enabled: false,
             print_files: Vec::new(),
@@ -814,6 +821,7 @@ impl CanvasApp {
             originally_signed,
             disk_stamp,
             external_change,
+            disk,
             path: launch.path,
             author: launch.author,
             caps: launch.caps,
@@ -1152,6 +1160,7 @@ impl CanvasApp {
             track_all_changes: self.track_all_changes,
             disk_stamp: self.disk_stamp,
             external_change: self.external_change,
+            disk: self.disk.clone(),
         }
     }
 
@@ -2920,10 +2929,11 @@ impl CanvasApp {
         self.point_at(x, y.clamp(0, (self.doc.height - 1).max(0)), true);
     }
 
-    /// Scrolls the paragraph at `to` to the top of the view and puts the caret at its start.
-    fn jump_to_focus(&mut self, to: Focus) {
+    /// Scrolls the paragraph at `to` to the top of the view and puts the caret at its start;
+    /// `false` when there is no such paragraph.
+    fn jump_to_focus(&mut self, to: Focus) -> bool {
         let Some(top) = self.doc.para_at(to).map(|p| p.y_top) else {
-            return;
+            return false;
         };
         self.set_focus(to);
         if let Some(p) = self.para_mut() {
@@ -2932,14 +2942,15 @@ impl CanvasApp {
         }
         if self.zoom_mode == ZoomMode::FitPage {
             self.sync_style();
-            return self.set_zoom_mode(ZoomMode::FitPage);
+            self.set_zoom_mode(ZoomMode::FitPage);
+        } else if self.view_mode == ViewMode::Paginated {
+            self.after_move();
+        } else {
+            self.vt.scroll_y_px = (f64::from(top) * self.projection().scale).round() as i32;
+            self.clamp_scroll();
+            self.sync_style();
         }
-        if self.view_mode == ViewMode::Paginated {
-            return self.after_move();
-        }
-        self.vt.scroll_y_px = (f64::from(top) * self.projection().scale).round() as i32;
-        self.clamp_scroll();
-        self.sync_style();
+        self.focus() == to
     }
 
     // ---- print view ---------------------------------------------------------------------------
@@ -4422,7 +4433,18 @@ impl CanvasApp {
                 self.open_file(path)
             }
             (Some(Prompt::OpenConfirm(_)), _) => {}
-            (Some(Prompt::ReloadConfirm), KeyCode::Char('y' | 'Y')) => self.reload(),
+            (Some(Prompt::ReloadConfirm), KeyCode::Char('y' | 'Y')) => {
+                self.reload();
+            }
+            (Some(Prompt::ReloadConfirm), KeyCode::Char('r' | 'R')) if self.external_change => {
+                self.reload();
+            }
+            (Some(Prompt::ReloadConfirm), KeyCode::Char('k' | 'K')) if self.external_change => {
+                self.disk.keep_my_edits();
+                self.external_change = false;
+                self.relayout((self.vt.term_w, self.vt.term_h));
+                self.status = studio_collab::KEPT.into();
+            }
             (Some(Prompt::OverwriteExternal), KeyCode::Char('o' | 'O')) => {
                 if let Some(path) = self.path.clone() {
                     self.save(path);
@@ -5063,10 +5085,10 @@ impl CanvasApp {
             } else {
                 crate::ops::write_replacing(&dst, &bytes)?;
             }
-            Ok((saved, outcome, patch_empty))
+            Ok((saved, bytes, outcome, patch_empty))
         })();
         match saved {
-            Ok((saved, outcome, patch_empty)) => {
+            Ok((saved, bytes, outcome, patch_empty)) => {
                 let stripped = outcome.signature_stripped
                     || (self.originally_signed && !self.docx.outline().digitally_signed);
                 let scalar = self.at_char(self.focus(), self.caret());
@@ -5100,6 +5122,7 @@ impl CanvasApp {
                 }
                 self.path = Some(dst);
                 self.disk_stamp = self.path.as_deref().and_then(FileStamp::capture);
+                self.disk = DiskTracker::new(self.path.as_deref(), &bytes);
                 self.external_change = false;
                 self.clamp_focus();
                 self.place_scalar(scalar);
@@ -5122,21 +5145,26 @@ impl CanvasApp {
     /// once for each change, which also raises [`Self::external_change`]. A file that cannot be
     /// read right now, as in the middle of another program's save, counts as unchanged.
     pub fn disk_changed(&mut self) -> bool {
-        let now = self.path.as_deref().and_then(FileStamp::capture);
-        if now.is_none() || now == self.disk_stamp {
-            return false;
+        let news = self.look_at_disk(false);
+        if news {
+            self.relayout((self.vt.term_w, self.vt.term_h));
         }
-        self.disk_stamp = now;
-        self.external_change = true;
-        self.relayout((self.vt.term_w, self.vt.term_h));
-        true
+        news
+    }
+
+    fn look_at_disk(&mut self, forced: bool) -> bool {
+        let path = self.path.as_deref();
+        let Some(changed) = self.disk.check(path, &mut self.disk_stamp, forced) else {
+            return false;
+        };
+        std::mem::replace(&mut self.external_change, changed) || changed
     }
 
     /// `Ctrl+S`: saves to the file of the document, after asking when another program changed
     /// that file, since the save would write over that change.
     fn save_in_place(&mut self, path: PathBuf) {
         self.disk_changed();
-        if self.external_change {
+        if self.external_change || self.disk.save_conflicts() {
             self.end_composition();
             self.prompt = Some(Prompt::OverwriteExternal);
         } else {
@@ -5165,33 +5193,39 @@ impl CanvasApp {
     }
 
     /// Starts over from the file on disk with the view, the caret and the clipboard kept. A
-    /// file that does not open leaves the document as it is.
-    fn reload(&mut self) {
+    /// file that does not open leaves the document as it is and returns `false`.
+    fn reload(&mut self) -> bool {
         let Some(path) = self.path.clone() else {
             self.status = "Nothing to reload: the document has no file yet".to_string();
-            return;
+            return false;
         };
         let docx = match DocxDocument::open(&path) {
             Ok(docx) => docx,
             Err(err) => {
                 self.status = format!("Reload failed: {err}");
-                return;
+                return false;
             }
         };
+        // Without the notice the view has the size it will have again.
+        self.external_change = false;
+        self.relayout((self.vt.term_w, self.vt.term_h));
+        let reading = self.reading;
         let scalar = self.at_char(self.focus(), self.caret());
         let view = CanvasViewState {
             disk_stamp: None,
             external_change: false,
+            disk: DiskTracker::default(),
             cursor_path: None,
             caret: 0,
             selection_anchor: None,
-            fit_page_anchor: 0,
             originally_signed: docx.outline().digitally_signed,
             ..self.view_state()
         };
         self.replace_document(docx, path, view, "Reloaded from disk".into());
+        self.reading = reading;
         self.place_scalar(scalar);
         self.sync_style();
+        true
     }
 
     fn replace_document(
@@ -5215,6 +5249,8 @@ impl CanvasApp {
         app.show_mini_bar = self.show_mini_bar;
         app.ruler_unit = self.ruler_unit;
         app.index = self.index.take();
+        app.resize_probe_due = self.resize_probe_due;
+        app.set_tmux_passthrough(self.pixels.tmux_passthrough());
         std::mem::swap(&mut app.clipboard, &mut self.clipboard);
         // The tracker knows which Kitty images are up; the first frame clears and resends them.
         std::mem::swap(&mut app.tracker, &mut self.tracker);
@@ -8762,7 +8798,7 @@ impl CanvasApp {
                 format!(" Control value: {value}_   (Enter set · Esc cancel)")
             }
             Some(Prompt::ReloadConfirm) => {
-                " Unsaved edits — press y to reload from disk, any other key to keep".into()
+                studio_collab::reload_question(self.external_change).into()
             }
             Some(Prompt::OverwriteExternal) => {
                 " File changed on disk — o overwrite, F10 reload, Esc cancel".into()
@@ -8773,6 +8809,10 @@ impl CanvasApp {
                     crate::ops::shown(path)
                 )
             }
+            None if self.external_change && self.dirty() => format!(
+                "File changed on disk — F10, then [R] Reload or [K] Keep my edits │ {}",
+                self.status
+            ),
             None if self.external_change => {
                 format!("File changed on disk — F10 reload │ {}", self.status)
             }
@@ -10308,6 +10348,54 @@ pub fn thread_order(all: &[CommentItem]) -> Vec<&CommentItem> {
     threads
 }
 
+impl Studio for CanvasApp {
+    fn file(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+    fn unsaved(&self) -> bool {
+        self.dirty()
+    }
+    fn busy(&self) -> Option<&'static str> {
+        if self.editing_story.is_some() {
+            Some("editing_story")
+        } else if self.dirty() {
+            Some("dirty")
+        } else {
+            self.has_active_interaction()
+                .then_some("active_interaction")
+        }
+    }
+    fn selection(&self) -> serde_json::Value {
+        self.selection_ranges()
+    }
+    fn check_file(&mut self) -> bool {
+        self.look_at_disk(true)
+    }
+    fn changed_on_disk(&self) -> bool {
+        self.external_change
+    }
+    fn reload_file(&mut self) -> bool {
+        self.reload()
+    }
+    fn go_to(&mut self, target: &str) -> Result<String, &'static str> {
+        let path = studio_collab::resolve_target(&self.docx, target)?;
+        let to = self.focus_of_orig_path_or_outer_cell(&path);
+        let to = to.ok_or("not_found")?;
+        let mut moved = false;
+        self.mini_bar.dismiss();
+        self.input(|app| moved = app.jump_to_focus(to));
+        self.ensure_paginated();
+        moved.then(|| self.live_path(to)).ok_or("not_found")
+    }
+    fn say(&mut self, status: String) {
+        self.status = status;
+    }
+    fn refresh(&mut self) {
+        self.relayout((self.vt.term_w, self.vt.term_h));
+        (self.chrome_dirty, self.overlay_dirty) = (true, true);
+    }
+}
+
 /// Runs the interactive WYSIWYG pixel canvas editor until quit or `F6` mode switch.
 pub fn run_canvas(doc: DocxDocument, launch: CanvasLaunch) -> Result<CanvasExit> {
     run_canvas_with_index(doc, launch, None)
@@ -10322,7 +10410,14 @@ pub fn run_canvas_with_index(
         focus_change: true,
         ..Default::default()
     })?;
-    run_canvas_with_guard(doc, launch, index, &guard, false)
+    run_canvas_with_guard(
+        doc,
+        launch,
+        index,
+        &guard,
+        false,
+        &mut LiveStudio::new(false),
+    )
 }
 
 pub fn run_canvas_with_guard(
@@ -10331,6 +10426,7 @@ pub fn run_canvas_with_guard(
     index: Option<DocIndex>,
     guard: &TerminalGuard,
     tmux_passthrough: bool,
+    live: &mut LiveStudio,
 ) -> Result<CanvasExit> {
     crate::fonts::font_system()?;
     let mut app = CanvasApp::new(doc, launch, crossterm::terminal::size()?);
@@ -10343,6 +10439,7 @@ pub fn run_canvas_with_guard(
     // Without bracketed paste, a paste arrives as keys: those typed into a field are gathered.
     let unframed = !guard.bracketed_paste_enabled();
     let mut burst = terminal::PasteBurstDetector::new();
+    live.enter();
     while app.exit.is_none() {
         if app.needs_frame() {
             let sync = SyncGuard::begin()?;
@@ -10350,9 +10447,13 @@ pub fn run_canvas_with_guard(
             out.flush()?;
             sync.finish()?;
         }
-        // An idle second looks at the file on disk and paints only when it has just changed.
+        // An idle loop follows the file on disk and paints only when something has changed.
         let changed = loop {
             if app.poll_file_scan() {
+                break true;
+            }
+            let quiet = pending.is_none() && burst.is_empty();
+            if quiet && !event::poll(Duration::ZERO)? && live.tick(&mut app) {
                 break true;
             }
             if app
@@ -10379,10 +10480,8 @@ pub fn run_canvas_with_guard(
                 16
             } else if app.pointer_event.is_some() {
                 33
-            } else if app.file_scan_active() {
-                100
             } else {
-                1000
+                studio_collab::IDLE_POLL_MS
             });
             if let Some(due) = app.resize_probe_due {
                 timeout = timeout.min(due.saturating_duration_since(Instant::now()));
@@ -10395,7 +10494,7 @@ pub fn run_canvas_with_guard(
                 app.dispatch_unframed(&mut burst, None);
                 break false;
             }
-            if app.edge_tick() || app.disk_changed() {
+            if app.edge_tick() {
                 break true;
             }
         };
@@ -10405,6 +10504,7 @@ pub fn run_canvas_with_guard(
         }
         let ready = || event::poll(Duration::ZERO)?.then(event::read).transpose();
         for ev in read_events(app.is_drag_active(), &mut pending, ready)? {
+            live.observe(&ev);
             if unframed {
                 app.dispatch_unframed(&mut burst, Some(ev));
             } else {
@@ -11338,6 +11438,23 @@ impl CanvasApp {
         self.direct = Some((drag, self.pointer(m)));
         self.pointer_event = Some(m);
     }
+    /// Whether the next key or the mouse release belongs to something begun here: a prompt or
+    /// picker, a focused field, control or panel, or a drag. Open side panels alone do not count.
+    pub fn has_active_interaction(&self) -> bool {
+        self.modal()
+            || (self.find_focused && self.find_bar.is_some())
+            || self.editing_story.is_some()
+            || self.control_focus().is_some()
+            || (self.bookmark_focused && self.panel == Some(Panel::Bookmarks))
+            || self.ribbon.keytips.is_some()
+            || self.format_painter.is_some()
+            || self.is_drag_active()
+            || self.dragging
+            || self.zoom_drag.is_some()
+            || self.scroll_drag.is_dragging()
+            || self.divider.is_dragging()
+    }
+
     /// A direct manipulation or text drag under way; zoom, divider and scrollbar drags keep every step.
     fn is_drag_active(&self) -> bool {
         self.direct.is_some()

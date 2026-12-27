@@ -14,5 +14,6 @@ pub mod ops;
 pub mod pdf;
 pub mod render_png;
 pub mod serve;
+pub mod studio_collab;
 pub mod toc_update;
 pub mod tui;

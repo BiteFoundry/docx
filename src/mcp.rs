@@ -13,6 +13,7 @@ use bitefoundry_mcp::{
     ToolCallResponse, DEFAULT_MAX_OUTPUT_CHARS,
 };
 use bitefoundry_media::contact_sheet::GridCols;
+use bitefoundry_serve::studio_bridge::{fetch_selection, post_goto, trim_text_preview};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -21,6 +22,7 @@ use crate::index::DocIndex;
 use crate::mcp_catalog::{catalog, fields, STORY_OPS};
 use crate::ops::{self, EditStep, PathScope, SanitizeParams};
 use crate::render_png::{Preview, PreviewOptions};
+use crate::studio_collab::APP;
 
 pub const SERVER_NAME: &str = "docx";
 
@@ -81,7 +83,7 @@ fn tool_defs(catalog: &OpCatalog) -> Vec<McpToolDef> {
         )),
         repeatable(McpToolDef::read_only(
             "docx_inspect",
-            "Read anything about a document without writing: outline, properties, lists of revisions, comments, styles and objects, diff of two documents, search of the local index, page images (preview), quality checks (audit), inline Markdown or RTF. E.g. {\"op\":\"outline\",\"path\":\"a.docx\"}",
+            "Read anything about a document without writing: outline, properties, lists of revisions, comments, styles and objects, diff of two documents, search of the local index, page images (preview), quality checks (audit), inline Markdown or RTF, the selection in an open Studio. E.g. {\"op\":\"outline\",\"path\":\"a.docx\"}",
             fields("op! action path dir params", json!({
                 "op": { "type": "string", "enum": op_names(catalog, |mode| mode == OpMode::ReadOnly) },
                 "action": string,
@@ -106,7 +108,7 @@ fn tool_defs(catalog: &OpCatalog) -> Vec<McpToolDef> {
         .with_annotations(creates),
         McpToolDef::destructive(
             "docx_edit",
-            "Apply ops in order and save once, in place or to output_path; if one fails nothing is written and op_index names it. Paths refer to the document after the ops before. compare, sanitize, merge and index go alone. E.g. {\"path\":\"a.docx\",\"ops\":[{\"op\":\"set_paragraph\",\"params\":{\"target\":\"/body/p[2]\",\"text\":\"Hi\"}},{\"op\":\"table\",\"action\":\"add_row\",\"params\":{\"target\":\"/body/tbl[1]\"}}]}",
+            "Apply ops in order and save once, in place or to output_path; if one fails nothing is written and op_index names it. Paths refer to the document after the ops before. compare, sanitize, merge, index and goto go alone. E.g. {\"path\":\"a.docx\",\"ops\":[{\"op\":\"set_paragraph\",\"params\":{\"target\":\"/body/p[2]\",\"text\":\"Hi\"}},{\"op\":\"table\",\"action\":\"add_row\",\"params\":{\"target\":\"/body/tbl[1]\"}}]}",
             fields(
                 "path dir output_path ops! track_changes author strip_signatures force_unprotect allow_macro_loss confirm",
                 json!({
@@ -424,6 +426,11 @@ impl DocxMcp {
                     outline
                 }
                 "stats" => json!(ops::stats(&path)?),
+                "selection" => {
+                    let mut selection = json!(fetch_selection(APP, &path)?);
+                    trim_text_preview(&mut selection, self.max_output_chars);
+                    selection
+                }
                 "search" => {
                     let limit = p["limit"].as_u64().map_or(Ok(20), usize::try_from)?;
                     let dir = args.as_map().get("dir").and_then(Value::as_str);
@@ -680,6 +687,7 @@ impl DocxMcp {
                 let params = serde_json::from_value(params)?;
                 json!(ops::sanitize(&path, &output, params)?)
             }
+            "goto" => post_goto(APP, &path, p)?,
             "merge" => {
                 let out_dir = self.scope.resolve_write_dir(named("out_dir"))?;
                 let data = p["data_path"].as_str().map(resolve).transpose()?;
