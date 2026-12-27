@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
-    BodyBlock, CellFootprint, ChartSummary, DocxDocument, FloatingAnchor, FloatingWrap,
+    BodyBlock, CellFootprint, ChartSummary, DocxDocument, FieldKind, FloatingAnchor, FloatingWrap,
     HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, InlineSegment, LineNumberRestart,
     NoteKind, PageBorderDisplay, PageBorderOffset, PageBorderZOrder, PageFieldKind,
     PageVerticalAlign, ParagraphAlign, ParagraphData, SectionBreakType, SectionSetup,
@@ -177,8 +177,8 @@ pub struct PaginatedPara {
     /// Line metrics in visual order.
     pub lines: Vec<ParaLineMetric>,
     /// The lines with nothing on them but a page break, which no slice has: the byte each starts
-    /// at, its page and its place there.
-    pub(crate) bare_breaks: Vec<(usize, (usize, i32, i32))>,
+    /// at, its page and its place there, and whether the page behind the break was yet to come.
+    pub(crate) bare_breaks: Vec<(usize, (usize, i32, i32), bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3340,6 +3340,31 @@ impl Flow<'_> {
         )
     }
 
+    /// Whether a `PAGEREF` asks for the page behind the trailing break of the last paragraph:
+    /// its bookmark starts there.
+    fn pending_page_is_referenced(&self) -> bool {
+        let mut laid_out = self.blocks.iter().enumerate().rev();
+        let last = laid_out.find_map(|(idx, block)| match block {
+            CanvasBlock::Paragraph(p) => Some((p, self.out.paras.get(&idx)?)),
+            CanvasBlock::Table(_) => None,
+        });
+        let Some((src, para)) = last.filter(|(p, _)| p.orig_path.is_some()) else {
+            return false;
+        };
+        let docx = self.docx;
+        let mut behind = docx.bookmarks().iter().filter(|b| {
+            b.story == docx.main_part()
+                && b.start_path == src.orig_path
+                && b.page_breaks_before >= para.offsets.breaks.len()
+        });
+        behind.any(|b| {
+            let mut fields = docx.fields().iter();
+            fields.any(
+                |f| matches!(&f.kind, FieldKind::PageRef { bookmark, .. } if *bookmark == b.name),
+            )
+        })
+    }
+
     fn new_page(&mut self) {
         self.pending_break = false;
         self.seal();
@@ -3759,7 +3784,7 @@ impl Flow<'_> {
                     left + para.left_indent_px,
                     q(self.y),
                 );
-                bare_breaks.push((line.byte_start, place));
+                bare_breaks.push((line.byte_start, place, self.pending_break));
                 i += 1;
                 open = (i, self.y);
                 continue;
@@ -4305,7 +4330,13 @@ impl PageLayout {
         }
         for (idx, para) in &self.paras {
             if let CanvasBlock::Paragraph(p) = &blocks[*idx] {
-                for &(at, place) in para.bare_breaks.iter().filter(|_| wanted(p)) {
+                for &(at, place, pending) in para.bare_breaks.iter().filter(|_| wanted(p)) {
+                    // What is behind a trailing break is at the top of the page after it.
+                    let next = self.pages.get(place.0 + 1).filter(|_| pending);
+                    let place = next.map_or(place, |page| {
+                        let (x, y, ..) = page.content_rect_px;
+                        (page.page_index, x + para.left_indent_px, y)
+                    });
                     add(p, &para.buffer, &para.offsets.breaks, at, place);
                 }
             }
@@ -4441,6 +4472,10 @@ fn flow_pages(
         }
     }
     flow.end_section();
+    // A trailing break at the end of the document opens no page unless a reference needs it.
+    if flow.pending_break && flow.pending_page_is_referenced() {
+        flow.new_page();
+    }
     flow.finish()
 }
 

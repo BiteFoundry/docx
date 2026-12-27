@@ -870,6 +870,56 @@ fn a_page_reference_gives_the_page_its_bookmark_starts_on() {
     }
 }
 
+#[test]
+fn an_empty_bookmark_beside_a_trailing_page_break_keeps_its_side() {
+    let (one, point) = (run("same"), mark(""));
+    let section = format!(
+        "<w:p><w:pPr><w:sectPr>{A4}</w:sectPr></w:pPr></w:p>{}",
+        para("x")
+    );
+    let continuous = r#"<w:type w:val="continuous"/>"#;
+    for (held, page) in [
+        (format!("{one}{TURN}{point}"), 2),
+        (format!("{TURN}{point}"), 2),
+        (format!("{one}{TURN}{TURN}{point}"), 3),
+        (format!("{TURN}{TURN}{point}"), 3),
+        (format!("{one}{point}{TURN}"), 1),
+        (format!("{point}{TURN}"), 1),
+        (format!("{one}{TURN}{point}{TURN}"), 2),
+    ] {
+        for (behind, kind) in [
+            (para("next"), ""),
+            (section.clone(), ""),
+            (section.clone(), continuous),
+            (String::new(), ""),
+        ] {
+            let bytes = |cached: &str| {
+                let reference = field("PAGEREF goal", cached);
+                let body = format!("<w:p>{reference}</w:p><w:p>{held}</w:p>{behind}");
+                let body = format!("{body}<w:sectPr>{kind}{A4}</w:sectPr>");
+                package(&body, "", "<w:p/>")
+            };
+            let page = page.to_string();
+            assert_eq!(field_findings(bytes(&page)), [], "{held}{behind}{kind}");
+            assert_eq!(refreshed_fields(bytes("9")), [page], "{held}{behind}{kind}");
+        }
+    }
+
+    // The target is the top of the page, where the text of the next paragraph is.
+    let layout = pages(plain(&format!(
+        "<w:p>{one}{TURN}{point}</w:p>{}",
+        para("next")
+    )));
+    let next = &layout.pages[1].slices[0];
+    let top = (1, next.x_px as f32 * 0.75, next.y_px as f32 * 0.75);
+    assert_eq!(layout.bookmark_targets["goal"], top);
+    // At the end of the document only a reference opens the page.
+    let last = format!("<w:p>{one}{TURN}{point}</w:p>");
+    assert_eq!(pages(plain(&last)).pages.len(), 1);
+    let referred = format!("<w:p>{}</w:p>{last}", field("PAGEREF goal", "2"));
+    assert_eq!(pages(plain(&referred)).pages.len(), 2);
+}
+
 const HEADED: &str = r#"<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#;
 
 fn contents(entries: &str, behind: &str) -> String {
