@@ -813,6 +813,7 @@ dependencies = [
  "bitefoundry-docx",
  "bitefoundry-mcp",
  "bitefoundry-media",
+ "bitefoundry-opc",
  "bitefoundry-pixel-ui",
  "bitefoundry-runtime",
  "bitefoundry-serve",
