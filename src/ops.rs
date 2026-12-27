@@ -1,7 +1,7 @@
 //! The single read/write path shared by the CLI, TUI, MCP and HTTP interfaces.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt, fs,
     io::{ErrorKind, Read, Write as _},
     path::{Component, Path, PathBuf},
@@ -20,12 +20,13 @@ use bitefoundry_docx::{
     LineNumbering, ListKind, ListSpec, MarkdownBuildOptions, MarkdownDoc, MarkdownRevisionView,
     MathEquation, NoteItem, NoteKind, PageBorders, PageNumberStyle, PageVerticalAlign,
     ParagraphAlign, ParagraphBorders, ParagraphIndent, ParagraphSpacing, PropChange,
-    ProtectionKind, RawSet, RawXml, RevisionItem, RowHeight, SanitizeOutcome, SdtControl,
-    SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns, StoryTarget,
-    StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput, TabStop, TableData, TableFormat,
-    TableLook, TableWidth, TextDirection, TextboxItem, TocInfo, ValidationReport, VertAlign,
-    WatermarkAction, WatermarkSpec, WrapSide,
+    ProtectionKind, RawAction, RawSet, RawXml, RevisionItem, RowHeight, SanitizeOutcome,
+    SdtControl, SdtInsertKind, SdtLock, SdtOption, SdtValue, SectionBreakType, SectionColumns,
+    StoryTarget, StyleParaProps, StyleRunPatch, StyleSummary, StyledRunInput, TabStop, TableData,
+    TableFormat, TableLook, TableWidth, TextDirection, TextboxItem, TocInfo, ValidationReport,
+    VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
+use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, Relationship};
 use bitefoundry_runtime::{
     canonicalize_existing_ancestor,
     path_scope::{self, strip_trailing_separators},
@@ -471,23 +472,31 @@ pub struct RawParams {
 }
 
 /// The XML of a part or of the elements `xpath` selects, cut so that its JSON has at most
-/// `max_chars` characters; `next_offset` is where to go on.
+/// `max_chars` characters; `next_offset` is where to go on, always past `offset`.
 pub fn raw(path: &Path, params: &RawParams, max_chars: usize) -> Result<RawXml> {
+    ensure!(params.limit != Some(0), "limit must be at least 1");
     let (offset, xpath) = (params.offset, params.xpath.as_deref());
     let mut raw = open(path)?.raw_xml(&params.part_path, xpath, offset, params.limit)?;
-    // what the other fields take at most
-    let mut room = max_chars.saturating_sub(120);
-    let fitting = raw.xml.char_indices().enumerate().find(|(_, (_, c))| {
-        let escaped = matches!(c, '"' | '\\' | '\n' | '\r' | '\t');
-        let left = room.checked_sub(1 + usize::from(escaped));
-        room = left.unwrap_or(0);
-        left.is_none()
-    });
-    if let Some((chars, (at, _))) = fitting {
-        raw.xml.truncate(at);
-        raw.next_offset = Some(offset.unwrap_or(0) + chars);
+    let fits = |raw: &RawXml| json!(raw).to_string().chars().count() <= max_chars;
+    if fits(&raw) {
+        return Ok(raw);
     }
-    Ok(raw)
+    let whole = std::mem::take(&mut raw.xml);
+    let mut cut = |(chars, end): (usize, usize)| {
+        raw.xml = whole[..end].to_owned();
+        raw.next_offset = Some(offset.unwrap_or(0) + chars);
+        raw.clone()
+    };
+    // no character takes less than one of the JSON
+    let ends = whole.char_indices().map(|(at, c)| at + c.len_utf8());
+    let ends: Vec<_> = (1..).zip(ends).take(max_chars).collect();
+    match ends.partition_point(|end| fits(&cut(*end))) {
+        0 => bail!(
+            "an output limit of {max_chars} characters has no room for raw XML; \
+             raise --max-output-chars"
+        ),
+        chars => Ok(cut(ends[chars - 1])),
+    }
 }
 
 /// Structural check of the file as it is, so that one that does not open is reported on too.
@@ -2374,20 +2383,82 @@ struct EarlierPart {
     /// Index of the step.
     index: usize,
     added: AddedPart,
-    /// The relationship that leads to the part, as written.
-    rel: Option<String>,
+    /// The type of its relationship.
+    kind: String,
 }
 
-/// The relationship of `added` as `doc` has it.
-fn rel_xml(doc: &DocxDocument, added: &AddedPart) -> Option<String> {
-    let (dir, name) = match added.parent_part.rsplit_once('/') {
-        Some((dir, name)) => (format!("{dir}/"), name),
-        None => (String::new(), added.parent_part.as_str()),
+impl EarlierPart {
+    /// Whether the relationship still leads to the part, however its target is spelled.
+    fn is_live(&self, doc: &DocxDocument) -> bool {
+        let (added, rels) = (&self.added, rels_of(doc, &self.added.parent_part));
+        let mut named = rels.iter().filter(|rel| rel.id == added.rel_id);
+        let leads = |rel: &Relationship| {
+            !rel.is_external()
+                && rel.rel_type == self.kind
+                && resolve_rel_target(&added.parent_part, &rel.target)
+                    .is_ok_and(|part| part.eq_ignore_ascii_case(&added.part_path))
+        };
+        named.next().is_some_and(leads)
+            && named.next().is_none()
+            && doc.read_part_bytes(&added.part_path).is_ok()
+    }
+}
+
+fn rels_of(doc: &DocxDocument, part: &str) -> Vec<Relationship> {
+    let rels = rels_path_for(part);
+    let bytes = doc.read_part_bytes(&rels).unwrap_or_default();
+    parse_relationships(&rels, &bytes).unwrap_or_default()
+}
+
+/// The parts whose paragraphs have addresses, each with its root element: the main part and those
+/// of the headers, footers and notes.
+fn story_parts(doc: &DocxDocument) -> BTreeMap<String, &'static str> {
+    let main = doc.main_part();
+    let mut parts = BTreeMap::from([(main.to_owned(), BODY_ROOT)]);
+    for rel in rels_of(doc, main).iter().filter(|rel| !rel.is_external()) {
+        let root = match rel.rel_type.rsplit('/').next() {
+            Some("header") => "w:hdr",
+            Some("footer") => "w:ftr",
+            Some("footnotes") => "w:footnotes",
+            Some("endnotes") => "w:endnotes",
+            _ => continue,
+        };
+        parts.extend(resolve_rel_target(main, &rel.target).map(|part| (part, root)));
+    }
+    parts
+}
+
+const BODY_ROOT: &str = "w:document";
+
+/// Every `paraId` that `text`, XML or a path, gives.
+fn para_ids(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split("paraId=").skip(1).filter_map(|rest| {
+        let id = rest.trim_start_matches(['"', '\'']).get(..8)?;
+        let hex = id.bytes().all(|b| b.is_ascii_hexdigit());
+        hex.then(|| id.to_ascii_uppercase())
+    })
+}
+
+/// `doc` with `edits` of our own, which are neither tracked nor held back by its protection. The
+/// engine only makes them by lifting that, so the settings are put back after.
+fn with_marks(doc: &DocxDocument, edits: &[DocEdit], opts: &EditOptions) -> Result<DocxDocument> {
+    let opts = EditOptions {
+        force_unprotect: true,
+        track_all_changes: false,
+        ..opts.clone()
     };
-    let xpath = format!("/Relationships/Relationship[@Id='{}']", added.rel_id);
-    let rels = format!("{dir}_rels/{name}.rels");
-    let found = doc.raw_xml(&rels, Some(&xpath), None, None).ok()?;
-    (found.matches == 1).then_some(found.xml)
+    let (next, _) = doc.apply_edits_in_memory(edits, &opts)?;
+    let rels = rels_of(doc, doc.main_part());
+    let settings = rels.iter().find(|r| r.rel_type.ends_with("/settings"));
+    let Some(settings) = settings.filter(|_| doc.protection().is_some()) else {
+        return Ok(next);
+    };
+    let part = resolve_rel_target(doc.main_part(), &settings.target)?;
+    let mut restore = RawSet::new(&part, "/w:settings", RawAction::Replace);
+    let was = doc.raw_xml(&part, Some(&restore.xpath), None, None)?;
+    restore.xml_fragment = Some(was.xml);
+    let (next, _) = next.apply_edits_in_memory(&[DocEdit::RawSet(restore)], &opts)?;
+    Ok(next)
 }
 
 /// Consecutive steps the engine takes as one batch.
@@ -2401,12 +2472,54 @@ struct StepRun {
     lists: HashMap<i32, i32>,
     /// Added by the batches before and not deleted since.
     parts: Vec<EarlierPart>,
+    /// Every `paraId` the request has seen in the body, and in headers, footers and notes.
+    para_ids: [BTreeSet<String>; 2],
 }
 
 impl StepRun {
     fn push(&mut self, index: usize, edits: Vec<DocEdit>) {
         self.edits.extend(edits);
         self.ends.push((index, self.edits.len()));
+    }
+
+    /// Has the engine, which knows only the ids of its batch, not give out those of paragraphs
+    /// deleted before it: marks after the text hold them until [`Self::unmark`]. Tells whether
+    /// there are any.
+    fn mark(&mut self, doc: &mut DocxDocument, opts: &EditOptions, stories: bool) -> Result<bool> {
+        let (before, mut marks) = (self.para_ids.clone(), Vec::new());
+        for (part, root) in story_parts(doc) {
+            let story = usize::from(root != BODY_ROOT);
+            let xml = doc.read_part_bytes(&part).unwrap_or_default();
+            let here: BTreeSet<_> = para_ids(&String::from_utf8_lossy(&xml)).collect();
+            let gone = before[story].difference(&here);
+            let gone: String = gone
+                .map(|id| format!("<gone:p paraId=\"{id}\"/>"))
+                .collect();
+            self.para_ids[story].extend(here);
+            if !gone.is_empty() && (story == 0 || stories) {
+                let mut mark = RawSet::new(&part, &format!("/{root}"), RawAction::Append);
+                let ids = format!("<gone:ids xmlns:gone=\"urn:gone\">{gone}</gone:ids>");
+                mark.xml_fragment = Some(ids);
+                marks.push(DocEdit::RawSet(mark));
+            }
+        }
+        if !marks.is_empty() {
+            *doc = with_marks(doc, &marks, opts)?;
+        }
+        Ok(!marks.is_empty())
+    }
+
+    /// Takes the marks out again, also of a header the batch copied.
+    fn unmark(doc: &mut DocxDocument, opts: &EditOptions) -> Result<()> {
+        const MARK: &str = "//gone:ids";
+        let mut parts = story_parts(doc);
+        parts.retain(|part, _| {
+            let found = doc.raw_xml(part, Some(MARK), None, None);
+            found.is_ok_and(|found| found.matches > 0)
+        });
+        let cut = |part: &String| DocEdit::RawSet(RawSet::new(part, MARK, RawAction::Remove));
+        *doc = with_marks(doc, &parts.keys().map(cut).collect::<Vec<_>>(), opts)?;
+        Ok(())
     }
 
     /// Replaces the negative `num_id`s in `edits` by those of the lists they stand for.
@@ -2508,23 +2621,44 @@ impl StepRun {
         let mut edits = std::mem::take(&mut self.edits);
         let ends = std::mem::take(&mut self.ends);
         // a step that replaced the document whole may have come between
-        self.parts
-            .retain(|part| rel_xml(doc, &part.added) == part.rel);
+        self.parts.retain(|part| part.is_live(doc));
         if ends.is_empty() {
             return Ok(());
         }
+        let unnamed = |error| StepError { index: None, error };
         self.share_lists(doc, &mut edits, &ends)?;
+        let in_story = |edit: &DocEdit| {
+            matches!(
+                edit,
+                DocEdit::EditHeaderFooter { .. } | DocEdit::EditNoteStory { .. }
+            )
+        };
+        let stories = edits.iter().any(in_story);
+        let marked = self.mark(doc, opts, stories).map_err(unnamed)?;
+        // what the batch adds and deletes itself is in the document neither before nor after
+        for edit in &edits {
+            if let DocEdit::RawSet(op) = edit {
+                let [name, value, xml] = [&op.attr_name, &op.attr_value, &op.xml_fragment]
+                    .map(|text| text.as_deref().unwrap_or_default());
+                let xml = format!("{name}={value} {xml}");
+                for ids in &mut self.para_ids {
+                    ids.extend(para_ids(&xml));
+                }
+            }
+        }
         let Err(whole) = doc.apply_edits_in_memory(&edits, opts).map(|(next, done)| {
             *doc = next;
             total.applied += done.applied;
             total.tracked_revisions_added += done.tracked_revisions_added;
             total.skipped_revisions += done.skipped_revisions;
             total.created_paths.extend(done.created_paths);
+            for path in &done.created_para_id_paths {
+                self.para_ids[usize::from(!path.starts_with("/body/"))].extend(para_ids(path));
+            }
             total
                 .created_para_id_paths
                 .extend(done.created_para_id_paths);
-            self.parts
-                .retain(|part| rel_xml(doc, &part.added) == part.rel);
+            self.parts.retain(|part| part.is_live(doc));
             // of two steps that add the same part, the one before was deleted
             let mut live = done.added_parts;
             for &(index, end) in ends.iter().rev() {
@@ -2534,12 +2668,15 @@ impl StepRun {
                 let path = op.part_path.trim_start_matches('/');
                 if let Some(at) = live.iter().position(|added| added.part_path == path) {
                     let added = live.swap_remove(at);
-                    let rel = rel_xml(doc, &added);
-                    self.parts.push(EarlierPart { index, added, rel });
+                    let kind = op.rel_type.clone();
+                    self.parts.push(EarlierPart { index, added, kind });
                 }
             }
         }) else {
-            return Ok(());
+            return match marked {
+                true => Self::unmark(doc, opts).map_err(unnamed),
+                false => Ok(()),
+            };
         };
         // The engine does not name the edit it refused. Every prefix that reaches it fails too.
         let upto = |end: usize| doc.apply_edits_in_memory(&edits[..end], opts);
@@ -2712,8 +2849,12 @@ pub fn edit_steps(
         {
             run.apply(&mut doc, &opts, &mut total)?;
         }
+        let marked = rewrites(step) && run.mark(&mut doc, &opts, false).map_err(at)?;
         if let Some((next, mut result)) = step_rewrite(&doc, step, &opts).map_err(at)? {
             doc = next;
+            if marked {
+                StepRun::unmark(&mut doc, &opts).map_err(at)?;
+            }
             total.applied += 1;
             let created = result["created_path"].as_str().map(str::to_owned);
             total.created_paths.extend(created);

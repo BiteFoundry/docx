@@ -796,3 +796,201 @@ fn a_selection_on_the_canvas_can_be_formatted_as_it_was_read() {
     assert_eq!(id_at(&app)["target"], "/body/p[4]");
     assert_eq!(id_at(&app)["para_id"], id(&mine));
 }
+
+#[test]
+fn the_id_of_a_deleted_paragraph_is_not_given_out_again_in_the_request() {
+    let rewrites = [
+        op("properties_set", json!({ "title": "T" })),
+        op("fill", json!({ "vars": { "who": "Kim" } })),
+        op("fields_update", json!({})),
+        op("protection_set", json!({ "kind": "tracked_changes" })),
+        op("toc_insert", json!({ "after": "/body/p[1]" })),
+    ];
+    let insert =
+        |after: &str, text: &str| op("insert_paragraph", json!({ "after": after, "text": text }));
+    for between in rewrites {
+        for at in ["/body/p[1]", "/body/tbl[1]/tr[1]/tc[1]/p[1]"] {
+            let s = Server::new("# one\n\ntwo {{who}}\n\n| a |\n|---|\n| b |");
+            let made = s.edit(json!([insert(at, "mine")]));
+            let mine = made["created_para_id_paths"][0].as_str().unwrap();
+            let delete = op("delete_block", json!({ "target": mine }));
+            let mut ops = vec![delete, between.clone(), insert(at, "Budget")];
+            ops.push(text(mine, "wrong"));
+            let error = s.refused(json!(ops), 3);
+            assert!(error.contains(mine), "{error}");
+            ops.pop();
+
+            let done = s.edit(json!(ops));
+            let new = done["created_para_id_paths"][0].as_str().unwrap();
+            assert_ne!(new, mine, "{between}");
+            assert_eq!(s.get(new)["text"], "Budget");
+            assert!(!s.raw("/w:document").contains("gone"));
+            s.valid();
+            // the ids are kept back without a revision, and the protection stays
+            let protects = between["op"] == "protection_set";
+            assert_eq!(s.doc().protection().is_some(), protects);
+            let revisions = s.inspect("list_revisions", json!({}));
+            let revisions = revisions["revisions"].as_array().unwrap();
+            assert_eq!(revisions.is_empty(), !protects, "{revisions:?}");
+            let inserts = |r: &Value| r["kind"].as_str().unwrap().contains("insert");
+            assert!(revisions.iter().all(inserts), "{revisions:?}");
+        }
+    }
+
+    // made and deleted in one request, or written as raw XML
+    let raw = json!({
+        "part_path": "word/document.xml", "xpath": "//w:body/w:p[1]", "action": "insert_after",
+        "xml_fragment": "<w:p w14:paraId=\"00000001\"/>"
+    });
+    let title = op("properties_set", json!({ "title": "T" }));
+    let first = "/body/p[@paraId=00000001]";
+    let delete = op("delete_block", json!({ "target": first }));
+    let budget = insert("/body/p[1]", "Budget");
+    for make in [insert("/body/p[1]", "mine"), op("raw_set", raw)] {
+        let s = Server::new("one");
+        s.refused(json!([make, delete, title, budget, text(first, "x")]), 4);
+    }
+    // a tracked deletion takes the paragraph away once it is accepted
+    let s = Server::new("one\n\ntwo");
+    let accept = json!({ "op": "revisions_review", "action": "accept_all" });
+    let mut ops = vec![insert("/body/p[1]", "mine"), delete, accept, title.clone()];
+    ops.extend([budget, text(first, "x")]);
+    let tracked = json!({ "track_changes": true });
+    s.refused_with(json!(ops), tracked.clone(), 5);
+    ops.pop();
+    s.edit_with(json!(ops), tracked);
+    let revisions = s.inspect("list_revisions", json!({}));
+    assert_eq!(
+        revisions["revisions"].as_array().unwrap().len(),
+        2,
+        "{revisions}"
+    );
+
+    // a header has ids of its own
+    let s = Server::new("one");
+    let header = |edits: Value| op("header_footer", json!({ "kind": "header", "edits": edits }));
+    let made = s.edit(json!([header(json!([insert("/hdr/p[1]", "mine")]))]));
+    let mine = made["created_para_id_paths"][0].as_str().unwrap();
+    let delete = header(json!([op("delete_block", json!({ "target": mine }))]));
+    let again = header(json!([insert("/hdr/p[1]", "Budget")]));
+    let done = s.edit(json!([delete, title, again]));
+    assert_ne!(done["created_para_id_paths"][0], mine);
+    s.valid();
+}
+
+#[test]
+fn raw_always_moves_on_or_says_that_the_limit_is_too_small() {
+    let s = Server::new("say \"hi\"");
+    let whole = s.doc().raw_xml("word/document.xml", None, None, None);
+    let whole = whole.unwrap().xml;
+    let quote = whole.chars().position(|c| c == '"').unwrap();
+    let read = |cap: usize, params: Value| {
+        let args = json!({ "op": "raw", "path": "a.docx", "params": params });
+        s.call("docx_inspect", args, true, Some(cap))["result"].clone()
+    };
+    for (cap, offset, limit) in [
+        (120, 0, 1),
+        (120, 0, 500),
+        (121, quote, 1),
+        (121, quote, 500),
+    ] {
+        let part = "word/document.xml";
+        let reply = read(
+            cap,
+            json!({ "part_path": part, "offset": offset, "limit": limit }),
+        );
+        let sent = reply["content"][0]["text"].as_str().unwrap();
+        let piece: Value = serde_json::from_str(sent).unwrap();
+        let xml = piece["xml"].as_str().unwrap();
+        let next = offset + xml.chars().count();
+        assert!(
+            !xml.is_empty()
+                && whole
+                    .chars()
+                    .skip(offset)
+                    .collect::<String>()
+                    .starts_with(xml)
+        );
+        assert_eq!(piece["next_offset"], next, "{piece}");
+        // full to the last character, an escaped one taking two
+        assert!(
+            limit == 1 || (cap - 2..=cap).contains(&sent.chars().count()),
+            "{sent}"
+        );
+    }
+
+    let raw = |offset, limit, cap| {
+        let part_path = "word/document.xml".to_owned();
+        let params = ops::RawParams {
+            part_path,
+            xpath: None,
+            offset: Some(offset),
+            limit,
+        };
+        ops::raw(&s.file(), &params, cap)
+    };
+    // the least that holds one plain character has no room for an escaped one
+    let least = (1..200)
+        .find(|cap| raw(quote - 1, Some(1), *cap).is_ok())
+        .unwrap();
+    assert_eq!(
+        raw(quote - 1, Some(1), least).unwrap().next_offset,
+        Some(quote)
+    );
+    for (offset, limit, cap, why) in [
+        (quote, None, least, "raise --max-output-chars"),
+        (0, None, 0, "raise --max-output-chars"),
+        (0, Some(0), 4_000, "limit must be at least 1"),
+    ] {
+        let error = raw(offset, limit, cap).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    let reply = read(40, json!({ "part_path": "word/document.xml" }));
+    assert_eq!(reply["isError"], true, "{reply}");
+}
+
+#[test]
+fn an_added_part_is_known_by_where_its_relationship_leads() {
+    let s = Server::new("one\n\ntwo");
+    s.picture();
+    let probe = s.edit_with(
+        json!([add_png("word/media/logo.png")]),
+        json!({ "output_path": "probe.docx" }),
+    );
+    let rel = probe["structuredContent"]["added_parts"][0]["rel_id"].clone();
+    let rel = rel.as_str().unwrap();
+    let change = |action: &str, name: &str, value: &str| {
+        let mut params = json!({
+            "part_path": "word/_rels/document.xml.rels", "action": action,
+            "xpath": format!("//rel:Relationship[@Id='{rel}']")
+        });
+        if action == "set_attr" {
+            params["attr_name"] = json!(name);
+            params["attr_value"] = json!(value);
+        }
+        op("raw_set", params)
+    };
+    let title = op("properties_set", json!({ "title": "T" }));
+    let ops = |change: Value| json!([add_png("word/media/logo.png"), title, change, embed(0)]);
+    let styles = IMAGE.replace("image", "styles");
+    for broken in [
+        change("remove", "", ""),
+        change("set_attr", "Target", "styles.xml"),
+        change("set_attr", "Target", "media/none.png"),
+        change("set_attr", "TargetMode", "External"),
+        change("set_attr", "Type", &styles),
+    ] {
+        let before = s.bytes();
+        let failed = s.edit_with(ops(broken.clone()), json!({}));
+        assert_eq!(failed["isError"], true, "{broken}");
+        assert!(before == s.bytes());
+    }
+    for target in ["/word/media/logo.png", "./media/logo.png"] {
+        let s = Server::new("one\n\ntwo");
+        s.picture();
+        let done = s.edit(ops(change("set_attr", "Target", target)));
+        assert_eq!(done["added_parts"][0]["part_path"], "word/media/logo.png");
+        assert!(s.raw("//a:blip").contains(&format!("r:embed=\"{rel}\"")));
+        s.valid();
+    }
+}
