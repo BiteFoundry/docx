@@ -821,9 +821,16 @@ fn sixel_dirty_strip_is_band_aligned_and_valid() {
 #[test]
 fn sixel_frame_through_the_app_repaints_only_after_a_change() {
     let mut app = contract();
+    let geom = app.vt.band_geom();
+    assert!(
+        matches!(geom.origin_row, 6 | 7),
+        "unexpected canvas origin row: {}",
+        geom.origin_row
+    );
+    let row = geom.origin_row + 1;
     let mut first = Vec::new();
     app.emit_frame(&mut first).unwrap();
-    assert!(String::from_utf8_lossy(&first).contains("\x1b[7;6H\x1bP"));
+    assert!(String::from_utf8_lossy(&first).contains(&format!("\x1b[{row};6H\x1bP")));
     let mut idle = Vec::new();
     app.emit_frame(&mut idle).unwrap();
     assert!(!String::from_utf8_lossy(&idle).contains("\x1bP"));
@@ -832,7 +839,10 @@ fn sixel_frame_through_the_app_repaints_only_after_a_change() {
     let mut moved = Vec::new();
     app.emit_frame(&mut moved).unwrap();
     let moved = String::from_utf8_lossy(&moved);
-    assert!(moved.contains("\x1b[7;6H\x1b[105X") && moved.contains("\x1b[7;30H\x1bP"));
+    assert!(
+        moved.contains(&format!("\x1b[{row};6H\x1b[105X"))
+            && moved.contains(&format!("\x1b[{row};30H\x1bP"))
+    );
 }
 
 #[test]
@@ -845,6 +855,13 @@ fn kitty_and_iterm2_emit_a_full_png_frame() {
         let caps = caps(protocol, 20);
         let mut app = launch(doc, None, caps);
         let vt = app.vt;
+        let geom = vt.band_geom();
+        assert!(
+            matches!(geom.origin_row, 6 | 7),
+            "unexpected canvas origin row: {}",
+            geom.origin_row
+        );
+        let row = geom.origin_row + 1;
         let mut rgba = Vec::new();
         paint_canvas(
             &mut app.doc,
@@ -876,7 +893,7 @@ fn kitty_and_iterm2_emit_a_full_png_frame() {
         app.emit_frame(&mut frame).unwrap();
         let frame = String::from_utf8_lossy(&frame);
         assert!(
-            frame.contains(&format!("\x1b[7;6H{marker}")),
+            frame.contains(&format!("\x1b[{row};6H{marker}")),
             "{protocol:?}"
         );
         let mut idle = Vec::new();
