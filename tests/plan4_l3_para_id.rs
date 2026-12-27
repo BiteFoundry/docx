@@ -1039,8 +1039,15 @@ fn an_added_part_is_known_by_where_its_relationship_leads() {
         }
         op("raw_set", params)
     };
+    // with and without an op between that reads the whole document
     let title = op("properties_set", json!({ "title": "T" }));
-    let ops = |change: Value| json!([add_png("word/media/logo.png"), title, change, embed(0)]);
+    let ops = |change: &Value| {
+        let add = add_png("word/media/logo.png");
+        [
+            json!([add, change, embed(0)]),
+            json!([add, title, change, embed(0)]),
+        ]
+    };
     let styles = IMAGE.replace("image", "styles");
     for broken in [
         change("remove", "", ""),
@@ -1049,17 +1056,109 @@ fn an_added_part_is_known_by_where_its_relationship_leads() {
         change("set_attr", "TargetMode", "External"),
         change("set_attr", "Type", &styles),
     ] {
-        let before = s.bytes();
-        let failed = s.edit_with(ops(broken.clone()), json!({}));
-        assert_eq!(failed["isError"], true, "{broken}");
-        assert!(before == s.bytes());
+        for ops in ops(&broken) {
+            let last = ops.as_array().unwrap().len() - 1;
+            let error = s.refused(ops, last);
+            assert!(error.contains("attr_value_from_op 0 "), "{error}");
+        }
     }
     for target in ["/word/media/logo.png", "./media/logo.png"] {
-        let s = Server::new("one\n\ntwo");
-        s.picture();
-        let done = s.edit(ops(change("set_attr", "Target", target)));
-        assert_eq!(done["added_parts"][0]["part_path"], "word/media/logo.png");
-        assert!(s.raw("//a:blip").contains(&format!("r:embed=\"{rel}\"")));
+        for ops in ops(&change("set_attr", "Target", target)) {
+            let s = Server::new("one\n\ntwo");
+            s.picture();
+            let done = s.edit(ops);
+            assert_eq!(done["added_parts"][0]["part_path"], "word/media/logo.png");
+            assert!(s.raw("//a:blip").contains(&format!("r:embed=\"{rel}\"")));
+            s.valid();
+        }
+    }
+}
+
+#[test]
+fn tracked_character_edits_are_settled_in_the_body_and_in_every_story() {
+    let tracked = json!({ "track_changes": true, "author": "Kim" });
+    let edits = |p: &str| {
+        let bold = json!({ "target": p, "find": "days", "style": { "bold": true } });
+        json!([
+            op("replace", json!({ "find": "30", "replace": "45" })),
+            op("format_span", bold)
+        ])
+    };
+    let is_bold = |xml: &str| xml.contains("<w:b/>") || xml.contains("<w:b ");
+    let settled = |xml: &str| {
+        let marks = ["<w:ins ", "<w:del ", "<w:rPrChange "];
+        !marks.iter().any(|mark| xml.contains(mark))
+    };
+
+    for (action, text, bold) in [
+        ("accept_all", "pay in 45 days", true),
+        ("reject_all", "pay in 30 days", false),
+    ] {
+        let s = Server::new("pay in 30 days");
+        let done = s.edit_with(edits("/body/p[1]"), tracked.clone());
+        assert_ne!(done["isError"], true, "{done}");
+        s.valid();
+        let count = |s: &Server| {
+            let listed = s.inspect("list_revisions", json!({}));
+            listed["revisions"].as_array().unwrap().len()
+        };
+        assert_eq!(count(&s), 3);
+        s.edit(json!([{ "op": "revisions_review", "action": action }]));
+        assert_eq!(count(&s), 0);
+        assert_eq!(s.texts(), [text]);
+        let xml = s.raw("//w:body/w:p[1]");
+        assert!(settled(&xml) && is_bold(&xml) == bold, "{xml}");
         s.valid();
     }
+
+    let s = Server::new("body");
+    let old = "pay in 30 days";
+    let note = |kind: &str| json!({ "op": "notes_edit", "action": "add", "params": { "kind": kind, "target": "/body/p[1]", "text": old } });
+    s.edit(json!([
+        op("header_footer", json!({ "kind": "header", "text": old })),
+        op("header_footer", json!({ "kind": "footer", "text": old })),
+        note("footnote"),
+        note("endnote"),
+    ]));
+    let notes = s.doc().notes().to_vec();
+    let mut ops = vec![
+        op(
+            "header_footer",
+            json!({ "kind": "header", "edits": edits("/hdr/p[1]") }),
+        ),
+        op(
+            "header_footer",
+            json!({ "kind": "footer", "edits": edits("/ftr/p[1]") }),
+        ),
+    ];
+    for (kind, note) in ["footnote", "endnote"].iter().zip(&notes) {
+        let edits = edits(&format!("/{kind}/p[1]"));
+        let params = json!({ "kind": kind, "id": note.id, "edits": edits });
+        ops.push(json!({ "op": "notes_edit", "action": "edit", "params": params }));
+    }
+    let done = s.edit_with(json!(ops), tracked);
+    assert_ne!(done["isError"], true, "{done}");
+    s.valid();
+    let stories = |s: &Server| {
+        ["header1", "footer1", "footnotes", "endnotes"].map(|name| {
+            let xml = s
+                .doc()
+                .raw_xml(&format!("word/{name}.xml"), None, None, None);
+            xml.unwrap().xml
+        })
+    };
+    for xml in stories(&s) {
+        for mark in ["<w:ins ", "<w:del ", "<w:rPrChange "] {
+            assert!(xml.contains(mark), "{mark}: {xml}");
+        }
+    }
+    let args = json!({ "path": "a.docx", "output_path": "clean.docx", "confirm": true, "ops": [{ "op": "sanitize" }] });
+    let done = s.call("docx_edit", args, false, None);
+    assert_ne!(done["result"]["isError"], true, "{done}");
+    fs::rename(s.dir.path().join("clean.docx"), s.file()).unwrap();
+    for xml in stories(&s) {
+        assert!(settled(&xml) && is_bold(&xml), "{xml}");
+        assert!(xml.contains("45") && !xml.contains("30"), "{xml}");
+    }
+    s.valid();
 }

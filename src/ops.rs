@@ -7,7 +7,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 /// What `sanitize` removes: the engine's options, as sent by `docx sanitize`, MCP and HTTP.
 pub use bitefoundry_docx::SanitizeOptions as SanitizeParams;
@@ -2574,19 +2574,13 @@ impl StepRun {
         Ok(())
     }
 
-    /// The edit of a `raw_set` step. Its `attr_value_from_op` counts the steps of the request,
-    /// the engine's the edits of its batch; what a batch before added is written as a plain value.
+    /// The edit of a `raw_set` step, whose `attr_value_from_op` names a step of a batch before and
+    /// is written as a plain value.
     fn raw_set(&self, params: Value) -> Result<DocEdit> {
         let mut op: RawSet = serde_json::from_value(params)?;
         let Some(from) = op.attr_value_from_op else {
             return Ok(DocEdit::RawSet(op));
         };
-        let here = self.ends.iter().find(|(index, _)| *index == from);
-        let here = here.map(|(_, end)| end - 1);
-        if let Some(at) = here.filter(|at| matches!(self.edits[*at], DocEdit::AddPart(_))) {
-            op.attr_value_from_op = Some(at);
-            return Ok(DocEdit::RawSet(op));
-        }
         let earlier = self.parts.iter().find(|part| part.index == from);
         let Some(EarlierPart { added, .. }) = earlier else {
             bail!("attr_value_from_op {from} is not an earlier add_part whose part is still there");
@@ -2605,26 +2599,6 @@ impl StepRun {
         );
         (op.attr_value, op.attr_value_from_op) = (Some(added.rel_id.clone()), None);
         Ok(DocEdit::RawSet(op))
-    }
-
-    /// `error` of the edit `at`, with the step `attr_value_from_op` names and not its edit.
-    fn by_step(
-        error: anyhow::Error,
-        at: usize,
-        edits: &[DocEdit],
-        ends: &[(usize, usize)],
-    ) -> anyhow::Error {
-        let DocEdit::RawSet(RawSet {
-            attr_value_from_op: Some(from),
-            ..
-        }) = &edits[at]
-        else {
-            return error;
-        };
-        let step = ends.iter().find(|(_, end)| end - 1 == *from);
-        let step = step.map_or(*from, |(index, _)| *index);
-        let engine = format!("edit {at} (0-based): attr_value_from_op {from}");
-        anyhow!(format!("{error:#}").replace(&engine, &format!("attr_value_from_op {step}")))
     }
 
     /// Applies the steps to `doc` in memory and adds what they did to `total`.
@@ -2704,12 +2678,7 @@ impl StepRun {
         let (index, end) = ends[failed.min(ends.len() - 1)];
         Err(StepError {
             index: Some(index),
-            error: Self::by_step(
-                upto(end).err().unwrap_or(whole).into(),
-                end - 1,
-                &edits,
-                &ends,
-            ),
+            error: upto(end).err().unwrap_or(whole).into(),
         })
     }
 }
@@ -2858,12 +2827,14 @@ pub fn edit_steps(
             index: Some(index),
             error,
         };
-        // These read the document or replace it whole, so the steps before must be in it. An added
-        // part of a batch before is looked for after every step, as one could delete it and the
-        // next give its name and id to another.
+        // These read the document or replace it whole, so the steps before must be in it. So does a
+        // raw_set after an add_part. An added part of a batch before is looked for after every
+        // step, as one could delete it and the next give its name and id to another.
         let sets_protection = step.op == "protection_set";
+        let adds = |edit: &DocEdit| matches!(edit, DocEdit::AddPart(_));
         if sets_protection
             || !run.parts.is_empty()
+            || (step.op == "raw_set" && run.edits.iter().any(adds))
             || rewrites(step)
             || matches!(step.op.as_str(), "properties_set" | "resize_image")
         {
