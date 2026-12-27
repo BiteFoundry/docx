@@ -807,7 +807,11 @@ impl CanvasApp {
             _ => HashMap::new(),
         };
         let (mut doc, baseline, taken) = match &mut old {
-            Some(old) => CanvasDoc::replacing(&mut old.doc, &docx, vt.text_w),
+            // The pages below are laid out with the markup of the new view.
+            Some(old) => {
+                let markup = vs.map(|v| v.markup).unwrap_or_default();
+                CanvasDoc::replacing(&mut old.doc, &docx, vt.text_w, markup)
+            }
             None => {
                 let fonts = layout::shared_font_system();
                 let (doc, baseline) = CanvasDoc::from_docx(fonts, &docx, vt.text_w);
@@ -1006,6 +1010,7 @@ impl CanvasApp {
             app.hangul_mode = vs.hangul_mode;
             if app.doc.markup != vs.markup {
                 app.doc.set_markup(vs.markup);
+                app.paginated = None;
             }
             app.panel = vs.drawer;
             if app.panel == Some(Panel::Files) {
@@ -12044,40 +12049,121 @@ impl HeldCursor {
     fn moved(&self, was: &[BlockText], now: &[BlockText]) -> Option<(isize, isize)> {
         let at = self.focus.block();
         let from = self.doc_anchor.map_or(at, |(block, _)| block);
-        let by = moved_together(&places(was, now, |block| block.0), from, at)?;
+        let by = moved_together(&places(was, now, |block| block.table, like_block), from, at)?;
         let Focus::Cell { row, .. } = self.focus else {
             return Some((by, 0));
         };
         let (from, to) = self.cells.map_or((row, row), |c| (c.from.0, c.to.0));
-        let rows = &now[at.checked_add_signed(by)?].1;
-        let rows = places(&was[at].1, rows, |_| true);
+        let rows = &now[at.checked_add_signed(by)?].rows;
+        let rows = places(&was[at].rows, rows, |_| true, like_row);
         Some((by, moved_together(&rows, from, to)?))
     }
 }
 
-/// Whether a block is a table, and the text of each of its rows or of the paragraph.
-type BlockText = (bool, Vec<String>);
+/// The text of each cell of a table row.
+type RowText = Vec<String>;
+
+/// What tells a block from the others: its paragraph style, and the text of its rows. A
+/// paragraph is one row of one cell.
+#[derive(PartialEq, Eq, Hash)]
+struct BlockText {
+    table: bool,
+    style: Option<String>,
+    rows: Vec<RowText>,
+}
 
 fn block_texts(doc: &CanvasDoc) -> Vec<BlockText> {
     let cell = |c: &table::TableCellBlock| c.paras.iter().map(|p| p.text() + "\n").collect();
-    let row = |r: &table::TableRowBlock| r.cells.iter().map(cell).collect::<Vec<String>>();
+    let row = |r: &table::TableRowBlock| r.cells.iter().map(cell).collect::<RowText>();
     let texts = doc.blocks.iter().map(|block| match block {
-        CanvasBlock::Paragraph(p) => (false, vec![p.text()]),
-        CanvasBlock::Table(t) => (true, t.rows.iter().map(|r| row(r).join("\t")).collect()),
+        CanvasBlock::Paragraph(p) => BlockText {
+            table: false,
+            // The style of a paragraph that names none.
+            style: p.style_id.clone().filter(|style| style != "Normal"),
+            rows: vec![vec![p.text()]],
+        },
+        CanvasBlock::Table(t) => BlockText {
+            table: true,
+            style: None,
+            rows: t.rows.iter().map(row).collect(),
+        },
     });
     texts.collect()
 }
 
-/// Where each item of `old` is in `new`: the same ones at both ends, then those between that are
-/// there only once, in order, and so on between these. An item that `edits` holds for may also
-/// have changed, where as many of them are left on both sides.
-fn places<T: Eq + Hash>(old: &[T], new: &[T], edits: fn(&T) -> bool) -> Vec<Option<usize>> {
+/// How much two rows have in common: the cells that read the same, the first one, which names
+/// the row, before any other. 0 is nothing.
+fn like_row(a: &RowText, b: &RowText) -> usize {
+    let same = a.iter().zip(b).enumerate().filter(|(_, (a, b))| a == b);
+    same.map(|(col, _)| if col == 0 { 3 } else { 2 }).sum()
+}
+
+/// As [`like_row`] for blocks: paragraphs are the same or not, any two tables are alike.
+fn like_block(a: &BlockText, b: &BlockText) -> usize {
+    if a.table && b.table {
+        let rows = a.rows.iter().zip(&b.rows);
+        1 + rows.map(|(a, b)| like_row(a, b)).sum::<usize>()
+    } else {
+        usize::from(a == b)
+    }
+}
+
+/// The pairs of `a` and `b`, in order, that have the most in common, and of those the ones that
+/// moved the least.
+fn most_alike<T>(a: &[(usize, &T)], b: &[(usize, &T)], like: Like<T>) -> Vec<(usize, usize)> {
+    let width = b.len() + 1;
+    // The best score of what is left from each item of `a` and of `b` on.
+    let mut best = vec![0_i64; (a.len() + 1) * width];
+    for (i, (from, was)) in a.iter().enumerate().rev() {
+        for (j, (to, now)) in b.iter().enumerate().rev() {
+            let at = i * width + j;
+            best[at] = best[at + 1].max(best[at + width]);
+            let alike = like(was, now) as i64;
+            if alike > 0 {
+                let score = (alike << 32) - from.abs_diff(*to) as i64;
+                best[at] = best[at].max(best[at + width + 1] + score);
+            }
+        }
+    }
+    let (mut i, mut j, mut pairs) = (0, 0, Vec::new());
+    while i < a.len() && j < b.len() {
+        let at = i * width + j;
+        if best[at] == best[at + width] {
+            i += 1;
+        } else if best[at] == best[at + 1] {
+            j += 1;
+        } else {
+            pairs.push((a[i].0, b[j].0));
+            (i, j) = (i + 1, j + 1);
+        }
+    }
+    pairs
+}
+
+type Like<T> = fn(&T, &T) -> usize;
+
+/// Where each item of `old` is in `new`. The same ones at both ends stay. As many between them on
+/// both sides were edited in place, so each can only be at its own index. Otherwise some came or
+/// went: those there only once are matched in order, then the most alike, and so on between
+/// these. An item that `edits` holds for may have changed and still be `like` it was.
+fn places<T: Eq + Hash>(
+    old: &[T],
+    new: &[T],
+    edits: fn(&T) -> bool,
+    like: Like<T>,
+) -> Vec<Option<usize>> {
     let same = |(a, b): &(&T, &T)| a == b;
     let head = old.iter().zip(new).take_while(same).count();
     let ends = old[head..].iter().rev().zip(new[head..].iter().rev());
     let tail = ends.take_while(same).count();
     let (a, b) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
     let mut to: Vec<_> = (0..head).map(Some).collect();
+    if a.len() == b.len() {
+        let pairs = a.iter().zip(b).enumerate();
+        to.extend(pairs.map(|(i, (a, b))| (like(a, b) > 0).then_some(head + i)));
+        to.extend((new.len() - tail..new.len()).map(Some));
+        return to;
+    }
     // How often each item is in `a` and in `b`, and where in `b`.
     let mut seen: HashMap<&T, (usize, usize, usize)> = HashMap::new();
     a.iter()
@@ -12108,22 +12194,18 @@ fn places<T: Eq + Hash>(old: &[T], new: &[T], edits: fn(&T) -> bool) -> Vec<Opti
     let mut run: Vec<(usize, usize)> = run.map(|i| once[i]).collect();
     run.reverse();
     if run.is_empty() {
-        let left = |items: &[T]| -> Vec<usize> {
-            (0..items.len()).filter(|&i| edits(&items[i])).collect()
-        };
-        let (mine, theirs) = (left(a), left(b));
+        // Not those that cannot have a pair, which may be the whole document.
+        let may = |(_, item): &(usize, &T)| edits(item) || (seen[item].0 > 0 && seen[item].1 > 0);
+        let mine: Vec<_> = a.iter().enumerate().filter(may).collect();
+        let theirs: Vec<_> = b.iter().enumerate().filter(may).collect();
+        run = most_alike(&mine, &theirs, like);
+    }
+    if run.is_empty() {
         to.resize(head + a.len(), None);
-        for (i, at) in mine
-            .iter()
-            .zip(&theirs)
-            .filter(|_| mine.len() == theirs.len())
-        {
-            to[head + i] = Some(head + at);
-        }
     } else {
         let (mut i, mut j) = (0, 0);
         for (next, at) in run.into_iter().chain([(a.len(), b.len())]) {
-            let between = places(&a[i..next], &b[j..at], edits);
+            let between = places(&a[i..next], &b[j..at], edits, like);
             to.extend(between.into_iter().map(|to| Some(head + j + to?)));
             to.extend((next < a.len()).then_some(Some(head + at)));
             (i, j) = (next + 1, at + 1);

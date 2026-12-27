@@ -1187,6 +1187,145 @@ fn a_selection_never_moves_to_text_that_only_reads_the_same() {
     assert_eq!(start, end);
 }
 
+/// Saves `path` with `edits` made to it, as an agent does.
+fn edit_file(path: &Path, edits: Value) {
+    let edits: Vec<DocEdit> = serde_json::from_value(edits).unwrap();
+    let docx = DocxDocument::open(path).unwrap();
+    let made = docx.apply_edits_bytes(&edits, &Default::default()).unwrap();
+    fs::write(path, made.0).unwrap();
+}
+
+fn set_text(nth: usize, text: &str) -> Value {
+    json!({ "op": "set_paragraph", "path": format!("/body/p[{nth}]"), "runs": [{ "text": text }] })
+}
+
+#[test]
+fn a_selection_in_an_edited_heading_does_not_jump_to_a_paragraph_that_reads_the_same() {
+    // With as many blocks as before, and with one more at the end.
+    for more in ["", "\n\nmore"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.docx", "# Draft\n\nnotes\n\nDraft");
+        let (mut app, mut live) = (canvas(&path), live());
+        shift_right(&mut app, 3);
+        live.tick(&mut app);
+        assert_eq!(range(&path), (json!("/body/p[1]"), 0, 3, json!("Dra")));
+        if more.is_empty() {
+            edit_file(&path, json!([set_text(1, "Final"), set_text(2, "Draft")]));
+        } else {
+            replace(&path, &format!("# Final\n\nDraft\n\nDraft{more}"));
+        }
+        let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+        assert_eq!(refused, Err("not_found".into()));
+        let (at, start, end, _) = range(&path);
+        assert_eq!((at, start), (json!("/body/p[1]"), end));
+        app.key(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        let shown = app.shown();
+        let (first, rest) = shown.split_once('|').unwrap();
+        assert_eq!(first.replacen('X', "", 1), "Final", "{shown}");
+        assert_eq!(rest, format!("Draft|Draft{}", more.replace("\n\n", "|")));
+    }
+
+    // A heading does not become the body text that took its words when blocks came or went.
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", "# Draft\n\nnotes");
+    let (mut app, mut live) = (canvas(&path), live());
+    shift_right(&mut app, 3);
+    live.tick(&mut app);
+    replace(&path, "# Final\n\nDraft\n\nmore");
+    let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+    assert_eq!(refused, Err("not_found".into()));
+    let (at, start, end, _) = range(&path);
+    assert_eq!((at, start), (json!("/body/p[1]"), end));
+}
+
+#[test]
+fn a_selection_stays_on_one_of_several_paragraphs_that_read_the_same() {
+    // The blocks around them change, and more or fewer come above.
+    for (after, at) in [
+        ("INTRO\n\nsame\n\nsame\n\nLAST", 2),
+        ("INTRO\n\nnew\n\nsame\n\nsame\n\nLAST", 3),
+        ("same\n\nsame\n\nLAST", 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.docx", "intro\n\nsame\n\nsame\n\nlast");
+        let (mut app, mut live) = (canvas(&path), live());
+        app.key(KeyCode::Down, NONE);
+        app.key(KeyCode::Home, NONE);
+        shift_right(&mut app, 4);
+        live.tick(&mut app);
+        assert_eq!(range(&path), (json!("/body/p[2]"), 0, 4, json!("same")));
+        if at == 2 {
+            edit_file(&path, json!([set_text(1, "INTRO"), set_text(4, "LAST")]));
+        } else {
+            replace(&path, after);
+        }
+        let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+        assert_eq!(refused, Err("not_found".into()));
+        assert_eq!(app.shown(), after.replace("\n\n", "|"));
+        let here = json!(format!("/body/p[{at}]"));
+        assert_eq!(range(&path), (here, 0, 4, json!("same")), "{after}");
+    }
+}
+
+#[test]
+fn a_cell_selection_follows_its_row_when_another_cell_of_it_changes() {
+    let table = |rows: &[&str]| {
+        let rows: String = rows.iter().map(|row| format!("| {row} |\n")).collect();
+        format!("| Item | Price |\n|---|---|\n{rows}\nlast")
+    };
+    // The rows before and after, the cell selected, and the row it is in then, if it is.
+    type Rows = &'static [&'static str];
+    let cases: [(Rows, Rows, usize, usize, Option<usize>); 6] = [
+        (&["Table | 2"], &["Chair | 1", "Table | 3"], 2, 1, Some(3)),
+        (&["Table | 2"], &["Chair | 2", "Table | 3"], 2, 1, Some(3)),
+        (
+            &["Table | 2", "Lamp | 2"],
+            &["Table | 3", "Lamp | 2"],
+            2,
+            1,
+            Some(2),
+        ),
+        // The price itself changed: another row with the old one is not it.
+        (&["Table | 2"], &["Chair | 2", "Table | 3"], 2, 2, None),
+        (
+            &["Table | 2", "Lamp | 5"],
+            &["Table | 3", "Lamp | 2"],
+            2,
+            2,
+            None,
+        ),
+        (
+            &["Lamp | 5", "Table | 2"],
+            &["Lamp | 2", "Desk | 2", "Table | 3"],
+            3,
+            2,
+            None,
+        ),
+    ];
+    for (before, after, row, col, then) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.docx", &table(before));
+        let (mut app, mut live) = (canvas(&path), live());
+        live.tick(&mut app);
+        let cell = |row| json!(format!("/body/tbl[1]/tr[{row}]/tc[{col}]/p[1]"));
+        goto(&mut live, &mut app, cell(row)).unwrap();
+        app.key(KeyCode::Home, NONE);
+        shift_right(&mut app, if col == 1 { 3 } else { 1 });
+        live.enter();
+        live.tick(&mut app);
+        let was = range(&path);
+        assert_eq!(was.3, if col == 1 { "Tab" } else { "2" });
+        replace(&path, &table(after));
+        let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+        assert_eq!(refused, Err("not_found".into()));
+        let now = range(&path);
+        match then {
+            Some(row) => assert_eq!(now, (cell(row), was.1, was.2, was.3), "{after:?}"),
+            None => assert_eq!(now.1, now.2, "{after:?}"),
+        }
+    }
+}
+
 #[test]
 fn a_cell_selection_follows_its_row() {
     let table = |rows: &[&str]| {
@@ -1769,6 +1908,34 @@ fn a_reload_draws_what_opening_the_file_does() {
                 );
             }
             app.vt.scroll_y_px = 0;
+        }
+    }
+}
+
+#[test]
+fn opening_a_file_again_shows_it_with_the_markup_it_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = review_fixture(&dir);
+    for view in [Cmd::ViewPaginated, Cmd::ViewContinuous] {
+        for markup in [Cmd::OriginalMarkup, Cmd::AllMarkup, Cmd::NoMarkup] {
+            let mut app = canvas(&path);
+            app.dispatch_command(view);
+            app.dispatch_command(markup);
+            let other = app.paint().to_vec();
+            // A reload keeps the markup, and opening goes back to the first one.
+            assert!(app.reload_file());
+            assert!(app.paint() == other, "{view:?}, {markup:?}: reloaded");
+            app.prompt = Some(Prompt::OpenConfirm(path.clone()));
+            app.key(KeyCode::Char('y'), NONE);
+            assert!(app.status.starts_with("Opened"), "{}", app.status);
+            let mut fresh = canvas(&path);
+            assert_eq!(app.doc.markup, fresh.doc.markup);
+            fresh.dispatch_command(view);
+            fresh.set_zoom_mode(app.zoom_mode);
+            fresh.vt.scroll_y_px = app.vt.scroll_y_px;
+            let shown = app.paint().to_vec();
+            assert!(shown == fresh.paint(), "{view:?}, {markup:?}: opened");
+            assert!(markup != Cmd::OriginalMarkup || shown != other);
         }
     }
 }

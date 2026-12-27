@@ -3571,17 +3571,18 @@ impl CanvasDoc {
         (doc, baseline)
     }
 
-    /// As [`Self::from_docx`] in place of `old`, with its fonts and its view of the tracked
-    /// changes. Paragraphs that look the same are not shaped again; the pairs are their blocks
-    /// here and in `old`.
+    /// As [`Self::from_docx`] in place of `old`, with its fonts, and the tracked changes drawn as
+    /// `markup`. Paragraphs that look the same are not shaped again, which leaves out those with
+    /// tracked changes; the pairs are their blocks here and in `old`.
     pub(super) fn replacing(
         old: &mut Self,
         docx: &DocxDocument,
         text_w: f32,
+        markup: MarkupView,
     ) -> (Self, SavedBaseline, Vec<(usize, usize)>) {
         let fonts = std::mem::replace(&mut old.fonts, shared_font_system());
         let mut doc = Self::empty(fonts, text_w);
-        doc.markup = old.markup;
+        doc.markup = markup;
         let blocks = std::mem::take(&mut old.blocks).into_iter().enumerate();
         for (i, block) in blocks.rev().filter(|_| old.text_w == text_w) {
             if let CanvasBlock::Paragraph(p) = block {
