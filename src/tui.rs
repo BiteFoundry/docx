@@ -774,7 +774,9 @@ impl App {
     /// leaves out deleted rows without markup and columns that do not fit.
     fn can_show(&self, path: &str) -> bool {
         let area = match self.canvas_area {
-            area if area.is_empty() => Rect::new(0, 0, 80, 24),
+            // Not drawn yet, or in a terminal too small to show any of the document.
+            area if area.is_empty() && self.last_area == Rect::ZERO => Rect::new(0, 0, 80, 24),
+            area if area.is_empty() => return false,
             area => area,
         };
         let mut state = self.state.clone();
@@ -1029,7 +1031,7 @@ impl App {
             .as_deref()
             .is_some_and(|p| ops::same_file(p, &dst))
         {
-            self.disk.reopened = true;
+            self.disk.saving_as = true;
             return self.save_in_place();
         }
         if std::fs::symlink_metadata(&dst).is_ok() {
@@ -2253,6 +2255,7 @@ impl App {
         self.inspector_hit = Rect::ZERO;
         self.bar_open_hit = None;
         self.drawer_hits.clear();
+        self.canvas_area = Rect::ZERO;
         if area.height < 3 || area.width < 10 {
             return;
         }

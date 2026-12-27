@@ -2973,6 +2973,8 @@ struct Flow<'a> {
     excl: Vec<Excl>,
     images: &'a mut ImageCache,
     charts: &'a ObjectSources,
+    /// Paragraphs shaped before, by block, for the width each was shaped in.
+    ready: HashMap<usize, PaginatedPara>,
     /// The page counts an earlier run of the flow ended with; without them a header or footer
     /// is measured with the pages there are so far.
     totals: Option<Totals>,
@@ -3686,7 +3688,11 @@ impl Flow<'_> {
             self.new_page();
         }
         let (mut left, mut width) = self.cols[self.col];
-        let mut para = self.shape(src, width, &floating);
+        let ready = self.ready.remove(&idx);
+        let mut para = match ready.filter(|p| p.shaped_width_px == width) {
+            Some(para) => para,
+            None => self.shape(src, width, &floating),
+        };
         let extra = para.offsets.clone();
         let breaks = &extra.breaks;
         let text = src.text();
@@ -4221,7 +4227,8 @@ pub fn paginate(
     docx: &DocxDocument,
     markup: MarkupView,
 ) -> PageLayout {
-    let mut layout = paginate_with(fonts, blocks, (docx, &chart_sources(docx)), markup);
+    let docx_charts = (docx, &chart_sources(docx));
+    let mut layout = paginate_with(fonts, blocks, docx_charts, markup, HashMap::new());
     layout.settle_bookmarks(blocks, docx);
     layout
 }
@@ -4260,6 +4267,15 @@ impl Parted {
 }
 
 impl PageLayout {
+    /// The shaped paragraphs that can be laid out on other pages as they are. A floating drawing
+    /// may have cut the lines of any paragraph.
+    pub(super) fn plain_paras(mut self, blocks: &[CanvasBlock]) -> HashMap<usize, PaginatedPara> {
+        let whole = self.pages.iter().all(|page| page.floats.is_empty());
+        let plain = |i: &usize| matches!(&blocks[*i], CanvasBlock::Paragraph(p) if p.plain());
+        self.paras.retain(|i, _| whole && plain(i));
+        self.paras
+    }
+
     /// Moves the target of each bookmark in a paragraph that a page break parts to the part it
     /// starts in.
     fn settle_bookmarks(&mut self, blocks: &[CanvasBlock], docx: &DocxDocument) {
@@ -4353,19 +4369,23 @@ impl PageLayout {
     }
 }
 
-/// [`paginate`] with the charts of the document already read.
+/// [`paginate`] with the charts of the document already read, and the paragraphs `ready` shaped.
 pub(super) fn paginate_with(
     fonts: &mut FontSystem,
     blocks: &[CanvasBlock],
     docx: (&DocxDocument, &ObjectSources),
     markup: MarkupView,
+    ready: HashMap<usize, PaginatedPara>,
 ) -> PageLayout {
     let mut images = HashMap::new();
-    let (out, stale) = flow_pages(fonts, blocks, docx, markup, &mut images, None);
+    let (out, stale) = flow_pages(fonts, blocks, docx, markup, (&mut images, ready), None);
     // A header or footer that shows a page count takes another height with the final counts:
     // the pages are laid out once more with the room it then takes.
     match stale {
-        Some(totals) => flow_pages(fonts, blocks, docx, markup, &mut images, Some(totals)).0,
+        Some(totals) => {
+            let shaped = (&mut images, out.plain_paras(blocks));
+            flow_pages(fonts, blocks, docx, markup, shaped, Some(totals)).0
+        }
         None => out,
     }
 }
@@ -4376,7 +4396,7 @@ fn flow_pages(
     blocks: &[CanvasBlock],
     (docx, charts): (&DocxDocument, &ObjectSources),
     markup: MarkupView,
-    images: &mut ImageCache,
+    (images, ready): (&mut ImageCache, HashMap<usize, PaginatedPara>),
     totals: Option<Totals>,
 ) -> (PageLayout, Option<Totals>) {
     let fallback = [SectionSetup::default()];
@@ -4417,6 +4437,7 @@ fn flow_pages(
         sec_from: 0,
         excl: Vec::new(),
         images,
+        ready,
         totals,
     };
     flow.new_page();

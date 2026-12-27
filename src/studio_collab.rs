@@ -33,6 +33,9 @@ pub struct DiskTracker {
     tracker: Option<ExternalChangeTracker>,
     /// Open or Save As was used since [`LiveStudio`] last looked, on the same file or another.
     pub(crate) reopened: bool,
+    /// Save As was asked for the open file itself, which counts as opening it again only once
+    /// the file is written: a question may come first.
+    pub(crate) saving_as: bool,
 }
 
 /// Always equal: view states are compared by what they show, not by the file behind them.
@@ -52,6 +55,7 @@ impl DiskTracker {
 
     /// Continues from `bytes`, just read from or written to `path`.
     pub(crate) fn track(&mut self, path: Option<&Path>, bytes: &[u8]) {
+        self.reopened |= std::mem::take(&mut self.saving_as);
         self.tracker = path.map(|path| ExternalChangeTracker::new(path, bytes));
     }
 
@@ -60,6 +64,7 @@ impl DiskTracker {
         Self {
             tracker: None,
             reopened: self.reopened,
+            saving_as: false,
         }
     }
 

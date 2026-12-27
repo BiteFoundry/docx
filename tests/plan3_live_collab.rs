@@ -3,11 +3,12 @@
 //! `LiveStudio::tick`, which they call whenever no terminal input is waiting.
 
 use std::{
+    cell::RefCell,
     fs,
     io::{Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -26,7 +27,8 @@ use crossterm::event::{
 use docx_cli::{
     canvas::{
         chrome_contract::RibbonCommand as Cmd, dialog::FormDialog, layout::diff_to_edits,
-        CanvasApp, CanvasExit, CanvasLaunch, Panel, Prompt, ViewMode, ZoomMode,
+        pixel_compositor::RegionId, CanvasApp, CanvasExit, CanvasLaunch, Panel, Prompt, ViewMode,
+        ZoomMode,
     },
     cli::{Cli, Command},
     mcp::{self, DocxMcp},
@@ -44,6 +46,29 @@ const NONE: KeyModifiers = KeyModifiers::NONE;
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 const ALT: KeyModifiers = KeyModifiers::ALT;
 const BODY: &str = "one\n\ntwo\n\n| a | b |\n|---|---|\n| c | d |\n\nlast";
+
+static TURNS: RwLock<()> = RwLock::new(());
+thread_local! {
+    /// What the test on this thread holds of [`TURNS`] until it ends.
+    static TURN: RefCell<Option<Turn>> = const { RefCell::new(None) };
+}
+enum Turn {
+    Shared(#[allow(dead_code)] RwLockReadGuard<'static, ()>),
+    Alone(#[allow(dead_code)] RwLockWriteGuard<'static, ()>),
+}
+
+/// Keeps the tests that open a file from running beside one that measures time.
+fn alone() {
+    let turn = Turn::Alone(TURNS.write().unwrap_or_else(PoisonError::into_inner));
+    TURN.set(Some(turn));
+}
+
+fn beside_others() {
+    if TURN.with_borrow(Option::is_none) {
+        let turn = Turn::Shared(TURNS.read().unwrap_or_else(PoisonError::into_inner));
+        TURN.set(Some(turn));
+    }
+}
 
 /// The private folder the Studios of this test run register in.
 fn registry() -> PathBuf {
@@ -64,6 +89,7 @@ fn live() -> LiveStudio {
 }
 
 fn bytes(markdown: &str) -> Vec<u8> {
+    beside_others();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("made.docx");
     ops::create_from_markdown(markdown, None, &path).unwrap();
@@ -100,6 +126,7 @@ fn launch(path: &Path) -> CanvasLaunch {
 }
 
 fn canvas(path: &Path) -> CanvasApp {
+    beside_others();
     CanvasApp::new(DocxDocument::open(path).unwrap(), launch(path), (120, 40))
 }
 
@@ -1122,6 +1149,81 @@ fn a_selection_outlives_the_reload_of_a_refused_goto() {
 }
 
 #[test]
+fn a_selection_never_moves_to_text_that_only_reads_the_same() {
+    for (before, after) in [
+        ("same\n\nother\n\nsame", "edited\n\nother\n\nsame"),
+        (
+            "same\n\nother\n\nsame\n\nend",
+            "edited\n\nother\n\nsame\n\nEND",
+        ),
+        ("same\n\nother\n\nlast", "edited\n\nother\n\nlast\n\nsame"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.docx", before);
+        let (mut app, mut live) = (canvas(&path), live());
+        shift_right(&mut app, 4);
+        live.tick(&mut app);
+        assert_eq!(range(&path).3, "same");
+        replace(&path, after);
+        let refused = goto(&mut live, &mut app, json!("/body/p[99]"));
+        assert_eq!(refused, Err("not_found".into()));
+        let (at, start, end, _) = range(&path);
+        assert_eq!((at, start), (json!("/body/p[1]"), end), "{after}");
+        typed(&mut app, "x");
+        assert_eq!(app.shown().matches("same").count(), 1, "{}", app.shown());
+        assert!(app.doc.para(0).unwrap().text().contains('x'));
+    }
+
+    // Text that came inside the selection was never selected.
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", "one\n\ntwo\n\nthree");
+    let (mut app, mut live) = (canvas(&path), live());
+    app.key(KeyCode::Down, KeyModifiers::SHIFT);
+    replace(&path, "one\n\nagent\n\ntwo\n\nthree");
+    live.enter();
+    live.tick(&mut app);
+    until(&mut live, &mut app, |a| a.shown().contains("agent"));
+    let (_, start, end, _) = range(&path);
+    assert_eq!(start, end);
+}
+
+#[test]
+fn a_cell_selection_follows_its_row() {
+    let table = |rows: &[&str]| {
+        let rows: String = rows.iter().map(|row| format!("| {row} | z |\n")).collect();
+        format!("top\n\n| a | b |\n|---|---|\n{rows}\nlast")
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", &table(&["one", "two", "three"]));
+    let (mut app, mut live) = (canvas(&path), live());
+    live.tick(&mut app);
+    let cell = |row| json!(format!("/body/tbl[1]/tr[{row}]/tc[1]/p[1]"));
+    goto(&mut live, &mut app, cell(3)).unwrap();
+    app.dispatch_command(Cmd::SelectCell);
+    live.enter();
+    live.tick(&mut app);
+    assert_eq!(range(&path), (cell(3), 0, 3, json!("two")));
+    let missing = |live: &mut LiveStudio, app: &mut CanvasApp, markdown: &str| {
+        replace(&path, markdown);
+        let refused = goto(live, app, json!("/body/p[99]"));
+        assert_eq!(refused, Err("not_found".into()));
+    };
+    // A row above it, then a paragraph above the table and another row, one below as well.
+    missing(&mut live, &mut app, &table(&["new", "one", "two", "three"]));
+    assert_eq!(range(&path), (cell(4), 0, 3, json!("two")));
+    let more = table(&["new", "newer", "one", "two", "three", "four"]);
+    missing(&mut live, &mut app, &format!("agent\n\n{more}"));
+    assert_eq!(range(&path), (cell(5), 0, 3, json!("two")));
+    // Another cell of its row changes, and then its own text while a copy comes below.
+    missing(&mut live, &mut app, &more.replace("two | z", "two | y"));
+    assert_eq!(range(&path), (cell(5), 0, 3, json!("two")));
+    let edited = table(&["new", "newer", "one", "2", "three", "four", "two"]);
+    missing(&mut live, &mut app, &edited);
+    let (at, start, end, _) = range(&path);
+    assert_eq!((at, start), (cell(5), end));
+}
+
+#[test]
 fn a_goto_reads_the_file_that_keep_dismissed_once_the_edits_are_undone() {
     let dir = tempfile::tempdir().unwrap();
     let path = file(&dir, "a.docx", BODY);
@@ -1248,6 +1350,65 @@ fn a_key_does_not_compare_the_whole_document_for_the_selection() {
 }
 
 #[test]
+fn typing_in_a_new_paragraph_does_not_compare_the_whole_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let long: Vec<String> = (0..3000).map(|i| format!("paragraph {i}")).collect();
+    let long = long.join("\n\n");
+    let path = file(
+        &dir,
+        "a.docx",
+        &format!("{long}\n\n| a | b |\n|---|---|\n| c | d |"),
+    );
+    let mut app = canvas(&path);
+    let started = Instant::now();
+    assert!(diff_to_edits(&app.baseline, &app.doc).is_empty());
+    let whole = started.elapsed();
+
+    for (what, at) in [
+        ("body", "/body/p[2]"),
+        ("cell", "/body/tbl[1]/tr[2]/tc[2]/p[1]"),
+    ] {
+        app.go_to(at).unwrap();
+        app.key(KeyCode::End, NONE);
+        app.key(KeyCode::Enter, NONE);
+        let asked = |app: &mut CanvasApp| {
+            app.key(KeyCode::Char('x'), NONE);
+            let started = Instant::now();
+            assert!(app.dirty() && app.unsaved());
+            started.elapsed()
+        };
+        let fastest = (0..5).map(|_| asked(&mut app)).min().unwrap();
+        println!("3000 paragraphs, new {what} paragraph: compare {whole:?}, dirty {fastest:?}");
+        assert_eq!(app.doc.para_at(app.focus()).unwrap().text(), "xxxxx");
+        assert!(fastest * 10 < whole, "{what}: {fastest:?} of {whole:?}");
+        app.save(path.clone());
+        assert!(!app.dirty(), "{}", app.status);
+    }
+}
+
+#[test]
+fn a_text_editor_goto_waits_for_room_to_show_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", BODY);
+    let (mut app, mut live) = (text_app(&path), live());
+    let draw = |app: &mut App, height| {
+        let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+    };
+    draw(&mut app, 24);
+    live.tick(&mut app);
+    let two = "/body/p[2]";
+    let before = app.cursor_path().map(str::to_owned);
+    assert_ne!(before.as_deref(), Some(two));
+    draw(&mut app, 2);
+    assert!(goto(&mut live, &mut app, json!(two)).is_err());
+    assert_eq!(app.cursor_path(), before.as_deref());
+    draw(&mut app, 24);
+    assert_eq!(goto(&mut live, &mut app, json!(two)), Ok(two.into()));
+    assert_eq!(app.cursor_path(), Some(two));
+}
+
+#[test]
 fn the_text_editor_conflict_keys_wait_for_a_divider_drag() {
     let dir = tempfile::tempdir().unwrap();
     let path = file(&dir, "a.docx", BODY);
@@ -1343,16 +1504,98 @@ fn opening_the_same_file_again_changes_the_token() {
 }
 
 #[test]
-fn a_reloaded_file_is_on_the_screen_in_time() {
+fn save_as_to_the_open_file_changes_the_token_once_it_is_written() {
     let dir = tempfile::tempdir().unwrap();
-    let path = file(&dir, "a.docx", "one");
+    let path = file(&dir, "a.docx", BODY);
+    let (mut app, mut live) = (canvas(&path), live());
+    let name = path.to_string_lossy().into_owned();
+    let save_as = |app: &mut CanvasApp| {
+        app.prompt = Some(Prompt::SaveAs(name.clone()));
+        app.key(KeyCode::Enter, NONE);
+    };
+    let token = |live: &mut LiveStudio, app: &mut CanvasApp| {
+        live.tick(app);
+        registration(&path).unwrap()["token"].clone()
+    };
+    let changed = |live: &mut LiveStudio, app: &mut CanvasApp, markdown: &str| {
+        typed(app, "x");
+        replace(&path, markdown);
+        until(live, app, |a| a.external_change);
+    };
+    let first = token(&mut live, &mut app);
+    changed(&mut live, &mut app, "agent");
+    for no in [KeyCode::Esc, KeyCode::Char('n')] {
+        save_as(&mut app);
+        assert_eq!(app.prompt, Some(Prompt::OverwriteExternal));
+        assert_eq!(token(&mut live, &mut app), first, "only asked");
+        app.key(no, NONE);
+        assert!(app.prompt.is_none() && app.dirty());
+        assert_eq!(token(&mut live, &mut app), first, "nothing was written");
+    }
+    // A plain save after that is no Save As.
+    app.key(KeyCode::Char('s'), CTRL);
+    app.key(KeyCode::Char('o'), NONE);
+    assert!(!app.dirty(), "{}", app.status);
+    assert_eq!(token(&mut live, &mut app), first);
+
+    changed(&mut live, &mut app, "agent 2");
+    save_as(&mut app);
+    app.key(KeyCode::Char('o'), NONE);
+    assert!(!app.dirty(), "{}", app.status);
+    let second = token(&mut live, &mut app);
+    assert_ne!(second, first);
+    assert_eq!(token(&mut live, &mut app), second, "only once");
+
+    // The question about a signed document is no different.
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/signed_doc.docx"),
+        &path,
+    )
+    .unwrap();
+    let mut app = canvas(&path);
+    typed(&mut app, "x");
+    save_as(&mut app);
+    assert!(app.form_dialog.is_some());
+    app.key(KeyCode::Esc, NONE);
+    assert!(app.form_dialog.is_none() && app.dirty());
+    assert_eq!(token(&mut live, &mut app), second);
+    save_as(&mut app);
+    app.key(KeyCode::Right, NONE);
+    app.key(KeyCode::Enter, NONE);
+    assert!(!app.dirty(), "{}", app.status);
+    assert_ne!(token(&mut live, &mut app), second);
+}
+
+#[test]
+fn a_reloaded_file_is_on_the_screen_in_time() {
+    reloads_in_time(["one", "agent", "another agent", "the last agent"].map(String::from));
+}
+
+#[test]
+fn a_reloaded_file_of_many_pages_is_on_the_screen_in_time() {
+    // The first page changes, so that there is something new to see.
+    let pages = ["one", "agent", "another agent", "the last agent"].map(|word| {
+        let para = |i| match i {
+            1 => format!("What the {word} wrote."),
+            _ => format!("Paragraph {i} of a document that goes on for page after page, long enough that its text wraps on to a second line."),
+        };
+        (0..150).map(para).collect::<Vec<_>>().join("\n\n")
+    });
+    reloads_in_time(pages);
+}
+
+/// Every reload, from the write to the frame, takes less than 300 ms, also in a debug build.
+fn reloads_in_time([first, rest @ ..]: [String; 4]) {
+    alone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", &first);
     let (mut app, mut live) = (canvas(&path), live());
     let mut out = Vec::new();
     live.tick(&mut app);
     app.emit_frame(&mut out).unwrap();
     let full = out.len();
-    let mut fastest = Duration::MAX;
-    for text in ["agent", "another agent", "the last agent"] {
+    let mut times = Vec::new();
+    for text in &rest {
         let old = app.paint().to_vec();
         out.clear();
         let bytes = bytes(text);
@@ -1367,15 +1610,20 @@ fn a_reloaded_file_is_on_the_screen_in_time() {
             .unwrap();
         }
         app.emit_frame(&mut out).unwrap();
-        fastest = fastest.min(started.elapsed());
+        times.push(started.elapsed());
 
-        assert_eq!(app.shown(), text);
+        assert_eq!(app.shown(), text.replace("\n\n", "|"));
         let seen = app.paint().to_vec();
         assert_ne!(seen, old);
         let mut fresh = canvas(&path);
         fresh.set_zoom_mode(app.zoom_mode);
         fresh.vt.scroll_y_px = app.vt.scroll_y_px;
         assert!(seen == fresh.paint(), "{text}: the page of the new file");
+        fresh.emit_frame(&mut Vec::new()).unwrap();
+        for id in [RegionId::Top, RegionId::Left, RegionId::Ruler] {
+            let drawn = |app: &CanvasApp| app.pixels().region(id).base_rgba.clone();
+            assert!(drawn(&app) == drawn(&fresh), "{id:?}");
+        }
         // The bars and the ruler are up already and are not sent again.
         assert!(
             (1..full / 2).contains(&out.len()),
@@ -1383,9 +1631,146 @@ fn a_reloaded_file_is_on_the_screen_in_time() {
             out.len()
         );
     }
-    println!("written to drawn: {fastest:?}");
-    let most = if cfg!(debug_assertions) { 1000 } else { 300 };
-    assert!(fastest < Duration::from_millis(most), "{fastest:?}");
+    let paras = app.doc.blocks.len();
+    println!("{paras} paragraphs, written to drawn: {times:?}");
+    let most = Duration::from_millis(300);
+    assert!(times.iter().all(|took| *took < most), "{times:?}");
+}
+
+#[test]
+fn the_top_bar_kept_over_a_reload_is_drawn_again_when_it_has_to_be() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", "one");
+    let mut app = canvas(&path);
+    let top = |app: &mut CanvasApp| {
+        app.emit_frame(&mut Vec::new()).unwrap();
+        app.pixels().region(RegionId::Top).base_rgba.clone()
+    };
+    let shown = top(&mut app);
+    fs::write(&path, bytes("two")).unwrap();
+    assert!(app.reload_file());
+    assert!(top(&mut app) == shown, "kept");
+    // It can still be pointed at.
+    let mut fresh = canvas(&path);
+    top(&mut fresh);
+    let mut lit = 0;
+    for column in (0..120).step_by(6) {
+        let over = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row: 1,
+            modifiers: NONE,
+        };
+        app.handle_mouse(over);
+        fresh.handle_mouse(over);
+        let now = top(&mut app);
+        assert!(now == top(&mut fresh), "column {column}");
+        lit += usize::from(now != shown);
+    }
+    assert!(lit > 0);
+    let mut app = canvas(&path);
+    top(&mut app);
+    for small in [(120, 1), (120, 0), (4, 2)] {
+        app.handle_event(Event::Resize(small.0, small.1));
+        top(&mut app);
+        app.handle_event(Event::Resize(120, 40));
+        assert!(top(&mut app) == shown, "after {small:?}");
+    }
+    app.dispatch_command(Cmd::FocusMode);
+    top(&mut app);
+    app.dispatch_command(Cmd::FocusMode);
+    assert!(top(&mut app) == shown, "after the focus mode");
+}
+
+#[test]
+fn a_reload_draws_what_opening_the_file_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let long: Vec<String> = (0..40).map(|i| format!("Filler {i}")).collect();
+    let long = long.join("\n\n");
+    let body = |top: &str, item: &str, cell: &str| {
+        format!(
+            "{top}# Title\n\nSome **bold** and *slanted* text\n\n1. first\n{item}2. second\n\n\
+             | a | b |\n|---|---|\n| {cell} | d |\n\n{long}\n\nsame\n\nsame\n\n## End\n\nlast"
+        )
+    };
+    let versions = [
+        body("", "", "c"),
+        body("new\n\n", "", "c"),
+        body("new\n\n", "2. between\n", "other"),
+        body("", "", "c").replace("same\n\nsame", "same"),
+        "short".into(),
+        body("", "", "c"),
+    ];
+    let path = dir.path().join("a.docx");
+    let review = fs::read(review_fixture(&dir)).unwrap();
+    let mut files: Vec<Vec<u8>> = versions.iter().map(|v| bytes(v)).collect();
+    // Tracked changes, and a footer whose page count lays the pages out twice.
+    files.insert(3, review);
+    let footer = DocEdit::SetHeaderFooter {
+        section_index: None,
+        kind: bitefoundry_docx::HeaderFooterKind::Footer,
+        slot: bitefoundry_docx::HeaderFooterSlot::Default,
+        action: bitefoundry_docx::HeaderFooterAction::Set {
+            text_runs: Vec::new(),
+            align: None,
+            page_numbers: Some(bitefoundry_docx::PageNumberStyle::PageOfTotal),
+        },
+    };
+    let counted = DocxDocument::from_bytes(files[0].clone(), Default::default()).unwrap();
+    let counted = counted.apply_edits_bytes(&[footer], &Default::default());
+    files.push(counted.unwrap().0);
+    files.push(files[1].clone());
+    // The same text, looking different.
+    let plain = files.len();
+    let looks = [
+        json!({ "op": "set_doc_defaults", "font": "DejaVu Serif" }),
+        json!({ "op": "set_doc_defaults", "font_size_half_pt": 31 }),
+        json!({ "op": "set_doc_defaults", "color": "C00000" }),
+        json!({ "op": "set_doc_defaults", "spacing": { "line": 480, "after_twips": 300 } }),
+        json!({ "op": "set_doc_defaults", "align": "right" }),
+        json!({ "op": "upsert_style", "style_id": "Normal", "name": "Normal", "is_default": true,
+            "para_props": { "indent": { "left_twips": 900 } },
+            "run_props": { "text": "", "italic": true } }),
+        json!({ "op": "set_paragraph_props", "path": "/body/p[2]",
+            "indent": { "first_line_twips": 700 }, "spacing": { "before_twips": 500 } }),
+        json!({ "op": "set_page_setup", "margin_left_twips": 3000 }),
+    ];
+    for look in looks {
+        let look = serde_json::from_value(look).unwrap();
+        let docx = DocxDocument::from_bytes(files.last().unwrap().clone(), Default::default());
+        let made = docx
+            .unwrap()
+            .apply_edits_bytes(&[look], &Default::default());
+        files.push(made.unwrap().0);
+    }
+    for view in [Cmd::ViewPaginated, Cmd::ViewContinuous] {
+        fs::write(&path, &files[0]).unwrap();
+        let mut app = canvas(&path);
+        app.dispatch_command(view);
+        for (nth, file) in files.iter().enumerate().skip(1) {
+            app.vt.scroll_y_px = 0;
+            let old = app.paint().to_vec();
+            fs::write(&path, file).unwrap();
+            assert!(app.reload_file());
+            // Only pages have margins.
+            let same = view == Cmd::ViewContinuous && nth + 1 == files.len();
+            assert!(
+                nth < plain || same || old != app.paint(),
+                "{view:?}, version {nth} looks different"
+            );
+            let mut fresh = canvas(&path);
+            fresh.dispatch_command(view);
+            fresh.set_zoom_mode(app.zoom_mode);
+            for y in (0..6000).step_by(750) {
+                (app.vt.scroll_y_px, fresh.vt.scroll_y_px) = (y, y);
+                assert!(
+                    app.paint() == fresh.paint(),
+                    "{view:?}, version {nth} at {y}"
+                );
+            }
+            app.vt.scroll_y_px = 0;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- MCP

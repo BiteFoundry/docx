@@ -1814,6 +1814,8 @@ pub struct ParaBlock {
     /// Letter spacing (in em) and leader of each tab, as last fitted to the tab stops.
     indent_origin: i32,
     tab_fit: Vec<(f32, TabLeader)>,
+    /// Laid out already, for the document this one took the place of.
+    laid_out: bool,
 }
 
 /// What the box of a paragraph paints, as `(x, y, w, h)` rectangles in pixels: its shading,
@@ -1924,10 +1926,24 @@ impl ParaBlock {
         heading_level: Option<u8>,
         text_w: f32,
     ) -> Self {
+        let mut block = Self::unshaped(fonts, id, runs, align, heading_level, text_w);
+        block.rebuild(fonts);
+        block
+    }
+
+    /// As [`Self::new`], leaving the text to be shaped by [`Self::rebuild`].
+    fn unshaped(
+        fonts: &mut FontSystem,
+        id: BlockId,
+        runs: Vec<StyledRunInput>,
+        align: ParagraphAlign,
+        heading_level: Option<u8>,
+        text_w: f32,
+    ) -> Self {
         let mut buffer = Buffer::new(fonts, Metrics::new(15.0, 23.0));
         buffer.set_size(Some(text_w), None);
         let empty_style = runs.first().map(style_of).unwrap_or_default();
-        let mut block = Self {
+        Self {
             id,
             web_objects: vec![],
             orig_path: None,
@@ -1977,9 +1993,42 @@ impl ParaBlock {
             tab_px: 48.0,
             indent_origin: 0,
             tab_fit: Vec::new(),
-        };
-        block.rebuild(fonts);
-        block
+            laid_out: false,
+        }
+    }
+
+    /// Whether the paragraph is text alone, whose shape depends on nothing around it but the
+    /// width and the grid. The fit of a tab depends on the one before it.
+    pub(super) fn plain(&self) -> bool {
+        self.images.is_empty()
+            && self.inline_anchors.is_empty()
+            && self.web_objects.is_empty()
+            && !self.has_revisions
+            && self.preedit.is_none()
+            && !self.runs.iter().any(|run| run.text.contains('\t'))
+    }
+
+    /// Takes the laid-out text of `old`, a paragraph of the same width; `false` when it does
+    /// not look the same.
+    fn take_shape(&mut self, old: &mut Self) -> bool {
+        let same = self.plain()
+            && self.runs == old.runs
+            && self.empty_style == old.empty_style
+            && (self.align, self.heading_level) == (old.align, old.heading_level)
+            && (&self.spacing, &self.indent) == (&old.spacing, &old.indent)
+            && (&self.list, &self.list_marker) == (&old.list, &old.list_marker)
+            && self.grid_pitch_twips == old.grid_pitch_twips
+            && self.props() == old.props();
+        if same {
+            std::mem::swap(&mut self.editor, &mut old.editor);
+            self.editor.set_selection(Selection::None);
+            self.editor.set_cursor(Cursor::new(0, 0));
+            self.visual_lines = std::mem::take(&mut old.visual_lines);
+            self.indent_origin = old.indent_origin;
+            (self.x_left, self.height) = (old.x_left, old.height);
+            self.laid_out = true;
+        }
+        same
     }
 
     pub fn text(&self) -> String {
@@ -3452,6 +3501,15 @@ pub enum RestoreDelta {
     Full,
 }
 
+/// The plain paragraphs of the document that a reload replaces, to be shaped only once.
+#[derive(Default)]
+struct Shaped {
+    /// Each with the index of its block, by text; the first one comes last.
+    paras: HashMap<String, Vec<(usize, ParaBlock)>>,
+    /// The new block and the old one of each paragraph taken over.
+    taken: Vec<(usize, usize)>,
+}
+
 /// The editable document: ordered blocks plus the font system that lays them out.
 pub struct CanvasDoc {
     web_sources: ObjectSources,
@@ -3483,6 +3541,7 @@ pub struct CanvasDoc {
     /// The media parts of the images by part path, each with the part revision it was last
     /// read at: a part path says which picture it holds only within one revision.
     media: HashMap<String, (Option<u64>, Option<CachedImagePayload>)>,
+    shaped: Shaped,
 }
 
 /// Checks the tables of the headers and footers, which the canvas paints as the file has them.
@@ -3507,7 +3566,38 @@ fn row_revision(docx: &DocxDocument, path: &str, r: usize, kind: RevisionKind) -
 impl CanvasDoc {
     /// Builds the canvas document and its saved baseline from an opened file.
     pub fn from_docx(fonts: FontSystem, docx: &DocxDocument, text_w: f32) -> (Self, SavedBaseline) {
-        let mut doc = Self {
+        let mut doc = Self::empty(fonts, text_w);
+        let baseline = doc.load(docx, Vec::new());
+        (doc, baseline)
+    }
+
+    /// As [`Self::from_docx`] in place of `old`, with its fonts and its view of the tracked
+    /// changes. Paragraphs that look the same are not shaped again; the pairs are their blocks
+    /// here and in `old`.
+    pub(super) fn replacing(
+        old: &mut Self,
+        docx: &DocxDocument,
+        text_w: f32,
+    ) -> (Self, SavedBaseline, Vec<(usize, usize)>) {
+        let fonts = std::mem::replace(&mut old.fonts, shared_font_system());
+        let mut doc = Self::empty(fonts, text_w);
+        doc.markup = old.markup;
+        let blocks = std::mem::take(&mut old.blocks).into_iter().enumerate();
+        for (i, block) in blocks.rev().filter(|_| old.text_w == text_w) {
+            if let CanvasBlock::Paragraph(p) = block {
+                if p.plain() {
+                    let same = doc.shaped.paras.entry(p.text()).or_default();
+                    same.push((i, p));
+                }
+            }
+        }
+        let baseline = doc.load(docx, Vec::new());
+        let taken = std::mem::take(&mut doc.shaped).taken;
+        (doc, baseline, taken)
+    }
+
+    fn empty(fonts: FontSystem, text_w: f32) -> Self {
+        Self {
             fonts,
             web_sources: HashMap::new(),
             page_fields: HashMap::new(),
@@ -3525,9 +3615,8 @@ impl CanvasDoc {
             formats: HashMap::new(),
             table_format_error: None,
             media: HashMap::new(),
-        };
-        let baseline = doc.load(docx, Vec::new());
-        (doc, baseline)
+            shaped: Shaped::default(),
+        }
     }
 
     /// Replaces the blocks with the content of `docx`. Each block takes its ids, and those of
@@ -3639,8 +3728,13 @@ impl CanvasDoc {
             };
             match body {
                 BodyBlock::Paragraph(p) => {
-                    let mut block = self.load_para(p, id, p.heading_level);
+                    let mut block = self.read_para(p, id, p.heading_level);
                     block.grid_pitch_twips = active_grid_pitch(grid, p.snap_to_grid);
+                    let same = self.shaped.paras.get_mut(&block.text());
+                    match same.and_then(|same| same.pop_if(|(_, old)| block.take_shape(old))) {
+                        Some((old, _)) => self.shaped.taken.push((i, old)),
+                        None => block.rebuild(&mut self.fonts),
+                    }
                     if section.and_then(|s| s.end_para_path.as_ref()) == Some(&p.path) {
                         sections.next();
                     }
@@ -3774,8 +3868,15 @@ impl CanvasDoc {
 
     /// The block for file paragraph `p`, with what the file holds for it beyond its runs.
     fn load_para(&mut self, p: &ParagraphData, id: BlockId, heading: Option<u8>) -> ParaBlock {
+        let mut block = self.read_para(p, id, heading);
+        block.rebuild(&mut self.fonts);
+        block
+    }
+
+    /// As [`Self::load_para`], with the text not shaped yet.
+    fn read_para(&mut self, p: &ParagraphData, id: BlockId, heading: Option<u8>) -> ParaBlock {
         let (runs, text_w) = (runs_from_paragraph(p), self.text_w);
-        let mut block = ParaBlock::new(&mut self.fonts, id, runs, p.align, heading, text_w);
+        let mut block = ParaBlock::unshaped(&mut self.fonts, id, runs, p.align, heading, text_w);
         block.orig_path = Some(p.path.clone());
         block.indent.clone_from(&p.indent);
         block.style_id.clone_from(&p.style);
@@ -3787,7 +3888,6 @@ impl CanvasDoc {
         SavedPara::new(p, None).apply(&mut block);
         if p.spacing.is_some() || heading.is_some() || block.runs.is_empty() {
             block.spacing.clone_from(&p.spacing);
-            block.rebuild(&mut self.fonts);
         }
         block.has_revisions = p.has_revisions;
         if p.has_revisions {
@@ -4121,9 +4221,13 @@ impl CanvasDoc {
                     let strip = if p.page_break_before { PAGE_BREAK_H } else { 0 };
                     let before = px(spacing.and_then(|s| s.before_twips)) + strip;
                     let after = px(spacing.and_then(|s| s.after_twips));
-                    p.markup = None;
-                    p.layout(&mut self.fonts, 0, y.saturating_add(before), text_w as i32);
-                    p.project(&mut self.fonts, self.markup);
+                    if std::mem::take(&mut p.laid_out) {
+                        p.y_top = y.saturating_add(before);
+                    } else {
+                        p.markup = None;
+                        p.layout(&mut self.fonts, 0, y.saturating_add(before), text_w as i32);
+                        p.project(&mut self.fonts, self.markup);
+                    }
                     p.place_objects(&mut self.fonts, &self.web_sources);
                     y = y.saturating_add(before + after);
                 }
