@@ -155,7 +155,7 @@ Add `docx` to your MCP client configuration (6 tools with workspace containment 
 }
 ```
 
-Pass `--read-only` in `args` to expose only the 19 inspection/export tools and block all document mutations.
+Pass `--read-only` in `args` to expose only the 3 read-only tools and block all document mutations.
 
 ---
 
