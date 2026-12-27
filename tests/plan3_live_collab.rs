@@ -1324,6 +1324,48 @@ fn a_selection_in_a_long_document_outlives_edits_at_both_ends() {
 }
 
 #[test]
+fn a_selection_in_a_long_document_stays_among_edits_around_it() {
+    let rest: Vec<String> = (7..=501).map(|i| format!("Paragraph {i}")).collect();
+    let rest = rest.join("\n\n");
+    let spaced: Vec<String> = (1..=300).map(|i| format!("Part {i}\n\nsame")).collect();
+    let spaced = spaced.join("\n\n");
+    // Before and after, the paragraph selected, and where it is then.
+    for (before, after, nth, then) in [
+        // Two that moved alike, with other text between them, are no neighbours.
+        (
+            format!("Draft\n\nnotes\n\nPending\n\nPending\n\nAgenda\n\ndetails\n\n{rest}"),
+            format!("Final\n\nDraft\n\nPending\n\nPending\n\nSchedule\n\nAgenda\n\n{rest}\n\nmore"),
+            3,
+            3,
+        ),
+        // Two with the same text between them are.
+        (spaced.clone(), format!("new\n\n{spaced}\n\nmore"), 299, 300),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "a.docx", &before);
+        let (mut app, mut live) = (canvas(&path), live());
+        live.tick(&mut app);
+        let here = |nth: usize| json!(format!("/body/p[{nth}]"));
+        goto(&mut live, &mut app, here(nth)).unwrap();
+        app.key(KeyCode::Home, NONE);
+        shift_right(&mut app, 3);
+        live.enter();
+        live.tick(&mut app);
+        let was = range(&path);
+        assert_eq!((&was.0, was.1, was.2), (&here(nth), 0, 3));
+        replace(&path, &after);
+        let refused = goto(&mut live, &mut app, json!("/body/p[999]"));
+        assert_eq!(refused, Err("not_found".into()));
+        assert_eq!(range(&path), (here(then), 0, 3, was.3));
+        app.key(KeyCode::Char('X'), KeyModifiers::SHIFT);
+        let mut typed: Vec<&str> = after.split("\n\n").collect();
+        let changed = format!("X{}", &typed[then - 1][3..]);
+        typed[then - 1] = &changed;
+        assert_eq!(app.shown(), typed.join("|"));
+    }
+}
+
+#[test]
 fn a_selection_stays_on_a_paragraph_that_only_changed_its_style() {
     let dir = tempfile::tempdir().unwrap();
     let path = file(&dir, "a.docx", "Intro\n\nselected\n\nlast");
@@ -1371,6 +1413,26 @@ fn a_cell_selection_follows_the_row_and_the_table_with_the_most_in_common() {
             table(&["1 | Chair | 2"]) + "\n\n" + &table(&["2 | Table | 2"]),
             (2, 2),
             "1 | Chair | 2, 2 | Xable | 2",
+        ),
+        // Another row takes its letter.
+        (
+            "A | Table | 2",
+            table(&["A | Chair | 2", "B | Table | 2"]),
+            (1, 3),
+            "A | Chair | 2, B | Xable | 2",
+        ),
+        (
+            "A | Table | 2",
+            table(&["A | Chair | 2"]) + "\n\n" + &table(&["B | Table | 2"]),
+            (2, 2),
+            "A | Chair | 2, B | Xable | 2",
+        ),
+        // The first of two words decides between tables as well.
+        (
+            "1 | Table | mahogany",
+            table(&["2 | Chair | mahogany"]) + "\n\n" + &table(&["2 | Table | oak"]),
+            (2, 2),
+            "2 | Chair | mahogany, 2 | Xable | oak",
         ),
     ];
     for (before, after, (tbl, tr), typed) in cases {

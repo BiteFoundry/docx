@@ -12096,15 +12096,15 @@ fn block_texts(doc: &CanvasDoc) -> Vec<BlockText> {
 
 /// What it costs that a block or a table row changed, and that one came or went: two changes in
 /// place cost less than one that went and one that came.
-const CHANGED: u64 = 10_000_000;
-const CAME_OR_WENT: u64 = 10_100_000;
+const CHANGED: u64 = 1_000_000_000_000;
+const CAME_OR_WENT: u64 = 1_010_000_000_000;
 
 /// What it costs that `a` became `b`, and whether it is still the same one.
 type Cost<T> = fn(&T, &T) -> (u64, bool);
 
 /// A row stays the same one while a cell of it reads the same. One with letters names the row, and
-/// counts as three with only numbers; between rows that count alike the first such column does. A
-/// blank cell tells nothing.
+/// counts as three with only numbers. Between rows that count alike a word names it more than a
+/// single letter does, and then the first such column does. A blank cell tells nothing.
 fn row_cost(a: &RowText, b: &RowText) -> (u64, bool) {
     if a == b {
         return (0, true);
@@ -12113,11 +12113,15 @@ fn row_cost(a: &RowText, b: &RowText) -> (u64, bool) {
     let Some(first) = a.iter().zip(b).position(|cells| same(&cells)) else {
         return (CHANGED, false);
     };
-    let named = |cell: &String| cell.chars().any(char::is_alphabetic);
-    let cells = a.iter().zip(b).filter(same);
-    let points: u64 = cells.map(|(cell, _)| if named(cell) { 3 } else { 1 }).sum();
+    // None, one, or a word of them.
+    let letters = |cell: &String| cell.chars().filter(|c| c.is_alphabetic()).take(2).count() as u64;
+    let cells = a.iter().zip(b).filter(same).map(|(cell, _)| letters(cell));
+    let (points, letters) = cells.fold((0, 0), |(points, letters), n| {
+        (points + if n > 0 { 3 } else { 1 }, letters + n)
+    });
     let of = a.len().max(b.len()) as u64;
-    let alike = 3_000_000 * points / of + 100 * (of - first as u64);
+    let first = (of - first as u64).min(999);
+    let alike = 300_000_000_000 * points / of + 100_000 * letters + 100 * first;
     (CHANGED - alike, true)
 }
 
@@ -12136,8 +12140,8 @@ fn block_cost(a: &BlockText, b: &BlockText) -> (u64, bool) {
     }
 }
 
-/// The items that `a` and `b` each have once, as many as kept their order. One that moved unlike
-/// those next to it is left out: another item may only have taken its text.
+/// The items that `a` and `b` each have once, as many as kept their order. One with other text
+/// between it and those next to it is left out: another item may only have taken its text.
 fn anchors<T: Eq + Hash>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
     // How often each item is in `a` and in `b`, and where in `b`.
     let mut seen: HashMap<&T, (usize, usize, usize)> = HashMap::new();
@@ -12163,7 +12167,7 @@ fn anchors<T: Eq + Hash>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
     let run = std::iter::successors(ends.last().copied(), |&i| before[i]);
     let mut run: Vec<(usize, usize)> = run.map(|i| once[i]).collect();
     run.reverse();
-    let alike = |x: usize, y: usize| run[x].1 + run[y].0 == run[y].1 + run[x].0;
+    let alike = |x: usize, y: usize| a[run[x].0..run[y].0] == b[run[x].1..run[y].1];
     let kept = (0..run.len())
         .filter(|&n| (n > 0 && alike(n - 1, n)) || (n + 1 < run.len() && alike(n, n + 1)));
     kept.map(|n| run[n]).collect()
