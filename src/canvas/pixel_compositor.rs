@@ -80,7 +80,12 @@ impl PixelCompositor {
         let regions = RegionId::ALL.map(|id| {
             let (rect, background) = match id {
                 RegionId::Top => (
-                    Rect::new(0, 0, l.tab_bar.width, l.tab_bar.height + l.ribbon.height),
+                    Rect::new(
+                        0,
+                        0,
+                        l.tab_bar.width,
+                        l.tab_bar.height + l.ribbon.height + l.banner.height,
+                    ),
                     if l.ribbon.is_empty() {
                         p.chrome_bg
                     } else {

@@ -24,6 +24,8 @@ pub fn is_drawer_overlay(w: u16, h: u16, rail_w: u16, drawer_w: u16) -> bool {
 pub struct CanvasLayoutRects {
     pub tab_bar: Rect,
     pub ribbon: Rect,
+    /// One row under the bars for a notice, see [`Self::with_banner`].
+    pub banner: Rect,
     pub ruler: Rect,
     pub rail: Rect,
     pub drawer: Rect,
@@ -84,6 +86,26 @@ impl CanvasLayoutRects {
             layout.corner = Rect::new(w - 1, bottom - 1, 1, 1);
         }
         layout
+    }
+
+    /// The same with a row for a notice under the bars, as long as the pages keep one.
+    pub fn with_banner(mut self) -> Self {
+        if self.doc.height < 2 {
+            return self;
+        }
+        self.banner = Rect::new(0, self.rail.y, self.tab_bar.width, 1);
+        self.ruler.y += 1;
+        for below in [
+            &mut self.rail,
+            &mut self.drawer,
+            &mut self.drawer_divider,
+            &mut self.doc,
+            &mut self.v_scroll,
+        ] {
+            below.y += 1;
+            below.height = below.height.saturating_sub(1);
+        }
+        self
     }
 
     pub fn compute(

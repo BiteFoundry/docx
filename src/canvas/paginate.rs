@@ -2,16 +2,16 @@
 //! section's own content width. The result does not depend on the terminal, the sidebar or the
 //! zoom, and the continuous canvas layout is left as it is.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use bitefoundry_docx::numbering::format_counter;
 use bitefoundry_docx::{
-    BodyBlock, CellFootprint, ChartSummary, DocxDocument, FloatingAnchor, FloatingWrap,
-    HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot, InlineSegment, LineNumberRestart,
-    NoteKind, PageBorderDisplay, PageBorderOffset, PageBorderZOrder, PageFieldKind,
-    PageVerticalAlign, ParagraphAlign, ParagraphData, SectionBreakType, SectionSetup,
-    StyledRunInput, TableData, VertAlign, WatermarkSpec, WrapSide,
+    BodyBlock, CellFootprint, ChartSummary, DocEdit, DocxDocument, DocxError, EditOptions,
+    FloatingAnchor, FloatingWrap, HeaderFooterKind, HeaderFooterRef, HeaderFooterSlot,
+    InlineSegment, LineNumberRestart, NoteKind, PageBorderDisplay, PageBorderOffset,
+    PageBorderZOrder, PageFieldKind, PageVerticalAlign, ParagraphAlign, ParagraphData,
+    SectionBreakType, SectionSetup, StyledRunInput, TableData, VertAlign, WatermarkSpec, WrapSide,
 };
 use cosmic_text::{Buffer, Edit, FontSystem};
 
@@ -1111,25 +1111,34 @@ fn q(y: f64) -> i32 {
     y.round() as i32
 }
 
-/// The visual lines of `buffer` with their byte ranges in its text.
-fn line_metrics(
-    buffer: &Buffer,
-    metrics: &mut [VisualLineMetric],
-    synthetic: impl Fn(usize) -> bool,
-) -> Vec<ParaLineMetric> {
+/// The byte of the text of `buffer` each of its visual lines starts at.
+fn line_starts(buffer: &Buffer) -> Vec<usize> {
     let (mut starts, mut end) = (Vec::new(), 0);
     for line in &buffer.lines {
         starts.push(end);
         end += line_bytes(line);
     }
     let mut last_line = None;
-    let mut lines: Vec<ParaLineMetric> = Vec::new();
-    let mut y = 0.;
-    for (line_idx, (run, metric)) in buffer.layout_runs().zip(metrics).enumerate() {
+    let runs = buffer.layout_runs().map(|run| {
         // A buffer line starts at its first byte; a wrapped part of it at its first glyph.
         let wrapped = last_line.replace(run.line_i) == Some(run.line_i);
         let first = run.glyphs.iter().map(|g| g.start).min();
-        let byte_start = starts[run.line_i] + first.filter(|_| wrapped).unwrap_or(0);
+        starts[run.line_i] + first.filter(|_| wrapped).unwrap_or(0)
+    });
+    runs.collect()
+}
+
+/// The visual lines of `buffer` with their byte ranges in its text.
+fn line_metrics(
+    buffer: &Buffer,
+    metrics: &mut [VisualLineMetric],
+    synthetic: impl Fn(usize) -> bool,
+) -> Vec<ParaLineMetric> {
+    let end = buffer.lines.iter().map(line_bytes).sum();
+    let mut lines: Vec<ParaLineMetric> = Vec::new();
+    let mut y = 0.;
+    for (line_idx, (byte_start, metric)) in line_starts(buffer).into_iter().zip(metrics).enumerate()
+    {
         if let Some(prev) = lines.last_mut() {
             prev.byte_end = byte_start;
         }
@@ -1367,19 +1376,21 @@ fn shape_para(
 }
 
 impl PageLayout {
-    /// The page that shows each page field of the body, by the index of the field.
+    /// The page that shows each page field of the body, by the index of the field, in a layout
+    /// without markup.
     pub(crate) fn field_pages(&self, blocks: &[CanvasBlock]) -> HashMap<usize, usize> {
         fn fields<'a>(
             p: &'a ParaBlock,
             offsets: &'a OffsetMap,
         ) -> impl Iterator<Item = (usize, usize)> + 'a {
-            // The last character of the result says where the field is.
-            p.inline_anchors.iter().filter_map(|a| match a.kind {
-                InlineAnchorKind::PageField { index, .. } => {
-                    Some((index, offsets.shown(a.byte_offset).saturating_sub(1)))
-                }
+            let indexes = p.inline_anchors.iter().filter_map(|a| match a.kind {
+                InlineAnchorKind::PageField { index, .. } => Some(index),
                 _ => None,
-            })
+            });
+            // Fields and page breaks side by side share an offset in the text, so each field is
+            // found by its turn. The last character of the result says where it is.
+            let shown = indexes.enumerate();
+            shown.filter_map(|(nth, index)| Some((index, offsets.drawn_at(nth)?)))
         }
         let mut out = HashMap::new();
         for (nth, page) in self.pages.iter().enumerate() {
@@ -4173,7 +4184,171 @@ pub fn paginate(
     docx: &DocxDocument,
     markup: MarkupView,
 ) -> PageLayout {
-    paginate_with(fonts, blocks, (docx, &chart_sources(docx)), markup)
+    let mut layout = paginate_with(fonts, blocks, (docx, &chart_sources(docx)), markup);
+    layout.settle_bookmarks(blocks, docx);
+    layout
+}
+
+/// A bookmarked paragraph in parts on several pages or columns.
+struct Parted {
+    src: *const ParaBlock,
+    path: String,
+    names: Vec<String>,
+    /// The text as shown, and where the page breaks in it end.
+    text: String,
+    breaks: Vec<usize>,
+    /// The byte each part starts at, with its place as in [`PageLayout::bookmark_targets`].
+    parts: Vec<(usize, (usize, f32, f32))>,
+}
+
+impl Parted {
+    /// The part the bookmark `name` starts in. The document has the text of a bookmark but not
+    /// where in its paragraph it starts: the text tells most places apart, probes the rest.
+    fn part_of(&self, docx: &DocxDocument, name: &str) -> Option<usize> {
+        let mut own = docx.bookmarks().iter();
+        let own = own.find(|b| b.name == name && b.story == docx.main_part())?;
+        if own.start_path.as_ref() != Some(&self.path) {
+            return None;
+        }
+        let holds = |at: usize| {
+            let rest = &self.text[at..];
+            let beyond = own.text.strip_prefix(rest);
+            rest.starts_with(&own.text) || beyond.is_some_and(|more| more.starts_with('\n'))
+        };
+        // Each place it can start at: the characters before it as the engine counts them,
+        // which leaves out page breaks, and the part it is in.
+        let (mut chars, mut places) = (0, Vec::new());
+        let ends = self.text.char_indices().map(|(at, _)| at);
+        for at in ends.chain([self.text.len()]) {
+            let part = self.parts.partition_point(|p| p.0 <= at).saturating_sub(1);
+            places.push((chars, part, holds(at)));
+            chars += usize::from(!self.breaks.contains(&(at + 1)));
+        }
+        if places.iter().any(|p| p.2) {
+            places.retain(|p| p.2);
+        }
+        // An empty bookmark beside a page break counts as behind it.
+        let mut places: BTreeMap<usize, usize> = places.iter().map(|p| (p.0, p.1)).collect();
+        loop {
+            let mut pairs = places.iter().zip(places.iter().skip(1));
+            let Some(((&from, _), (&to, _))) = pairs.find(|(a, b)| a.1 != b.1) else {
+                return places.into_values().next();
+            };
+            let mut probes = (from..to).rev().map(|at| self.is_behind(docx, name, at));
+            // No bookmark goes inside a field: the character before it does as well.
+            let inside = |r: &Result<bool, DocxError>| {
+                matches!(r, Err(DocxError::TokenCrossesBoundary { .. }))
+            };
+            let behind = places.split_off(&to);
+            if probes.find(|r| !inside(r))?.ok()? {
+                places = behind;
+            }
+        }
+    }
+
+    /// Whether the bookmark `name` starts behind character `at`: bookmarks are listed in the
+    /// order they start, so one put there in memory tells.
+    fn is_behind(&self, docx: &DocxDocument, name: &str, at: usize) -> Result<bool, DocxError> {
+        const PROBE: &str = "_bf_probe";
+        let probe = DocEdit::AddBookmark {
+            name: PROBE.into(),
+            start_path: self.path.clone(),
+            start_char: Some(at),
+            end_path: None,
+            end_char: Some(at),
+        };
+        let opts = EditOptions {
+            strip_signatures: true,
+            force_unprotect: true,
+            ..EditOptions::default()
+        };
+        let (probed, _) = docx.apply_edits_in_memory(&[probe], &opts)?;
+        let nth = |name: &str| {
+            let mut all = probed.bookmarks().iter();
+            all.position(|b| b.name == name && b.story == probed.main_part())
+        };
+        Ok(nth(PROBE) < nth(name))
+    }
+}
+
+impl PageLayout {
+    /// Moves the target of each bookmark further down a paragraph that a page break parts to
+    /// the part it starts in.
+    fn settle_bookmarks(&mut self, blocks: &[CanvasBlock], docx: &DocxDocument) {
+        let mut all: Vec<Parted> = Vec::new();
+        let marked = matches!(self.markup, MarkupView::All | MarkupView::Original);
+        let mut add = |src: &ParaBlock, buffer: &Buffer, breaks: &[usize], at, (page, x, y)| {
+            let place = (page, x as f32 * 0.75, y as f32 * 0.75);
+            if let Some(known) = all.iter_mut().find(|p| std::ptr::eq(p.src, src)) {
+                known.parts.push((at, place));
+            } else if let Some(path) = &src.orig_path {
+                all.push(Parted {
+                    src,
+                    path: path.clone(),
+                    names: src.bookmarks.clone(),
+                    text: buffer_text(buffer),
+                    breaks: breaks.to_vec(),
+                    parts: vec![(at, place)],
+                });
+            }
+        };
+        // The text of a paragraph shown with its deletions is not what the engine counts.
+        let wanted = |p: &ParaBlock| !p.bookmarks.is_empty() && !(marked && p.has_revisions);
+        for page in &self.pages {
+            for slice in &page.slices {
+                match (&slice.kind, &blocks[slice.kind.block_idx()]) {
+                    (
+                        PageSliceKind::Paragraph {
+                            block_idx,
+                            line_start,
+                            line_end,
+                            ..
+                        },
+                        CanvasBlock::Paragraph(p),
+                    ) if wanted(p) && line_start < line_end => {
+                        let para = &self.paras[block_idx];
+                        let at = para.lines[*line_start].byte_start;
+                        let place = (page.page_index, slice.x_px, slice.y_px);
+                        add(p, &para.buffer, &para.offsets.breaks, at, place);
+                    }
+                    (
+                        PageSliceKind::Table {
+                            block_idx, rows, ..
+                        },
+                        CanvasBlock::Table(src),
+                    ) => {
+                        let t = &self.tables[block_idx];
+                        for (from, to, offset) in t.content_bands(&[], rows) {
+                            let y = slice.y_px + offset;
+                            let (origin, band) = ((slice.x_px, y - from), y..y + to - from);
+                            t.visit_band(src, origin, band, &mut |p, para, x, y, band| {
+                                if !wanted(p) {
+                                    return;
+                                }
+                                let mut lines = para.lines(para.y_offset_px - y).enumerate();
+                                if let Some((nth, (top, _))) =
+                                    lines.find(|(_, (top, _))| band.contains(top))
+                                {
+                                    let starts = line_starts(&para.buffer);
+                                    let at = starts[para.visible_lines.start + nth];
+                                    add(p, &para.buffer, &[], at, (page.page_index, x, top));
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for para in all.iter().filter(|p| p.parts.len() > 1) {
+            for name in &para.names {
+                if let Some(part) = para.part_of(docx, name).filter(|part| *part > 0) {
+                    let place = para.parts[part].1;
+                    self.bookmark_targets.insert(name.clone(), place);
+                }
+            }
+        }
+    }
 }
 
 /// [`paginate`] with the charts of the document already read.

@@ -1019,6 +1019,13 @@ impl CanvasApp {
             None => crate::fonts::missing_in_blocks(&mut doc.fonts, &doc.blocks),
         };
         self.glyph_banner = missing.map(|m| format!("{m} · start docx with --font-dir <DIR>"));
+        self.relayout((self.vt.term_w, self.vt.term_h));
+    }
+
+    /// The notice of the row under the bars. A file that changed on disk goes first.
+    fn banner(&self) -> Option<&str> {
+        let glyphs = self.glyph_banner.as_deref();
+        glyphs.filter(|_| !self.external_change)
     }
 
     // ---- document protection ------------------------------------------------------------------
@@ -3822,7 +3829,7 @@ impl CanvasApp {
 
     fn relayout(&mut self, term: (u16, u16)) {
         let scroll = self.vt.scroll_y_px;
-        let layout = CanvasLayoutRects::compute_pixel(
+        let mut layout = CanvasLayoutRects::compute_pixel(
             term.0,
             term.1,
             self.ribbon_expanded,
@@ -3830,6 +3837,9 @@ impl CanvasApp {
             self.has_drawer(),
             self.drawer_width,
         );
+        if self.banner().is_some() {
+            layout = layout.with_banner();
+        }
         let width = Some((self.vt.canvas_cols, self.vt.paper_w));
         let vt = viewport(term, self.caps, layout.doc, scroll, width);
         let cell_changed = (vt.cell_w, vt.cell_h) != (self.vt.cell_w, self.vt.cell_h);
@@ -5118,6 +5128,7 @@ impl CanvasApp {
         }
         self.disk_stamp = now;
         self.external_change = true;
+        self.relayout((self.vt.term_w, self.vt.term_h));
         true
     }
 
@@ -9146,8 +9157,8 @@ impl CanvasApp {
                     && self.status != "F1 help"
                     && !self.status.starts_with("Dark paper:"))
                 .then(|| sanitize_terminal_inline(&self.status).into_owned())
-                .or_else(|| self.glyph_banner.clone())
             },
+            banner: self.banner().map(str::to_owned),
             unread_comments: self.docx.comments().iter().filter(|c| !c.resolved).count(),
             unread_revisions: self.docx.revisions().len(),
         }

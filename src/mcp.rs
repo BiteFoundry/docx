@@ -228,14 +228,12 @@ fn reply<T: Serialize>(result: Result<T>) -> Result<ToolCallOutput, McpError> {
 }
 
 /// The `grid` of a request: `"auto"` or a number of columns.
-fn grid(raw: &Value) -> Result<Option<GridCols>> {
-    Ok(match raw {
-        Value::Null => None,
-        Value::String(text) => Some(GridCols::parse_str(text)?),
-        other => Some(GridCols::from_usize(
-            other.as_u64().map_or(Ok(0), usize::try_from)?,
-        )?),
-    })
+fn grid(raw: &Value) -> Result<GridCols> {
+    match raw.as_u64() {
+        Some(cols) if cols > 0 => Ok(GridCols::from_usize(usize::try_from(cols)?)?),
+        _ if raw == "auto" => Ok(GridCols::parse_str("auto")?),
+        _ => anyhow::bail!("grid must be \"auto\" or a whole number of columns from 1"),
+    }
 }
 
 fn with_images(output: ToolCallOutput, images: Vec<Vec<u8>>) -> Result<ToolCallResponse, McpError> {
@@ -327,8 +325,10 @@ impl DocxMcp {
                 Ok(specs) => self.edit(&specs, &args, &raw),
                 Err(invalid) => Ok(self.fitted(invalid)),
             },
-            _ if args.get("grid").is_some_and(|v| !v.is_null()) => return self.export_grid(&args),
-            _ => self.export(&args),
+            _ => match args.get("grid") {
+                Some(cols) => return self.export_grid(&args, cols),
+                None => self.export(&args),
+            },
         };
         output.map(Into::into)
     }
@@ -340,7 +340,7 @@ impl DocxMcp {
             let options = PreviewOptions {
                 pages: page.or_else(|| p["pages"].as_str().map(str::to_owned)),
                 dpi: p["dpi"].as_u64().map(u32::try_from).transpose()?,
-                grid: grid(&p["grid"])?,
+                grid: p.get("grid").map(grid).transpose()?,
                 markup: ops::markup_view(p["markup"].as_str())?,
             };
             let draw = options.grid.is_some() || p["inline_image"] == json!(true);
@@ -356,7 +356,8 @@ impl DocxMcp {
     }
 
     /// `docx_export` of png pages side by side on one sheet, into the file `output_path`.
-    fn export_grid(&self, args: &Args) -> Result<ToolCallResponse, McpError> {
+    fn export_grid(&self, args: &Args, cols: &Value) -> Result<ToolCallResponse, McpError> {
+        let grid = Some(grid(cols).map_err(op_error)?);
         let path = self.path(&args.required_str("path")?)?;
         let raw = args.required_str("output_path")?;
         if args.required_str("format")? != "png" || args.optional_str("revisions")?.is_some() {
@@ -367,7 +368,7 @@ impl DocxMcp {
         let options = PreviewOptions {
             pages: args.optional_str("pages")?,
             dpi: None,
-            grid: grid(args.get("grid").unwrap_or(&Value::Null)).map_err(op_error)?,
+            grid,
             markup: ops::markup_view(args.optional_str("markup")?.as_deref()).map_err(op_error)?,
         };
         let inline = flag(args, "inline_image")?;

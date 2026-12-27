@@ -27,6 +27,7 @@ use docx_cli::{
 };
 use http_body_util::BodyExt;
 use image::RgbaImage;
+use ratatui::layout::Rect;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -438,6 +439,32 @@ async fn a_grid_export_writes_one_png_and_never_through_a_link_or_over_the_docum
     assert!(failed(
         &stdio(root, false, "docx_export", export("a.docx")).await
     ));
+    // The same values as for a preview, and nothing is written for any other.
+    let wrong = [
+        json!(null),
+        json!("2"),
+        json!("AUTO"),
+        json!(0),
+        json!(-1),
+        json!(2.0),
+        json!(true),
+    ];
+    for grid in wrong {
+        let mut args = export("wrong");
+        args["grid"] = grid.clone();
+        for reply in [
+            stdio(root, false, "docx_export", args.clone()).await,
+            http(root, false, "docx_export", args).await,
+        ] {
+            let told = &reply["result"]["content"][0]["text"];
+            assert!(failed(&reply), "{grid}: {reply}");
+            assert!(told.as_str().unwrap().starts_with("invalid params: grid"));
+        }
+        assert!(!root.join("wrong").exists());
+    }
+    let mut auto = export("auto.png");
+    auto["grid"] = json!("auto");
+    assert!(!failed(&stdio(root, false, "docx_export", auto).await));
     let mut wrong = export("b.pdf");
     wrong["format"] = json!("pdf");
     assert!(failed(&stdio(root, false, "docx_export", wrong).await));
@@ -602,23 +629,74 @@ fn the_studio_draws_charts_in_both_views_and_tells_missing_glyphs_last() {
         dirty: false,
         view_state: None,
     };
-    let mut app = CanvasApp::new(doc, launch, (140, 60));
+    let mut app = CanvasApp::new(doc, launch, (150, 60));
     for _ in 0..2 {
         let blue = app.paint().chunks(4).filter(|p| **p == BLUE).count();
         assert!(blue > 1000, "{:?}: {blue}", app.view_mode);
         app.dispatch_command(RibbonCommand::ToggleView);
     }
     app.status.clear();
-    let told = app.ribbon_snapshot().status_notice.unwrap();
+    let told = app.ribbon_snapshot();
+    assert_eq!(told.status_notice, None);
+    let banner = told.banner.unwrap();
     assert!(
-        told.contains("--font-dir") && !told.contains('\n'),
-        "{told}"
+        banner.contains("--font-dir") && !banner.contains('\n'),
+        "{banner}"
     );
+    // It has a row of its own under the bars, above everything else.
+    let at = app.layout;
+    let bars = at.tab_bar.height + at.ribbon.height;
+    assert_eq!(at.banner, Rect::new(0, bars, 150, 1));
+    assert_eq!((at.rail.y, at.ruler.y), (bars + 1, bars + 1));
+    assert_eq!((at.doc.bottom(), at.status.bottom()), (at.status.y, 60));
+
+    // The status bar keeps its controls and says what it has to say.
     app.status = "Unsaved changes".into();
-    assert_eq!(
-        app.ribbon_snapshot().status_notice.unwrap(),
-        "Unsaved changes"
-    );
+    app.chrome();
+    let shown = &app.chrome_summary().bars;
+    let begins = |labels: &[String], text: &str| labels.iter().any(|l| l.starts_with(text));
+    assert!(begins(&shown.top.visible_labels, &banner[..20]));
+    assert!(shown.status.zoom_slider_rect.is_some());
+    for label in ["Unsaved changes", "Page 1 / 1", "Fit", "Track", "100%"] {
+        assert!(begins(&shown.status.visible_labels, label), "{label}");
+    }
+    assert!(!begins(&shown.status.visible_labels, &banner[..20]));
+
+    // A document that changed on disk goes first.
+    let dir = tempfile::tempdir().unwrap();
+    app.path = Some(write(dir.path(), "a.docx", b"changed"));
+    assert!(app.disk_changed());
+    assert_eq!(app.ribbon_snapshot().banner, None);
+    assert_eq!(app.layout.banner, Rect::ZERO);
+    assert_eq!(app.layout.rail.y, bars);
+}
+
+#[test]
+fn a_chart_label_too_long_for_its_room_is_cut_once() {
+    use docx_cli::canvas::math_layout::MathDraw;
+    for (title, width) in [
+        ("Sales… ".repeat(400), 2_743_200),
+        ("W".repeat(90), 200_000),
+    ] {
+        let doc = DocxDocument::from_bytes(plain(&para("a")), Default::default()).unwrap();
+        let insert = DocEdit::InsertChart {
+            target: "/body/p[1]".into(),
+            position: None,
+            spec: serde_json::from_value(json!({
+                "kind": "column", "title": title, "width_emu": width, "height_emu": 1_371_600,
+                "series": [{ "name": title, "categories": [title], "values": ["5"] }]
+            }))
+            .unwrap(),
+        };
+        let edited = doc.apply_edits_bytes(&[insert], &EditOptions::default());
+        let layout = pages(edited.unwrap().0);
+        let figure = layout.pages[0].charts[0].figure.as_ref().unwrap();
+        let cut = figure.text.items.iter().filter(|item| {
+            matches!(item, MathDraw::Text { text, .. }
+                if text.ends_with('…') && !text.ends_with("……") && text.len() < title.len())
+        });
+        assert!(cut.count() > 0 || width == 200_000);
+    }
 }
 
 // ------------------------------------------------------------------ refresh
@@ -702,6 +780,103 @@ async fn a_refresh_stores_the_numbers_of_the_pages_in_every_field() {
     assert!(failed(
         &stdio(dir.path(), false, "docx_edit", tracked).await
     ));
+}
+
+fn refreshed_fields(bytes: Vec<u8>) -> Vec<String> {
+    let docx = DocxDocument::from_bytes(bytes, Default::default()).unwrap();
+    let (fresh, _) = refreshed(&docx, &EditOptions::default()).unwrap();
+    cached(&fresh, "word/document.xml")
+}
+
+const TURN: &str = r#"<w:r><w:br w:type="page"/></w:r>"#;
+
+fn run(text: &str) -> String {
+    format!(r#"<w:r><w:t xml:space="preserve">{text}</w:t></w:r>"#)
+}
+
+fn mark(held: &str) -> String {
+    format!(r#"<w:bookmarkStart w:id="1" w:name="goal"/>{held}<w:bookmarkEnd w:id="1"/>"#)
+}
+
+#[test]
+fn page_fields_beside_a_page_break_keep_their_own_pages() {
+    let page = field("PAGE", "9");
+    let body = format!("<w:p>{page}{TURN}{page}</w:p>");
+    assert_eq!(refreshed_fields(plain(&body)), ["1", "2"]);
+    let none = field("PAGE", "");
+    let body = format!("<w:p>{page}{page}{TURN}{none}{TURN}{page}</w:p>");
+    assert_eq!(refreshed_fields(plain(&body)), ["1", "1", "2", "3"]);
+}
+
+#[test]
+fn a_page_reference_gives_the_page_its_bookmark_starts_on() {
+    let page_of = |held: &str| {
+        let body = format!("<w:p>{held}</w:p><w:p>{}</w:p>", field("PAGEREF goal", "9"));
+        let shown = refreshed_fields(plain(&body));
+        shown.last().unwrap().clone()
+    };
+    let (one, two, point) = (run("same"), run("same"), mark(""));
+    let page = field("PAGE", "9");
+    let inline = [
+        (format!("{}{TURN}{two}", mark(&one)), "1"),
+        (format!("{one}{TURN}{}", mark(&two)), "2"),
+        (format!("{TURN}{}", mark(&two)), "2"),
+        (format!("{one}{TURN}{point}{two}"), "2"),
+        (format!("{one}{}", mark(&format!("{TURN}{two}"))), "1"),
+        (format!("{point}{one}{TURN}{two}"), "1"),
+        (format!("{one}{TURN}{two}{TURN}{}", mark(&one)), "3"),
+        (format!("{page}{TURN}{}{page}", point), "2"),
+        (format!("{}{TURN}{page}", mark(&page)), "1"),
+    ];
+    for (held, page) in &inline {
+        assert_eq!(page_of(held), *page, "{held}");
+    }
+
+    // One paragraph over several pages: the number of the page beside the bookmark is the
+    // number the reference to it gives, whatever the text around it says.
+    let words = |n: usize| run(&"word ".repeat(n));
+    let beside = field("PAGE", "9");
+    let behind = format!("<w:p>{}</w:p>", field("PAGEREF goal", "9"));
+    for before in [0, 400, 800, 1200, 1690] {
+        for goal in [mark("") + &beside, mark(&beside)] {
+            let long = [words(before), goal.clone(), words(1700 - before)];
+            let long = format!("<w:p>{}</w:p>", long.concat());
+            let cell = format!("<w:tbl><w:tr><w:tc>{long}</w:tc></w:tr></w:tbl>");
+            for shown in [long, cell] {
+                let shown = refreshed_fields(plain(&(shown + &behind)));
+                assert_eq!(shown[0], shown[1], "{before} {goal}");
+                assert_eq!(shown[0] == "1", before < 500, "{before}: {shown:?}");
+            }
+        }
+    }
+}
+
+const HEADED: &str = r#"<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#;
+
+fn contents(entries: &str, behind: &str) -> String {
+    format!(
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>{entries}<w:r><w:fldChar w:fldCharType="end"/></w:r>{behind}</w:p>"#
+    )
+}
+
+#[test]
+fn a_refreshed_table_of_contents_shows_the_refreshed_headings() {
+    let headed = |held: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr>{held}</w:p>"#);
+    let body = [
+        contents(&run("old"), ""),
+        headed(&format!("{}{}", run("Item "), field("SEQ Item", "9"))),
+        BREAK.into(),
+        headed(&field("SEQ Item", "")),
+        format!("<w:sectPr>{A4}</w:sectPr>"),
+    ];
+    let bytes = package(&body.concat(), HEADED, "<w:p/>");
+    let docx = DocxDocument::from_bytes(bytes, Default::default()).unwrap();
+    let (fresh, told) = refreshed(&docx, &EditOptions::default()).unwrap();
+    assert_eq!(told.fields.toc_entries, Some(2));
+    let toc = |docx: &DocxDocument| docx.fields()[0].cached_result.clone();
+    assert_eq!(toc(&fresh), "Item 1\t1\n2\t2");
+    let (again, told) = refreshed(&fresh, &EditOptions::default()).unwrap();
+    assert_eq!((toc(&again), told.fields.updated), (toc(&fresh), 0));
 }
 
 /// A page with room for ten lines and a paragraph with two of them left: as long as its second
@@ -855,6 +1030,84 @@ async fn an_audit_finds_what_is_wrong_and_nothing_else() {
     let clean = write(dir.path(), "clean.docx", &plain(&para("All good")));
     let report = stdout_json(&docx_ok(&["audit", s(&clean), "--json"]));
     assert_eq!(report["findings"], json!([]));
+}
+
+/// The code, target and message of each finding about a field of `bytes`.
+fn field_findings(bytes: Vec<u8>) -> Vec<(&'static str, String, String)> {
+    let docx = DocxDocument::from_bytes(bytes, Default::default()).unwrap();
+    let findings = docx_cli::audit::audit(&docx).unwrap().findings.into_iter();
+    let own = findings.filter(|f| f.code.starts_with("field_"));
+    own.map(|f| (f.code, f.target.unwrap_or_default(), f.message))
+        .collect()
+}
+
+#[test]
+fn only_a_field_that_would_show_something_else_is_stale() {
+    let dirty = |instr: &str, cached: &str| {
+        let field = field(instr, cached);
+        field.replacen(r#""begin""#, r#""begin" w:dirty="true""#, 1)
+    };
+    let body = format!(
+        "<w:p>{}{}{}</w:p>",
+        dirty("PAGE", "1"),
+        dirty("MERGEFIELD Name", "Ann"),
+        dirty("NUMPAGES", "7")
+    );
+    let [(code, _, message)] = &field_findings(plain(&body))[..] else {
+        panic!("one finding")
+    };
+    assert_eq!(*code, "field_cache_stale");
+    assert_eq!(message, "NUMPAGES stores 7, now 1");
+
+    let restless = (20..140).map(restless).find(|bytes| {
+        let docx = DocxDocument::from_bytes(bytes.clone(), Default::default()).unwrap();
+        refreshed(&docx, &EditOptions::default()).is_err()
+    });
+    let [(code, _, message)] = &field_findings(restless.unwrap())[..] else {
+        panic!("one finding")
+    };
+    assert_eq!(*code, "field_not_evaluated");
+    assert!(message.contains("did not settle"), "{message}");
+}
+
+#[test]
+fn fields_behind_a_table_of_contents_in_its_last_paragraph_are_audited() {
+    let entry = format!("{}{}", run("Top"), field(r"PAGEREF _Toc1 \h", "8"));
+    let behind = format!("{}{}", field("SEQ Figure", "4"), field("NUMPAGES", "9"));
+    let top = r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:bookmarkStart w:id="1" w:name="_Toc1"/><w:r><w:t>Top</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#;
+    let one = contents(&entry, &behind);
+    let own_end = one.replacen(
+        r#"</w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ"#,
+        r#"</w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SEQ"#,
+        1,
+    );
+    assert_ne!(one, own_end);
+    let control = format!("<w:sdt><w:sdtContent>{one}</w:sdtContent></w:sdt>");
+    for toc in [one, own_end, control] {
+        let body = format!("{toc}{top}<w:sectPr>{A4}</w:sectPr>");
+        let found = field_findings(package(&body, HEADED, "<w:p/>"));
+        let told: Vec<&str> = found.iter().map(|f| f.2.as_str()).collect();
+        let [toc, seq, count] = told[..] else {
+            panic!("{told:?}")
+        };
+        assert!(toc.starts_with("TOC") && toc.contains("no longer matches"));
+        assert_eq!(seq, "SEQ Figure stores 4, now 1");
+        assert_eq!(count, "NUMPAGES stores 9, now 1");
+    }
+}
+
+#[test]
+fn a_page_of_page_numbers_is_as_full_as_one_of_the_same_text() {
+    let fill = |held: &str| {
+        let bytes = plain(&format!("<w:p>{held}</w:p>").repeat(30));
+        let docx = DocxDocument::from_bytes(bytes, Default::default()).unwrap();
+        docx_cli::audit::audit(&docx).unwrap().page_fill.cover
+    };
+    let literal = fill(&run("1"));
+    assert!(literal > 0.3, "{literal}");
+    for instr in ["PAGE", "NUMPAGES", "SEQ A", "PAGEREF x"] {
+        assert_eq!(fill(&field(instr, "1")), literal, "{instr}");
+    }
 }
 
 #[test]

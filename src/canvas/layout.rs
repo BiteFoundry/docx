@@ -1513,6 +1513,13 @@ impl OffsetMap {
         self.changes.push((at, shown, 0, len));
     }
 
+    /// The last byte the pages show of the `nth` text [`Self::drawn`] added, or where it would be
+    /// when it is empty.
+    pub(super) fn drawn_at(&self, nth: usize) -> Option<usize> {
+        let &(_, shown, _, len) = self.changes.get(nth)?;
+        Some(shown + len.saturating_sub(1))
+    }
+
     pub(super) fn page_break(&mut self, at: usize) {
         let feed_pos = at + self.feeds.len();
         let end = self.translate(feed_pos, false) + 1;
