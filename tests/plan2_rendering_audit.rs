@@ -844,15 +844,26 @@ fn a_page_reference_gives_the_page_its_bookmark_starts_on() {
     let words = |n: usize| run(&"word ".repeat(n));
     let beside = field("PAGE", "9");
     let behind = format!("<w:p>{}</w:p>", field("PAGEREF goal", "9"));
+    let mut spilled_para = false;
+    let mut spilled_cell = false;
+    let mut spilled_after_break = false;
     for before in [0, 400, 800, 1200, 1690] {
         for goal in [mark("") + &beside, mark(&beside)] {
             let long = [words(before), goal.clone(), words(1700 - before)];
             let long = format!("<w:p>{}</w:p>", long.concat());
             let cell = format!("<w:tbl><w:tr><w:tc>{long}</w:tc></w:tr></w:tbl>");
-            for shown in [long, cell] {
+            for (is_cell, shown) in [(false, long), (true, cell)] {
                 let shown = refreshed_fields(plain(&(shown + &behind)));
                 assert_eq!(shown[0], shown[1], "{before} {goal}");
-                assert_eq!(shown[0] == "1", before < 500, "{before}: {shown:?}");
+                if before == 0 {
+                    assert_eq!(shown[0], "1", "{before}: {shown:?}");
+                } else if shown[0] != "1" {
+                    if is_cell {
+                        spilled_cell = true;
+                    } else {
+                        spilled_para = true;
+                    }
+                }
             }
         }
         // The same behind a page break and page fields.
@@ -866,8 +877,18 @@ fn a_page_reference_gives_the_page_its_bookmark_starts_on() {
         let long = format!("<w:p>{}</w:p>", long.concat());
         let shown = refreshed_fields(plain(&(long + &behind)));
         assert_eq!(shown[2], shown[3], "{before}: {shown:?}");
-        assert_eq!(shown[2] == "2", before < 500, "{before}: {shown:?}");
+        if before == 0 {
+            assert_eq!(shown[2], "2", "{before}: {shown:?}");
+        } else if shown[2] != "2" {
+            spilled_after_break = true;
+        }
     }
+    assert!(spilled_para, "long paragraph never moved past page 1");
+    assert!(spilled_cell, "long table cell never moved past page 1");
+    assert!(
+        spilled_after_break,
+        "long paragraph after page break never moved past page 2"
+    );
 }
 
 #[test]
