@@ -6,14 +6,14 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use bitefoundry_docx::{
     BodyBlock, ChartDetails, DocxDocument, EditOptions, FieldItem, FieldKind, InlineSegment,
-    LayoutFieldValues, ParagraphData,
+    ParagraphData,
 };
 use serde::Serialize;
 
 use crate::{
     canvas::{
         chart_render::is_drawn,
-        layout::{page_field_kind, runs_from_segments, CanvasBlock, MarkupView},
+        layout::{runs_from_segments, CanvasBlock, MarkupView},
         paginate::{PageLayout, PageSheet, PageSliceKind},
     },
     field_refresh, fonts, render_png,
@@ -175,62 +175,33 @@ fn in_memory() -> EditOptions {
 
 /// The fields of `doc` without those inside a table of contents, which is compared as a whole.
 fn outer_fields(doc: &DocxDocument) -> Vec<&FieldItem> {
-    let all = doc.fields();
-    let is_toc = |f: &FieldItem| matches!(f.kind, FieldKind::Toc { .. });
-    if !all.iter().any(is_toc) {
-        return all.iter().collect();
-    }
-    let mut order = HashMap::new();
-    paragraphs(doc.blocks(), &mut |p| {
-        order.insert(p.path.as_str(), order.len());
-    });
-    let at = |path: &str| order.get(path).copied();
-    // A refresh leaves the page numbers inside a table of contents alone, so other values for
-    // all of them tell which are behind its end in the paragraph it ends in.
-    let numbers = |f: &FieldItem| {
-        page_field_kind(&f.kind).is_some() || matches!(f.kind, FieldKind::PageRef { .. })
-    };
-    let mut trial = LayoutFieldValues::default();
-    for (i, field) in all.iter().enumerate().filter(|(_, f)| numbers(f)) {
-        trial.fields.insert(i, format!("{}+", field.cached_result));
-    }
-    let tried = doc.refresh_layout_fields_in_memory(&trial, &in_memory());
-    let tried = tried.ok().map(|(doc, _)| doc);
-    let kept = |i: usize| {
-        let now = tried.as_ref().and_then(|doc| doc.fields().get(i));
-        now.is_none_or(|now| now.cached_result == all[i].cached_result)
-    };
-    let mut out = Vec::new();
-    let mut next = 0;
-    while let Some(field) = all.get(next) {
-        out.push(field);
-        next += 1;
-        if !is_toc(field) {
-            continue;
-        }
-        let end = at(&field.end_path);
-        let near = |f: &&FieldItem| f.story == field.story && at(&f.start_path) <= end;
-        let near = all[next..].iter().take_while(near).count();
-        let inside = |i: &usize| {
-            let f = &all[*i];
-            let before = at(&f.start_path).zip(end).is_some_and(|(at, end)| at < end);
-            before || (numbers(f) && !f.locked && kept(*i))
-        };
-        next = (next..next + near).rfind(inside).map_or(next, |i| i + 1);
-    }
-    out
+    doc.fields().iter().filter(|f| !f.in_toc).collect()
 }
 
 /// How far down its text area the content of `page` reaches, empty paragraphs aside.
 fn fill(page: &PageSheet, layout: &PageLayout, blocks: &[CanvasBlock]) -> f64 {
     let (_, top, _, height) = page.content_rect_px;
-    let filled = |kind: &PageSliceKind| match &blocks[kind.block_idx()] {
+    let filled = |kind: &PageSliceKind| {
+        let PageSliceKind::Paragraph {
+            block_idx,
+            line_start,
+            line_end,
+            image_start,
+            image_end,
+            is_first,
+            ..
+        } = kind
+        else {
+            return true;
+        };
         // The text as laid out has the results of the page fields too.
-        CanvasBlock::Paragraph(p) => {
-            let shown = &layout.paras[&kind.block_idx()].text;
-            !shown.trim().is_empty() || !p.images.is_empty() || p.list.is_some()
-        }
-        CanvasBlock::Table(_) => true,
+        let para = &layout.paras[block_idx];
+        let mut lines = para.lines[*line_start..*line_end].iter();
+        let mut images = para.image_rects[*image_start..*image_end].iter();
+        let listed = matches!(&blocks[*block_idx], CanvasBlock::Paragraph(p) if p.list.is_some());
+        lines.any(|l| !para.text[l.byte_start..l.byte_end].trim().is_empty())
+            || images.any(|rect| rect.2 > 0)
+            || (*is_first && listed)
     };
     let slices = page.slices.iter().filter(|s| filled(&s.kind));
     let bottom = slices
@@ -404,16 +375,11 @@ impl Audit<'_> {
         if fields.is_empty() {
             return;
         }
-        let fresh = match field_refresh::refreshed(self.doc, &in_memory()) {
-            Ok((doc, _)) => Some(doc),
-            Err(err) => {
-                let message = format!("the fields cannot be compared: {err}");
-                self.add("field_not_evaluated", None, message);
-                None
-            }
-        };
+        // Page numbers that do not settle leave nothing to compare with.
+        let fresh = field_refresh::refreshed(self.doc, &in_memory()).ok();
+        let fresh = fresh.as_ref().map(|(doc, _)| doc);
         let fresh: Vec<&str> = fresh
-            .iter()
+            .into_iter()
             .flat_map(outer_fields)
             .map(|f| f.cached_result.as_str())
             .collect();

@@ -827,6 +827,13 @@ fn a_page_reference_gives_the_page_its_bookmark_starts_on() {
         (format!("{one}{TURN}{two}{TURN}{}", mark(&one)), "3"),
         (format!("{page}{TURN}{}{page}", point), "2"),
         (format!("{}{TURN}{page}", mark(&page)), "1"),
+        // An empty one right before a break and right behind it.
+        (format!("{one}{point}{TURN}{two}"), "1"),
+        (format!("{point}{TURN}{two}"), "1"),
+        (format!("{page}{point}{TURN}{page}"), "1"),
+        (format!("{one}{TURN}{point}{TURN}{two}"), "2"),
+        (format!("{one}{TURN}{two}{point}{TURN}{one}"), "2"),
+        (format!("{one}{TURN}{TURN}{point}{two}"), "3"),
     ];
     for (held, page) in &inline {
         assert_eq!(page_of(held), *page, "{held}");
@@ -848,6 +855,18 @@ fn a_page_reference_gives_the_page_its_bookmark_starts_on() {
                 assert_eq!(shown[0] == "1", before < 500, "{before}: {shown:?}");
             }
         }
+        // The same behind a page break and page fields.
+        let head = [field("PAGE", "9"), field("NUMPAGES", "99999"), TURN.into()].concat();
+        let long = [
+            head,
+            words(before),
+            mark("") + &beside,
+            words(1700 - before),
+        ];
+        let long = format!("<w:p>{}</w:p>", long.concat());
+        let shown = refreshed_fields(plain(&(long + &behind)));
+        assert_eq!(shown[2], shown[3], "{before}: {shown:?}");
+        assert_eq!(shown[2] == "2", before < 500, "{before}: {shown:?}");
     }
 }
 
@@ -881,14 +900,14 @@ fn a_refreshed_table_of_contents_shows_the_refreshed_headings() {
 
 /// A page with room for ten lines and a paragraph with two of them left: as long as its second
 /// line is one line the third pulls it to the next page, and a wider page number there takes a
-/// fourth line, which lets the second go back.
-fn restless(words: usize) -> Vec<u8> {
+/// fourth line, which lets the second go back. The paragraph ends with `behind`.
+fn restless(words: usize, behind: &str) -> Vec<u8> {
     let line = r#"<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/>"#;
     let filler = format!("<w:p><w:pPr>{line}</w:pPr><w:r><w:t>x</w:t></w:r></w:p>").repeat(8);
     let number = field("PAGE", "9");
     let text = "i".repeat(words);
     let body = format!(
-        r#"{filler}<w:p><w:pPr><w:widowControl/>{line}</w:pPr><w:r><w:t>one</w:t><w:br/></w:r>{number}<w:r><w:t xml:space="preserve"> {text}</w:t><w:br/><w:t>three</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="6000" w:h="4400"/><w:pgMar w:top="1000" w:right="1000" w:bottom="1000" w:left="1000" w:header="0" w:footer="0" w:gutter="0"/><w:pgNumType w:start="9"/></w:sectPr>"#
+        r#"{filler}<w:p><w:pPr><w:widowControl/>{line}</w:pPr><w:r><w:t>one</w:t><w:br/></w:r>{number}<w:r><w:t xml:space="preserve"> {text}</w:t><w:br/><w:t>three</w:t></w:r>{behind}</w:p><w:sectPr><w:pgSz w:w="6000" w:h="4400"/><w:pgMar w:top="1000" w:right="1000" w:bottom="1000" w:left="1000" w:header="0" w:footer="0" w:gutter="0"/><w:pgNumType w:start="9"/></w:sectPr>"#
     );
     package(&body, "", "<w:p/>")
 }
@@ -896,7 +915,7 @@ fn restless(words: usize) -> Vec<u8> {
 #[test]
 fn a_refresh_that_does_not_settle_fails_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let found = (20..140).map(restless).find(|bytes| {
+    let found = (20..140).map(|words| restless(words, "")).find(|bytes| {
         let docx = DocxDocument::from_bytes(bytes.clone(), Default::default()).unwrap();
         refreshed(&docx, &EditOptions::default()).is_err()
     });
@@ -1059,15 +1078,24 @@ fn only_a_field_that_would_show_something_else_is_stale() {
     assert_eq!(*code, "field_cache_stale");
     assert_eq!(message, "NUMPAGES stores 7, now 1");
 
-    let restless = (20..140).map(restless).find(|bytes| {
-        let docx = DocxDocument::from_bytes(bytes.clone(), Default::default()).unwrap();
-        refreshed(&docx, &EditOptions::default()).is_err()
-    });
-    let [(code, _, message)] = &field_findings(restless.unwrap())[..] else {
+    // Page numbers that do not settle leave nothing to compare with, but an empty result shows.
+    let unsettled = |behind: &str| {
+        let mut all = (20..140).map(|words| restless(words, behind));
+        let found = all.find(|bytes| {
+            let docx = DocxDocument::from_bytes(bytes.clone(), Default::default()).unwrap();
+            refreshed(&docx, &EditOptions::default()).is_err()
+        });
+        field_findings(found.expect("a document whose page number moves itself"))
+    };
+    assert_eq!(unsettled(""), []);
+    let [(code, target, message)] = &unsettled(&field("MERGEFIELD Name", ""))[..] else {
         panic!("one finding")
     };
-    assert_eq!(*code, "field_not_evaluated");
-    assert!(message.contains("did not settle"), "{message}");
+    assert_eq!(
+        (*code, target.as_str()),
+        ("field_not_evaluated", "/body/p[9]")
+    );
+    assert_eq!(message, "MERGEFIELD Name has no stored result");
 }
 
 #[test]
@@ -1094,6 +1122,41 @@ fn fields_behind_a_table_of_contents_in_its_last_paragraph_are_audited() {
         assert_eq!(seq, "SEQ Figure stores 4, now 1");
         assert_eq!(count, "NUMPAGES stores 9, now 1");
     }
+}
+
+#[test]
+fn a_locked_control_behind_a_table_of_contents_hides_no_field_before_it() {
+    let locked = format!(
+        r#"<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt>"#,
+        field("PAGE", "1")
+    );
+    let stale = [("PAGE", "7"), ("NUMPAGES", "8"), ("SEQ Figure", "9")];
+    let behind = stale.map(|(instr, cached)| field(instr, cached)).concat() + &locked;
+    let entry = format!("{}{}", run("Top"), field(r"PAGEREF _Toc1 \h", "8"));
+    let body = format!("{}<w:sectPr>{A4}</w:sectPr>", contents(&entry, &behind));
+    let found = field_findings(package(&body, HEADED, "<w:p/>"));
+    let told: Vec<&str> = found.iter().map(|f| f.2.as_str()).collect();
+    for (instr, cached) in stale {
+        let message = format!("{instr} stores {cached}, now 1");
+        assert!(told.contains(&message.as_str()), "{message}: {told:?}");
+    }
+}
+
+#[test]
+fn a_blank_last_page_is_empty_whatever_its_paragraph_shows_before() {
+    let last_page = |held: &str| {
+        let docx = DocxDocument::from_bytes(plain(held), Default::default()).unwrap();
+        let report = docx_cli::audit::audit(&docx).unwrap();
+        assert_eq!(report.pages, 2);
+        report.page_fill.last_page
+    };
+    let blank = "<w:r><w:br/></w:r>".repeat(20);
+    for first in [field("PAGE", "1"), run("text"), String::new()] {
+        let held = format!("<w:p>{first}{TURN}{blank}</w:p>");
+        assert_eq!(last_page(&held), 0., "{first}");
+    }
+    let shown = format!("<w:p>{TURN}{blank}{}</w:p>", field("PAGE", "2"));
+    assert!(last_page(&shown) > 0.3);
 }
 
 #[test]
