@@ -7,7 +7,7 @@
 [![CI](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml/badge.svg)](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BiteFoundry/docx?color=2563eb)](https://github.com/BiteFoundry/docx/releases/latest)
 [![npm](https://img.shields.io/npm/v/@bitefoundry/docx?color=cb3837)](https://www.npmjs.com/package/@bitefoundry/docx)
-[![Tests](https://img.shields.io/badge/tests-783%20passing-10b981)](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-879%20passing-10b981)](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml)
 [![MCP](https://img.shields.io/badge/MCP-6%20tools-3b82f6)](#mcp-6-tools)
 [![License](https://img.shields.io/badge/license-MIT-64748b)](https://github.com/BiteFoundry/docx/blob/main/LICENSE)
 [![BiteFoundry/docx MCP server](https://glama.ai/mcp/servers/BiteFoundry/docx/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/docx)
@@ -35,8 +35,8 @@
 | **Pixel-Rendered Studio Chrome + `F6` `--text-ui`** | Full interactive document studio in the terminal — ribbon, pixel ruler, 44dp icon rail with live comment and revision count badges, floating popovers, and instant `F6` hand-off to `--text-ui` over SSH or plain terminals. |
 | **HiDPI Direct Glyph Rasterization** | Direct target-scale glyph rasterization with linear-light stem darkening, 1:1 Kitty band streaming, zero-dither Sixel palettes, and iTerm2 graphics — crisp at desktop and Retina densities. |
 | **OS/2 Metric-Faithful Pagination & EN/KR Typography** | `skrifa` OS/2 + `hhea` vertical line metrics, `f64` cumulative pagination, Canvas/PDF/PNG layout parity, and built-in 2-beolsik Hangul input (`F2` / `Shift+Space` / `--ko`) for bilingual documents. |
-| **Lossless Surgical OOXML + Digital Signature Guard** | Built on [`bitefoundry-ooxml`](https://github.com/BiteFoundry/bitefoundry-ooxml) (`v0.20.2`); mutates only targeted XML nodes while leaving untouched styles, headers, bookmarks, VBA macros (`.docm`), and OPC parts byte-intact, with strict signature and protection guards. |
-| **4 Interfaces in One ~15 MiB Binary** | Terminal Studio TUI, scriptable `--json` CLI, loopback HTTP API (`docx serve`), and 6-tool MCP server (`docx mcp`) in a single native Rust executable — zero Node, Python, or LibreOffice runtime dependencies, backed by `783` automated Rust tests. |
+| **Lossless Surgical OOXML + Digital Signature Guard** | Built on [`bitefoundry-ooxml`](https://github.com/BiteFoundry/bitefoundry-ooxml) (`v0.22.0`); mutates only targeted XML nodes while leaving untouched styles, headers, bookmarks, VBA macros (`.docm`), and OPC parts byte-intact, with strict signature and protection guards. |
+| **4 Interfaces in One 17–24 MiB Binary** | Terminal Studio TUI, scriptable `--json` CLI, loopback HTTP API (`docx serve`), and 6-tool MCP server (`docx mcp`) in a single native Rust executable — zero Node, Python, or LibreOffice runtime dependencies, backed by `879` automated Rust tests. |
 | **100% Local Offline & No Bundled Fonts** | Runs completely offline with zero telemetry, zero bundled fonts (rasterizes from locally installed OS system fonts, and any in `--font-dir`, via `fontdb` + `skrifa`), and strict `--root` / `--read-only` containment for AI agents. |
 
 ---
@@ -84,7 +84,7 @@
 
 ## Install
 
-Prebuilt single native binaries (~15 MiB, zero runtime dependencies) ship for **6 targets**: Windows (x64 / ARM64), macOS (Apple Silicon / Intel), and Linux (x64 / ARM64).
+Prebuilt single native binaries (17–24 MiB depending on platform, zero runtime dependencies) ship for **6 targets**: Windows (x64 / ARM64), macOS (Apple Silicon / Intel), and Linux (x64 / ARM64).
 
 ```sh
 # npm (Windows / macOS / Linux)
@@ -440,4 +440,4 @@ A `.dotm` template that would lose its macros needs `allow_macro_loss: true` in 
 
 ## License
 
-[MIT](https://github.com/BiteFoundry/docx/blob/main/LICENSE) · Built on [`bitefoundry-ooxml`](https://github.com/BiteFoundry/bitefoundry-ooxml) (`v0.20.2`) and [`bitefoundry-kit`](https://github.com/BiteFoundry/bitefoundry-kit) (`v0.15.5`) · Part of the [BiteFoundry Suite](https://bitefoundry.dev) ([bitefoundry.dev/docx](https://bitefoundry.dev/docx))
+[MIT](https://github.com/BiteFoundry/docx/blob/main/LICENSE) · Built on [`bitefoundry-ooxml`](https://github.com/BiteFoundry/bitefoundry-ooxml) (`v0.22.0`) and [`bitefoundry-kit`](https://github.com/BiteFoundry/bitefoundry-kit) (`v0.16.2`) · Part of the [BiteFoundry Suite](https://bitefoundry.dev) ([bitefoundry.dev/docx](https://bitefoundry.dev/docx))
