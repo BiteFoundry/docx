@@ -35,6 +35,7 @@ use ratatui::{
         self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     layout::{Constraint, Layout, Rect},
+    widgets::StatefulWidget,
     Frame,
 };
 use unicode_width::UnicodeWidthChar;
@@ -538,6 +539,8 @@ pub struct App {
     disk_stamp: Option<FileStamp>,
     external_change: bool,
     disk: DiskTracker,
+    /// Where the document was last drawn.
+    canvas_area: Rect,
 }
 
 fn file_name(path: &Path) -> String {
@@ -618,6 +621,7 @@ impl App {
             disk_stamp: None,
             external_change: false,
             disk: DiskTracker::default(),
+            canvas_area: Rect::ZERO,
             name,
             originally_signed: doc.outline().digitally_signed,
             doc,
@@ -764,6 +768,26 @@ impl App {
             self.set_cursor(idx);
         }
         idx.is_some()
+    }
+
+    /// Whether the cursor would show on the paragraph at `path` in the view as it is now, which
+    /// leaves out deleted rows without markup and columns that do not fit.
+    fn can_show(&self, path: &str) -> bool {
+        let area = match self.canvas_area {
+            area if area.is_empty() => Rect::new(0, 0, 80, 24),
+            area => area,
+        };
+        let mut state = self.state.clone();
+        state.reveal_selected();
+        let mut drawn = |cursor| {
+            let mut buf = Buffer::empty(area);
+            DocViewer::from_document(&self.doc, self.styles.tokens())
+                .selected_path(cursor)
+                .revision_mode(self.revision_mode)
+                .render(area, &mut buf, &mut state);
+            buf
+        };
+        drawn(Some(path)) != drawn(None)
     }
 
     /// Applies `edit` as one undo step. When the engine refuses it (a protected document, a
@@ -943,6 +967,7 @@ impl App {
                 self.set_cursor(0);
                 self.disk_stamp = FileStamp::capture(path);
                 self.disk = DiskTracker::new(Some(path), self.doc.source_bytes());
+                self.disk.reopened = true;
                 self.undo.clear();
                 self.redo.clear();
                 self.dirty = false;
@@ -1004,6 +1029,7 @@ impl App {
             .as_deref()
             .is_some_and(|p| ops::same_file(p, &dst))
         {
+            self.disk.reopened = true;
             return self.save_in_place();
         }
         if std::fs::symlink_metadata(&dst).is_ok() {
@@ -1031,7 +1057,7 @@ impl App {
             Ok(()) => {
                 self.dirty = false;
                 self.disk_stamp = FileStamp::capture(&path);
-                self.disk = DiskTracker::new(Some(&path), self.doc.source_bytes());
+                self.disk.track(Some(&path), self.doc.source_bytes());
                 self.external_change = false;
                 self.originally_signed = self.doc.outline().digitally_signed;
                 self.name = file_name(&path);
@@ -1095,7 +1121,7 @@ impl App {
         match ops::open(path) {
             Ok(doc) => {
                 self.disk_stamp = FileStamp::capture(path);
-                self.disk = DiskTracker::new(Some(path), doc.source_bytes());
+                self.disk.track(Some(path), doc.source_bytes());
                 self.status = Some(format!("Reloaded {}", ops::shown(path)));
                 let idx = self.cursor_index().unwrap_or(0);
                 self.print_files.clear();
@@ -1764,8 +1790,9 @@ impl App {
         if edits && self.read_only.is_some() {
             return;
         }
-        // Capitals only: `r` replies in the comments and `k` moves the cursor.
-        if self.external_change && self.read_only.is_none() && !ctrl {
+        // Capitals only: `r` replies in the comments and `k` moves the cursor. A drag goes first.
+        let conflict = self.external_change && !self.has_active_interaction();
+        if conflict && self.read_only.is_none() && !ctrl {
             match key.code {
                 KeyCode::Char('R') => {
                     self.reload(false);
@@ -2256,6 +2283,7 @@ impl App {
             }
             None => body,
         };
+        self.canvas_area = canvas;
         let mut render = |app: &mut Self| {
             frame.render_stateful_widget(
                 DocViewer::from_document(&app.doc, app.styles.tokens())
@@ -2694,12 +2722,16 @@ impl Studio for App {
     fn changed_on_disk(&self) -> bool {
         self.external_change
     }
+    fn disk(&mut self) -> &mut DiskTracker {
+        &mut self.disk
+    }
     fn reload_file(&mut self) -> bool {
         self.reload(false)
     }
     fn go_to(&mut self, target: &str) -> Result<String, &'static str> {
         let path = studio_collab::resolve_target(&self.doc, target)?;
-        self.select_at(&path).then_some(path).ok_or("not_found")
+        let moved = self.can_show(&path) && self.select_at(&path);
+        moved.then_some(path).ok_or("not_found")
     }
     fn say(&mut self, status: String) {
         self.status = Some(status);
@@ -2724,12 +2756,15 @@ fn run_text(app: &mut App, _guard: &TerminalGuard, live: &mut LiveStudio) -> Res
             continue;
         }
         // Without framing, a d arriving after the Enter timeout is indistinguishable from a command.
-        let timeout = Duration::from_millis(if !burst.is_empty() {
-            16
+        let ready = if burst.is_empty() {
+            live.wait(
+                Duration::from_millis(studio_collab::IDLE_POLL_MS),
+                event::poll,
+            )?
         } else {
-            studio_collab::IDLE_POLL_MS
-        });
-        let event = event::poll(timeout)?.then(event::read).transpose()?;
+            event::poll(Duration::from_millis(16))?
+        };
+        let event = ready.then(event::read).transpose()?;
         if event.is_none() && burst.is_empty() {
             needs_draw = false;
             continue;

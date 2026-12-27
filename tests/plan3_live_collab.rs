@@ -4,6 +4,8 @@
 
 use std::{
     fs,
+    io::{Read, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     thread,
@@ -11,7 +13,7 @@ use std::{
 };
 
 use axum::{body::Body, http::Request};
-use bitefoundry_docx::{BodyBlock, DocxDocument};
+use bitefoundry_docx::{tui::RevisionViewMode, BodyBlock, DocEdit, DocxDocument};
 use bitefoundry_mcp::handle_json_line;
 use bitefoundry_media::{TerminalGraphicsCaps, TerminalImageProtocol};
 use bitefoundry_serve::studio_bridge::{fetch_selection, post_goto, StudioClientError};
@@ -23,14 +25,14 @@ use crossterm::event::{
 };
 use docx_cli::{
     canvas::{
-        chrome_contract::RibbonCommand as Cmd, dialog::FormDialog, CanvasApp, CanvasExit,
-        CanvasLaunch, Panel, Prompt, ViewMode, ZoomMode,
+        chrome_contract::RibbonCommand as Cmd, dialog::FormDialog, layout::diff_to_edits,
+        CanvasApp, CanvasExit, CanvasLaunch, Panel, Prompt, ViewMode, ZoomMode,
     },
     cli::{Cli, Command},
     mcp::{self, DocxMcp},
     ops::{self, PathScope},
     serve,
-    studio_collab::{LiveStudio, Studio},
+    studio_collab::{DiskTracker, LiveStudio, Studio},
     tui::{apply_text_return_to_view_state, App, Drawer},
 };
 use http_body_util::BodyExt;
@@ -875,6 +877,515 @@ fn no_bridge_keeps_the_reload() {
     assert!(no_studio(&path));
     replace(&path, "agent");
     until(&mut live, &mut app, |a| a.shown() == "agent");
+}
+
+// ---------------------------------------------------------------- review regressions
+
+fn drag_to(at: (u16, u16)) -> MouseEvent {
+    mouse(MouseEventKind::Drag(MouseButton::Left), at)
+}
+
+/// The path of the paragraph of `doc` that reads `text`, in a table or not.
+fn path_of(doc: &DocxDocument, text: &str) -> String {
+    fn find(blocks: &[BodyBlock], text: &str) -> Option<String> {
+        blocks.iter().find_map(|block| match block {
+            BodyBlock::Paragraph(p) => (p.text == text).then(|| p.path.clone()),
+            BodyBlock::Table(t) => {
+                let mut cells = t.rows.iter().flat_map(|row| &row.cells);
+                cells.find_map(|cell| find(&cell.blocks, text))
+            }
+        })
+    }
+    find(doc.blocks(), text).unwrap()
+}
+
+/// What an agent sees of the first range: its path, its ends and its text.
+fn range(path: &Path) -> (Value, u64, u64, Value) {
+    let selection = selection(path)["selection"].clone();
+    let first = &selection["ranges"][0];
+    (
+        first["target"].clone(),
+        first["start_char"].as_u64().unwrap(),
+        first["end_char"].as_u64().unwrap(),
+        selection["text_preview"].clone(),
+    )
+}
+
+fn shift_right(app: &mut CanvasApp, times: usize) {
+    for _ in 0..times {
+        app.key(KeyCode::Right, KeyModifiers::SHIFT);
+    }
+}
+
+fn review_fixture(dir: &tempfile::TempDir) -> PathBuf {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fidelity/fixture_01_review_comments.docx");
+    let path = dir.path().join("review.docx");
+    fs::copy(fixture, &path).unwrap();
+    path
+}
+
+#[test]
+fn a_goto_into_a_nested_table_never_lands_in_the_outer_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", BODY);
+    let outer = "/body/tbl[1]/tr[2]/tc[1]/p[1]";
+    let nested = DocEdit::InsertTable {
+        after_path: Some(outer.into()),
+        rows: 1,
+        cols: 2,
+    };
+    let doc = DocxDocument::open(&path).unwrap();
+    let (with_table, _) = doc
+        .apply_edits_bytes(&[nested], &Default::default())
+        .unwrap();
+    fs::write(&path, with_table).unwrap();
+    let target = "/body/tbl[1]/tr[2]/tc[1]/tbl[1]/tr[1]/tc[2]/p[1]";
+
+    // The canvas draws a nested table but has no caret in it.
+    let (mut app, mut live) = (canvas(&path), live());
+    shift_right(&mut app, 2);
+    live.tick(&mut app);
+    let before = (app.focus(), range(&path), app.vt.scroll_y_px);
+    assert_eq!(before.1 .3, "on");
+    let refused = goto(&mut live, &mut app, json!(target));
+    assert_eq!(refused, Err("not_found".into()));
+    assert_eq!((app.focus(), range(&path), app.vt.scroll_y_px), before);
+    assert_eq!(goto(&mut live, &mut app, json!(outer)), Ok(outer.into()));
+    drop(live);
+
+    // The text editor has one, and goes there exactly.
+    let (mut app, mut live) = (text_app(&path), self::live());
+    live.tick(&mut app);
+    assert_eq!(goto(&mut live, &mut app, json!(target)), Ok(target.into()));
+    assert_eq!(app.cursor_path(), Some(target));
+}
+
+#[test]
+fn a_canvas_goto_shows_the_caret_or_leaves_everything_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let wide = "one\n\n| a | b | c | d | e |\n|---|---|---|---|---|\n| f | g | h | i | j |";
+    let path = file(&dir, "wide.docx", wide);
+    let (mut app, mut live) = (canvas(&path), live());
+    app.dispatch_command(Cmd::ViewContinuous);
+    app.set_zoom_mode(ZoomMode::Manual(200));
+    live.tick(&mut app);
+    for (col, text) in [(5, "j"), (1, "f"), (5, "j")] {
+        let cell = format!("/body/tbl[1]/tr[2]/tc[{col}]/p[1]");
+        assert_eq!(goto(&mut live, &mut app, json!(cell)), Ok(cell));
+        assert_eq!(app.doc.para_at(app.focus()).unwrap().text(), text);
+        assert!(app.caret_cell().is_some(), "{text}");
+        assert!(col == 1 || app.scroll_x_px > 0, "it is off to the right");
+    }
+
+    // Without markup a deleted row is not drawn.
+    let path = review_fixture(&dir);
+    let mut app = canvas(&path);
+    let deleted = path_of(app.docx(), "Old rate");
+    shift_right(&mut app, 3);
+    live.tick(&mut app);
+    let shown = goto(&mut live, &mut app, json!(deleted));
+    assert_eq!(shown, Ok(deleted.clone()));
+    goto(&mut live, &mut app, json!("/body/p[2]")).unwrap();
+    shift_right(&mut app, 3);
+    app.key(KeyCode::Char('m'), ALT);
+    app.key(KeyCode::Char('m'), ALT);
+    assert_eq!(app.status, "Markup: No Markup");
+    live.enter();
+    live.tick(&mut app);
+    let before = (app.focus(), range(&path), app.vt.scroll_y_px);
+    assert_eq!(before.1 .2, 3);
+    let hidden = goto(&mut live, &mut app, json!(deleted));
+    assert_eq!(hidden, Err("not_found".into()));
+    assert_eq!((app.focus(), range(&path), app.vt.scroll_y_px), before);
+}
+
+#[test]
+fn a_text_editor_goto_refuses_what_the_final_view_leaves_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = review_fixture(&dir);
+    let (mut app, mut live) = (text_app(&path), live());
+    let deleted = path_of(app.doc(), "Old rate");
+    let kept = path_of(app.doc(), "Measure");
+    screen(&mut app);
+    live.tick(&mut app);
+    let shown = goto(&mut live, &mut app, json!(deleted));
+    assert_eq!(shown, Ok(deleted.clone()), "struck, but on screen");
+
+    typed(&mut app, "m");
+    assert_eq!(app.revision_mode, RevisionViewMode::Final);
+    assert_eq!(goto(&mut live, &mut app, json!(kept)), Ok(kept.clone()));
+    let hidden = goto(&mut live, &mut app, json!(deleted));
+    assert_eq!(hidden, Err("not_found".into()));
+    assert_eq!(app.cursor_path(), Some(kept.as_str()));
+    assert!(!screen(&mut app).contains("Old rate"));
+}
+
+#[test]
+fn a_change_on_disk_leaves_a_text_drag_and_its_banner_row_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    // No font has a glyph for the last private-use character.
+    let path = file(&dir, "a.docx", "some text\u{10FFFD}\n\ntwo");
+    let (mut app, mut live) = (canvas(&path), live());
+    // Lines taller than a cell, so that the middle of the cell is on the text.
+    app.set_zoom_mode(ZoomMode::Manual(200));
+    live.tick(&mut app);
+    let layout = app.layout;
+    assert!(!layout.banner.is_empty(), "the notice of missing glyphs");
+    let before = app.shown();
+
+    let (from, to) = (
+        cell_at(&mut app, "/body/p[1]", 0),
+        cell_at(&mut app, "/body/p[1]", 40),
+    );
+    app.handle_mouse(mouse(DOWN, from));
+    app.handle_mouse(drag_to((to.0 - 1, to.1)));
+    replace(&path, "agent\n\ntwo");
+    until(&mut live, &mut app, |a| a.external_change);
+    settle(&mut live, &mut app);
+    assert!(app.active() && app.shown() == before);
+    assert_eq!(app.layout, layout);
+    // The same drag goes on.
+    app.handle_mouse(drag_to(to));
+    live.enter();
+    live.tick(&mut app);
+    let held = range(&path);
+    assert!(held.2 > held.1, "{held:?}");
+    app.handle_mouse(mouse(UP, to));
+    live.tick(&mut app);
+    assert_eq!(app.shown(), "agent|two");
+    assert!(app.layout.banner.is_empty());
+
+    // With unsaved edits the row goes once the drag has ended.
+    let path = file(&dir, "b.docx", "some text\u{10FFFD}\n\ntwo");
+    let mut app = canvas(&path);
+    typed(&mut app, "x");
+    live.tick(&mut app);
+    let from = cell_at(&mut app, "/body/p[1]", 0);
+    app.handle_mouse(mouse(DOWN, from));
+    replace(&path, "agent");
+    until(&mut live, &mut app, |a| a.external_change);
+    settle(&mut live, &mut app);
+    assert!(app.active() && !app.layout.banner.is_empty());
+    app.handle_mouse(mouse(UP, from));
+    assert!(live.tick(&mut app), "drawn again");
+    assert!(app.layout.banner.is_empty() && app.dirty());
+}
+
+#[test]
+fn a_selection_outlives_the_reload_of_a_refused_goto() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", "가나다 selected\n\ntwo\n\nlast");
+    let (mut app, mut live) = (canvas(&path), live());
+    app.key(KeyCode::Right, NONE);
+    shift_right(&mut app, 8);
+    live.tick(&mut app);
+    let eight = (json!("/body/p[1]"), 1, 9, json!("나다 selec"));
+    assert_eq!(range(&path), eight);
+    let missing = |live: &mut LiveStudio, app: &mut CanvasApp| {
+        let refused = goto(live, app, json!("/body/p[99]"));
+        assert_eq!(refused, Err("not_found".into()));
+    };
+    missing(&mut live, &mut app);
+    assert_eq!(range(&path), eight);
+
+    replace(&path, "가나다 selected\n\nagent\n\nlast");
+    missing(&mut live, &mut app);
+    assert!(app.shown().contains("agent"));
+    assert_eq!(range(&path), eight);
+
+    // It follows its paragraph when others come above and below it.
+    replace(&path, "new\n\n가나다 selected\n\nagent\n\nlast\n\nend");
+    missing(&mut live, &mut app);
+    assert_eq!(range(&path), (json!("/body/p[2]"), 1, 9, eight.3.clone()));
+    // Growing it goes on from the same end.
+    shift_right(&mut app, 1);
+    live.enter();
+    live.tick(&mut app);
+    assert_eq!(range(&path).2, 10);
+
+    // One over several paragraphs stays as well.
+    app.key(KeyCode::Down, KeyModifiers::SHIFT);
+    live.enter();
+    live.tick(&mut app);
+    let both = selection(&path)["selection"].clone();
+    assert_eq!(both["ranges"].as_array().unwrap().len(), 2);
+    replace(&path, "new\n\n가나다 selected\n\nagent\n\nlast");
+    missing(&mut live, &mut app);
+    assert_eq!(selection(&path)["selection"], both);
+
+    // It goes when its own text has changed.
+    replace(&path, "new\n\nother words\n\nagent\n\nlast");
+    missing(&mut live, &mut app);
+    let (_, start, end, _) = range(&path);
+    assert_eq!(start, end);
+}
+
+#[test]
+fn a_goto_reads_the_file_that_keep_dismissed_once_the_edits_are_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", BODY);
+    let (mut app, mut live) = (canvas(&path), live());
+    live.tick(&mut app);
+    typed(&mut app, "x");
+    replace(&path, "solo");
+    until(&mut live, &mut app, |a| a.external_change);
+    app.key(KeyCode::F(10), NONE);
+    app.key(KeyCode::Char('k'), NONE);
+    app.key(KeyCode::Char('z'), CTRL);
+    settle(&mut live, &mut app);
+    assert!(!app.dirty() && !app.external_change);
+    assert_ne!(app.shown(), "solo");
+
+    let gone = goto(&mut live, &mut app, json!("/body/p[2]"));
+    assert_eq!(gone, Err("not_found".into()));
+    assert_eq!(app.shown(), "solo");
+    let there = goto(&mut live, &mut app, json!("/body/p[1]"));
+    assert_eq!(there, Ok("/body/p[1]".into()));
+}
+
+/// A canvas that takes its time to redraw.
+struct Slow(CanvasApp);
+
+impl Studio for Slow {
+    fn file(&self) -> Option<&Path> {
+        self.0.file()
+    }
+    fn unsaved(&self) -> bool {
+        self.0.unsaved()
+    }
+    fn busy(&self) -> Option<&'static str> {
+        self.0.busy()
+    }
+    fn selection(&self) -> Value {
+        self.0.selection()
+    }
+    fn check_file(&mut self) -> bool {
+        self.0.check_file()
+    }
+    fn changed_on_disk(&self) -> bool {
+        self.0.changed_on_disk()
+    }
+    fn disk(&mut self) -> &mut DiskTracker {
+        self.0.disk()
+    }
+    fn reload_file(&mut self) -> bool {
+        self.0.reload_file()
+    }
+    fn go_to(&mut self, target: &str) -> Result<String, &'static str> {
+        self.0.go_to(target)
+    }
+    fn say(&mut self, status: String) {
+        self.0.say(status);
+    }
+    fn refresh(&mut self) {
+        thread::sleep(Duration::from_millis(200));
+        self.0.refresh();
+    }
+}
+
+#[test]
+fn the_selection_is_the_new_one_as_soon_as_a_goto_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", BODY);
+    let (mut app, mut live) = (Slow(canvas(&path)), live());
+    live.tick(&mut app);
+    let asked = path.clone();
+    let call = thread::spawn(move || {
+        post_goto("docx", &asked, &json!({ "target": "/body/p[2]" })).unwrap();
+        range(&asked)
+    });
+    while !call.is_finished() {
+        thread::sleep(Duration::from_millis(5));
+        live.tick(&mut app);
+    }
+    assert_eq!(call.join().unwrap().0, "/body/p[2]");
+}
+
+#[test]
+fn a_key_does_not_compare_the_whole_document_for_the_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let long: Vec<String> = (0..3000).map(|i| format!("paragraph {i}")).collect();
+    let path = file(&dir, "a.docx", &long.join("\n\n"));
+    let (mut app, mut live) = (canvas(&path), live());
+    app.key(KeyCode::End, CTRL);
+    live.tick(&mut app);
+    let started = Instant::now();
+    assert!(diff_to_edits(&app.baseline, &app.doc).is_empty());
+    let whole = started.elapsed();
+
+    let mut press = |code, modifiers| {
+        let event = Event::Key(KeyEvent::new(code, modifiers));
+        live.observe(&event);
+        app.handle_event(event);
+        let started = Instant::now();
+        live.tick(&mut app);
+        started.elapsed()
+    };
+    let mut fastest = |code, modifiers| (0..5).map(|_| press(code, modifiers)).min().unwrap();
+    let moved = fastest(KeyCode::Left, NONE);
+    let selected = fastest(KeyCode::Left, KeyModifiers::SHIFT);
+    let written = fastest(KeyCode::Char('x'), NONE);
+    println!(
+        "3000 paragraphs: compare {whole:?}, move {moved:?}, select {selected:?}, type {written:?}"
+    );
+    for took in [moved, selected, written] {
+        assert!(took * 4 < whole, "{took:?} of {whole:?}");
+    }
+
+    // The paths still follow what is added.
+    app.key(KeyCode::Home, CTRL);
+    app.key(KeyCode::Enter, NONE);
+    app.key(KeyCode::End, CTRL);
+    live.enter();
+    live.tick(&mut app);
+    assert_eq!(range(&path).0, "/body/p[3001]");
+    app.key(KeyCode::Char('z'), CTRL);
+    app.key(KeyCode::End, CTRL);
+    live.enter();
+    live.tick(&mut app);
+    assert_eq!(range(&path).0, "/body/p[3000]");
+}
+
+#[test]
+fn the_text_editor_conflict_keys_wait_for_a_divider_drag() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", BODY);
+    let (mut app, mut live) = (text_app(&path), live());
+    typed(&mut app, "o");
+    screen(&mut app);
+    live.tick(&mut app);
+    let before = app.shown();
+    let edge = (0..100).find(|&x| {
+        app.handle_mouse(mouse(DOWN, (x, 5)));
+        app.active()
+    });
+    let edge = edge.unwrap();
+    replace(&path, "agent");
+    until(&mut live, &mut app, |a| a.changed_on_disk());
+    typed(&mut app, "RK");
+    assert!(app.active() && app.changed_on_disk());
+    assert_eq!(app.shown(), before);
+    app.handle_mouse(mouse(UP, (edge, 5)));
+    live.tick(&mut app);
+    assert_eq!(app.shown(), "agent");
+}
+
+/// The status of `GET /api/selection` on the Studio of `at` with `token`.
+fn status_with(at: &Value, token: &Value) -> String {
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", at["port"].as_u64().unwrap() as u16)).unwrap();
+    let token = token.as_str().unwrap();
+    write!(
+        stream,
+        "GET /api/selection HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer.split(' ').nth(1).unwrap().to_owned()
+}
+
+#[test]
+fn opening_the_same_file_again_changes_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", BODY);
+    let mut live = live();
+    fn again<A: Shown>(live: &mut LiveStudio, app: &mut A, reopen: impl Fn(&mut A)) {
+        let path = app.file().unwrap().to_path_buf();
+        live.tick(app);
+        let old = registration(&path).unwrap();
+        assert_eq!(status_with(&old, &old["token"]), "200");
+        reopen(app);
+        live.tick(app);
+        assert_eq!(app.file(), Some(path.as_path()));
+        let new = registration(&path).unwrap();
+        assert_ne!(new["token"], old["token"]);
+        assert_eq!(status_with(&new, &old["token"]), "401");
+        assert_eq!(status_with(&new, &new["token"]), "200");
+        // Only once.
+        live.tick(app);
+        assert_eq!(registration(&path).unwrap(), new);
+        assert_eq!(selection(&path)["dirty"], app.unsaved());
+    }
+    let mut app = canvas(&path);
+    let picked = path.clone();
+    again(&mut live, &mut app, |a| {
+        typed(a, "x");
+        a.prompt = Some(Prompt::OpenConfirm(picked.clone()));
+        a.key(KeyCode::Char('y'), NONE);
+        assert!(!a.dirty() && a.status.starts_with("Opened"));
+    });
+    // Save As to the file that is open is no different.
+    let named = path.to_string_lossy().into_owned();
+    again(&mut live, &mut app, |a| {
+        typed(a, "x");
+        a.prompt = Some(Prompt::SaveAs(named.clone()));
+        a.key(KeyCode::Enter, NONE);
+        assert!(!a.dirty(), "{}", a.status);
+    });
+
+    let mut app = text_app(&path);
+    live.enter();
+    again(&mut live, &mut app, |a| {
+        typed(a, "d");
+        a.key(KeyCode::Char('o'), CTRL);
+        for _ in 0..3 {
+            if a.drawer == Some(Drawer::Files) {
+                a.key(KeyCode::Down, NONE);
+                a.key(KeyCode::Enter, NONE);
+            }
+        }
+        typed(a, "y");
+        assert!(!a.is_dirty(), "{}", screen(a));
+    });
+}
+
+#[test]
+fn a_reloaded_file_is_on_the_screen_in_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "a.docx", "one");
+    let (mut app, mut live) = (canvas(&path), live());
+    let mut out = Vec::new();
+    live.tick(&mut app);
+    app.emit_frame(&mut out).unwrap();
+    let full = out.len();
+    let mut fastest = Duration::MAX;
+    for text in ["agent", "another agent", "the last agent"] {
+        let old = app.paint().to_vec();
+        out.clear();
+        let bytes = bytes(text);
+        let started = Instant::now();
+        fs::write(&path, bytes).unwrap();
+        // As the event loop does: wait for a wakeup, act on it, draw.
+        while !live.tick(&mut app) || app.external_change {
+            live.wait(Duration::from_millis(50), |step| {
+                thread::sleep(step);
+                Ok(false)
+            })
+            .unwrap();
+        }
+        app.emit_frame(&mut out).unwrap();
+        fastest = fastest.min(started.elapsed());
+
+        assert_eq!(app.shown(), text);
+        let seen = app.paint().to_vec();
+        assert_ne!(seen, old);
+        let mut fresh = canvas(&path);
+        fresh.set_zoom_mode(app.zoom_mode);
+        fresh.vt.scroll_y_px = app.vt.scroll_y_px;
+        assert!(seen == fresh.paint(), "{text}: the page of the new file");
+        // The bars and the ruler are up already and are not sent again.
+        assert!(
+            (1..full / 2).contains(&out.len()),
+            "{} of {full}",
+            out.len()
+        );
+    }
+    println!("written to drawn: {fastest:?}");
+    let most = if cfg!(debug_assertions) { 1000 } else { 300 };
+    assert!(fastest < Duration::from_millis(most), "{fastest:?}");
 }
 
 // ---------------------------------------------------------------- MCP
