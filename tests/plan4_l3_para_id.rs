@@ -879,6 +879,75 @@ fn the_id_of_a_deleted_paragraph_is_not_given_out_again_in_the_request() {
 }
 
 #[test]
+fn a_deleted_id_stays_retired_however_its_xml_spells_it() {
+    const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+    let first = "/body/p[@paraId=00000001]";
+    let add = |attrs: &str, text: &str| {
+        let xml = format!("<w:p {attrs}><w:r><w:t>{text}</w:t></w:r></w:p>");
+        op(
+            "raw_set",
+            json!({
+                "part_path": "word/document.xml", "xpath": "//w:body/w:p[1]",
+                "action": "insert_after", "xml_fragment": xml
+            }),
+        )
+    };
+    let delete = |target: &str| op("delete_block", json!({ "target": target }));
+    let budget = op(
+        "insert_paragraph",
+        json!({ "after": "/body/p[1]", "text": "Budget" }),
+    );
+    let title = op("properties_set", json!({ "title": "T" }));
+    let rewrites = [
+        title.clone(),
+        op("fill", json!({ "vars": { "who": "Kim" } })),
+        op("protection_set", json!({ "kind": "tracked_changes" })),
+    ];
+    let spellings = [
+        "w14:paraId = \"00000001\"".to_owned(),
+        "w14:paraId\n=\t'00000001'".to_owned(),
+        "w14:paraId=\"&#x30;0000001\"".to_owned(),
+        "w14:paraId=\"&#48;0000001\"".to_owned(),
+        format!("xmlns:m=\"{W14}\" m:paraId=\"00000001\""),
+    ];
+    for spelling in &spellings {
+        for between in &rewrites {
+            // in the file before the request, or written by it
+            for in_file in [true, false] {
+                let s = Server::new("one {{who}}");
+                let mut ops = vec![add(spelling, "old")];
+                if in_file {
+                    s.edit(json!(ops));
+                    assert!(s.raw("/w:document").contains(spelling));
+                    assert_eq!(s.get(first)["text"], "old");
+                    ops.clear();
+                }
+                ops.extend([delete(first), between.clone(), budget.clone()]);
+                ops.push(text(first, "wrong"));
+                let error = s.refused(json!(ops), ops.len() - 1);
+                assert!(error.contains("not found"), "{spelling} {between}: {error}");
+                ops.pop();
+                let done = s.edit(json!(ops));
+                let new = done["created_para_id_paths"][0].as_str().unwrap();
+                assert_ne!(new, first, "{spelling} {between}");
+                assert_eq!(s.get(new)["text"], "Budget");
+                s.valid();
+            }
+        }
+    }
+
+    // what only looks like an id holds none back
+    let s = Server::new("one");
+    let other = "xmlns:o=\"urn:other\" o:paraId=\"00000007\"";
+    s.edit(json!([add(
+        other,
+        "paraId=\"00000005\"<!-- w14:paraId=\"00000006\" -->"
+    )]));
+    let done = s.edit(json!([delete("/body/p[2]"), title, budget]));
+    assert_eq!(done["created_para_id_paths"][0], first);
+}
+
+#[test]
 fn raw_always_moves_on_or_says_that_the_limit_is_too_small() {
     let s = Server::new("say \"hi\"");
     let whole = s.doc().raw_xml("word/document.xml", None, None, None);

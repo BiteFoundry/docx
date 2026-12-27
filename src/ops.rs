@@ -26,7 +26,9 @@ use bitefoundry_docx::{
     TableFormat, TableLook, TableWidth, TextDirection, TextboxItem, TocInfo, ValidationReport,
     VertAlign, WatermarkAction, WatermarkSpec, WrapSide,
 };
-use bitefoundry_opc::{parse_relationships, rels_path_for, resolve_rel_target, Relationship};
+use bitefoundry_opc::{
+    parse_relationships, rels_path_for, resolve_rel_target, xml_attributes, Relationship,
+};
 use bitefoundry_runtime::{
     canonicalize_existing_ancestor,
     path_scope::{self, strip_trailing_separators},
@@ -2430,7 +2432,22 @@ fn story_parts(doc: &DocxDocument) -> BTreeMap<String, &'static str> {
 
 const BODY_ROOT: &str = "w:document";
 
-/// Every `paraId` that `text`, XML or a path, gives.
+/// The `w14:paraId` of every paragraph and table row of `part`, however its XML spells them.
+fn part_para_ids(doc: &DocxDocument, part: &str) -> BTreeSet<String> {
+    let xml = doc.read_part_bytes(part).unwrap_or_default();
+    let read = |element: &str| xml_attributes(part, &xml, element, &["w14:paraId"]);
+    let (Ok(paragraphs), Ok(rows)) = (read("//w:p"), read("//w:tr")) else {
+        // the engine also edits XML this refuses, such as with a prefix that is not declared
+        return para_ids(&String::from_utf8_lossy(&xml)).collect();
+    };
+    let ids = paragraphs.into_iter().chain(rows).flatten().flatten();
+    let ids = ids.filter(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    ids.map(|id| id.to_ascii_uppercase())
+        .filter(|id| ("00000001"..="7FFFFFFF").contains(&id.as_str()))
+        .collect()
+}
+
+/// Every `paraId=` in `text`, such as a path.
 fn para_ids(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split("paraId=").skip(1).filter_map(|rest| {
         let id = rest.trim_start_matches(['"', '\'']).get(..8)?;
@@ -2489,8 +2506,7 @@ impl StepRun {
         let (before, mut marks) = (self.para_ids.clone(), Vec::new());
         for (part, root) in story_parts(doc) {
             let story = usize::from(root != BODY_ROOT);
-            let xml = doc.read_part_bytes(&part).unwrap_or_default();
-            let here: BTreeSet<_> = para_ids(&String::from_utf8_lossy(&xml)).collect();
+            let here = part_para_ids(doc, &part);
             let gone = before[story].difference(&here);
             let gone: String = gone
                 .map(|id| format!("<gone:p paraId=\"{id}\"/>"))
@@ -2636,13 +2652,17 @@ impl StepRun {
         let stories = edits.iter().any(in_story);
         let marked = self.mark(doc, opts, stories).map_err(unnamed)?;
         // what the batch adds and deletes itself is in the document neither before nor after
-        for edit in &edits {
-            if let DocEdit::RawSet(op) = edit {
-                let [name, value, xml] = [&op.attr_name, &op.attr_value, &op.xml_fragment]
-                    .map(|text| text.as_deref().unwrap_or_default());
-                let xml = format!("{name}={value} {xml}");
-                for ids in &mut self.para_ids {
-                    ids.extend(para_ids(&xml));
+        for (at, edit) in edits.iter().enumerate() {
+            let DocEdit::RawSet(op) = edit else { continue };
+            let mut texts = [&op.attr_name, &op.xml_fragment].into_iter().flatten();
+            if !texts.any(|text| text.contains("paraId")) {
+                continue;
+            }
+            // a step that fails is reported below
+            if let Ok((made, _)) = doc.apply_edits_in_memory(&edits[..=at], opts) {
+                for (part, root) in story_parts(&made) {
+                    let story = usize::from(root != BODY_ROOT);
+                    self.para_ids[story].extend(part_para_ids(&made, &part));
                 }
             }
         }
