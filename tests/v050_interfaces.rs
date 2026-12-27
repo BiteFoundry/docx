@@ -25,6 +25,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 // ------------------------------------------------------------------ fixtures
 
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
@@ -355,7 +359,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -440,7 +444,7 @@ async fn first_rev_2_acceptance_case_over_cli_mcp_and_http() {
     let args = json!({ "path": "mcp.docx" });
     let outlines = [
         stdout_json(&docx(&["outline", s(&file), "--json"])),
-        structured(&mcp_call(&site.handler, true, "docx_outline", args).await),
+        structured(&mcp_call(&site.handler, true, "inspect/outline", args).await),
         send(&site.http, "GET", "/api/outline?path=http.docx", None)
             .await
             .1,
@@ -460,7 +464,7 @@ async fn first_rev_2_acceptance_case_over_cli_mcp_and_http() {
     let added = site
         .all(
             &["comments", cli_doc, "add", target, "--text", comment],
-            "docx_comments_edit",
+            "edit/comments_edit",
             "/api/comments/edit",
             |face| json!({ "path": doc(face), "action": "add", "target": target, "text": comment }),
         )
@@ -479,7 +483,7 @@ async fn first_rev_2_acceptance_case_over_cli_mcp_and_http() {
     let edited = site
         .all(
             &["set", cli_doc, target, "--text", term],
-            "docx_set_paragraph",
+            "edit/set_paragraph",
             "/api/set",
             set,
         )
@@ -497,7 +501,7 @@ async fn first_rev_2_acceptance_case_over_cli_mcp_and_http() {
         "{dir}/clean-cli.docx",
         "--force-unprotect",
     ];
-    let (tool, route) = ("docx_sanitize", "/api/sanitize");
+    let (tool, route) = ("edit/sanitize", "/api/sanitize");
     assert!(!site.all(&cli[..4], tool, route, sanitize(false)).await);
     for face in FACES {
         assert!(!site.path(&clean(face)).exists(), "{face}");
@@ -522,7 +526,7 @@ async fn first_rev_2_acceptance_case_over_cli_mcp_and_http() {
     let forced = site
         .all(
             &["set", cli_doc, target, "--text", term, "--force-unprotect"],
-            "docx_set_paragraph",
+            "edit/set_paragraph",
             "/api/set",
             |face| {
                 let mut args = set(face);
@@ -541,7 +545,7 @@ async fn first_rev_2_acceptance_case_over_cli_mcp_and_http() {
 async fn styles_are_listed_and_a_style_box_and_tabs_are_set_over_cli_mcp_and_http() {
     let site = Site::copies(&minutes(false, false));
     let cli_doc = "{dir}/cli.docx";
-    let (tool, route) = ("docx_set_paragraph", "/api/set");
+    let (tool, route) = ("edit/set_paragraph", "/api/set");
 
     // the list
     let file = site.path("cli.docx");
@@ -558,7 +562,7 @@ async fn styles_are_listed_and_a_style_box_and_tabs_are_set_over_cli_mcp_and_htt
     assert_eq!(expected[1]["font_size_half_pt"], 32);
     assert_eq!(expected[1]["bold"], true);
     let args = json!({ "path": "mcp.docx" });
-    let listed = structured(&mcp_call(&site.handler, true, "docx_styles_list", args).await);
+    let listed = structured(&mcp_call(&site.handler, true, "inspect/list_styles", args).await);
     let served = send(&site.http, "GET", "/api/styles?path=http.docx", None).await;
     assert_eq!(
         stdout_json(&docx(&["styles", s(&file), "--json"])),
@@ -677,7 +681,18 @@ async fn create(site: &Site, face: &str, from: &str, out: &str) -> bool {
                 .status
                 .success()
         }
-        "mcp" => !tool_failed(&mcp_call(&site.handler, false, "docx_new", args).await),
+        "mcp" => {
+            let mut args = args;
+            if from.ends_with(".dotm") && !out.ends_with(".docm") {
+                let refused = mcp_call(&site.handler, false, "new", args.clone()).await;
+                assert!(
+                    refused.to_string().contains("allow_macro_loss"),
+                    "{refused}"
+                );
+                args["allow_macro_loss"] = json!(true);
+            }
+            !tool_failed(&mcp_call(&site.handler, false, "new", args).await)
+        }
         _ => post(&site.http, "/api/new", args).await.0 == StatusCode::OK,
     }
 }
@@ -717,18 +732,55 @@ async fn a_document_is_made_from_a_dotx_and_a_dotm_over_cli_mcp_and_http() {
     }
 }
 
+#[tokio::test]
+async fn mcp_keeps_template_protection_and_asks_before_a_merge_drops_macros() {
+    let site = Site::new(&[
+        ("minutes.dotx", minutes(true, false)),
+        ("minutes.dotm", minutes(true, true)),
+    ]);
+    let call = |tool, args| mcp_call(&site.handler, false, tool, args);
+    let protect = json!({ "path": "minutes.dotx", "kind": "forms" });
+    let protected = call("edit/protection_set", protect).await;
+    assert!(!tool_failed(&protected), "{protected}");
+    for (output, force, kind) in [
+        ("kept.docx", false, json!("forms")),
+        ("free.docx", true, Value::Null),
+    ] {
+        let args = json!({ "output_path": output, "from_template": "minutes.dotx", "force_unprotect": force });
+        let made = call("new", args).await;
+        assert!(!tool_failed(&made), "{made}");
+        let outline = json!(ops::outline(&site.path(output)).unwrap());
+        assert_eq!(outline["protection"]["kind"], kind, "{output}");
+    }
+
+    let mut merge =
+        json!({ "path": "minutes.dotm", "out_dir": "merged", "records": [{ "a": "b" }] });
+    let refused = call("edit/merge", merge.clone()).await;
+    assert!(
+        refused.to_string().contains("allow_macro_loss"),
+        "{refused}"
+    );
+    assert!(!site.path("merged").exists());
+    merge["allow_macro_loss"] = json!(true);
+    let merged = call("edit/merge", merge).await;
+    assert!(!tool_failed(&merged), "{merged}");
+    assert!(!has_macros(
+        &fs::read(site.path("merged/0001.docx")).unwrap()
+    ));
+}
+
 // ------------------------------------------------------- read-only and root
 
 /// `docx_sanitize` and `docx_new` from a template, writing `clean.docx` and `made.docx`.
 fn writes() -> [(&'static str, &'static str, Value); 2] {
     [
         (
-            "docx_sanitize",
+            "edit/sanitize",
             "/api/sanitize",
             json!({ "path": "doc.docx", "output_path": "clean.docx" }),
         ),
         (
-            "docx_new",
+            "new",
             "/api/new",
             json!({ "output_path": "made.docx", "from_template": "minutes.dotx" }),
         ),
@@ -757,7 +809,7 @@ async fn read_only_refuses_sanitize_and_new_from_a_template_and_keeps_the_styles
     );
 
     let args = json!({ "path": "doc.docx" });
-    let reply = mcp_call(&site.handler, true, "docx_styles_list", args).await;
+    let reply = mcp_call(&site.handler, true, "inspect/list_styles", args).await;
     assert_eq!(structured(&reply)["styles"][0]["id"], "Normal");
     let (status, styles) = send(&read_only, "GET", "/api/styles?path=doc.docx", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -786,7 +838,7 @@ async fn styles_sanitize_and_templates_stay_inside_the_root() {
         // What is read outside, then what is written outside.
         let (mut read, mut write) = (args.clone(), args);
         match tool {
-            "docx_sanitize" => read["path"] = json!("../secret.docx"),
+            "edit/sanitize" => read["path"] = json!("../secret.docx"),
             _ => read["from_template"] = json!("../secret.dotx"),
         }
         write["output_path"] = json!(s(&escaped));
@@ -799,7 +851,7 @@ async fn styles_sanitize_and_templates_stay_inside_the_root() {
         }
     }
     let args = json!({ "path": s(&outer.path().join("secret.docx")) });
-    let reply = mcp_call(&handler, false, "docx_styles_list", args).await;
+    let reply = mcp_call(&handler, false, "inspect/list_styles", args).await;
     assert!(tool_failed(&reply) && refused(&reply), "{reply}");
     let uri = "/api/styles?path=..%2Fsecret.docx";
     assert_eq!(send(&app, "GET", uri, None).await.0, StatusCode::FORBIDDEN);

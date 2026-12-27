@@ -24,6 +24,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
 const NS: &str = concat!(
     r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
@@ -379,16 +383,19 @@ async fn v0130_canvas_to_exports_and_all_surfaces_roundtrip() {
     // 10. CLI, MCP, and HTTP readback agreement on the saved document.
     let scope = PathScope::new(Some(dir.path())).unwrap();
     let mcp = DocxMcp::new(scope.clone());
-    assert_eq!(mcp.tools().len(), 58);
+    assert_eq!(mcp.tools().len(), 6);
+    let call = |name: &str, args: Value| {
+        let (mcp, request) = (mcp.clone(), mcp_request(name, args));
+        async move {
+            let tool = request["name"].as_str().unwrap();
+            let output = mcp.call_tool(tool, request["arguments"].clone()).await;
+            output.unwrap().structured_content.unwrap()
+        }
+    };
     let router = serve::build_router(scope, false);
 
     let cli_setup = cli_json(dir.path(), &["page-setup", "get", "report.docx"]);
-    let mcp_setup = mcp
-        .call_tool("docx_page_setup_get", json!({ "path": "report.docx" }))
-        .await
-        .unwrap()
-        .structured_content
-        .unwrap();
+    let mcp_setup = call("inspect/get_page_setup", json!({ "path": "report.docx" })).await;
     let http_setup = router
         .clone()
         .oneshot(
@@ -407,12 +414,7 @@ async fn v0130_canvas_to_exports_and_all_surfaces_roundtrip() {
     assert_eq!(cli_setup["page_background"], "F8FAFC");
 
     let cli_bm = cli_json(dir.path(), &["bookmarks", "list", "report.docx"]);
-    let mcp_bm = mcp
-        .call_tool("docx_bookmarks_list", json!({ "path": "report.docx" }))
-        .await
-        .unwrap()
-        .structured_content
-        .unwrap();
+    let mcp_bm = call("inspect/list_bookmarks", json!({ "path": "report.docx" })).await;
     let http_bm = router
         .clone()
         .oneshot(
@@ -431,24 +433,15 @@ async fn v0130_canvas_to_exports_and_all_surfaces_roundtrip() {
     assert_eq!(cli_bm[0]["text"], "Alpha! 한글");
 
     let cli_charts = cli_json(dir.path(), &["charts", "list", "report.docx"]);
-    let mcp_charts = mcp
-        .call_tool("docx_charts_list", json!({ "path": "report.docx" }))
-        .await
-        .unwrap()
-        .structured_content
-        .unwrap();
+    let mcp_charts = call("inspect/list_charts", json!({ "path": "report.docx" })).await;
     assert_eq!(cli_charts, mcp_charts);
     assert_eq!(cli_charts["charts"][0]["title"], "Q4 Actuals");
 
-    let mcp_get = mcp
-        .call_tool(
-            "docx_get",
-            json!({ "path": "report.docx", "include_table_format": true }),
-        )
-        .await
-        .unwrap()
-        .structured_content
-        .unwrap();
+    let mcp_get = call(
+        "get",
+        json!({ "path": "report.docx", "include_table_format": true }),
+    )
+    .await;
     assert_eq!(
         mcp_get["table_formats"]["/body/tbl[1]"]["shading"],
         "EEF2FF"

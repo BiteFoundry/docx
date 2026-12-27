@@ -23,6 +23,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 // ------------------------------------------------------------------ helpers
 
 fn docx(args: &[&str]) -> Output {
@@ -76,7 +80,7 @@ fn tool_failed(reply: &Value) -> bool {
 async fn mcp_call(handler: &DocxMcp, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(false), handler)
@@ -280,7 +284,7 @@ async fn a_comment_range_reads_back_the_same_on_cli_mcp_and_http() {
     };
     mcp_ok(
         &handler,
-        "docx_comments_edit",
+        "edit/comments_edit",
         with("mcp.docx", add.clone()),
     )
     .await;
@@ -290,7 +294,7 @@ async fn a_comment_range_reads_back_the_same_on_cli_mcp_and_http() {
         serde_json::from_str(&ok(&["comments", s(&by_cli), "list", "--json"])).unwrap(),
         mcp_ok(
             &handler,
-            "docx_comments_list",
+            "inspect/list_comments",
             json!({ "path": "mcp.docx" }),
         )
         .await["comments"]
@@ -392,7 +396,7 @@ async fn tracked_formatting_is_one_revision_that_accept_and_reject_settle() {
 
     // the same edit over MCP and HTTP
     let edit = |name: &str| json!({ "path": name, "target": p1, "align": "center", "track_changes": true });
-    mcp_ok(&handler(dir.path()), "docx_set_paragraph", edit("mcp.docx")).await;
+    mcp_ok(&handler(dir.path()), "edit/set_paragraph", edit("mcp.docx")).await;
     let (app, token) = hardened(dir.path());
     post_ok(&app, &token, "/api/set", edit("http.docx")).await;
     assert_eq!(revisions(&by_mcp), pending);
@@ -472,9 +476,9 @@ async fn tracked_row_and_table_deletion_match_on_cli_mcp_http_and_batch() {
     let said = err(&["table", s(&by_cli), tbl, "del-col", "1", "--track-changes"]);
     assert!(said.contains(refusal), "{said}");
     let del_col = |name: &str| json!({ "path": name, "action": "delete_col", "target": tbl, "at": 1, "track_changes": true });
-    let reply = mcp_call(&handler, "docx_table_edit", del_col("cli.docx")).await;
+    let reply = mcp_call(&handler, "edit/table", del_col("cli.docx")).await;
     assert!(
-        tool_failed(&reply) && reply.to_string().contains(refusal),
+        tool_failed(&reply) && reply.to_string().contains("tracked changes on table edits"),
         "{reply}"
     );
     let (status, reply) = send(&app, &token, "/api/table", Some(del_col("cli.docx"))).await;
@@ -485,7 +489,7 @@ async fn tracked_row_and_table_deletion_match_on_cli_mcp_http_and_batch() {
     // row 2 becomes a pending deletion; in the batch the second op finds it still at row 2
     ok(&["table", s(&by_cli), tbl, "del-row", "2", "--track-changes"]);
     let del_row = |name: &str| json!({ "path": name, "action": "delete_row", "target": tbl, "at": 2, "track_changes": true });
-    mcp_ok(&handler, "docx_table_edit", del_row("mcp.docx")).await;
+    mcp_ok(&handler, "edit/table", del_row("mcp.docx")).await;
     post_ok(&app, &token, "/api/table", del_row("http.docx")).await;
     let step = json!({ "op": "table", "action": "delete_row", "target": tbl, "at": 2 });
     let twice = json!([step, step]).to_string();
@@ -513,13 +517,13 @@ async fn tracked_row_and_table_deletion_match_on_cli_mcp_http_and_batch() {
     assert_eq!(deleted_rows(&by_cli).unwrap(), [false; 3]);
     assert_eq!(table_text(&by_cli), ["a | b", "c | d", "e | f"]);
     let accept = json!({ "path": "mcp.docx", "action": "accept", "id": revision_ids(&by_mcp)[0] });
-    mcp_ok(&handler, "docx_revisions_review", accept).await;
+    mcp_ok(&handler, "edit/revisions_review", accept).await;
     assert_eq!(deleted_rows(&by_mcp).unwrap(), [false; 2]);
 
     // the whole table: every row not yet deleted becomes a pending deletion
     ok(&["delete", s(&by_cli), tbl, "--track-changes"]);
     let delete = |name: &str| json!({ "path": name, "target": tbl, "track_changes": true });
-    mcp_ok(&handler, "docx_delete_block", delete("mcp.docx")).await;
+    mcp_ok(&handler, "edit/delete_block", delete("mcp.docx")).await;
     post_ok(&app, &token, "/api/delete", delete("http.docx")).await;
     let ops = json!([{ "op": "delete_block", "target": tbl }]).to_string();
     ok(&["batch", s(&by_batch), "--ops", &ops, "--track-changes"]);

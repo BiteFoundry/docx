@@ -15,7 +15,10 @@ use bitefoundry_sqlite::{
     is_corruption_error, quarantine_corrupt_db, run_migrations, should_use_like_fallback,
     FtsTokenizer, SqlitePool,
 };
-use rusqlite::{params, params_from_iter, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, Connection, OpenFlags, OptionalExtension, Transaction,
+    TransactionBehavior,
+};
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 
@@ -109,6 +112,20 @@ fn tokenizer(pool: &SqlitePool) -> Result<FtsTokenizer> {
     })
 }
 
+/// A closed index as an immutable database: SQLite then creates no `-wal` or `-shm` beside it.
+fn open_closed(path: &Path) -> Result<SqlitePool> {
+    let mut uri = String::from("file:");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        uri.push_str(&format!("%{byte:02X}"));
+    }
+    uri.push_str("?immutable=1");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    // An in-memory pool serves every read from its one connection, which this one replaces.
+    let pool = SqlitePool::open_in_memory()?;
+    *pool.write_conn() = Connection::open_with_flags(uri, flags)?;
+    Ok(pool)
+}
+
 impl DocIndex {
     fn writable(pool: SqlitePool) -> Result<Self> {
         run_migrations(&mut pool.write_conn(), &[(1, migration)])?;
@@ -137,11 +154,21 @@ impl DocIndex {
         Self::writable(SqlitePool::open_in_memory()?)
     }
 
+    /// Opens an existing index without changing it or, when no process has it open, the files
+    /// beside it. A `-wal` may hold committed rows, so such an index is read through its WAL.
     pub fn open_readonly(path: &Path) -> Result<Option<Self>> {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let pool = SqlitePool::open_readonly(path)?;
+        let live = ["-wal", "-journal"].iter().any(|suffix| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            Path::new(&name).exists()
+        });
+        let pool = match live {
+            true => SqlitePool::open_readonly(path)?,
+            false => open_closed(path)?,
+        };
         Ok(Some(Self {
             tokenizer: tokenizer(&pool)?,
             pool,

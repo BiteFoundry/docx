@@ -25,7 +25,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 
 use crate::{
-    mcp::{DocxMcp, SERVER_NAME},
+    mcp::{DocxMcp, INSTRUCTIONS, SERVER_NAME},
     merge_cli::{MergeBatchResult, MergeParams},
     ops::{
         self, BatchParams, ChartsResult, ColumnsParams, CommentEditParams, CompareResult,
@@ -296,7 +296,9 @@ fn op_error(err: anyhow::Error) -> ApiError {
 /// Unhardened router; [`run`] serves it through `bind_and_serve` (Host, Origin and Bearer guards).
 pub fn build_router(scope: PathScope, read_only: bool) -> Router {
     let mcp = mcp_router(
-        default_http_mcp_config(SERVER_NAME, env!("CARGO_PKG_VERSION")).with_read_only(read_only),
+        default_http_mcp_config(SERVER_NAME, env!("CARGO_PKG_VERSION"))
+            .with_read_only(read_only)
+            .with_instructions(INSTRUCTIONS),
         Arc::new(DocxMcp::new(scope.clone())),
     );
     Router::new()

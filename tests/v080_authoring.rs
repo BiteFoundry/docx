@@ -25,6 +25,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 // ------------------------------------------------------------------ helpers
 
 fn docx(args: &[&str]) -> Output {
@@ -93,7 +97,7 @@ fn paragraph(doc: &Path, target: &str) -> Value {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -479,7 +483,7 @@ async fn set_runs_insert_and_delete_are_the_same_on_cli_mcp_and_http() {
     let set = json!({ "target": "/body/p[1]", "runs": runs });
     mcp_ok(
         &handler,
-        "docx_set_paragraph",
+        "edit/set_paragraph",
         with("mcp.docx", set.clone()),
     )
     .await;
@@ -506,7 +510,7 @@ async fn set_runs_insert_and_delete_are_the_same_on_cli_mcp_and_http() {
     });
     let made = mcp_ok(
         &handler,
-        "docx_insert_paragraph",
+        "edit/insert_paragraph",
         with("mcp.docx", insert.clone()),
     )
     .await;
@@ -532,7 +536,7 @@ async fn set_runs_insert_and_delete_are_the_same_on_cli_mcp_and_http() {
     });
     mcp_ok(
         &handler,
-        "docx_insert_paragraph",
+        "edit/insert_paragraph",
         with("mcp.docx", insert.clone()),
     )
     .await;
@@ -545,7 +549,7 @@ async fn set_runs_insert_and_delete_are_the_same_on_cli_mcp_and_http() {
         let delete = json!({ "target": target });
         mcp_ok(
             &handler,
-            "docx_delete_block",
+            "edit/delete_block",
             with("mcp.docx", delete.clone()),
         )
         .await;
@@ -580,25 +584,25 @@ async fn set_runs_insert_and_delete_are_the_same_on_cli_mcp_and_http() {
     let before = fs::read(&by_mcp).unwrap();
     for (tool, route, args, expected) in [
         (
-            "docx_delete_block",
+            "edit/delete_block",
             "/api/delete",
             json!({ "target": "/body/p[1]/x" }),
             "/body/p[1]/x",
         ),
         (
-            "docx_insert_paragraph",
+            "edit/insert_paragraph",
             "/api/insert",
             json!({ "text": "x", "runs": [{ "text": "a" }] }),
             "pass text or runs, not both",
         ),
         (
-            "docx_insert_paragraph",
+            "edit/insert_paragraph",
             "/api/insert",
             json!({ "runs": [{ "text": "a", "bolt": true }] }),
             "unknown field `bolt`",
         ),
         (
-            "docx_set_paragraph",
+            "edit/set_paragraph",
             "/api/set",
             json!({ "target": "/body/p[1]", "bold": true, "runs": [{ "text": "a" }] }),
             "with runs, put bold, font and color on each run",
@@ -606,18 +610,20 @@ async fn set_runs_insert_and_delete_are_the_same_on_cli_mcp_and_http() {
     ] {
         let reply = mcp_call(&handler, false, tool, with("mcp.docx", args.clone())).await;
         assert!(tool_failed(&reply), "{tool}: {reply}");
-        assert!(reply.to_string().contains(expected), "{tool}: {reply}");
+        // The schema of the op refuses an unknown key before the document layer does.
+        let said = expected.replace("unknown field `bolt`", "unknown key 'bolt'");
+        assert!(reply.to_string().contains(&said), "{tool}: {reply}");
         let (status, reply) = post(&app, &token, route, with("mcp.docx", args)).await;
         assert!(status.is_client_error(), "{route}: {status}");
         assert!(reply.to_string().contains(expected), "{route}: {reply}");
     }
     for (tool, args) in [
         (
-            "docx_insert_paragraph",
+            "edit/insert_paragraph",
             json!({ "text": "x", "border_box": "single" }),
         ),
         (
-            "docx_delete_block",
+            "edit/delete_block",
             json!({ "target": "/body/p[1]", "after": "/body/p[1]" }),
         ),
     ] {
@@ -651,17 +657,17 @@ async fn insert_and_delete_respect_read_only_and_root() {
     let handler = DocxMcp::new(PathScope::new(Some(&root)).unwrap());
     let calls = [
         (
-            "docx_insert_paragraph",
+            "edit/insert_paragraph",
             "/api/insert",
             json!({ "text": "x" }),
         ),
         (
-            "docx_delete_block",
+            "edit/delete_block",
             "/api/delete",
             json!({ "target": "/body/p[1]" }),
         ),
         (
-            "docx_batch",
+            "edit/batch",
             "/api/batch",
             json!({ "ops": [{ "op": "delete_block", "target": "/body/p[1]" }] }),
         ),
@@ -743,7 +749,7 @@ async fn batch_applies_every_op_in_one_save_the_same_on_cli_mcp_and_http() {
     assert_eq!(result["applied"], 5);
     let made = mcp_ok(
         &handler,
-        "docx_batch",
+        "edit/batch",
         json!({ "path": "mcp.docx", "ops": ops }),
     )
     .await;
@@ -775,38 +781,46 @@ async fn batch_applies_every_op_in_one_save_the_same_on_cli_mcp_and_http() {
 
     // the same refusals, and nothing written
     let before = fs::read(&by_mcp).unwrap();
-    for (args, expected) in [
+    for (args, expected, index, said) in [
         (
             json!({ "ops": [{ "op": "delete_block", "target": "/body/p[1]" }, { "op": "delete_block", "target": "/body/p[1]/x" }] }),
             "ops[1]: ",
+            1,
+            "invalid document path",
         ),
         (
             json!({ "ops": [{ "op": "delete_block", "target": "/body/p[1]", "track_changes": true }] }),
             "ops[0]: track_changes is set once for the whole batch, beside ops",
+            0,
+            "unknown key 'track_changes'",
         ),
         (
             json!({ "ops": [{ "op": "misspelled_image", "image_path": "a.png" }] }),
             "ops[0]: unknown variant `misspelled_image`",
+            0,
+            "unknown op 'misspelled_image'",
         ),
     ] {
         let mut args = args;
         args["path"] = json!("mcp.docx");
-        let reply = mcp_call(&handler, false, "docx_batch", args.clone()).await;
+        let reply = mcp_call(&handler, false, "edit/batch", args.clone()).await;
         assert!(tool_failed(&reply), "{reply}");
-        assert!(reply.to_string().contains(expected), "{reply}");
+        let error = &reply["result"]["structuredContent"]["error"];
+        assert_eq!(error["op_index"], index, "{reply}");
+        assert!(error["message"].as_str().unwrap().contains(said), "{reply}");
         let (status, reply) = post(&app, &token, "/api/batch", args).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
         assert!(reply.to_string().contains(expected), "{reply}");
     }
     let unknown = json!({ "path": "mcp.docx", "ops": [], "after": "/body/p[1]" });
     assert!(tool_failed(
-        &mcp_call(&handler, false, "docx_batch", unknown).await
+        &mcp_call(&handler, false, "edit/batch", unknown).await
     ));
     assert_eq!(fs::read(&by_mcp).unwrap(), before);
 
     // a tracked batch marks the whole table deleted, the same on both, and reject restores it
     let args = json!({ "path": "mcp.docx", "track_changes": true, "ops": [{ "op": "delete_block", "target": "/body/tbl[1]" }] });
-    let result = mcp_ok(&handler, "docx_batch", args.clone()).await;
+    let result = mcp_ok(&handler, "edit/batch", args.clone()).await;
     assert_eq!(result["tracked_revisions_added"], 2);
     let mut args = args;
     args["path"] = json!("http.docx");

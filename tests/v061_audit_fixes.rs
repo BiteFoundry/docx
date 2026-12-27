@@ -335,7 +335,7 @@ async fn mcp_respects_max_output_chars_and_cli_flag() {
     .success());
 
     let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
-    assert_eq!(handler.tools().len(), 58);
+    assert_eq!(handler.tools().len(), 6);
 
     let req = json!({
         "jsonrpc": "2.0",

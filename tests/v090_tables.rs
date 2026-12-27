@@ -28,6 +28,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 const HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
 const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
 const R: &str = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
@@ -397,7 +401,7 @@ fn table_props(doc: &Path) -> TableProps {
 async fn mcp_call(handler: &DocxMcp, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(false), handler)
@@ -710,7 +714,7 @@ async fn set_widths_and_row_props_are_the_same_on_cli_mcp_http_and_batch() {
     };
     let mut ops = Vec::new();
     for step in steps {
-        let reply = mcp_call(&handler, "docx_table_edit", with("mcp.docx", step.clone())).await;
+        let reply = mcp_call(&handler, "edit/table", with("mcp.docx", step.clone())).await;
         assert!(!tool_failed(&reply), "{reply}");
         let (status, reply) =
             post(&app, &token, "/api/table", with("http.docx", step.clone())).await;
@@ -755,7 +759,7 @@ async fn set_widths_refuses_two_widths_a_bad_percentage_and_an_unknown_mcp_field
     let said = err(&[&["table", s(&doc), table, "set-widths"], &both[..]].concat());
     assert!(said.contains("width_mm or width_pct, not both"), "{said}");
     let both = json!({ "path": "doc.docx", "action": "set_widths", "target": table, "width_mm": 100, "width_pct": 50 });
-    let reply = mcp_call(&handler, "docx_table_edit", both.clone()).await;
+    let reply = mcp_call(&handler, "edit/table", both.clone()).await;
     assert!(
         tool_failed(&reply) && reply.to_string().contains("not both"),
         "{reply}"
@@ -795,7 +799,7 @@ async fn set_widths_refuses_two_widths_a_bad_percentage_and_an_unknown_mcp_field
 
     let unknown =
         json!({ "path": "doc.docx", "action": "set_widths", "target": table, "auto_width": true });
-    let reply = mcp_call(&handler, "docx_table_edit", unknown).await;
+    let reply = mcp_call(&handler, "edit/table", unknown).await;
     assert!(
         tool_failed(&reply) && reply.to_string().contains("auto_width"),
         "{reply}"

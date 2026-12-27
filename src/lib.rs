@@ -4,6 +4,7 @@ pub mod canvas;
 pub mod cli;
 pub mod index;
 pub mod mcp;
+pub mod mcp_catalog;
 pub mod md_import;
 pub mod merge_cli;
 pub mod ops;

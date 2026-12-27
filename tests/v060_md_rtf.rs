@@ -26,6 +26,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 const CONTRACT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/contract_kr.docx"
@@ -100,7 +104,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -332,7 +336,7 @@ async fn korean_markdown_imports_and_exports_the_same_over_cli_mcp_and_http() {
     ] {
         let mut args = source.clone();
         args["output_path"] = json!(output);
-        let made = mcp_ok(&handler, "docx_import_md", args).await;
+        let made = mcp_ok(&handler, "new", args).await;
         assert!(made["output"].as_str().unwrap().ends_with(output), "{made}");
 
         let mut body = source;
@@ -379,11 +383,11 @@ async fn korean_markdown_imports_and_exports_the_same_over_cli_mcp_and_http() {
     assert!(said.trim_end().ends_with("cli.md"), "{said}");
     let inline = json!({ "markdown": markdown, "bytes": markdown.len() });
     let args = json!({ "path": "cli.docx" });
-    assert_eq!(mcp_ok(&handler, "docx_export_md", args).await, inline);
+    assert_eq!(mcp_ok(&handler, "inspect/export_md", args).await, inline);
     let (status, body) = get(&app, &token, "/api/export/md?path=cli.docx").await;
     assert_eq!((status, body), (StatusCode::OK, inline));
     let args = json!({ "path": "cli.docx", "output_path": "mcp.md" });
-    let wrote = mcp_ok(&handler, "docx_export_md_file", args).await;
+    let wrote = mcp_ok(&handler, "export/md", args).await;
     assert_eq!(wrote["bytes"], markdown.len());
     assert!(wrote["output"].as_str().unwrap().ends_with("mcp.md"));
     assert!(wrote.get("content").is_none() && wrote.get("markdown").is_none());
@@ -416,11 +420,11 @@ async fn korean_markdown_imports_and_exports_the_same_over_cli_mcp_and_http() {
     assert!(said.starts_with("Exported RTF: "), "{said}");
     let inline = json!({ "rtf": rtf, "bytes": rtf.len() });
     let args = json!({ "path": "cli.docx" });
-    assert_eq!(mcp_ok(&handler, "docx_export_rtf", args).await, inline);
+    assert_eq!(mcp_ok(&handler, "inspect/export_rtf", args).await, inline);
     let (status, body) = get(&app, &token, "/api/export/rtf?path=cli.docx").await;
     assert_eq!((status, body), (StatusCode::OK, inline));
     let args = json!({ "path": "cli.docx", "output_path": "mcp.rtf" });
-    let wrote = mcp_ok(&handler, "docx_export_rtf_file", args).await;
+    let wrote = mcp_ok(&handler, "export/rtf", args).await;
     assert_eq!(wrote["bytes"], rtf.len());
     let body = json!({ "path": "cli.docx", "output_path": "http.rtf" });
     let (status, wrote) = post(&app, &token, "/api/export/rtf", body).await;
@@ -457,7 +461,7 @@ async fn revision_views_agree_over_cli_mcp_and_http() {
         assert!(!cli.contains("<!--"), "{view}");
 
         let args = json!({ "path": "contract.docx", "revisions": view });
-        let reply = mcp_ok(&handler, "docx_export_md", args).await;
+        let reply = mcp_ok(&handler, "inspect/export_md", args).await;
         assert_eq!(reply["markdown"], cli.as_str(), "{view}");
         let uri = format!("/api/export/md?path=contract.docx&revisions={view}");
         let (status, body) = get(&app, &token, &uri).await;
@@ -466,7 +470,7 @@ async fn revision_views_agree_over_cli_mcp_and_http() {
 
         let out = format!("{view}.md");
         let args = json!({ "path": "contract.docx", "output_path": out, "revisions": view });
-        mcp_ok(&handler, "docx_export_md_file", args.clone()).await;
+        mcp_ok(&handler, "export/md", args.clone()).await;
         assert_eq!(read(&dir.path().join(&out)), cli, "{view}");
         fs::remove_file(dir.path().join(&out)).unwrap();
         let (status, body) = post(&app, &token, "/api/export/md", args).await;
@@ -478,7 +482,7 @@ async fn revision_views_agree_over_cli_mcp_and_http() {
     assert_eq!(stdout(&["export-md", s(&doc)]), accepted);
     let reply = mcp_ok(
         &handler,
-        "docx_export_md",
+        "inspect/export_md",
         json!({ "path": "contract.docx" }),
     )
     .await;
@@ -487,7 +491,7 @@ async fn revision_views_agree_over_cli_mcp_and_http() {
     let bad = docx(&["export-md", s(&doc), "--revisions", "latest"]);
     assert!(!bad.status.success() && bad.stdout.is_empty());
     let args = json!({ "path": "contract.docx", "revisions": "latest" });
-    let bad = mcp_call(&handler, false, "docx_export_md", args).await;
+    let bad = mcp_call(&handler, false, "inspect/export_md", args).await;
     assert!(tool_failed(&bad), "{bad}");
     let uri = "/api/export/md?path=contract.docx&revisions=latest";
     assert_eq!(get(&app, &token, uri).await.0, StatusCode::BAD_REQUEST);
@@ -497,6 +501,39 @@ async fn revision_views_agree_over_cli_mcp_and_http() {
     assert!(!dir.path().join("bad.md").exists());
 }
 
+#[tokio::test]
+async fn docx_new_ends_with_the_table_that_ends_the_markdown() {
+    let dir = workspace();
+    let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let (app, token) = hardened(dir.path(), false);
+    let markdown = "# 합계\n\n| 항목 | 값 |\n|---|---|\n| 가 | 1 |\n";
+    fs::write(dir.path().join("table.md"), markdown).unwrap();
+    let last = |name: &str| {
+        let body = serde_json::to_value(ops::get(&dir.path().join(name), None).unwrap()).unwrap();
+        body["blocks"].as_array().unwrap().last().unwrap()["kind"].clone()
+    };
+    for (name, source) in [
+        ("text.docx", json!({ "markdown": markdown })),
+        ("file.docx", json!({ "markdown_path": "table.md" })),
+    ] {
+        let mut args = source;
+        args["output_path"] = json!(name);
+        mcp_ok(&handler, "new", args.clone()).await;
+        assert_eq!(last(name), "table", "{name}");
+
+        // An existing file is refused and kept.
+        let kept = fs::read(dir.path().join(name)).unwrap();
+        let again = mcp_call(&handler, false, "new", args.clone()).await;
+        assert!(again.to_string().contains("cannot create"), "{again}");
+        assert_eq!(fs::read(dir.path().join(name)).unwrap(), kept);
+
+        // `/api/import/md` still replaces it and still ends with an empty paragraph.
+        let (status, body) = post(&app, &token, "/api/import/md", args).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(last(name), "paragraph", "{name}");
+    }
+}
+
 // ------------------------------------------------------------------ read-only, root, bad input
 
 /// Every call that writes, as (MCP tool, HTTP route, arguments); `src` is the document they read.
@@ -504,22 +541,22 @@ fn writes(src: &str, out: &str) -> [(&'static str, &'static str, Value); 4] {
     let md = format!("{out}.md");
     [
         (
-            "docx_import_md",
+            "new",
             "/api/import/md",
             json!({ "output_path": format!("{out}.docx"), "markdown": "# 제목" }),
         ),
         (
-            "docx_import_md",
+            "new",
             "/api/import/md",
             json!({ "output_path": format!("{out}2.docx"), "markdown_path": "ko.md" }),
         ),
         (
-            "docx_export_md_file",
+            "export/md",
             "/api/export/md",
             json!({ "path": src, "output_path": md }),
         ),
         (
-            "docx_export_rtf_file",
+            "export/rtf",
             "/api/export/rtf",
             json!({ "path": src, "output_path": format!("{out}.rtf") }),
         ),
@@ -545,24 +582,21 @@ async fn read_only_allows_the_exports_that_return_text_and_refuses_every_write()
     let listed = handle_json_line(&list, &mcp::config(true), &handler)
         .await
         .unwrap();
-    for tool in ["docx_export_md\"", "docx_export_rtf\""] {
+    for tool in ["\"export_md\"", "\"export_rtf\""] {
         assert!(listed.contains(tool), "{tool} is hidden by --read-only");
     }
-    for tool in [
-        "docx_import_md",
-        "docx_export_md_file",
-        "docx_export_rtf_file",
-    ] {
-        assert!(!listed.contains(tool), "{tool} is listed with --read-only");
+    for tool in ["docx_new", "docx_edit", "docx_export"] {
+        let name = format!("\"name\":\"{tool}\"");
+        assert!(!listed.contains(&name), "{tool} is listed with --read-only");
     }
 
     let args = json!({ "path": "contract.docx", "revisions": "marked" });
-    let reply = mcp_call(&handler, true, "docx_export_md", args).await;
+    let reply = mcp_call(&handler, true, "inspect/export_md", args).await;
     assert!(!tool_failed(&reply), "{reply}");
     let markdown = &reply["result"]["structuredContent"]["markdown"];
     assert!(markdown.as_str().unwrap().contains("{++15일++}"), "{reply}");
     let args = json!({ "path": "contract.docx" });
-    let reply = mcp_call(&handler, true, "docx_export_rtf", args).await;
+    let reply = mcp_call(&handler, true, "inspect/export_rtf", args).await;
     assert!(!tool_failed(&reply), "{reply}");
     let rtf = &reply["result"]["structuredContent"]["rtf"];
     assert!(rtf.as_str().unwrap().starts_with(r"{\rtf1\ansi\ansicpg949"));
@@ -602,7 +636,7 @@ async fn root_keeps_every_input_and_output_inside() {
     let handler = DocxMcp::new(PathScope::new(Some(&root)).unwrap());
     let (app, token) = hardened(&root, false);
 
-    for (tool, route) in [("docx_export_md", "md"), ("docx_export_rtf", "rtf")] {
+    for (tool, route) in [("inspect/export_md", "md"), ("inspect/export_rtf", "rtf")] {
         let escaped = mcp_call(&handler, false, tool, json!({ "path": "../contract.docx" })).await;
         assert!(tool_failed(&escaped), "{tool}");
         assert!(escaped.to_string().contains("outside --root"), "{escaped}");
@@ -619,12 +653,12 @@ async fn root_keeps_every_input_and_output_inside() {
         .chain(writes("../contract.docx", "out").into_iter().skip(2))
         .chain([
             (
-                "docx_import_md",
+                "new",
                 "/api/import/md",
                 json!({ "output_path": "in.docx", "markdown_path": "../ko.md" }),
             ),
             (
-                "docx_import_md",
+                "new",
                 "/api/import/md",
                 json!({ "output_path": absolute, "markdown": "# 제목" }),
             ),
@@ -663,41 +697,41 @@ async fn bad_arguments_and_same_file_outputs_fail_without_writing() {
         json!({ "output_path": "out.docx" }),
         json!({ "output_path": "out.docx", "markdown_path": "ko.md", "markdown": "# 제목" }),
     ] {
-        let bad = mcp_call(&handler, false, "docx_import_md", args.clone()).await;
-        assert!(tool_failed(&bad), "{bad}");
-        assert!(bad.to_string().contains("exactly one of"), "{bad}");
+        // without a source `docx_new` makes a blank document
+        if args.get("markdown").is_some() {
+            let bad = mcp_call(&handler, false, "new", args.clone()).await;
+            assert!(tool_failed(&bad), "{bad}");
+            assert!(bad.to_string().contains("at most one of"), "{bad}");
+        }
         let (status, body) = post(&app, &token, "/api/import/md", args).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.to_string().contains("exactly one of"), "{body}");
     }
     let missing = json!({ "output_path": "out.docx", "markdown_path": "missing.md" });
-    let bad = mcp_call(&handler, false, "docx_import_md", missing.clone()).await;
+    let bad = mcp_call(&handler, false, "new", missing.clone()).await;
     assert!(tool_failed(&bad), "{bad}");
     let (status, _) = post(&app, &token, "/api/import/md", missing).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     fs::write(at("latin1.md"), b"caf\xe9").unwrap();
     let not_utf8 = json!({ "output_path": "out.docx", "markdown_path": "latin1.md" });
-    let bad = mcp_call(&handler, false, "docx_import_md", not_utf8).await;
+    let bad = mcp_call(&handler, false, "new", not_utf8).await;
     assert!(bad.to_string().contains("UTF-8"), "{bad}");
     assert!(!at("out.docx").exists());
 
     // unknown and missing arguments
     for (tool, args) in [
         (
-            "docx_export_md",
+            "inspect/export_md",
             json!({ "path": "contract.docx", "output_path": "x.md" }),
         ),
         (
-            "docx_export_rtf",
+            "inspect/export_rtf",
             json!({ "path": "contract.docx", "revisions": "marked" }),
         ),
-        ("docx_export_rtf_file", json!({ "path": "contract.docx" })),
-        ("docx_export_md_file", json!({ "output_path": "x.md" })),
-        (
-            "docx_import_md",
-            json!({ "output_path": "x.docx", "markdown": 3 }),
-        ),
-        ("docx_import_md", json!({ "markdown": "# 제목" })),
+        ("export/rtf", json!({ "path": "contract.docx" })),
+        ("export/md", json!({ "output_path": "x.md" })),
+        ("new", json!({ "output_path": "x.docx", "markdown": 3 })),
+        ("new", json!({ "markdown": "# 제목" })),
     ] {
         let bad = mcp_call(&handler, false, tool, args).await;
         assert!(tool_failed(&bad), "{tool}: {bad}");
@@ -707,8 +741,8 @@ async fn bad_arguments_and_same_file_outputs_fail_without_writing() {
     // an output that is the input
     let same = json!({ "path": "contract.docx", "output_path": "contract.docx" });
     for (tool, route) in [
-        ("docx_export_md_file", "/api/export/md"),
-        ("docx_export_rtf_file", "/api/export/rtf"),
+        ("export/md", "/api/export/md"),
+        ("export/rtf", "/api/export/rtf"),
     ] {
         let bad = mcp_call(&handler, false, tool, same.clone()).await;
         assert!(tool_failed(&bad), "{tool}: {bad}");
@@ -722,7 +756,7 @@ async fn bad_arguments_and_same_file_outputs_fail_without_writing() {
     }
     assert_eq!(fs::read(&doc).unwrap(), original);
     let same = json!({ "output_path": "ko.md", "markdown_path": "ko.md" });
-    let bad = mcp_call(&handler, false, "docx_import_md", same.clone()).await;
+    let bad = mcp_call(&handler, false, "new", same.clone()).await;
     assert!(tool_failed(&bad), "{bad}");
     let (status, _) = post(&app, &token, "/api/import/md", same).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

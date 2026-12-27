@@ -10,7 +10,9 @@ use axum::{
     Router,
 };
 use bitefoundry_docx::VertAlign;
-use bitefoundry_mcp::{handle_json_line, validate_schema_additional_properties, McpHandler};
+use bitefoundry_mcp::{
+    assert_mcp_schema_portable, assert_tool_annotations_contract, handle_json_line, McpHandler,
+};
 use bitefoundry_serve::{harden_router, HardenedServeConfig, ServeOptions};
 use bitefoundry_theme::{editorial_dark, SemanticStyles};
 use clap::Parser;
@@ -29,6 +31,10 @@ use ratatui::{
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
+
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
 
 const CONTRACT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -99,11 +105,18 @@ fn rpc(id: u32, method: &str, params: Value) -> String {
 }
 
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
-    let line = rpc(1, "tools/call", json!({ "name": name, "arguments": args }));
+    let line = rpc(1, "tools/call", mcp_request(name, args));
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
         .await
         .unwrap();
     serde_json::from_str(&reply).unwrap()
+}
+
+/// A call with the arguments as they are.
+async fn raw_call(handler: &DocxMcp, tool: &str, args: Value) -> Value {
+    let line = rpc(1, "tools/call", json!({ "name": tool, "arguments": args }));
+    let reply = handle_json_line(&line, &mcp::config(false), handler).await;
+    serde_json::from_str(&reply.unwrap()).unwrap()
 }
 
 fn tool_names(list: &Value) -> Vec<&str> {
@@ -119,26 +132,27 @@ fn tool_failed(reply: &Value) -> bool {
     reply["error"].is_object() || reply["result"]["isError"] == true
 }
 
-const READ_TOOLS: [&str; 19] = [
-    "docx_outline",
-    "docx_get",
-    "docx_revisions_list",
-    "docx_comments_list",
-    "docx_stats",
-    "docx_diff",
-    "docx_notes_list",
-    "docx_styles_list",
-    "docx_export_md",
-    "docx_export_rtf",
-    "docx_fields_list",
-    "docx_sdt_list",
-    "docx_watermark_get",
-    "docx_textboxes_list",
-    "docx_equations_list",
-    "docx_charts_list",
-    "docx_search",
-    "docx_bookmarks_list",
-    "docx_page_setup_get",
+/// Every read-only call, as `mcp_request` names them.
+const READS: [&str; 19] = [
+    "inspect/outline",
+    "get",
+    "inspect/list_revisions",
+    "inspect/list_comments",
+    "inspect/stats",
+    "inspect/diff",
+    "inspect/list_notes",
+    "inspect/list_styles",
+    "inspect/export_md",
+    "inspect/export_rtf",
+    "inspect/list_fields",
+    "inspect/list_sdt",
+    "inspect/get_watermark",
+    "inspect/list_textboxes",
+    "inspect/list_equations",
+    "inspect/list_charts",
+    "inspect/search",
+    "inspect/list_bookmarks",
+    "inspect/get_page_setup",
 ];
 
 // ---------------------------------------------------------------- CLI parsing
@@ -581,98 +595,93 @@ fn load_vars_file_accepts_only_an_object_of_strings() {
 
 // ---------------------------------------------------------------- MCP
 
+/// `tools/list` over HTTP, with what `initialize` says.
+async fn http_tools(read_only: bool) -> (Value, Value) {
+    let app = serve::build_router(PathScope::default(), read_only);
+    let mut replies = Vec::new();
+    for (method, params) in [
+        (
+            "initialize",
+            json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }),
+        ),
+        ("tools/list", json!({})),
+    ] {
+        let post = Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(rpc(1, method, params)))
+            .unwrap();
+        replies.push(send(&app, post).await.1);
+    }
+    (replies.pop().unwrap(), replies.pop().unwrap())
+}
+
 #[tokio::test]
-async fn mcp_exposes_fifty_eight_tools_and_read_only_hides_and_refuses_writes() {
+async fn mcp_exposes_six_portable_tools_and_read_only_hides_and_refuses_writes() {
     let handler = DocxMcp::new(PathScope::default());
-    let names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names[..19], READ_TOOLS);
-    assert_eq!(
-        names[19..],
-        [
-            "docx_fill",
-            "docx_new",
-            "docx_set_paragraph",
-            "docx_table_edit",
-            "docx_image_insert",
-            "docx_page_setup",
-            "docx_header_footer",
-            "docx_notes_edit",
-            "docx_export_pdf",
-            "docx_compare",
-            "docx_revisions_review",
-            "docx_comments_edit",
-            "docx_sanitize",
-            "docx_import_md",
-            "docx_export_md_file",
-            "docx_export_rtf_file",
-            "docx_merge",
-            "docx_toc_update",
-            "docx_sdt_set",
-            "docx_watermark_set",
-            "docx_columns_set",
-            "docx_textbox_set",
-            "docx_equation_edit",
-            "docx_render_pages",
-            "docx_insert_paragraph",
-            "docx_delete_block",
-            "docx_batch",
-            "docx_toc_insert",
-            "docx_sdt_insert",
-            "docx_style_upsert",
-            "docx_doc_defaults",
-            "docx_properties_set",
-            "docx_track_revisions_set",
-            "docx_protection_set",
-            "docx_bookmark_edit",
-            "docx_field_insert",
-            "docx_fields_update",
-            "docx_chart_update",
-            "docx_chart_delete",
-        ]
+    assert_mcp_schema_portable(handler.tools(), handler.catalog());
+    assert_tool_annotations_contract(
+        handler.tools(),
+        &[
+            ("docx_help", true, false, Some(true), false),
+            ("docx_get", true, false, Some(true), false),
+            ("docx_inspect", true, false, Some(true), false),
+            ("docx_new", false, false, Some(false), false),
+            ("docx_edit", false, true, Some(false), false),
+            ("docx_export", false, true, Some(false), false),
+        ],
     );
     for tool in handler.tools() {
-        validate_schema_additional_properties(&tool.input_schema).unwrap();
-        let props = &tool.input_schema["properties"];
-        for key in ["runs", "ops", "edits"] {
-            if let Some(items) = props[key].get("items") {
-                validate_schema_additional_properties(items).unwrap();
-                if key != "runs" {
-                    let fields = &items["properties"];
-                    assert!(!fields["op"]["enum"].as_array().unwrap().is_empty());
-                    let runs = &fields["runs"];
-                    assert_eq!(runs["type"], "array");
-                    assert_eq!(runs["items"]["required"], json!(["text"]));
-                    assert_eq!(runs["items"]["properties"]["text"]["type"], "string");
-                    validate_schema_additional_properties(&runs["items"]).unwrap();
-                }
-            }
-        }
-        let typo = mcp_call(&handler, false, &tool.name, json!({"unknown_key":true})).await;
+        let typo = json!({ "name": tool.name, "arguments": { "unknown_key": true } });
+        let line = rpc(1, "tools/call", typo);
+        let typo = handle_json_line(&line, &mcp::config(false), &handler).await;
         assert!(
-            typo.to_string().contains("unsupported argument"),
-            "{}: {typo}",
+            typo.unwrap().contains("unsupported argument"),
+            "{}",
             tool.name
         );
     }
 
     let list = rpc(1, "tools/list", json!({}));
-    let rw: Value = serde_json::from_str(
-        &handle_json_line(&list, &mcp::config(false), &handler)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tool_names(&rw).len(), 58);
-    assert_eq!(tool_names(&rw)[19..].len(), 39);
-    let ro: Value = serde_json::from_str(
-        &handle_json_line(&list, &mcp::config(true), &handler)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(tool_names(&ro), READ_TOOLS);
-    for name in &names[19..] {
-        let denied = mcp_call(&handler, true, name, json!({})).await;
+    let hello = rpc(
+        1,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }),
+    );
+    for (read_only, names, most) in [
+        (
+            false,
+            &[
+                "docx_help",
+                "docx_get",
+                "docx_inspect",
+                "docx_new",
+                "docx_edit",
+                "docx_export",
+            ][..],
+            6_500,
+        ),
+        (true, &["docx_help", "docx_get", "docx_inspect"], 2_500),
+    ] {
+        let config = mcp::config(read_only);
+        let mut stdio = Vec::new();
+        for line in [&list, &hello] {
+            let reply = handle_json_line(line, &config, &handler).await.unwrap();
+            stdio.push(serde_json::from_str::<Value>(&reply).unwrap());
+        }
+        assert_eq!(tool_names(&stdio[0]), names);
+        let chars = stdio[0]["result"].to_string().chars().count();
+        println!("tools/list, read_only {read_only}: {chars} chars");
+        assert!(chars <= most, "{chars} chars");
+        let (http, http_hello) = http_tools(read_only).await;
+        assert_eq!(http["result"], stdio[0]["result"]);
+        for hello in [&stdio[1], &http_hello] {
+            assert_eq!(hello["result"]["instructions"], mcp::INSTRUCTIONS);
+        }
+    }
+    for name in ["docx_new", "docx_edit", "docx_export"] {
+        let call = rpc(1, "tools/call", json!({ "name": name, "arguments": {} }));
+        let denied = handle_json_line(&call, &mcp::config(true), &handler).await;
+        let denied: Value = serde_json::from_str(&denied.unwrap()).unwrap();
         assert!(
             tool_failed(&denied) && denied.to_string().contains("read-only"),
             "{name}: {denied}"
@@ -684,20 +693,20 @@ async fn mcp_exposes_fifty_eight_tools_and_read_only_hides_and_refuses_writes() 
     let blocked = mcp_call(
         &handler,
         true,
-        "docx_fill",
+        "edit/fill",
         json!({ "path": doc, "output_path": out, "vars": { "회사명": "x" } }),
     )
     .await;
     assert!(tool_failed(&blocked), "{blocked}");
     assert!(!out.exists());
 
-    let blocked = mcp_call(&handler, true, "docx_new", json!({ "output_path": out })).await;
+    let blocked = mcp_call(&handler, true, "new", json!({ "output_path": out })).await;
     assert!(tool_failed(&blocked), "{blocked}");
     assert!(!out.exists());
     let blocked = mcp_call(
         &handler,
         true,
-        "docx_set_paragraph",
+        "edit/set_paragraph",
         json!({ "path": doc, "target": "/body/p[1]", "text": "x" }),
     )
     .await;
@@ -705,56 +714,50 @@ async fn mcp_exposes_fifty_eight_tools_and_read_only_hides_and_refuses_writes() 
     let png = write_png(dir.path(), "logo.png");
     for (tool, args) in [
         (
-            "docx_table_edit",
+            "edit/table",
             json!({ "path": doc, "action": "insert_table", "rows": 1, "cols": 1 }),
         ),
+        ("edit/image", json!({ "path": doc, "image_path": png })),
         (
-            "docx_image_insert",
-            json!({ "path": doc, "image_path": png }),
-        ),
-        (
-            "docx_compare",
+            "edit/compare",
             json!({ "old_path": doc, "new_path": doc, "output_path": out }),
         ),
         (
-            "docx_revisions_review",
+            "edit/revisions_review",
             json!({ "path": doc, "action": "accept_all" }),
         ),
         (
-            "docx_comments_edit",
+            "edit/comments_edit",
             json!({ "path": doc, "action": "add", "target": "/body/p[1]", "text": "x" }),
         ),
-        ("docx_page_setup", json!({ "path": doc, "paper": "letter" })),
+        ("edit/page_setup", json!({ "path": doc, "paper": "letter" })),
         (
-            "docx_header_footer",
+            "edit/header_footer",
             json!({ "path": doc, "kind": "header", "text": "x" }),
         ),
         (
-            "docx_notes_edit",
+            "edit/notes_edit",
             json!({ "path": doc, "action": "add", "target": "/body/p[1]", "text": "x" }),
         ),
         (
-            "docx_export_pdf",
+            "export/pdf",
             json!({ "path": doc, "output_path": dir.path().join("out.pdf") }),
         ),
-        ("docx_sanitize", json!({ "path": doc, "output_path": out })),
+        ("edit/sanitize", json!({ "path": doc, "output_path": out })),
+        ("new", json!({ "output_path": out, "markdown": "# 제목" })),
         (
-            "docx_import_md",
-            json!({ "output_path": out, "markdown": "# 제목" }),
-        ),
-        (
-            "docx_export_md_file",
+            "export/md",
             json!({ "path": doc, "output_path": dir.path().join("out.md") }),
         ),
         (
-            "docx_export_rtf_file",
+            "export/rtf",
             json!({ "path": doc, "output_path": dir.path().join("out.rtf") }),
         ),
         (
-            "docx_merge",
+            "edit/merge",
             json!({ "path": doc, "records": [{ "회사명": "x" }], "out_dir": dir.path().join("merged") }),
         ),
-        ("docx_toc_update", json!({ "path": doc })),
+        ("edit/toc_update", json!({ "path": doc })),
     ] {
         let blocked = mcp_call(&handler, true, tool, args).await;
         assert!(tool_failed(&blocked), "{tool}: {blocked}");
@@ -763,7 +766,13 @@ async fn mcp_exposes_fifty_eight_tools_and_read_only_hides_and_refuses_writes() 
     assert!(!dir.path().join("out.md").exists() && !dir.path().join("out.rtf").exists());
     assert!(!dir.path().join("merged").exists());
     assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
-    let styles = mcp_call(&handler, true, "docx_styles_list", json!({ "path": doc })).await;
+    let styles = mcp_call(
+        &handler,
+        true,
+        "inspect/list_styles",
+        json!({ "path": doc }),
+    )
+    .await;
     assert!(!tool_failed(&styles), "{styles}");
 }
 
@@ -772,10 +781,10 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
     let root = tempfile::tempdir().unwrap();
     let handler = DocxMcp::new(PathScope::new(Some(root.path())).unwrap());
 
-    for tool in READ_TOOLS {
+    for tool in READS {
         let args = match tool {
-            "docx_search" => json!({"query":"x","dir":"../x"}),
-            "docx_diff" => json!({ "old_path": "../x.docx", "new_path": "y.docx" }),
+            "inspect/search" => json!({"query":"x","dir":"../x"}),
+            "inspect/diff" => json!({ "old_path": "../x.docx", "new_path": "y.docx" }),
             _ => json!({ "path": "../x.docx" }),
         };
         let escaped = mcp_call(&handler, false, tool, args).await;
@@ -788,29 +797,29 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
         fill("../in.docx", "out.docx"),
         fill("in.docx", "../out.docx"),
     ] {
-        let escaped = mcp_call(&handler, false, "docx_fill", args).await;
+        let escaped = mcp_call(&handler, false, "edit/fill", args).await;
         assert!(escaped.to_string().contains("outside --root"), "{escaped}");
     }
 
     let escaped = mcp_call(
         &handler,
         false,
-        "docx_new",
+        "new",
         json!({ "output_path": "../new.docx" }),
     )
     .await;
     assert!(escaped.to_string().contains("outside --root"), "{escaped}");
     for (tool, args) in [
         (
-            "docx_new",
+            "new",
             json!({ "output_path": "new.docx", "from_template": "../t.dotx" }),
         ),
         (
-            "docx_sanitize",
+            "edit/sanitize",
             json!({ "path": "../in.docx", "output_path": "out.docx" }),
         ),
         (
-            "docx_sanitize",
+            "edit/sanitize",
             json!({ "path": "in.docx", "output_path": "../out.docx" }),
         ),
     ] {
@@ -826,9 +835,10 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
         args
     };
     for args in [set("../in.docx", None), set("in.docx", Some("../out.docx"))] {
-        let escaped = mcp_call(&handler, false, "docx_set_paragraph", args).await;
+        let escaped = mcp_call(&handler, false, "edit/set_paragraph", args).await;
         assert!(escaped.to_string().contains("outside --root"), "{escaped}");
     }
+    ops::create_new(&root.path().join("in.docx")).unwrap();
     let table =
         |path: &str| json!({ "path": path, "action": "insert_table", "rows": 1, "cols": 1 });
     let image = |path: &str, image: &str| json!({ "path": path, "image_path": image });
@@ -837,14 +847,11 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
         args
     };
     for (tool, args) in [
-        ("docx_table_edit", table("../in.docx")),
-        ("docx_table_edit", with_output(table("in.docx"))),
-        ("docx_image_insert", image("../in.docx", "logo.png")),
-        ("docx_image_insert", image("in.docx", "../logo.png")),
-        (
-            "docx_image_insert",
-            with_output(image("in.docx", "logo.png")),
-        ),
+        ("edit/table", table("../in.docx")),
+        ("edit/table", with_output(table("in.docx"))),
+        ("edit/image", image("../in.docx", "logo.png")),
+        ("edit/image", image("in.docx", "../logo.png")),
+        ("edit/image", with_output(image("in.docx", "logo.png"))),
     ] {
         let escaped = mcp_call(&handler, false, tool, args.clone()).await;
         assert!(tool_failed(&escaped), "{tool} {args}");
@@ -854,8 +861,8 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
         );
     }
     for (tool, mut args) in [
-        ("docx_table_edit", table("in.docx")),
-        ("docx_image_insert", image("in.docx", "logo.png")),
+        ("edit/table", table("in.docx")),
+        ("edit/image", image("in.docx", "logo.png")),
     ] {
         args["dry_run"] = json!(true);
         let unknown_arg = mcp_call(&handler, false, tool, args).await;
@@ -864,37 +871,259 @@ async fn mcp_rejects_paths_outside_root_and_bad_arguments() {
     let bad_action = mcp_call(
         &handler,
         false,
-        "docx_table_edit",
+        "edit/table",
         json!({ "path": "in.docx", "action": "merge_cells" }),
     )
     .await;
     assert!(tool_failed(&bad_action), "{bad_action}");
 
     let mut unknown_arg = set("in.docx", None);
-    unknown_arg["align"] = json!("center");
-    let unknown_arg = mcp_call(&handler, false, "docx_set_paragraph", unknown_arg).await;
+    unknown_arg["colour"] = json!("FF0000");
+    let unknown_arg = mcp_call(&handler, false, "edit/set_paragraph", unknown_arg).await;
     assert!(tool_failed(&unknown_arg), "{unknown_arg}");
 
     let bad_vars = mcp_call(
         &handler,
         false,
-        "docx_fill",
+        "edit/fill",
         json!({ "path": "in.docx", "output_path": "out.docx", "vars": { "회사명": 3 } }),
     )
     .await;
     assert!(
-        bad_vars.to_string().contains("must be a string"),
+        bad_vars.to_string().contains("expected string"),
         "{bad_vars}"
     );
 
     let unknown_arg = mcp_call(
         &handler,
         false,
-        "docx_outline",
+        "inspect/outline",
         json!({ "path": "in.docx", "dry_run": true }),
     )
     .await;
     assert!(tool_failed(&unknown_arg));
+}
+
+#[tokio::test]
+async fn docx_help_describes_every_operation_within_the_output_limit() {
+    let handler = DocxMcp::new(PathScope::default());
+    let overview = mcp_call(&handler, true, "help", json!({})).await;
+    let overview = overview["result"]["structuredContent"]["categories"].to_string();
+    for spec in handler.catalog().specs() {
+        assert!(
+            overview.contains(&format!("\"op\":\"{}\"", spec.op)),
+            "{}",
+            spec.op
+        );
+        let help = mcp_call(&handler, true, "help", json!({ "op": spec.op })).await;
+        let text = help["result"]["content"][0]["text"].as_str().unwrap();
+        // The text is cut at 32,000 characters, which would lose the schemas after the cut.
+        let whole: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(whole, help["result"]["structuredContent"], "{}", spec.op);
+        for schema in [&spec.params_schema, &spec.root_requirements] {
+            assert_eq!(schema["additionalProperties"], false, "{}", spec.op);
+        }
+    }
+    let unknown = mcp_call(&handler, true, "help", json!({ "op": "set-paragraph" })).await;
+    assert!(tool_failed(&unknown), "{unknown}");
+    assert!(unknown.to_string().contains("valid ops"), "{unknown}");
+}
+
+#[tokio::test]
+async fn an_edit_request_is_applied_in_order_and_saved_once_or_not_at_all() {
+    let (dir, doc) = fixture(CONTRACT);
+    let original = fs::read(&doc).unwrap();
+    let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let edit =
+        |ops: Value| json!({ "path": "contract.docx", "output_path": "out.docx", "ops": ops });
+    let call = |args: Value| {
+        let reply = raw_call(&handler, "docx_edit", args);
+        async { reply.await["result"].clone() }
+    };
+    let text = |text: &str| json!({ "op": "set_paragraph", "params": { "target": "/body/p[1]", "text": text } });
+    let gone = json!({ "op": "delete_block", "params": { "target": "/body/p[999]" } });
+    let title = json!({ "op": "properties_set", "params": { "title": "계약" } });
+
+    // The first op that fails is named, whether it is applied with its neighbours or alone, and
+    // also when an op after it cannot even be built.
+    let no_image = json!({ "op": "insert_image", "params": { "image_path": "missing.png" } });
+    for (ops, index) in [
+        (json!([gone, text("a")]), 0),
+        (json!([text("a"), text("b"), gone, text("c"), gone]), 2),
+        (json!([text("a"), title, text("b"), gone]), 3),
+        (json!([text("a"), gone, title]), 1),
+        (json!([text("a"), gone, no_image]), 1),
+        (json!([text("a"), no_image, gone]), 1),
+        (json!([text("a"), { "op": "toc_update" }]), 1),
+    ] {
+        let failed = call(edit(ops.clone())).await;
+        assert_eq!(failed["isError"], true, "{ops}: {failed}");
+        let error = &failed["structuredContent"]["error"];
+        assert_eq!(error["code"], "op_failed", "{ops}: {failed}");
+        assert_eq!(error["op_index"], index, "{ops}: {failed}");
+        assert_eq!(error["op"], ops[index]["op"], "{failed}");
+    }
+    // A request that does not fit the schemas names its op too, before the document is read.
+    for (item, message) in [
+        (
+            json!({ "op": "set_paragraph", "params": { "target": 3 } }),
+            "expected string",
+        ),
+        (
+            json!({ "op": "set_paragraph", "target": "/body/p[1]" }),
+            "put it inside 'params'",
+        ),
+        (
+            json!({ "op": "table", "action": "merge_cells" }),
+            "valid actions",
+        ),
+        (json!({ "op": "outline" }), "call docx_inspect"),
+        (
+            json!({ "op": "header_footer", "params": { "kind": "header", "edits": [{ "op": "table", "action": "add_row", "params": { "at": 1 } }] } }),
+            "edits[0]: params: missing required key 'target'",
+        ),
+        (
+            json!({ "op": "header_footer", "params": { "kind": "header", "edits": [{ "op": "delete_chart", "params": { "target": "/hdr/p[1]" } }] } }),
+            "is not one of",
+        ),
+    ] {
+        let invalid = call(edit(json!([text("a"), item]))).await;
+        let error = &invalid["structuredContent"]["error"];
+        assert_eq!(error["code"], "invalid_params", "{invalid}");
+        assert_eq!(error["op_index"], 1, "{invalid}");
+        assert!(
+            error["message"].as_str().unwrap().contains(message),
+            "{invalid}"
+        );
+    }
+    for alone in ["compare", "sanitize", "merge", "index"] {
+        let mixed = call(edit(json!([text("a"), { "op": alone }]))).await;
+        assert!(
+            mixed.to_string().contains("must be the only item"),
+            "{mixed}"
+        );
+    }
+    let names = |dir: &Path| fs::read_dir(dir).unwrap().count();
+    assert_eq!(names(dir.path()), 1);
+    assert_eq!(fs::read(&doc).unwrap(), original);
+
+    // Edits, a fill, properties and a table of contents share one save.
+    let ops = json!([
+        { "op": "insert_paragraph", "params": { "text": "{{who}} 귀하", "heading_level": 1 } },
+        { "op": "fill", "params": { "vars": { "who": "김하나", "none": "x" } } },
+        title,
+        { "op": "header_footer", "params": { "kind": "header", "text": "머리글" } },
+        { "op": "header_footer", "params": { "kind": "header", "edits": [
+            { "op": "set_paragraph", "params": { "target": "/hdr/p[1]", "text": "새 머리글" } },
+            { "op": "table", "action": "insert_table", "params": { "after": "/hdr/p[1]", "rows": 1, "cols": 2 } }
+        ] } },
+        { "op": "toc_insert" }
+    ]);
+    let done = call(edit(ops)).await;
+    let result = &done["structuredContent"];
+    assert_eq!(result["results"][0]["op_index"], 1, "{done}");
+    assert_eq!(
+        result["results"][0]["unmatched_keys"],
+        json!(["none"]),
+        "{done}"
+    );
+    assert_eq!(result["results"][1]["op"], "toc_insert", "{done}");
+    assert_eq!(fs::read(&doc).unwrap(), original);
+    let saved = dir.path().join("out.docx");
+    let outline = json!(ops::outline(&saved).unwrap());
+    assert!(outline.to_string().contains("김하나 귀하"), "{outline}");
+    let properties = ops::properties(&saved).unwrap();
+    assert_eq!(properties["core_properties"]["title"], "계약");
+    assert!(json!(ops::fields(&saved).unwrap())["toc"].is_object());
+    let setup = ops::page_setup_get(&saved).unwrap();
+    assert!(json!(setup).to_string().contains("새 머리글"), "{setup:?}");
+
+    // In place, a fill is an edit like the others.
+    let in_place = json!({ "path": "out.docx", "ops": [
+        { "op": "insert_paragraph", "params": { "text": "{{when}}" } },
+        { "op": "fill", "params": { "vars": { "when": "오늘" } } }
+    ] });
+    let done = call(in_place).await;
+    assert_ne!(done["isError"], true, "{done}");
+    assert_eq!(names(dir.path()), 2);
+}
+
+#[tokio::test]
+async fn edits_need_consent_for_protection_signatures_and_what_cannot_be_undone() {
+    let (dir, doc) = fixture(CONTRACT);
+    fs::copy(SIGNED, dir.path().join("signed.docx")).unwrap();
+    let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
+    let text = json!({ "op": "set_paragraph", "params": { "target": "/body/p[1]", "text": "a" } });
+    let protect = |kind: &str| json!({ "op": "protection_set", "params": { "kind": kind } });
+
+    // Only sanitize takes confirm, and it needs it.
+    let clean = json!({ "path": "contract.docx", "output_path": "clean.docx", "ops": [{ "op": "sanitize" }] });
+    let mut no = clean.clone();
+    no["confirm"] = json!(false);
+    for args in [clean.clone(), no] {
+        let refused = raw_call(&handler, "docx_edit", args).await;
+        assert!(refused.to_string().contains("confirm"), "{refused}");
+        assert!(!dir.path().join("clean.docx").exists());
+    }
+
+    let signed = fs::read(SIGNED).unwrap();
+    for ops in [
+        json!([text]),
+        json!([{ "op": "fill", "params": { "vars": {} } }]),
+        json!([{ "op": "toc_insert" }]),
+    ] {
+        let refused = raw_call(
+            &handler,
+            "docx_edit",
+            json!({ "path": "signed.docx", "ops": ops }),
+        )
+        .await;
+        let error = &refused["result"]["structuredContent"]["error"];
+        assert!(
+            error["message"].as_str().unwrap().contains("signed"),
+            "{refused}"
+        );
+    }
+    assert_eq!(fs::read(dir.path().join("signed.docx")).unwrap(), signed);
+    let stripped = json!({ "path": "signed.docx", "output_path": "stripped.docx", "strip_signatures": true, "ops": [text, protect("comments")] });
+    let stripped = raw_call(&handler, "docx_edit", stripped).await;
+    assert_eq!(
+        stripped["result"]["structuredContent"]["signature_stripped"], true,
+        "{stripped}"
+    );
+
+    // An op after protection_set neither gets past the new protection nor takes it off.
+    let kind = |doc: &Path| json!(ops::outline(doc).unwrap())["protection"]["kind"].clone();
+    let after = json!({ "path": "contract.docx", "ops": [protect("read_only"), text] });
+    let refused = raw_call(&handler, "docx_edit", after).await;
+    assert_eq!(
+        refused["result"]["structuredContent"]["error"]["op_index"], 1,
+        "{refused}"
+    );
+    assert!(kind(&doc).is_null());
+    let first = json!({ "path": "contract.docx", "ops": [text, protect("read_only")] });
+    assert!(!tool_failed(&raw_call(&handler, "docx_edit", first).await));
+    assert_eq!(kind(&doc), "read_only");
+    for ops in [
+        json!([text]),
+        json!([protect("forms")]),
+        json!([{ "op": "fields_update" }]),
+    ] {
+        let refused = raw_call(
+            &handler,
+            "docx_edit",
+            json!({ "path": "contract.docx", "ops": ops }),
+        )
+        .await;
+        let error = &refused["result"]["structuredContent"]["error"];
+        assert!(
+            error["message"].as_str().unwrap().contains("protect"),
+            "{refused}"
+        );
+    }
+    let forced = json!({ "path": "contract.docx", "force_unprotect": true, "ops": [text, protect("forms")] });
+    assert!(!tool_failed(&raw_call(&handler, "docx_edit", forced).await));
+    assert_eq!(kind(&doc), "forms");
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -995,12 +1224,12 @@ async fn http_routes_enforce_auth_root_read_only_and_missing_files() {
     let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
     let (status, body) = send(&app, request("POST", "/mcp", t, Some(list.clone()))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(tool_names(&body), READ_TOOLS);
+    assert_eq!(tool_names(&body), ["docx_help", "docx_get", "docx_inspect"]);
 
     let (writable, token) = hardened(dir.path(), false);
     let t = Some(token.as_str());
     let (_, body) = send(&writable, request("POST", "/mcp", t, Some(list))).await;
-    assert_eq!(tool_names(&body).len(), 58);
+    assert_eq!(tool_names(&body).len(), 6);
 
     for fill in [
         fill_body("../contract.docx", "out.docx"),
@@ -1347,11 +1576,11 @@ async fn stats_agree_across_ops_cli_mcp_and_http() {
 
     let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
     let args = json!({ "path": "contract.docx" });
-    let reply = mcp_call(&handler, true, "docx_stats", args).await;
+    let reply = mcp_call(&handler, true, "inspect/stats", args).await;
     assert_eq!(reply["result"]["structuredContent"], expected, "{reply}");
     let outside = json!({ "path": "../contract.docx" });
     assert!(tool_failed(
-        &mcp_call(&handler, true, "docx_stats", outside).await
+        &mcp_call(&handler, true, "inspect/stats", outside).await
     ));
 
     let (app, token) = hardened(dir.path(), true);
@@ -1426,7 +1655,7 @@ async fn cli_mcp_and_http_set_formatting_and_reject_out_of_range_values_without_
     let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
     let base = set_body("contract.docx", "/body/p[1]", Some("mcp-fmt.docx"));
     let args = with_formatting(base.clone(), formatting());
-    let set = mcp_call(&handler, false, "docx_set_paragraph", args).await;
+    let set = mcp_call(&handler, false, "edit/set_paragraph", args).await;
     assert!(!tool_failed(&set), "{set}");
     assert_eq!(set["result"]["structuredContent"]["applied"], 1, "{set}");
 
@@ -1463,13 +1692,13 @@ async fn cli_mcp_and_http_set_formatting_and_reject_out_of_range_values_without_
         let bad = json!({ field: value });
         let out = set_body("contract.docx", "/body/p[1]", Some("bad.docx"));
         let args = with_formatting(out, bad);
-        let reply = mcp_call(&handler, false, "docx_set_paragraph", args.clone()).await;
+        let reply = mcp_call(&handler, false, "edit/set_paragraph", args.clone()).await;
         assert!(tool_failed(&reply), "{field} {value}: {reply}");
         let (status, body) = send(&app, request("POST", "/api/set", t, Some(args))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{field} {value}: {body}");
     }
     let bad_align = with_formatting(base, json!({ "vert_align": "sideways" }));
-    let reply = mcp_call(&handler, false, "docx_set_paragraph", bad_align).await;
+    let reply = mcp_call(&handler, false, "edit/set_paragraph", bad_align).await;
     assert!(tool_failed(&reply), "{reply}");
     assert!(!dir.path().join("bad.docx").exists());
     assert_eq!(fs::read(&doc).unwrap(), fs::read(CONTRACT).unwrap());
@@ -1628,18 +1857,12 @@ async fn cli_mcp_and_http_create_and_set_documents() {
     assert_eq!(stdout_json(&missing)["ok"], false);
 
     let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
-    let new = mcp_call(
-        &handler,
-        false,
-        "docx_new",
-        json!({ "output_path": "mcp.docx" }),
-    )
-    .await;
+    let new = mcp_call(&handler, false, "new", json!({ "output_path": "mcp.docx" })).await;
     assert!(!tool_failed(&new), "{new}");
     let set = mcp_call(
         &handler,
         false,
-        "docx_set_paragraph",
+        "edit/set_paragraph",
         json!({
             "path": "contract.docx",
             "target": "/body/p[1]",
@@ -1655,7 +1878,7 @@ async fn cli_mcp_and_http_create_and_set_documents() {
     let p1 = mcp_call(
         &handler,
         false,
-        "docx_get",
+        "get",
         json!({ "path": "mcp-set.docx", "target": "/body/p[1]" }),
     )
     .await;
@@ -1765,33 +1988,31 @@ async fn cli_mcp_and_http_edit_tables_and_insert_images() {
     // MCP
     let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
     let new = json!({ "output_path": "mcp.docx" });
-    assert!(!tool_failed(
-        &mcp_call(&handler, false, "docx_new", new).await
-    ));
+    assert!(!tool_failed(&mcp_call(&handler, false, "new", new).await));
     let mcp_doc = dir.path().join("mcp.docx");
     for (tool, args) in [
         (
-            "docx_table_edit",
+            "edit/table",
             json!({ "path": "mcp.docx", "action": "insert_table", "rows": 2, "cols": 2 }),
         ),
         (
-            "docx_table_edit",
+            "edit/table",
             json!({ "path": "mcp.docx", "action": "add_row", "target": "/body/tbl[1]", "cells": ["가", "나"] }),
         ),
         (
-            "docx_table_edit",
+            "edit/table",
             json!({ "path": "mcp.docx", "action": "add_col", "target": "/body/tbl[1]" }),
         ),
         (
-            "docx_table_edit",
+            "edit/table",
             json!({ "path": "mcp.docx", "action": "delete_row", "target": "/body/tbl[1]", "at": 1 }),
         ),
         (
-            "docx_table_edit",
+            "edit/table",
             json!({ "path": "mcp.docx", "action": "delete_col", "target": "/body/tbl[1]", "at": 3 }),
         ),
         (
-            "docx_image_insert",
+            "edit/image",
             json!({ "path": "mcp.docx", "image_path": "logo.png", "width_mm": 80, "output_path": "mcp-image.docx" }),
         ),
     ] {
@@ -1972,13 +2193,13 @@ fn contract_kr_cli_fill_writes_output_and_refuses_same_file_and_boundary_tokens(
 
 #[tokio::test]
 async fn contract_kr_mcp_reads_and_fills_inside_root() {
-    let (dir, _doc) = fixture(CONTRACT);
+    let (dir, doc) = fixture(CONTRACT);
     let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
 
     let outline = mcp_call(
         &handler,
         false,
-        "docx_outline",
+        "inspect/outline",
         json!({ "path": "contract.docx" }),
     )
     .await;
@@ -1989,7 +2210,7 @@ async fn contract_kr_mcp_reads_and_fills_inside_root() {
     let revisions = mcp_call(
         &handler,
         false,
-        "docx_revisions_list",
+        "inspect/list_revisions",
         json!({ "path": "contract.docx" }),
     )
     .await;
@@ -2003,7 +2224,7 @@ async fn contract_kr_mcp_reads_and_fills_inside_root() {
     let comments = mcp_call(
         &handler,
         false,
-        "docx_comments_list",
+        "inspect/list_comments",
         json!({ "path": "contract.docx" }),
     )
     .await;
@@ -2015,7 +2236,7 @@ async fn contract_kr_mcp_reads_and_fills_inside_root() {
     let fill = mcp_call(
         &handler,
         false,
-        "docx_fill",
+        "edit/fill",
         fill_body("contract.docx", "out.docx"),
     )
     .await;
@@ -2023,7 +2244,7 @@ async fn contract_kr_mcp_reads_and_fills_inside_root() {
     let p1 = mcp_call(
         &handler,
         false,
-        "docx_get",
+        "get",
         json!({ "path": "out.docx", "target": "/body/p[1]" }),
     )
     .await;
@@ -2035,11 +2256,16 @@ async fn contract_kr_mcp_reads_and_fills_inside_root() {
     let same = mcp_call(
         &handler,
         false,
-        "docx_fill",
+        "edit/fill",
         fill_body("contract.docx", "contract.docx"),
     )
     .await;
-    assert!(tool_failed(&same), "{same}");
+    // Over MCP a fill is an edit like any other, which can be made in place.
+    assert!(!tool_failed(&same), "{same}");
+    assert_eq!(
+        serde_json::to_value(ops::get(&doc, None).unwrap()).unwrap(),
+        serde_json::to_value(ops::get(&dir.path().join("out.docx"), None).unwrap()).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -2291,19 +2517,19 @@ async fn render_and_pdf_markup_are_the_same_on_cli_mcp_and_http() {
     let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
     let render =
         |out_dir: &str| json!({ "path": "contract.docx", "out_dir": out_dir, "pages": "1" });
-    let reply = mcp_call(&handler, false, "docx_render_pages", render("mcp")).await;
+    let reply = mcp_call(&handler, false, "export/png", render("mcp")).await;
     let result = &reply["result"]["structuredContent"];
     assert_eq!(result["total_pages"], cli["total_pages"], "{reply}");
     assert_eq!(result["pages"][0]["width_px"], cli["pages"][0]["width_px"]);
     assert_eq!(fs::read(png("mcp")).unwrap(), cli_png);
-    let blocked = mcp_call(&handler, true, "docx_render_pages", render("blocked")).await;
+    let blocked = mcp_call(&handler, true, "export/png", render("blocked")).await;
     assert!(tool_failed(&blocked), "{blocked}");
     assert!(!dir.path().join("blocked").exists());
     for args in [
         render("../escaped"),
         json!({ "path": "../contract.docx", "out_dir": "pages" }),
     ] {
-        let escaped = mcp_call(&handler, false, "docx_render_pages", args).await;
+        let escaped = mcp_call(&handler, false, "export/png", args).await;
         assert!(escaped.to_string().contains("outside --root"), "{escaped}");
     }
     for args in [
@@ -2311,14 +2537,14 @@ async fn render_and_pdf_markup_are_the_same_on_cli_mcp_and_http() {
         json!({ "path": "contract.docx", "out_dir": "bad", "markup": "red" }),
         json!({ "path": "contract.docx", "out_dir": "bad", "dpi": 300 }),
     ] {
-        let refused = mcp_call(&handler, false, "docx_render_pages", args).await;
+        let refused = mcp_call(&handler, false, "export/png", args).await;
         assert!(tool_failed(&refused), "{refused}");
     }
     assert!(!dir.path().join("bad").exists());
     let pdf = |markup: Value| json!({ "path": "contract.docx", "output_path": "m.pdf", "markup": markup });
-    let reply = mcp_call(&handler, false, "docx_export_pdf", pdf(json!("all"))).await;
+    let reply = mcp_call(&handler, false, "export/pdf", pdf(json!("all"))).await;
     assert!(!tool_failed(&reply), "{reply}");
-    let refused = mcp_call(&handler, false, "docx_export_pdf", pdf(json!("red"))).await;
+    let refused = mcp_call(&handler, false, "export/pdf", pdf(json!("red"))).await;
     assert!(tool_failed(&refused), "{refused}");
 
     // HTTP: the same page again; 403 under --read-only and outside --root; 400 for bad input.
@@ -2429,7 +2655,7 @@ async fn auxiliary_files_obey_root_inside_each_ordered_edit_list() {
     let handler = DocxMcp::new(PathScope::new(Some(&root)).unwrap());
     let (app, token) = hardened(&root, false);
     let mut cases = vec![(
-        "docx_chart_update",
+        "edit/update_chart",
         "/api/charts/update",
         json!({"target":"/body/p[1]/chart[1]","xlsx_path":"../data.xlsx"}),
     )];
@@ -2440,15 +2666,19 @@ async fn auxiliary_files_obey_root_inside_each_ordered_edit_list() {
         json!({"op":"update_chart","target":"/body/p[1]/chart[1]","xlsx_path":"../data.xlsx"}),
     ] {
         let steps = json!([{"op":"insert_paragraph","text":"do not save"},op]);
+        cases.push(("edit/batch", "/api/batch", json!({"ops":steps})));
+        // `docx_edit` does not take charts in a story at all.
+        if op["op"] == "update_chart" {
+            continue;
+        }
         cases.extend([
-            ("docx_batch", "/api/batch", json!({"ops":steps})),
             (
-                "docx_header_footer",
+                "edit/header_footer",
                 "/api/header-footer",
                 json!({"kind":"header","edits":steps}),
             ),
             (
-                "docx_notes_edit",
+                "edit/notes_edit",
                 "/api/notes/edit",
                 json!({"kind":"footnote","id":1,"action":"edit","edits":steps}),
             ),
@@ -2475,12 +2705,14 @@ async fn auxiliary_files_obey_root_inside_each_ordered_edit_list() {
         let reply = mcp_call(
             &handler,
             false,
-            "docx_batch",
+            "edit/batch",
             json!({"path":"in.docx","ops":[op]}),
         )
         .await;
         assert!(
-            tool_failed(&reply) && reply.to_string().contains("ops[0]"),
+            tool_failed(&reply)
+                && reply["result"]["structuredContent"]["error"]["op_index"] == 0
+                && reply.to_string().contains("unknown key"),
             "{reply}"
         );
     }

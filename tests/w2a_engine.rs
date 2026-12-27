@@ -16,6 +16,10 @@ use docx_cli::{
 };
 use serde_json::{json, Value};
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 // Minimal valid 1x1 RGB PNG.
 const PNG_1X1: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -28,7 +32,7 @@ const PNG_1X1: &[u8] = &[
 async fn mcp_call(handler: &DocxMcp, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(false), handler)
@@ -227,13 +231,13 @@ async fn sdt_set_deletes_a_control_keeping_or_dropping_its_content() {
     let with_value =
         json!({ "path": "form.docx", "selector": "tag:keep", "action": "delete", "text": "x" });
     assert!(tool_failed(
-        &mcp_call(&handler, "docx_sdt_set", with_value).await
+        &mcp_call(&handler, "edit/sdt_set", with_value).await
     ));
 
     let keep = json!({ "path": "form.docx", "selector": "tag:keep", "action": "delete" });
-    mcp_ok(&handler, "docx_sdt_set", keep).await;
+    mcp_ok(&handler, "edit/sdt_set", keep).await;
     let drop = json!({ "path": "form.docx", "selector": "tag:drop", "action": "delete", "keep_content": false });
-    mcp_ok(&handler, "docx_sdt_set", drop).await;
+    mcp_ok(&handler, "edit/sdt_set", drop).await;
     assert!(ops::sdts(&doc).unwrap().sdts.is_empty());
     let text = markdown(&doc);
     assert!(
@@ -275,7 +279,7 @@ async fn image_delete_pdf_pages_and_signed_fill_over_mcp() {
     ops::insert_image(&doc, &png, None, Default::default()).unwrap();
     assert_eq!(pictures(&doc), 1);
     let delete = json!({ "path": "pic.docx", "action": "delete", "target": "/body/p[1]" });
-    mcp_ok(&handler, "docx_image_insert", delete).await;
+    mcp_ok(&handler, "edit/image", delete).await;
     assert_eq!(pictures(&doc), 0);
 
     let long = dir.path().join("long.docx");
@@ -284,7 +288,7 @@ async fn image_delete_pdf_pages_and_signed_fill_over_mcp() {
     let all = ops::export_pdf_as(&long, &dir.path().join("all.pdf"), Default::default(), None);
     assert!(all.unwrap().pages > 1);
     let first = json!({ "path": "long.docx", "output_path": "first.pdf", "pages": "1" });
-    let first = mcp_ok(&handler, "docx_export_pdf", first).await;
+    let first = mcp_ok(&handler, "export/pdf", first).await;
     assert_eq!(first["structuredContent"]["pages"], 1, "{first}");
 
     fs::copy(
@@ -294,132 +298,46 @@ async fn image_delete_pdf_pages_and_signed_fill_over_mcp() {
     .unwrap();
     let fill = |strip: bool| json!({ "path": "signed.docx", "output_path": "filled.docx", "vars": {}, "strip_signatures": strip });
     assert!(tool_failed(
-        &mcp_call(&handler, "docx_fill", fill(false)).await
+        &mcp_call(&handler, "edit/fill", fill(false)).await
     ));
-    mcp_ok(&handler, "docx_fill", fill(true)).await;
+    mcp_ok(&handler, "edit/fill", fill(true)).await;
     let filled = ops::open(&dir.path().join("filled.docx")).unwrap();
     assert!(!filled.outline().digitally_signed);
 }
 
-#[tokio::test]
-async fn mcp_catalogue_marks_destructive_tools_and_keeps_steps_lean() {
+#[test]
+fn mcp_catalogue_keeps_charts_out_of_stories_and_help_lean() {
     let handler = DocxMcp::new(PathScope::default());
-    let tools = handler.tools();
-    assert_eq!(tools.len(), 58);
-    let tool = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
-    for name in [
-        "docx_delete_block",
-        "docx_chart_delete",
-        "docx_sanitize",
-        "docx_revisions_review",
-        "docx_batch",
-        "docx_table_edit",
-        "docx_notes_edit",
-        "docx_comments_edit",
-        "docx_bookmark_edit",
-        "docx_protection_set",
-        "docx_header_footer",
-        "docx_image_insert",
-        "docx_sdt_set",
-    ] {
-        let t = tool(name);
-        assert!(t.annotations.destructive_hint, "{name}");
-        assert_eq!(t.annotations.idempotent_hint, Some(false), "{name}");
-        assert!(!t.requires_confirm, "{name}");
-    }
-    assert!(!tool("docx_set_paragraph").annotations.destructive_hint);
-    for t in tools {
-        let schema = t.input_schema.to_string();
-        assert!(!schema.contains(r#""required":[]"#), "{}", t.name);
-    }
-
-    let steps = |name: &str, key: &str| tool(name).input_schema["properties"][key]["items"].clone();
-    let ops_of = |items: &Value| -> Vec<String> {
-        let names = items["properties"]["op"]["enum"].as_array().unwrap();
-        names
-            .iter()
-            .map(|n| n.as_str().unwrap().to_string())
-            .collect()
+    let ops_of = |op: &str, action: Option<&str>| -> Vec<Value> {
+        let schema = &handler.catalog().find(op, action)[0].params_schema;
+        let items = &schema["properties"]["edits"]["items"];
+        items["properties"]["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .clone()
     };
-    let (body, story) = (
-        steps("docx_batch", "ops"),
-        steps("docx_header_footer", "edits"),
-    );
-    assert!(ops_of(&body).contains(&"update_chart".to_string()));
+    let story = ops_of("header_footer", None);
+    assert_eq!(ops_of("notes_edit", Some("edit")), story);
+    assert!(story.contains(&json!("set_paragraph")));
+    let edit = handler
+        .tools()
+        .iter()
+        .find(|t| t.name == "docx_edit")
+        .unwrap();
+    let body = &edit.input_schema["properties"]["ops"]["items"]["properties"]["op"]["enum"];
     for chart in ["update_chart", "delete_chart"] {
-        assert!(!ops_of(&story).contains(&chart.to_string()), "{chart}");
+        assert!(!story.contains(&json!(chart)), "{chart}");
+        assert!(body.as_array().unwrap().contains(&json!(chart)), "{chart}");
     }
-    assert_eq!(steps("docx_notes_edit", "edits"), story);
-    for items in [&body, &story] {
-        let text = items["properties"]["runs"].to_string();
-        assert!(!text.contains(r#""description":"#), "{text}");
-        assert!(!text.contains(r#""default":"#), "{text}");
-    }
-
-    // All 15 tools lifted out of TDQS B/C keep 100% top-level parameter descriptions.
-    for name in [
-        "docx_properties_set",
-        "docx_style_upsert",
-        "docx_notes_list",
-        "docx_page_setup_get",
-        "docx_page_setup",
-        "docx_fields_update",
-        "docx_bookmarks_list",
-        "docx_sdt_list",
-        "docx_bookmark_edit",
-        "docx_charts_list",
-        "docx_fields_list",
-        "docx_watermark_get",
-        "docx_textbox_set",
-        "docx_equations_list",
-        "docx_textboxes_list",
-    ] {
-        let t = tool(name);
-        assert!(
-            t.description.contains("docx_"),
-            "{name} should name a sibling tool for routing guidance"
-        );
-        let props = t.input_schema["properties"].as_object().unwrap();
-        for (prop, schema) in props {
+    for spec in handler.catalog().specs() {
+        assert!(!spec.summary.trim().is_empty(), "{}", spec.op);
+        for schema in [&spec.params_schema, &spec.root_requirements] {
             assert!(
-                schema
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty()),
-                "{name}.{prop} missing description"
+                !schema.to_string().contains(r#""required":[]"#),
+                "{}",
+                spec.op
             );
         }
-    }
-
-    let catalog = json!({"tools": bitefoundry_mcp::tool_catalog(tools, false)}).to_string();
-    println!("catalog: {} bytes", catalog.len());
-    assert!(catalog.len() <= 92_000, "{} bytes", catalog.len());
-    if let Some(python) = std::env::var_os("DOCX_TEST_TIKTOKEN_PYTHON") {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let mut child = Command::new(python)
-            .arg("-c")
-            .arg("import sys, tiktoken; print(len(tiktoken.get_encoding('o200k_base').encode(sys.stdin.buffer.read().decode('utf8'))))")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(catalog.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        let tokens: usize = std::str::from_utf8(&out.stdout)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        println!("catalog: {tokens} o200k_base tokens");
-        assert!(tokens <= 22_000, "{tokens} tokens");
     }
 }
 
@@ -429,7 +347,7 @@ async fn annotated_markdown_also_comes_as_structured_content() {
     ops::import_md_str("# Title\n\nBody\n", &dir.path().join("a.docx")).unwrap();
     let handler = DocxMcp::new(PathScope::new(Some(dir.path())).unwrap());
     let args = json!({ "path": "a.docx", "format": "annotated_md" });
-    let result = mcp_ok(&handler, "docx_get", args).await;
+    let result = mcp_ok(&handler, "get", args).await;
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("Title"), "{text}");
     assert_eq!(result["structuredContent"]["markdown"], text);

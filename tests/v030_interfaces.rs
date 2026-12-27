@@ -23,6 +23,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "support/mcp.rs"]
+mod mcp_support;
+use mcp_support::mcp_request;
+
 const CONTRACT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/contract_kr.docx"
@@ -109,7 +113,7 @@ fn s(path: &Path) -> &str {
 async fn mcp_call(handler: &DocxMcp, read_only: bool, name: &str, args: Value) -> Value {
     let line = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": name, "arguments": args }
+        "params": mcp_request(name, args)
     })
     .to_string();
     let reply = handle_json_line(&line, &mcp::config(read_only), handler)
@@ -211,22 +215,20 @@ async fn annotated_markdown_is_the_same_over_cli_mcp_and_http() {
     let reply = mcp_call(
         &handler,
         true,
-        "docx_get",
+        "get",
         json!({ "path": "contract.docx", "format": "annotated_md" }),
     )
     .await;
     assert_eq!(reply["result"]["content"][0]["text"], expected);
     let as_json = mcp_ok(
         &handler,
-        "docx_get",
+        "get",
         json!({ "path": "contract.docx", "format": "json" }),
     )
     .await;
     assert_eq!(as_json, get(&site.doc, "/body"));
     let bad = json!({ "path": "contract.docx", "format": "html" });
-    assert!(tool_failed(
-        &mcp_call(&handler, false, "docx_get", bad).await
-    ));
+    assert!(tool_failed(&mcp_call(&handler, false, "get", bad).await));
 
     let app = site.http(true);
     let uri = "/api/get?path=contract.docx&target=%2Fbody&format=annotated_md";
@@ -280,7 +282,7 @@ async fn diff_reads_and_compare_writes_a_redline_over_cli_mcp_and_http() {
     let handler = site.mcp();
     let names = json!({ "old_path": "contract.docx", "new_path": "new.docx" });
     // Read-only servers keep `docx_diff`.
-    let reply = mcp_call(&handler, true, "docx_diff", names.clone()).await;
+    let reply = mcp_call(&handler, true, "inspect/diff", names.clone()).await;
     assert_eq!(reply["result"]["structuredContent"], diff);
     let reader = site.http(true);
     let uri = "/api/diff?old=contract.docx&new=new.docx";
@@ -311,7 +313,7 @@ async fn diff_reads_and_compare_writes_a_redline_over_cli_mcp_and_http() {
         json!({ "old_path": "../a.docx", "new_path": "new.docx" }),
         json!({ "old_path": "contract.docx", "new_path": "../a.docx" }),
     ] {
-        let escaped = mcp_call(&handler, false, "docx_diff", args).await;
+        let escaped = mcp_call(&handler, false, "inspect/diff", args).await;
         assert!(escaped.to_string().contains("outside --root"), "{escaped}");
     }
 
@@ -342,7 +344,7 @@ async fn diff_reads_and_compare_writes_a_redline_over_cli_mcp_and_http() {
 
     let mut args = names.clone();
     args["output_path"] = json!("red-mcp.docx");
-    let via_mcp = mcp_ok(&handler, "docx_compare", args.clone()).await;
+    let via_mcp = mcp_ok(&handler, "edit/compare", args.clone()).await;
     assert_eq!(via_mcp["modified_paragraphs"], 1);
     assert_eq!(revision_count(&site.path("red-mcp.docx")), added.len());
 
@@ -360,7 +362,7 @@ async fn diff_reads_and_compare_writes_a_redline_over_cli_mcp_and_http() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(body.to_string().contains("--read-only"), "{body}");
     assert!(tool_failed(
-        &mcp_call(&handler, true, "docx_compare", args.clone()).await
+        &mcp_call(&handler, true, "edit/compare", args.clone()).await
     ));
     assert!(!site.path("blocked.docx").exists());
     for key in ["old_path", "new_path", "output_path"] {
@@ -369,7 +371,7 @@ async fn diff_reads_and_compare_writes_a_redline_over_cli_mcp_and_http() {
         escaping[key] = json!("../escaped.docx");
         let (status, body) = post(&writer, "/api/compare", escaping.clone()).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{key}: {body}");
-        let reply = mcp_call(&handler, false, "docx_compare", escaping).await;
+        let reply = mcp_call(&handler, false, "edit/compare", escaping).await;
         assert!(
             reply.to_string().contains("outside --root"),
             "{key}: {reply}"
@@ -430,7 +432,7 @@ async fn revisions_are_accepted_and_rejected_over_cli_mcp_and_http() {
     let handler = site.mcp();
     let via_mcp = mcp_ok(
         &handler,
-        "docx_revisions_review",
+        "edit/revisions_review",
         json!({ "path": "contract.docx", "action": "reject", "id": "22", "output_path": "mcp.docx" }),
     )
     .await;
@@ -442,7 +444,7 @@ async fn revisions_are_accepted_and_rejected_over_cli_mcp_and_http() {
         json!({ "path": "contract.docx", "action": "accept_all", "output_path": "../x.docx" }),
         json!({ "path": "../contract.docx", "action": "accept_all" }),
     ] {
-        let reply = mcp_call(&handler, false, "docx_revisions_review", bad.clone()).await;
+        let reply = mcp_call(&handler, false, "edit/revisions_review", bad.clone()).await;
         assert!(tool_failed(&reply), "{bad}: {reply}");
     }
 
@@ -530,7 +532,7 @@ async fn comments_are_added_replied_resolved_and_deleted_over_cli_mcp_and_http()
             .extend(extra.as_object().unwrap().clone());
         args
     };
-    let call = "docx_comments_edit";
+    let call = "edit/comments_edit";
     mcp_ok(
         &handler,
         call,
@@ -669,7 +671,7 @@ async fn set_without_text_changes_properties_and_keeps_formatted_runs() {
 
     // MCP: continue that list one level down on the next paragraph, then take paragraph 1 out.
     let handler = site.mcp();
-    let set = "docx_set_paragraph";
+    let set = "edit/set_paragraph";
     mcp_ok(
         &handler,
         set,
@@ -799,7 +801,7 @@ async fn table_cells_are_styled_merged_and_split_over_cli_mcp_and_http() {
 
     // MCP clears one property and sets another; `target` may name the cell.
     let handler = site.mcp();
-    let edit = "docx_table_edit";
+    let edit = "edit/table";
     mcp_ok(
         &handler,
         edit,

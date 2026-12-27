@@ -2,17 +2,17 @@
 
 # docx
 
-**ISO/IEC 29500 (`.docx` / `.docm`) terminal document studio, `--json` CLI, local HTTP API & 58-tool MCP server in pure Rust.**
+**ISO/IEC 29500 (`.docx` / `.docm`) terminal document studio, `--json` CLI, local HTTP API & 6-tool MCP server in pure Rust.**
 
 [![CI](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml/badge.svg)](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BiteFoundry/docx?color=2563eb)](https://github.com/BiteFoundry/docx/releases/latest)
 [![npm](https://img.shields.io/npm/v/@bitefoundry/docx?color=cb3837)](https://www.npmjs.com/package/@bitefoundry/docx)
 [![Tests](https://img.shields.io/badge/tests-783%20passing-10b981)](https://github.com/BiteFoundry/docx/actions/workflows/ci.yml)
-[![MCP](https://img.shields.io/badge/MCP-58%20tools-3b82f6)](#mcp-58-tools)
+[![MCP](https://img.shields.io/badge/MCP-6%20tools-3b82f6)](#mcp-6-tools)
 [![License](https://img.shields.io/badge/license-MIT-64748b)](https://github.com/BiteFoundry/docx/blob/main/LICENSE)
 [![BiteFoundry/docx MCP server](https://glama.ai/mcp/servers/BiteFoundry/docx/badges/score.svg)](https://glama.ai/mcp/servers/BiteFoundry/docx)
 
-[Website](https://bitefoundry.dev/docx) · [Install](#install) · [Studio Showcase](#studio-showcase) · [Benchmarks](https://github.com/BiteFoundry/docx/blob/main/docs/BENCHMARKS.md) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [MCP (58 Tools)](#mcp-58-tools) · [HTTP API](#http-api) · [Security](#security-privacy-and-font-transparency)
+[Website](https://bitefoundry.dev/docx) · [Install](#install) · [Studio Showcase](#studio-showcase) · [Benchmarks](https://github.com/BiteFoundry/docx/blob/main/docs/BENCHMARKS.md) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [MCP (6 Tools)](#mcp-6-tools) · [HTTP API](#http-api) · [Security](#security-privacy-and-font-transparency)
 
 <br />
 
@@ -36,7 +36,7 @@
 | **HiDPI Direct Glyph Rasterization** | Direct target-scale glyph rasterization with linear-light stem darkening, 1:1 Kitty band streaming, zero-dither Sixel palettes, and iTerm2 graphics — crisp at desktop and Retina densities. |
 | **OS/2 Metric-Faithful Pagination & EN/KR Typography** | `skrifa` OS/2 + `hhea` vertical line metrics, `f64` cumulative pagination, Canvas/PDF/PNG layout parity, and built-in 2-beolsik Hangul input (`F2` / `Shift+Space` / `--ko`) for bilingual documents. |
 | **Lossless Surgical OOXML + Digital Signature Guard** | Built on [`bitefoundry-ooxml`](https://github.com/BiteFoundry/bitefoundry-ooxml) (`v0.20.2`); mutates only targeted XML nodes while leaving untouched styles, headers, bookmarks, VBA macros (`.docm`), and OPC parts byte-intact, with strict signature and protection guards. |
-| **4 Interfaces in One ~15 MiB Binary** | Terminal Studio TUI, scriptable `--json` CLI, loopback HTTP API (`docx serve`), and 58-tool MCP server (`docx mcp`) in a single native Rust executable — zero Node, Python, or LibreOffice runtime dependencies, backed by `783` automated Rust tests. |
+| **4 Interfaces in One ~15 MiB Binary** | Terminal Studio TUI, scriptable `--json` CLI, loopback HTTP API (`docx serve`), and 6-tool MCP server (`docx mcp`) in a single native Rust executable — zero Node, Python, or LibreOffice runtime dependencies, backed by `783` automated Rust tests. |
 | **100% Local Offline & OS System Fonts Only** | Runs completely offline with zero telemetry, zero bundled fonts (rasterizes exclusively from locally installed OS system fonts via `fontdb` + `skrifa`), and strict `--root` / `--read-only` containment for AI agents. |
 
 ---
@@ -142,7 +142,7 @@ $ docx toc insert report.docx --after /body/p[1]
 
 ### Connect to AI Agents (Claude Code / Codex / Cursor MCP)
 
-Add `docx` to your MCP client configuration (58 tools with workspace containment and JSON-safe output truncation):
+Add `docx` to your MCP client configuration (6 tools with workspace containment and JSON-safe output truncation):
 
 ```json
 {
@@ -253,7 +253,7 @@ Runtime failures exit `1`. With `--json`, command errors are printed to stdout a
 | `docx sanitize <file> -o <clean.docx>` | Strip properties, comments, hidden text & `rsid`s and accept tracked changes |
 | `docx merge <template> --data <csv\|json> --out-dir <dir>` | Mail-merge `{{key}}` placeholders & `MERGEFIELD` fields (optional `--pdf` / `--pdf-only`) |
 | `docx export <file> -o <out.pdf> [--markup ...]` | Pure-Rust searchable PDF export with subset OS fonts & heading bookmarks |
-| `docx mcp` / `docx serve` | Start the 58-tool stdio MCP server or loopback HTTP API + `/mcp` |
+| `docx mcp` / `docx serve` | Start the 6-tool stdio MCP server or loopback HTTP API + `/mcp` |
 
 <details>
 <summary><strong>Full CLI command reference (inspect, edit, review, layout, authoring, import/export &amp; servers)</strong></summary>
@@ -363,28 +363,51 @@ Body review covers insertions (`w:ins`), deletions (`w:del`), named move pairs (
 
 | Command | What It Does |
 | :--- | :--- |
-| `docx mcp [--read-only] [--root <dir>] [--max-output-chars <N>]` | Run the 58-tool MCP server on stdio |
+| `docx mcp [--read-only] [--root <dir>] [--max-output-chars <N>]` | Run the 6-tool MCP server on stdio |
 | `docx serve [--host 127.0.0.1] [--port 0] [--read-only] [--root <dir>]` | Run the loopback HTTP API + Streamable HTTP `/mcp` |
 
 </details>
 
 ---
 
-## MCP (58 Tools)
+## MCP (6 Tools)
 
-The MCP server (`docx mcp` on stdio, or Streamable HTTP `POST /mcp` under `docx serve`) exposes **58 tools** (**19 read-only**, **39 write**) with `structuredContent` on every successful response:
+The MCP server (`docx mcp` on stdio, or Streamable HTTP `POST /mcp` under `docx serve`) exposes **6 tools** (**3 read-only**, **3 write**) with `structuredContent` on every successful response:
 
-- **Read-only (19):** `docx_search`, `docx_outline`, `docx_get`, `docx_stats`, `docx_diff`, `docx_styles_list`, `docx_revisions_list`, `docx_comments_list`, `docx_notes_list`, `docx_fields_list`, `docx_sdt_list`, `docx_watermark_get`, `docx_textboxes_list`, `docx_equations_list`, `docx_charts_list`, `docx_bookmarks_list`, `docx_page_setup_get`, `docx_export_md`, `docx_export_rtf`
-- **Create / transform to new file (10):** `docx_new`, `docx_fill`, `docx_compare`, `docx_sanitize`, `docx_merge`, `docx_export_pdf`, `docx_render_pages`, `docx_import_md`, `docx_export_md_file`, `docx_export_rtf_file`
-- **Edit in place or `-o` copy (29):**
-  - *Content, tables, images & review (10):* `docx_set_paragraph`, `docx_insert_paragraph`, `docx_delete_block`, `docx_batch`, `docx_table_edit`, `docx_image_insert`, `docx_revisions_review`, `docx_comments_edit`, `docx_notes_edit`, `docx_bookmark_edit`
-  - *Layout, styles, metadata & guards (10):* `docx_page_setup`, `docx_header_footer`, `docx_columns_set`, `docx_watermark_set`, `docx_style_upsert`, `docx_doc_defaults`, `docx_properties_set`, `docx_track_revisions_set`, `docx_protection_set`, `docx_toc_insert`
-  - *TOC, fields, controls, charts, text boxes & equations (9):* `docx_toc_update`, `docx_field_insert`, `docx_fields_update`, `docx_sdt_insert`, `docx_sdt_set`, `docx_textbox_set`, `docx_equation_edit`, `docx_chart_update`, `docx_chart_delete`
+| Tool | What It Does |
+| :--- | :--- |
+| `docx_help` | List the operations of `docx_inspect` and `docx_edit`, or return the parameters and a full example of one |
+| `docx_get` | Read the text of a document or one element as JSON or annotated Markdown |
+| `docx_inspect` | Run one read-only operation: outline, properties, lists, diff, index search, inline Markdown or RTF |
+| `docx_new` | Create a blank document, or one from a template or Markdown; never replaces a file |
+| `docx_edit` | Apply one or more operations in order and save once, in place or to `output_path`; if one fails, nothing is written |
+| `docx_export` | Write PDF, PNG pages, Markdown or RTF |
 
-`docx_set_paragraph` and `docx_insert_paragraph` accept structured `runs` in place of `text`; `docx_header_footer` and `docx_notes_edit` accept ordered story `edits`; `docx_merge` accepts `pdf`, `pdf_only`, and `markup`.
+An agent reads the operation list from `docx_help` and asks for the schema of the one it needs, so the tool list itself stays under 6,000 characters. A `docx_edit` call looks like this:
+
+```json
+{
+  "path": "report.docx",
+  "ops": [
+    { "op": "set_paragraph", "params": { "target": "/body/p[2]", "text": "Approved", "bold": true } },
+    { "op": "table", "action": "add_row", "params": { "target": "/body/tbl[1]", "cells": ["Total", "12"] } },
+    { "op": "toc_update" }
+  ]
+}
+```
+
+- **`docx_inspect` operations:** `info`, `outline`, `stats`, `search`, `diff`, `list_revisions`, `list_comments`, `list_notes`, `list_styles`, `list_fields`, `list_sdt`, `list_textboxes`, `list_equations`, `list_charts`, `list_bookmarks`, `get_watermark`, `get_page_setup`, `export_md`, `export_rtf`
+- **`docx_edit` operations that share a request:**
+  - *Content and tables:* `set_paragraph`, `insert_paragraph`, `delete_block`, `fill`, `table`
+  - *Objects and controls:* `insert_image`, `insert_inline_image`, `replace_image`, `resize_image`, `delete_image`, `update_chart`, `delete_chart`, `textbox_set`, `equation_edit`, `sdt_set`, `sdt_insert`
+  - *References and review:* `insert_field`, `fields_update`, `toc_insert`, `toc_update`, `add_bookmark`, `delete_bookmark`, `notes_edit`, `revisions_review`, `comments_edit`
+  - *Layout and document:* `page_setup`, `header_footer`, `columns_set`, `watermark_set`, `style_upsert`, `doc_defaults`, `properties_set`, `track_revisions_set`, `protection_set`
+- **`docx_edit` operations that go alone:** `compare`, `sanitize` (needs `confirm: true`), `merge`, `index`
+
+A `.dotm` template that would lose its macros needs `allow_macro_loss: true` in `docx_new` and `merge`. The 58 tools of 0.18 and earlier are gone; the CLI and `/api/*` are unchanged.
 
 **Safety flags:**
-- `--read-only` hides all **39** write tools and refuses calls to them.
+- `--read-only` hides the **3** write tools and refuses calls to them.
 - `--root <dir>` confines every input and output path inside that directory.
 - `--max-output-chars <N>` truncates oversized responses cleanly to valid JSON.
 
