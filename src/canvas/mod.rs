@@ -3,6 +3,7 @@
 mod authoring;
 type StoryTarget = (usize, HeaderFooterKind, HeaderFooterSlot);
 pub use authoring::RunPicker;
+pub mod chart_render;
 pub mod chrome_contract;
 pub mod clipboard;
 pub mod dialog;
@@ -667,6 +668,8 @@ pub struct CanvasApp {
     find_focused: bool,
     bookmark_focused: bool,
     copy_toast: bool,
+    /// Said while the status line has nothing else to say: the text no font has a glyph for.
+    glyph_banner: Option<String>,
     last_text_color: Option<String>,
     focus_restore: Option<(bool, bool)>,
     find_rect: Rect,
@@ -911,6 +914,7 @@ impl CanvasApp {
             find_focused: false,
             bookmark_focused: false,
             copy_toast: false,
+            glyph_banner: None,
             last_text_color: None,
             focus_restore: None,
             find_rect: Rect::ZERO,
@@ -1000,7 +1004,21 @@ impl CanvasApp {
         }
         app.sync_style();
         app.track_all_changes = track;
+        app.check_glyphs();
         app
+    }
+
+    /// Looks for text without a font, once for each opening and save.
+    fn check_glyphs(&mut self) {
+        self.ensure_paginated();
+        let doc = &mut self.doc;
+        let missing = match &self.paginated {
+            Some(pages) => {
+                crate::fonts::missing_glyphs(&mut doc.fonts, pages, &doc.blocks, &pages.pages).pop()
+            }
+            None => crate::fonts::missing_in_blocks(&mut doc.fonts, &doc.blocks),
+        };
+        self.glyph_banner = missing.map(|m| format!("{m} · start docx with --font-dir <DIR>"));
     }
 
     // ---- document protection ------------------------------------------------------------------
@@ -2928,7 +2946,8 @@ impl CanvasApp {
                 ..
             } = self;
             paginated.get_or_insert_with(|| {
-                paginate::paginate(&mut doc.fonts, &doc.blocks, docx, doc.markup)
+                let docx = (&*docx, &doc.charts);
+                paginate::paginate_with(&mut doc.fonts, &doc.blocks, docx, doc.markup)
             });
         }
     }
@@ -5077,6 +5096,7 @@ impl CanvasApp {
                 self.clear_multi();
                 self.table_hover = None;
                 self.typing = false;
+                self.check_glyphs();
                 self.clamp_scroll();
                 self.status = if stripped {
                     "Saved (removed digital signature)".to_string()
@@ -9126,6 +9146,7 @@ impl CanvasApp {
                     && self.status != "F1 help"
                     && !self.status.starts_with("Dark paper:"))
                 .then(|| sanitize_terminal_inline(&self.status).into_owned())
+                .or_else(|| self.glyph_banner.clone())
             },
             unread_comments: self.docx.comments().iter().filter(|c| !c.resolved).count(),
             unread_revisions: self.docx.revisions().len(),
@@ -10300,6 +10321,7 @@ pub fn run_canvas_with_guard(
     guard: &TerminalGuard,
     tmux_passthrough: bool,
 ) -> Result<CanvasExit> {
+    crate::fonts::font_system()?;
     let mut app = CanvasApp::new(doc, launch, crossterm::terminal::size()?);
     app.set_tmux_passthrough(tmux_passthrough);
     app.set_index(index);

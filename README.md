@@ -37,7 +37,7 @@
 | **OS/2 Metric-Faithful Pagination & EN/KR Typography** | `skrifa` OS/2 + `hhea` vertical line metrics, `f64` cumulative pagination, Canvas/PDF/PNG layout parity, and built-in 2-beolsik Hangul input (`F2` / `Shift+Space` / `--ko`) for bilingual documents. |
 | **Lossless Surgical OOXML + Digital Signature Guard** | Built on [`bitefoundry-ooxml`](https://github.com/BiteFoundry/bitefoundry-ooxml) (`v0.20.2`); mutates only targeted XML nodes while leaving untouched styles, headers, bookmarks, VBA macros (`.docm`), and OPC parts byte-intact, with strict signature and protection guards. |
 | **4 Interfaces in One ~15 MiB Binary** | Terminal Studio TUI, scriptable `--json` CLI, loopback HTTP API (`docx serve`), and 6-tool MCP server (`docx mcp`) in a single native Rust executable — zero Node, Python, or LibreOffice runtime dependencies, backed by `783` automated Rust tests. |
-| **100% Local Offline & OS System Fonts Only** | Runs completely offline with zero telemetry, zero bundled fonts (rasterizes exclusively from locally installed OS system fonts via `fontdb` + `skrifa`), and strict `--root` / `--read-only` containment for AI agents. |
+| **100% Local Offline & No Bundled Fonts** | Runs completely offline with zero telemetry, zero bundled fonts (rasterizes from locally installed OS system fonts, and any in `--font-dir`, via `fontdb` + `skrifa`), and strict `--root` / `--read-only` containment for AI agents. |
 
 ---
 
@@ -276,6 +276,7 @@ Runtime failures exit `1`. With `--json`, command errors are printed to stdout a
 | `docx page-setup get <file> [--json]` | Inspect section paper size, margins, decorations, and background |
 | `docx diff <old> <new> [--json]` | List paragraphs and table cells that differ between two documents |
 | `docx charts <file> [--json]` / `docx charts list <file>` | List charts with type, title, dimensions, categories, and cached series |
+| `docx audit <file> [--json]` | Check a document before it goes out: runs of empty paragraphs, unfilled placeholders, skipped heading levels, broken style bases, clipped pictures, missing alternative text, unevaluated or stale fields, missing glyphs, charts not drawn, and how full the cover and last page are |
 
 ### Create, Edit, Style & Authoring
 
@@ -310,6 +311,7 @@ A deleted paragraph, row, or table stays in the XML until the revision is accept
 | `docx properties set <file> [--title ...] [--creator ...] [--subject ...] [--keywords ...] [--clear-*]` | Patch or clear core OOXML document properties |
 | `docx bookmarks add\|delete <file> --name <name> [--start-path <path>] [--start-char <N>] [--end-path <path>] [--end-char <N>]` | Add or delete named bookmarks |
 | `docx fields insert\|update <file> [...]` | Insert a field at a character offset or refresh cached results of supported fields |
+| `docx charts insert <file> --target <para_path> --kind bar\|column\|line\|area\|pie\|scatter --series <JSON> [--title ...] [--legend] [--data-labels] [...]` | Insert a 2D chart with its data in an embedded workbook |
 | `docx charts update\|delete <file> --target <target> [...]` | Update cached chart title/categories/series (and optional embedded `.xlsx`) or delete a chart |
 | `docx track-revisions set <file> --enabled <true\|false>` | Toggle the document's saved track-revisions setting |
 | `docx protection set <file> [--kind read_only\|comments\|tracked_changes\|forms\|none\|--clear]` | Set or clear passwordless document protection |
@@ -351,13 +353,14 @@ Body review covers insertions (`w:ins`), deletions (`w:del`), named move pairs (
 | `docx merge <template> --data <records.csv\|.json> --out-dir <dir> [--name-field <col>] [--date <ISO8601>] [--allow-missing] [--pdf\|--pdf-only] [--markup none\|simple\|all\|original]` | Mail-merge one document per CSV (UTF-8 / BOM) or JSON record, replacing `{{key}}` placeholders and OOXML `MERGEFIELD` fields across body, tables, headers, and footers |
 | `docx toc insert <file> [--after <path>] [--min-level 1] [--max-level 3] [--no-hyperlinks] [-o <out.docx>]` | Add a table of contents (default: start of body) with converged paginated page numbers; refused if one already exists |
 | `docx toc update <file> [-o <out.docx>]` | Rebuild an existing TOC field's entries and converged paginated page numbers |
+| `docx refresh <file> [-o <out.docx>]` | Store the laid-out values of `PAGE`, `NUMPAGES`, `PAGEREF`, `SEQ`, `DATE` and `REF` fields and of the TOC, offline; writes nothing if the page numbers do not settle in 5 passes |
 | `docx export <file> -o <out.pdf> [--markup none\|simple\|all\|original]` (alias: `export-pdf`) | Export paginated document to searchable PDF with embedded subset OS fonts, heading bookmarks, and core metadata (`none` prints accepted view, `simple` adds change bars, `all` shows inline insertions/deletions, `original` shows pre-edit text) |
 | `docx render <file> --out-dir <dir> [--pages 1,3-5] [--markup none\|simple\|all\|original]` | Render selected pages as 96 dpi PNGs (`page-001.png`, ...) |
 | `docx import-md <file.md> -o <out.docx>` | Create a styled `.docx` from GitHub-flavored Markdown |
 | `docx export-md <file> [-o <out.md>] [--revisions accepted\|original\|marked]` | Export clean GitHub-flavored Markdown |
 | `docx export-rtf <file> [-o <out.rtf>]` | Export standard RTF (with CJK/Unicode escapes) |
 
-**Rendering & export fidelity:** The Studio Canvas, `docx render`, and `docx export` share the same pagination and layout engine (`skrifa` OS/2 vertical metrics + `cosmic-text` shaping). They render nested tables inside table cells, ordered tables and inline images inside headers and footers (with part-local relationship isolation), inline images inside table cells, floating anchors (including table-anchored floats), and exact row-height clipping (`w:trHeight/@w:hRule="exact"`). Charts reserve their recorded EMU height and render as structured summary cards (chart type, title, categories, and up to 6 cached series × 8 values) rather than plotted vector graphics. PDF (`krilla`) and PNG output resolve locally installed OS system fonts with runtime fallback and continue cleanly with `.notdef` when no installed font covers a character. See [docs/BENCHMARKS.md](https://github.com/BiteFoundry/docx/blob/main/docs/BENCHMARKS.md) for the reproducible Open XML SDK, OPC byte-identity, and LibreOffice cross-verification baseline.
+**Rendering & export fidelity:** The Studio Canvas, `docx render`, and `docx export` share the same pagination and layout engine (`skrifa` OS/2 vertical metrics + `cosmic-text` shaping). They render nested tables inside table cells, ordered tables and inline images inside headers and footers (with part-local relationship isolation), inline images inside table cells, floating anchors (including table-anchored floats), and exact row-height clipping (`w:trHeight/@w:hRule="exact"`). 2D bar, column, line, area, pie and scatter charts are drawn as vectors at their recorded size, table cells included; 3D and extended (ChartEx) charts render as summary cards (chart type, title, categories, and up to 6 cached series × 8 values). PDF (`krilla`) and PNG output resolve locally installed OS system fonts, plus those in `--font-dir <dir>` (or `BITEFOUNDRY_FONT_DIR`), with runtime fallback; characters no font covers are reported once as a `missing_glyphs` warning, and an export with no usable font at all fails. See [docs/BENCHMARKS.md](https://github.com/BiteFoundry/docx/blob/main/docs/BENCHMARKS.md) for the reproducible Open XML SDK, OPC byte-identity, and LibreOffice cross-verification baseline.
 
 ### Servers
 
@@ -381,9 +384,9 @@ The MCP server (`docx mcp` on stdio, or Streamable HTTP `POST /mcp` under `docx 
 | `docx_inspect` | Run one read-only operation: outline, properties, lists, diff, index search, inline Markdown or RTF |
 | `docx_new` | Create a blank document, or one from a template or Markdown; never replaces a file |
 | `docx_edit` | Apply one or more operations in order and save once, in place or to `output_path`; if one fails, nothing is written |
-| `docx_export` | Write PDF, PNG pages, Markdown or RTF |
+| `docx_export` | Write PDF, PNG pages or one PNG contact sheet (`grid`), Markdown or RTF |
 
-An agent reads the operation list from `docx_help` and asks for the schema of the one it needs, so the tool list itself stays under 6,000 characters. A `docx_edit` call looks like this:
+An agent reads the operation list from `docx_help` and asks for the schema of the one it needs, so the tool list itself stays under 6,500 characters. A `docx_edit` call looks like this:
 
 ```json
 {
@@ -396,11 +399,11 @@ An agent reads the operation list from `docx_help` and asks for the schema of th
 }
 ```
 
-- **`docx_inspect` operations:** `info`, `outline`, `stats`, `search`, `diff`, `list_revisions`, `list_comments`, `list_notes`, `list_styles`, `list_fields`, `list_sdt`, `list_textboxes`, `list_equations`, `list_charts`, `list_bookmarks`, `get_watermark`, `get_page_setup`, `export_md`, `export_rtf`
+- **`docx_inspect` operations:** `info`, `outline`, `stats`, `search`, `diff`, `list_revisions`, `list_comments`, `list_notes`, `list_styles`, `list_fields`, `list_sdt`, `list_textboxes`, `list_equations`, `list_charts`, `list_bookmarks`, `get_watermark`, `get_page_setup`, `export_md`, `export_rtf`, `preview` (page metadata, or PNG images with `inline_image` or `grid`), `audit`
 - **`docx_edit` operations that share a request:**
   - *Content and tables:* `set_paragraph`, `insert_paragraph`, `delete_block`, `fill`, `table`
-  - *Objects and controls:* `insert_image`, `insert_inline_image`, `replace_image`, `resize_image`, `delete_image`, `update_chart`, `delete_chart`, `textbox_set`, `equation_edit`, `sdt_set`, `sdt_insert`
-  - *References and review:* `insert_field`, `fields_update`, `toc_insert`, `toc_update`, `add_bookmark`, `delete_bookmark`, `notes_edit`, `revisions_review`, `comments_edit`
+  - *Objects and controls:* `insert_image`, `insert_inline_image`, `replace_image`, `resize_image`, `delete_image`, `chart` (`insert`), `update_chart`, `delete_chart`, `textbox_set`, `equation_edit`, `sdt_set`, `sdt_insert`
+  - *References and review:* `insert_field`, `fields_update`, `fields` (`refresh`), `toc_insert`, `toc_update`, `add_bookmark`, `delete_bookmark`, `notes_edit`, `revisions_review`, `comments_edit`
   - *Layout and document:* `page_setup`, `header_footer`, `columns_set`, `watermark_set`, `style_upsert`, `doc_defaults`, `properties_set`, `track_revisions_set`, `protection_set`
 - **`docx_edit` operations that go alone:** `compare`, `sanitize` (needs `confirm: true`), `merge`, `index`
 
@@ -427,7 +430,7 @@ A `.dotm` template that would lose its macros needs `allow_macro_loss: true` in 
 ## Security, Privacy, and Font Transparency
 
 - **100% local and offline:** `docx` never phones home, sends telemetry, uploads documents, or contacts external APIs. Everything runs locally on your filesystem.
-- **Zero bundled fonts — OS system fonts only:** `docx` bundles **zero** font files. All glyph shaping, `skrifa` OS/2 metric computation, HiDPI canvas rasterization, and PDF font subsetting read directly from fonts already installed on your operating system via `fontdb` — eliminating font redistribution licensing risk while matching native desktop typography.
+- **Zero bundled fonts:** `docx` bundles **zero** font files. All glyph shaping, `skrifa` OS/2 metric computation, HiDPI canvas rasterization, and PDF font subsetting read directly from fonts already installed on your operating system, or in the directory you name with `--font-dir`, via `fontdb` — eliminating font redistribution licensing risk while matching native desktop typography.
 - **Atomic saves & no cloud credentials:** `docx` stores no accounts, API keys, or remote sync state. Saves are written atomically via a temporary file beside the destination and renamed into place; failed edits leave existing files untouched. (Local search indexing via `docx index` or the file browser is stored strictly on disk and can be inspected or cleared with `docx index --clear --all`.)
 - **Document integrity guards:** Digitally signed documents are refused on write unless you explicitly pass `--strip-signatures`. Protected documents (`readOnly`, `comments`, `trackedChanges`, `forms`) enforce their locks unless you explicitly opt in with `--force-unprotect` (which removes document protection from the written output).
 - **Agent containment:** Use `--root <dir>` and `--read-only` with `docx mcp` and `docx serve` to confine AI agents to a workspace directory and block mutations. `docx serve` binds to loopback with a per-process random bearer token printed only to `stderr`.

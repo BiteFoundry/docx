@@ -2,9 +2,11 @@
 //! canvas and laid out as glyph runs and rules. The print view and the PDF export paint the
 //! same [`MathBox`], so an equation looks the same on both.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use bitefoundry_docx::MathNode;
-use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache};
+use cosmic_text::{Attrs, Buffer, Color, FontSystem, LayoutRun, Metrics, Shaping, SwashCache};
 use krilla::surface::Surface;
 
 use super::layout::InstalledFonts;
@@ -130,7 +132,7 @@ pub fn glyph_safe_text(text: &str, has_glyph: impl Fn(char) -> bool) -> String {
     out
 }
 
-fn shape(fonts: &mut FontSystem, text: &str, size_px: f32) -> Buffer {
+pub(super) fn shape(fonts: &mut FontSystem, text: &str, size_px: f32) -> Buffer {
     let size_px = math_px(size_px);
     let mut buffer = Buffer::new(fonts, Metrics::new(size_px, size_px * 1.25));
     let attrs = Attrs::new().family(InstalledFonts::of(fonts).family(None));
@@ -139,13 +141,20 @@ fn shape(fonts: &mut FontSystem, text: &str, size_px: f32) -> Buffer {
     buffer
 }
 
+/// The byte ranges of the clusters of `run` that no font of the host has a glyph for, white
+/// space aside, each once.
+pub(crate) fn missing_clusters(run: &LayoutRun) -> BTreeSet<(usize, usize)> {
+    let absent = run.glyphs.iter().filter(|g| g.glyph_id == 0);
+    let shown = |r: &(usize, usize)| run.text.get(r.0..r.1).is_some_and(|t| !t.trim().is_empty());
+    absent.map(|g| (g.start, g.end)).filter(shown).collect()
+}
+
 /// The characters of `buffer` that no font of the host has a glyph for.
 fn missing(buffer: &Buffer) -> Vec<char> {
     let mut out = Vec::new();
     for run in buffer.layout_runs() {
-        for g in run.glyphs.iter().filter(|g| g.glyph_id == 0) {
-            let text = run.text.get(g.start..g.end).unwrap_or("");
-            out.extend(text.chars().filter(|c| !c.is_whitespace()));
+        for (start, end) in missing_clusters(&run) {
+            out.extend(run.text[start..end].chars().filter(|c| !c.is_whitespace()));
         }
     }
     out

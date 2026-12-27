@@ -15,13 +15,14 @@ use bitefoundry_docx::{
 };
 use cosmic_text::{Buffer, Edit, FontSystem};
 
+use super::chart_render::ChartFigure;
 use super::image::{CachedImagePayload, ImageItem, EMU_PER_PX, IMAGE_GAP};
 use super::layout::{
-    active_grid_pitch, behind, border_px, bounded_twips, card_paras, cursor_at, cursor_rect,
-    hit_point, line_bytes, line_offset, lines_or_twips_px, normalize_runs, offset_of,
+    active_grid_pitch, behind, border_px, bounded_twips, card_paras, chart_sources, cursor_at,
+    cursor_rect, hit_point, line_bytes, line_offset, lines_or_twips_px, normalize_runs, offset_of,
     para_boundary_gap_px, parse_hex_color, runs_from_segments, twips_to_px, BlockId, BoxJoin,
-    BoxPaint, CanvasBlock, Focus, InlineAnchorKind, MarkupView, OffsetMap, ParaBlock, ParaFlow,
-    StyleLook, VisualLineMetric, MAX_PAGE_PX, MAX_TWIPS,
+    BoxPaint, CanvasBlock, Focus, InlineAnchorKind, MarkupView, ObjectSources, OffsetMap,
+    ParaBlock, ParaFlow, StyleLook, VisualLineMetric, WebObject, WebSource, MAX_PAGE_PX, MAX_TWIPS,
 };
 pub use super::layout::{ObjectKind, RenderedObjectHit};
 use super::math_layout::{layout_equation, MathBox};
@@ -141,6 +142,14 @@ pub enum PageSliceKind {
     },
 }
 
+impl PageSliceKind {
+    pub(crate) fn block_idx(&self) -> usize {
+        match self {
+            Self::Paragraph { block_idx, .. } | Self::Table { block_idx, .. } => *block_idx,
+        }
+    }
+}
+
 /// A piece of one block on a page; the rectangle is in logical 96 dpi px relative to the
 /// sheet's top-left. For a paragraph it starts where the text does, right of the indent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +202,8 @@ pub struct PaginatedCellPara {
     pub left_indent_px: i32,
     /// `(x, y, w, h)` inside the paragraph for each of its images; a floating one has no width.
     pub image_rects: Vec<(i32, i32, i32, i32)>,
+    /// Its charts, below its text.
+    pub(crate) charts: Vec<WebObject>,
 }
 
 impl PaginatedCellPara {
@@ -211,8 +222,8 @@ impl PaginatedCellPara {
     }
 
     fn protected_lines(&self, row_y: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
-        let bare = self.image_rects.iter().any(|r| r.2 > 0)
-            && self.buffer.lines.iter().all(|line| line.text().is_empty());
+        let drawn = !self.charts.is_empty() || self.image_rects.iter().any(|r| r.2 > 0);
+        let bare = drawn && self.buffer.lines.iter().all(|line| line.text().is_empty());
         self.lines(row_y)
             .zip(&self.visual_lines)
             .filter_map(move |((a, b), m)| {
@@ -234,11 +245,15 @@ impl PaginatedCellPara {
             .map(|(_, (a, _))| a)
     }
 
-    /// Top and bottom of each image, as [`Self::lines`] gives those of the lines.
+    /// Top and bottom of each image and chart, as [`Self::lines`] gives those of the lines.
     pub fn image_spans(&self, row_y: i32) -> Vec<(i32, i32)> {
         let top = self.y_offset_px - row_y;
-        let shown = self.image_rects.iter().filter(|r| r.2 > 0);
-        shown.map(|r| (top + r.1, top + r.1 + r.3)).collect()
+        let charts = self.charts.iter().map(|c| &c.rect);
+        let shown = self.image_rects.iter().chain(charts);
+        shown
+            .filter(|r| r.2 > 0)
+            .map(|r| (top + r.1, top + r.1 + r.3))
+            .collect()
     }
 
     /// What a page may not cut through: the lines and the images. A paragraph of images alone
@@ -365,14 +380,15 @@ pub struct PageEquation {
     pub latex: String,
 }
 
-/// The summary card of a chart of a body paragraph on its page, below that paragraph: a box
-/// holding the type, title, categories and series of the chart as text.
+/// A chart of a body paragraph on its page, below that paragraph: drawn, or for a kind that is
+/// not, a card with its type, title, categories and series as text.
 pub struct PageChart {
     pub hit: RenderedObjectHit,
     /// `(x, y, w, h)` in logical 96 dpi px relative to sheet top-left.
     pub rect_px: (i32, i32, i32, i32),
-    /// Its lines, [`FLOAT_PAD_PX`] inside the box.
+    /// The lines of the card, [`FLOAT_PAD_PX`] inside the box.
     pub paras: Vec<ResolvedStoryPara>,
+    pub figure: Option<ChartFigure>,
 }
 
 /// The part of a section placed on one page, after column balancing.
@@ -1138,6 +1154,14 @@ fn line_metrics(
 /// Byte offsets in the text of `p` of its inline page breaks, in order. They are as loaded, so
 /// after an edit each is moved back onto the text.
 fn break_offsets(p: &ParaBlock) -> Vec<usize> {
+    let marks = page_marks(p).into_iter();
+    marks
+        .filter_map(|(at, text)| text.is_none().then_some(at))
+        .collect()
+}
+
+/// The same with the results of its page fields among them; a break has no text.
+fn page_marks(p: &ParaBlock) -> Vec<(usize, Option<&str>)> {
     let text = p.text();
     let on_text = |mut at: usize| {
         at = at.min(text.len());
@@ -1146,19 +1170,24 @@ fn break_offsets(p: &ParaBlock) -> Vec<usize> {
         }
         at
     };
-    let anchors = p.inline_anchors.iter();
-    let breaks = anchors.filter(|a| a.kind == InlineAnchorKind::PageBreak);
-    let mut breaks: Vec<usize> = breaks.map(|a| on_text(a.byte_offset)).collect();
-    breaks.sort_unstable();
-    breaks
+    let marks = p.inline_anchors.iter().filter_map(|a| {
+        let text = match &a.kind {
+            InlineAnchorKind::PageBreak => None,
+            InlineAnchorKind::PageField { text, .. } => Some(text.as_str()),
+            _ => return None,
+        };
+        Some((on_text(a.byte_offset), text))
+    });
+    let mut marks: Vec<_> = marks.collect();
+    marks.sort_by_key(|m| m.0);
+    marks
 }
 
 /// The mapping retained alongside a buffer after its temporary paragraph is dropped.
 fn offsets(p: &ParaBlock) -> OffsetMap {
     p.markup
         .as_ref()
-        .map(|m| m.offsets.clone())
-        .unwrap_or_default()
+        .map_or_else(|| p.drawn.clone(), |m| m.offsets.clone())
 }
 
 fn copy_para(
@@ -1194,19 +1223,34 @@ fn copy_para(
         };
         p.revision_segments = src.revision_segments.iter().map(shown).collect();
         p.runs = runs_from_segments(&p.revision_segments);
-    } else if breaks {
-        for at in break_offsets(src).into_iter().rev() {
+        let texts = page_marks(src).into_iter().filter_map(|m| m.1);
+        p.field_texts = texts.map(str::to_owned).collect();
+    } else {
+        let (mut feeds, mut added) = (0, 0);
+        for (at, field) in page_marks(src) {
+            if field.is_none() && !breaks {
+                continue;
+            }
+            let (text, at) = (field.unwrap_or("\n"), at + feeds);
+            let shown = at + added;
             let mut start = 0;
             let holds = |run: &&mut StyledRunInput| {
                 start += run.text.len();
-                at <= start
+                shown <= start
             };
             match p.runs.iter_mut().find(holds) {
-                Some(run) => run.text.insert(at + run.text.len() - start, '\n'),
+                Some(run) => run.text.insert_str(shown + run.text.len() - start, text),
                 None => p.runs.push(StyledRunInput {
-                    text: "\n".to_string(),
-                    ..StyledRunInput::default()
+                    text: text.to_string(),
+                    ..field.map(|_| src.empty_style.clone()).unwrap_or_default()
                 }),
+            }
+            match field {
+                Some(_) => {
+                    p.drawn.drawn(at, shown, text.len());
+                    added += text.len();
+                }
+                None => feeds += 1,
             }
         }
     }
@@ -1323,6 +1367,71 @@ fn shape_para(
 }
 
 impl PageLayout {
+    /// The page that shows each page field of the body, by the index of the field.
+    pub(crate) fn field_pages(&self, blocks: &[CanvasBlock]) -> HashMap<usize, usize> {
+        fn fields<'a>(
+            p: &'a ParaBlock,
+            offsets: &'a OffsetMap,
+        ) -> impl Iterator<Item = (usize, usize)> + 'a {
+            // The last character of the result says where the field is.
+            p.inline_anchors.iter().filter_map(|a| match a.kind {
+                InlineAnchorKind::PageField { index, .. } => {
+                    Some((index, offsets.shown(a.byte_offset).saturating_sub(1)))
+                }
+                _ => None,
+            })
+        }
+        let mut out = HashMap::new();
+        for (nth, page) in self.pages.iter().enumerate() {
+            for slice in &page.slices {
+                match (&slice.kind, &blocks[slice.kind.block_idx()]) {
+                    (
+                        PageSliceKind::Paragraph {
+                            block_idx,
+                            line_start,
+                            line_end,
+                            ..
+                        },
+                        CanvasBlock::Paragraph(p),
+                    ) => {
+                        let para = &self.paras[block_idx];
+                        for (index, at) in fields(p, &para.offsets) {
+                            let line = para.lines.iter().rposition(|l| l.byte_start <= at);
+                            if (*line_start..*line_end).contains(&line.unwrap_or(0)) {
+                                out.entry(index).or_insert(nth);
+                            }
+                        }
+                    }
+                    (
+                        PageSliceKind::Table {
+                            block_idx,
+                            repeated_header_rows,
+                            rows,
+                        },
+                        CanvasBlock::Table(src),
+                    ) => {
+                        let t = &self.tables[block_idx];
+                        for (from, to, _) in t.content_bands(repeated_header_rows, rows) {
+                            t.visit_band(src, (0, 0), from..to, &mut |p, para, _, y, clip| {
+                                for (index, at) in fields(p, &para.offsets) {
+                                    let cursor = cursor_at(&para.buffer, at);
+                                    let line = cursor_rect(&para.buffer, cursor).1;
+                                    let top =
+                                        para.visual_y(line).map(|at| y - para.y_offset_px + at);
+                                    if top.is_some_and(|top| clip.contains(&top)) {
+                                        out.entry(index).or_insert(nth);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
     /// Re-shapes one body paragraph in place when its text changed without changing its height,
     /// line count, indent or inline break geometry. Returns `true` when existing page breaks
     /// stay exact; `false` so the caller falls back to full [`paginate`].
@@ -1438,7 +1547,7 @@ impl PageLayout {
         let Some(old) = old.and_then(|c| c.get_mut(para)) else {
             return false;
         };
-        if old.visible_lines != (0..old.visual_lines.len()) {
+        if old.visible_lines != (0..old.visual_lines.len()) || !old.charts.is_empty() {
             return false;
         }
         let mut copy = copy_para(fonts, p, markup, false);
@@ -1468,6 +1577,7 @@ impl PageLayout {
             height_px: copy.height,
             left_indent_px,
             image_rects: Vec::new(),
+            charts: Vec::new(),
         };
         true
     }
@@ -1510,6 +1620,8 @@ fn copy_table(
                     nth += 1;
                     !floats(anchors, p, nth - 1)
                 });
+                // The charts of the document are found by it.
+                copy.orig_path.clone_from(&p.orig_path);
                 copy
             });
             let paras = paras.collect();
@@ -1605,10 +1717,10 @@ fn shape_table(
     t: &TableBlock,
     width: i32,
     markup: MarkupView,
-    anchors: &[FloatingAnchor],
+    (anchors, charts): (&[FloatingAnchor], &ObjectSources),
 ) -> PaginatedTable {
     let mut copy = copy_table(fonts, t, markup, anchors);
-    copy.layout(fonts, width as f32, width, 0, markup);
+    copy.layout_with_objects(fonts, width as f32, width, 0, markup, charts);
     shaped_table(copy, t, 0, anchors)
 }
 
@@ -1650,6 +1762,7 @@ fn shaped_table(
                     height_px: p.height,
                     left_indent_px: p.x_left - text_left,
                     image_rects: rects,
+                    charts: std::mem::take(&mut p.web_objects),
                     buffer,
                 }
             };
@@ -1766,7 +1879,8 @@ impl PaginatedTable {
                                 m.top_px += delta as f32;
                             }
                         }
-                        for (_, top, w, h) in &mut p.image_rects {
+                        let charts = p.charts.iter_mut().map(|c| &mut c.rect);
+                        for (_, top, w, h) in p.image_rects.iter_mut().chain(charts) {
                             if *w > 0 && *h <= capacity && crosses(&(*top, *top + *h)) {
                                 delta = delta.max(y - *top);
                             }
@@ -1994,13 +2108,25 @@ fn exact_cell_baseline_clamps_the_complete_ink_to_fifteen_points() {
             ..Default::default()
         });
         t.rows[0].height = None;
-        let auto = shape_table(&mut doc.fonts, t, 600, MarkupView::NoMarkup, &[]);
+        let auto = shape_table(
+            &mut doc.fonts,
+            t,
+            600,
+            MarkupView::NoMarkup,
+            (&[], &HashMap::new()),
+        );
         let preferred = auto.cells[0][0][0].visual_lines[0];
         t.rows[0].height = Some(RowHeight {
             val_twips: 300,
             rule: RowHeightRule::Exact,
         });
-        let fixed = shape_table(&mut doc.fonts, t, 600, MarkupView::NoMarkup, &[]);
+        let fixed = shape_table(
+            &mut doc.fonts,
+            t,
+            600,
+            MarkupView::NoMarkup,
+            (&[], &HashMap::new()),
+        );
         let p = &fixed.cells[0][0][0];
         assert_eq!(p.visible_lines, 0..1);
         let m = p.visual_lines[0];
@@ -2249,7 +2375,13 @@ fn story_blocks(
             BodyBlock::Table(data) => {
                 y += Flow::paragraph_gap(sec, prev.take().as_ref(), None);
                 let source = build_story_table(fonts, docx, cache, story, data, field);
-                let shaped = shape_table(fonts, &source, width, MarkupView::NoMarkup, &[]);
+                let shaped = shape_table(
+                    fonts,
+                    &source,
+                    width,
+                    MarkupView::NoMarkup,
+                    (&[], &HashMap::new()),
+                );
                 let y_offset_px = q(y);
                 y += f64::from(shaped.total_h_px);
                 out.push(StoryBlock::Table {
@@ -2469,7 +2601,7 @@ type Totals = (usize, Vec<u32>);
 /// first sheet of a section with a different first page, else of an even page number in a
 /// document with even and odd headers, else the default one. `num` is the page number of the
 /// sheet. A section without the slot shows that of the nearest section before it.
-fn resolve_slot_refs(
+pub(crate) fn resolve_slot_refs(
     secs: &[SectionSetup],
     at: usize,
     first: bool,
@@ -2825,6 +2957,7 @@ struct Flow<'a> {
     /// What the floating drawings of the last page keep text out of.
     excl: Vec<Excl>,
     images: &'a mut ImageCache,
+    charts: &'a ObjectSources,
     /// The page counts an earlier run of the flow ended with; without them a header or footer
     /// is measured with the pages there are so far.
     totals: Option<Totals>,
@@ -3450,7 +3583,9 @@ impl Flow<'_> {
                 CanvasBlock::Paragraph(_) => break,
                 CanvasBlock::Table(t) => {
                     let anchors = self.docx.floating_anchors();
-                    let rows = shape_table(self.fonts, t, width, self.markup, anchors).row_hs;
+                    let rows =
+                        shape_table(self.fonts, t, width, self.markup, (anchors, self.charts))
+                            .row_hs;
                     kept = above
                         + self.gap(Some(last), None)
                         + f64::from(rows.into_iter().find(|&h| h > 0).unwrap_or(0));
@@ -3692,27 +3827,14 @@ impl Flow<'_> {
             });
             self.y = (self.y + f64::from(h)).max(floor);
         }
-        // Below them, a summary card for each chart of the paragraph.
-        let charts = docx.charts().iter();
-        for chart in charts.filter(|c| Some(c.para_path.as_str()) == path) {
-            let px = |emu: i64| (emu as f64 / EMU_PER_PX as f64).min(f64::from(MAX_PAGE_PX));
-            let natural = chart.width_emu.map_or(f64::from(width), px).max(1.);
-            let scale = (f64::from(width) / natural).min(1.);
-            let w = q(natural * scale);
-            let (mut paras, card_h) = card_paras(self.fonts, &chart_lines(chart), w, true);
-            let h = chart.height_emu.map_or(card_h, |v| q(px(v) * scale).max(1));
-            let (mut size, mut used) = (super::layout::DEFAULT_HALF_PT, card_h);
-            while used > h && size > 1 {
-                size -= 1;
-                used = 2 * FLOAT_PAD_PX;
-                for p in &mut paras {
-                    let mut runs = std::mem::take(&mut p.runs);
-                    runs[0].font_size_half_pt = Some(size);
-                    *p = story_para(self.fonts, runs, p.align, w - 2 * FLOAT_PAD_PX);
-                    p.y_offset_px = used - 2 * FLOAT_PAD_PX;
-                    used += p.height_px;
-                }
-            }
+        // Below them, the charts of the paragraph.
+        let charts = path.and_then(|p| self.charts.get(p)).into_iter().flatten();
+        for chart in charts {
+            let WebSource::Chart(chart) = chart else {
+                continue;
+            };
+            let object = chart.place(self.fonts, width);
+            let (_, _, w, h) = object.rect;
             if f64::from(h) > self.avail() && !self.fresh() {
                 close(self, open, units.len(), (left, &para, &units));
                 self.advance();
@@ -3721,17 +3843,13 @@ impl Flow<'_> {
             }
             self.col_used = true;
             let rect_px = (left, q(self.y), w, h);
-            let hit = RenderedObjectHit::new(
-                &chart.para_path,
-                idx,
-                ObjectKind::Chart,
-                &chart.target,
-                rect_px,
-            );
+            let path = path.unwrap_or_default();
+            let hit = RenderedObjectHit::new(path, idx, ObjectKind::Chart, &object.target, rect_px);
             self.page().charts.push(PageChart {
                 hit,
                 rect_px,
-                paras,
+                paras: object.paras,
+                figure: object.figure,
             });
             self.y += f64::from(h);
         }
@@ -3756,7 +3874,7 @@ impl Flow<'_> {
             src,
             width,
             self.markup,
-            self.docx.floating_anchors(),
+            (self.docx.floating_anchors(), self.charts),
         );
         let visible: Vec<_> = (0..src.rows.len()).filter(|&r| t.row_hs[r] > 0).collect();
         if visible.is_empty() {
@@ -4055,6 +4173,16 @@ pub fn paginate(
     docx: &DocxDocument,
     markup: MarkupView,
 ) -> PageLayout {
+    paginate_with(fonts, blocks, (docx, &chart_sources(docx)), markup)
+}
+
+/// [`paginate`] with the charts of the document already read.
+pub(super) fn paginate_with(
+    fonts: &mut FontSystem,
+    blocks: &[CanvasBlock],
+    docx: (&DocxDocument, &ObjectSources),
+    markup: MarkupView,
+) -> PageLayout {
     let mut images = HashMap::new();
     let (out, stale) = flow_pages(fonts, blocks, docx, markup, &mut images, None);
     // A header or footer that shows a page count takes another height with the final counts:
@@ -4069,7 +4197,7 @@ pub fn paginate(
 fn flow_pages(
     fonts: &mut FontSystem,
     blocks: &[CanvasBlock],
-    docx: &DocxDocument,
+    (docx, charts): (&DocxDocument, &ObjectSources),
     markup: MarkupView,
     images: &mut ImageCache,
     totals: Option<Totals>,
@@ -4083,6 +4211,7 @@ fn flow_pages(
         fonts,
         blocks,
         docx,
+        charts,
         negative_table_gap: blocks.iter().any(
             |b| matches!(b, CanvasBlock::Paragraph(p) if p.after_lines.is_some_and(|l| l < 0)),
         ),
@@ -4206,7 +4335,11 @@ impl PageSheet {
 
 impl PaginatedTable {
     // A master crossing physical rows has one content band per page fragment.
-    fn content_bands(&self, heads: &[usize], rows: &[TableRowSlice]) -> Vec<(i32, i32, i32)> {
+    pub(crate) fn content_bands(
+        &self,
+        heads: &[usize],
+        rows: &[TableRowSlice],
+    ) -> Vec<(i32, i32, i32)> {
         let mut bands: Vec<(i32, i32, i32)> = Vec::new();
         for (r, from, to, offset) in self.row_bands(heads, rows) {
             let y = self.row_ys[r];
@@ -4342,6 +4475,23 @@ impl PageLayout {
                                                 ),
                                                 rect,
                                             );
+                                        }
+                                    }
+                                    let path = p.orig_path.as_deref().unwrap_or_default();
+                                    for chart in &para.charts {
+                                        let (ix, iy, w, h) = chart.rect;
+                                        let top = (y + iy).max(clip.start);
+                                        let bottom = (y + iy + h).min(clip.end);
+                                        if bottom > top {
+                                            let rect = (x + ix, top, w, bottom - top);
+                                            let mut hit = RenderedObjectHit::new(
+                                                path,
+                                                *block_idx,
+                                                chart.kind,
+                                                &chart.target,
+                                                rect,
+                                            );
+                                            add(&mut hit, rect);
                                         }
                                     }
                                 },

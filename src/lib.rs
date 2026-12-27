@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod canvas;
 pub mod cli;
+pub mod field_refresh;
+pub mod fonts;
 pub mod index;
 pub mod mcp;
 pub mod mcp_catalog;

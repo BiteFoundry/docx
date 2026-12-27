@@ -16,15 +16,16 @@ use serde::Serialize;
 
 use crate::{
     canvas::{
-        layout::{shared_font_system, CanvasDoc, MarkupView},
-        paginate::{paginate, PageSliceKind},
+        layout::{CanvasDoc, MarkupView},
+        paginate::{paginate, PageLayout, PageSheet, PageSliceKind},
         table::strip_deleted_table_rows,
     },
+    fonts::font_system,
     ops::{self, shown},
 };
 
 /// Passes before giving up on page numbers that keep moving their own headings.
-const MAX_PASSES: usize = 5;
+pub(crate) const MAX_PASSES: usize = 5;
 
 #[derive(Debug, Serialize)]
 pub struct TocUpdateResult {
@@ -68,12 +69,8 @@ fn listed<'a>(doc: &'a DocxDocument, toc: &TocInfo) -> Vec<&'a HeadingItem> {
     doc.outline().headings.iter().filter(wanted).collect()
 }
 
-/// The page label each listed heading of `candidate` starts on.
-fn page_labels(
-    candidate: &DocxDocument,
-    toc: &TocInfo,
-    fonts: FontSystem,
-) -> Result<(Vec<String>, FontSystem)> {
+/// `candidate` on its pages, as it prints.
+pub(crate) fn lay_out(candidate: &DocxDocument, fonts: FontSystem) -> (CanvasDoc, PageLayout) {
     let (mut canvas, _) = CanvasDoc::from_docx(fonts, candidate, 602.0);
     strip_deleted_table_rows(&mut canvas.blocks);
     let layout = paginate(
@@ -82,73 +79,62 @@ fn page_labels(
         candidate,
         MarkupView::NoMarkup,
     );
-    let mut labels = Vec::new();
-    for heading in listed(candidate, toc) {
-        // a heading in a table cell is on the page its table starts on
-        let at = candidate.blocks().iter().position(|block| match block {
-            BodyBlock::Paragraph(p) => p.path == heading.path,
-            BodyBlock::Table(t) => heading.path.starts_with(&format!("{}/", t.path)),
-        });
-        let starts = |kind: &PageSliceKind| match kind {
-            PageSliceKind::Paragraph {
-                block_idx,
-                is_first,
-                ..
-            } => Some(*block_idx) == at && *is_first,
-            PageSliceKind::Table { block_idx, .. } => Some(*block_idx) == at,
-        };
-        let on = |sheet: &&crate::canvas::paginate::PageSheet| {
-            sheet.slices.iter().any(|slice| starts(&slice.kind))
-        };
-        // A table that has lost every row to a pending deletion is on no page: a heading in it
-        // takes the page of what follows the table.
-        let index = |kind: &PageSliceKind| match kind {
-            PageSliceKind::Paragraph { block_idx, .. } | PageSliceKind::Table { block_idx, .. } => {
-                *block_idx
-            }
-        };
-        let after = |sheet: &&crate::canvas::paginate::PageSheet| {
-            let mut slices = sheet.slices.iter();
-            slices.any(|slice| Some(index(&slice.kind)) > at)
-        };
-        let sheet = layout
-            .pages
-            .iter()
-            .find(on)
-            .or_else(|| layout.pages.iter().find(after))
-            .or(layout.pages.last())
-            .with_context(|| format!("heading {} is on no page", heading.path))?;
-        let section = candidate.sections().get(sheet.section_index);
-        labels.push(DocxDocument::format_page_number(
-            sheet.display_page_num,
-            section.and_then(|s| s.page_num_fmt.as_deref()),
-        ));
-    }
-    Ok((labels, canvas.fonts))
+    (canvas, layout)
 }
 
-/// `doc` with the entries of its table of contents rewritten, as `(bytes, entries, passes)`,
-/// once the page numbers agree with the pages of the document that holds them. Fails on a
-/// document without a TOC field and on numbers that do not settle.
-pub fn converge_toc_bytes(
+/// Index of the page the paragraph at `path` starts on.
+pub(crate) fn page_of(doc: &DocxDocument, layout: &PageLayout, path: &str) -> Option<usize> {
+    // a paragraph in a table cell is on the page its table starts on
+    let at = doc.blocks().iter().position(|block| match block {
+        BodyBlock::Paragraph(p) => p.path == path,
+        BodyBlock::Table(t) => path.starts_with(&format!("{}/", t.path)),
+    })?;
+    let starts = |kind: &PageSliceKind| match kind {
+        PageSliceKind::Paragraph { is_first, .. } => kind.block_idx() == at && *is_first,
+        PageSliceKind::Table { .. } => kind.block_idx() == at,
+    };
+    let pages = &layout.pages;
+    let on = |sheet: &PageSheet| sheet.slices.iter().any(|slice| starts(&slice.kind));
+    // A table that has lost every row to a pending deletion is on no page: a paragraph in it
+    // takes the page of what follows the table.
+    let after = |sheet: &PageSheet| sheet.slices.iter().any(|s| s.kind.block_idx() > at);
+    let found = pages.iter().position(on);
+    let found = found.or_else(|| pages.iter().position(after));
+    found.or(pages.len().checked_sub(1))
+}
+
+/// The number page `index` shows, in the format of its section or in `own`.
+pub(crate) fn page_label(
     doc: &DocxDocument,
-    opts: &EditOptions,
-) -> Result<(Vec<u8>, usize, usize)> {
-    let toc = doc
-        .inspect_toc()
-        .ok_or_else(|| anyhow!("document has no existing TOC field to update"))?;
-    let headings = listed(doc, &toc);
-    let mut by_path = HashMap::new();
-    bookmarks(doc.blocks(), &mut by_path);
-    let used: HashSet<&str> = by_path
-        .values()
-        .flat_map(|n| n.iter())
-        .map(String::as_str)
-        .collect();
-    let mut fresh = 0;
-    let names: Vec<String> = headings
-        .iter()
-        .map(|h| {
+    layout: &PageLayout,
+    index: usize,
+    own: Option<&str>,
+) -> String {
+    let sheet = &layout.pages[index];
+    let section = doc.sections().get(sheet.section_index);
+    let format = own.or_else(|| section.and_then(|s| s.page_num_fmt.as_deref()));
+    DocxDocument::format_page_number(sheet.display_page_num, format)
+}
+
+/// The entries of a table of contents, except for their page numbers.
+pub(crate) struct TocPlan {
+    toc: TocInfo,
+    entries: Vec<TocEntryInput>,
+}
+
+impl TocPlan {
+    /// The plan for the table of contents of `doc`, if it has one.
+    pub(crate) fn of(doc: &DocxDocument) -> Option<Self> {
+        let toc = doc.inspect_toc()?;
+        let mut by_path = HashMap::new();
+        bookmarks(doc.blocks(), &mut by_path);
+        let used: HashSet<&str> = by_path
+            .values()
+            .flat_map(|n| n.iter())
+            .map(String::as_str)
+            .collect();
+        let mut fresh = 0;
+        let mut name = |h: &HeadingItem| {
             let own = by_path.get(h.path.as_str()).copied().unwrap_or_default();
             if let Some(name) = own.iter().find(|n| n.starts_with("_Toc")).or(own.first()) {
                 return name.clone();
@@ -160,38 +146,63 @@ pub fn converge_toc_bytes(
                     return name;
                 }
             }
-        })
-        .collect();
+        };
+        let entries = listed(doc, &toc).into_iter().map(|h| TocEntryInput {
+            level: h.level,
+            text: h.text.clone(),
+            bookmark: Some(name(h)),
+            page_label: "1".to_string(),
+            heading_path: Some(h.path.clone()),
+        });
+        let entries = entries.collect();
+        Some(Self { toc, entries })
+    }
 
-    let mut labels = vec!["1".to_string(); headings.len()];
-    let mut fonts = shared_font_system();
-    for iteration in 1..=MAX_PASSES {
-        let entries: Vec<TocEntryInput> = headings
-            .iter()
-            .zip(&names)
-            .zip(&labels)
-            .map(|((h, name), label)| TocEntryInput {
-                level: h.level,
-                text: h.text.clone(),
-                bookmark: Some(name.clone()),
-                page_label: label.clone(),
-                heading_path: Some(h.path.clone()),
-            })
-            .collect();
-        let (candidate, count) = doc.update_toc_in_memory(&entries, opts)?;
-        let (next, kept) = page_labels(&candidate, &toc, fonts)?;
-        fonts = kept;
-        if next.len() != labels.len() {
+    /// The entries with the pages the headings of `candidate` start on.
+    pub(crate) fn entries_on(
+        &self,
+        candidate: &DocxDocument,
+        layout: &PageLayout,
+    ) -> Result<Vec<TocEntryInput>> {
+        let headings = listed(candidate, &self.toc);
+        if headings.len() != self.entries.len() {
             bail!(
                 "the updated document lists {} headings, not {}",
-                next.len(),
-                labels.len()
+                headings.len(),
+                self.entries.len()
             );
         }
-        if next == labels {
+        let labelled = self.entries.iter().zip(headings).map(|(entry, heading)| {
+            let page = page_of(candidate, layout, &heading.path)
+                .with_context(|| format!("heading {} is on no page", heading.path))?;
+            Ok(TocEntryInput {
+                page_label: page_label(candidate, layout, page, None),
+                ..entry.clone()
+            })
+        });
+        labelled.collect()
+    }
+}
+
+/// `doc` with the entries of its table of contents rewritten, as `(bytes, entries, passes)`,
+/// once the page numbers agree with the pages of the document that holds them. Fails on a
+/// document without a TOC field and on numbers that do not settle.
+pub fn converge_toc_bytes(
+    doc: &DocxDocument,
+    opts: &EditOptions,
+) -> Result<(Vec<u8>, usize, usize)> {
+    let plan =
+        TocPlan::of(doc).ok_or_else(|| anyhow!("document has no existing TOC field to update"))?;
+    let mut entries = plan.entries.clone();
+    let mut fonts = font_system()?;
+    for iteration in 1..=MAX_PASSES {
+        let (candidate, count) = doc.update_toc_in_memory(&entries, opts)?;
+        let (canvas, layout) = lay_out(&candidate, fonts);
+        let next = plan.entries_on(&candidate, &layout)?;
+        if next == entries {
             return Ok((candidate.to_zip_bytes()?, count, iteration));
         }
-        labels = next;
+        (entries, fonts) = (next, canvas.fonts);
     }
     bail!("TOC page numbers did not settle in {MAX_PASSES} passes; nothing written")
 }

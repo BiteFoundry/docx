@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bitefoundry_docx::MarkdownRevisionView;
 use bitefoundry_mcp::{
     invalid_op_params_error, op_failed_error, run_stdio, Args, BoxFuture, McpError, McpHandler,
     McpServerConfig, McpToolDef, OpCatalog, OpMode, OpSpec, ToolAnnotations, ToolCallOutput,
-    DEFAULT_MAX_OUTPUT_CHARS,
+    ToolCallResponse, DEFAULT_MAX_OUTPUT_CHARS,
 };
+use bitefoundry_media::contact_sheet::GridCols;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -18,6 +20,7 @@ use serde_json::{json, Value};
 use crate::index::DocIndex;
 use crate::mcp_catalog::{catalog, fields, STORY_OPS};
 use crate::ops::{self, EditStep, PathScope, SanitizeParams};
+use crate::render_png::{Preview, PreviewOptions};
 
 pub const SERVER_NAME: &str = "docx";
 
@@ -78,7 +81,7 @@ fn tool_defs(catalog: &OpCatalog) -> Vec<McpToolDef> {
         )),
         repeatable(McpToolDef::read_only(
             "docx_inspect",
-            "Read anything about a document without writing: outline, properties, lists of revisions, comments, styles and objects, diff of two documents, search of the local index, inline Markdown or RTF. E.g. {\"op\":\"outline\",\"path\":\"a.docx\"}",
+            "Read anything about a document without writing: outline, properties, lists of revisions, comments, styles and objects, diff of two documents, search of the local index, page images (preview), quality checks (audit), inline Markdown or RTF. E.g. {\"op\":\"outline\",\"path\":\"a.docx\"}",
             fields("op! action path dir params", json!({
                 "op": { "type": "string", "enum": op_names(catalog, |mode| mode == OpMode::ReadOnly) },
                 "action": string,
@@ -119,7 +122,7 @@ fn tool_defs(catalog: &OpCatalog) -> Vec<McpToolDef> {
                             "params": params
                         }))
                     },
-                    "track_changes": flag("Record text, paragraph, list and row edits as tracked changes; not with fill, fields_update, toc_insert or toc_update"),
+                    "track_changes": flag("Record text, paragraph, list and row edits as tracked changes; not with fill, fields, fields_update, toc_insert or toc_update"),
                     "author": text("Of tracked changes and comments"),
                     "strip_signatures": flag("Allow a signed document; its signatures go"),
                     "force_unprotect": flag("Allow a protected document; its protection goes"),
@@ -132,14 +135,16 @@ fn tool_defs(catalog: &OpCatalog) -> Vec<McpToolDef> {
         .with_annotations(replaces.clone()),
         McpToolDef::destructive(
             "docx_export",
-            "Write a document as pdf, md or rtf to the file output_path, or as png pages (page-001.png, ...) into the directory output_path. Replaces existing files, never the document itself",
-            fields("path! format! output_path! pages markup revisions", json!({
+            "Write a document as pdf, md or rtf to the file output_path, or as png pages (page-001.png, ...) into the directory output_path, or with grid as one png contact sheet to the file output_path. Replaces existing files, never the document itself",
+            fields("path! format! output_path! pages markup revisions grid inline_image", json!({
                 "path": string,
                 "format": { "type": "string", "enum": ["pdf", "png", "md", "rtf"] },
                 "output_path": string,
                 "pages": text("pdf / png: e.g. 1,3-5 (default: all)"),
                 "markup": { "type": "string", "enum": ["none", "simple", "all", "original"], "description": "pdf / png: how tracked changes print (default none)" },
-                "revisions": { "type": "string", "enum": ["accepted", "original", "marked"], "description": "md: tracked changes (default accepted)" }
+                "revisions": { "type": "string", "enum": ["accepted", "original", "marked"], "description": "md: tracked changes (default accepted)" },
+                "grid": { "anyOf": [{ "type": "string", "enum": ["auto"] }, { "type": "integer", "minimum": 1 }], "description": "png: columns of the contact sheet" },
+                "inline_image": flag("With grid: return the image too")
             })),
         )
         .with_requires_confirm(false)
@@ -222,6 +227,25 @@ fn reply<T: Serialize>(result: Result<T>) -> Result<ToolCallOutput, McpError> {
     ToolCallOutput::json_structured(&result.map_err(op_error)?)
 }
 
+/// The `grid` of a request: `"auto"` or a number of columns.
+fn grid(raw: &Value) -> Result<Option<GridCols>> {
+    Ok(match raw {
+        Value::Null => None,
+        Value::String(text) => Some(GridCols::parse_str(text)?),
+        other => Some(GridCols::from_usize(
+            other.as_u64().map_or(Ok(0), usize::try_from)?,
+        )?),
+    })
+}
+
+fn with_images(output: ToolCallOutput, images: Vec<Vec<u8>>) -> Result<ToolCallResponse, McpError> {
+    Ok(images
+        .iter()
+        .fold(output.into(), |out: ToolCallResponse, png| {
+            out.with_image("image/png", BASE64.encode(png))
+        }))
+}
+
 fn flag(args: &Args, key: &str) -> Result<bool, McpError> {
     Ok(args.optional_bool(key)?.unwrap_or(false))
 }
@@ -249,6 +273,17 @@ impl McpHandler for DocxMcp {
         name: &'a str,
         raw: Value,
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
+        Box::pin(async move {
+            let response = self.call_tool_response(name, raw).await;
+            response.map(ToolCallResponse::into_output)
+        })
+    }
+
+    fn call_tool_response<'a>(
+        &'a self,
+        name: &'a str,
+        raw: Value,
+    ) -> BoxFuture<'a, Result<ToolCallResponse, McpError>> {
         let (this, name) = (self.clone(), name.to_owned());
         Box::pin(async move {
             tokio::task::spawn_blocking(move || this.call(&name, raw))
@@ -260,7 +295,7 @@ impl McpHandler for DocxMcp {
 
 impl DocxMcp {
     /// One tool call, run to its end on the calling thread.
-    fn call(&self, name: &str, raw: Value) -> Result<ToolCallOutput, McpError> {
+    fn call(&self, name: &str, raw: Value) -> Result<ToolCallResponse, McpError> {
         let args = Args::new(&raw)?;
         let tool = self
             .tools
@@ -271,13 +306,16 @@ impl DocxMcp {
             .as_object()
             .expect("tool properties");
         args.reject_unknown(&properties.keys().map(String::as_str).collect::<Vec<_>>())?;
-        match name {
+        let output = match name {
             "docx_help" => {
                 let (op, action) = (args.optional_str("op")?, args.optional_str("action")?);
                 Ok(self.catalog.help(op.as_deref(), action.as_deref()))
             }
             "docx_get" => self.get(&args),
             "docx_inspect" => match self.catalog.validate_inspect_request(&raw) {
+                Ok(spec) if spec.op == "preview" => {
+                    return self.preview(spec, &args, &raw["params"]);
+                }
                 Ok(spec) => self.inspect(spec, &args, &raw["params"]),
                 Err(invalid) => Ok(self.fitted(invalid)),
             },
@@ -289,8 +327,58 @@ impl DocxMcp {
                 Ok(specs) => self.edit(&specs, &args, &raw),
                 Err(invalid) => Ok(self.fitted(invalid)),
             },
+            _ if args.get("grid").is_some_and(|v| !v.is_null()) => return self.export_grid(&args),
             _ => self.export(&args),
+        };
+        output.map(Into::into)
+    }
+
+    fn preview(&self, spec: &OpSpec, args: &Args, p: &Value) -> Result<ToolCallResponse, McpError> {
+        let path = self.path(&args.required_str("path")?)?;
+        let run = || -> Result<Preview> {
+            let page = p["page"].as_u64().map(|page| page.to_string());
+            let options = PreviewOptions {
+                pages: page.or_else(|| p["pages"].as_str().map(str::to_owned)),
+                dpi: p["dpi"].as_u64().map(u32::try_from).transpose()?,
+                grid: grid(&p["grid"])?,
+                markup: ops::markup_view(p["markup"].as_str())?,
+            };
+            let draw = options.grid.is_some() || p["inline_image"] == json!(true);
+            ops::preview(&path, &options, draw)
+        };
+        match run() {
+            Ok(preview) => with_images(ToolCallOutput::json_structured(&preview)?, preview.images),
+            Err(err) => {
+                let hint = "Check the paths and params of the request.";
+                Ok(failed(None, spec, &err, hint).into())
+            }
         }
+    }
+
+    /// `docx_export` of png pages side by side on one sheet, into the file `output_path`.
+    fn export_grid(&self, args: &Args) -> Result<ToolCallResponse, McpError> {
+        let path = self.path(&args.required_str("path")?)?;
+        let raw = args.required_str("output_path")?;
+        if args.required_str("format")? != "png" || args.optional_str("revisions")?.is_some() {
+            return Err(McpError::invalid_params(
+                "grid goes with format png, and not with revisions",
+            ));
+        }
+        let options = PreviewOptions {
+            pages: args.optional_str("pages")?,
+            dpi: None,
+            grid: grid(args.get("grid").unwrap_or(&Value::Null)).map_err(op_error)?,
+            markup: ops::markup_view(args.optional_str("markup")?.as_deref()).map_err(op_error)?,
+        };
+        let inline = flag(args, "inline_image")?;
+        let output = self.write_path(&raw)?;
+        let saved = ops::export_grid(&path, &output, &options).map_err(op_error)?;
+        let images = if inline {
+            saved.preview.images.clone()
+        } else {
+            Vec::new()
+        };
+        with_images(ToolCallOutput::json_structured(&saved)?, images)
     }
 
     fn get(&self, args: &Args) -> Result<ToolCallOutput, McpError> {
@@ -366,6 +454,7 @@ impl DocxMcp {
                     };
                     ops::export_md(&path, view, None)?.keyed("markdown")
                 }
+                "audit" => json!(ops::audit(&path)?),
                 "export_rtf" => ops::export_rtf(&path, None)?.keyed("rtf"),
                 op => anyhow::bail!("{op} has no reader"),
             })
@@ -423,12 +512,15 @@ impl DocxMcp {
         for (key, fits) in [
             ("pages", printed),
             ("markup", printed),
+            ("inline_image", false),
             ("revisions", format == "md"),
         ] {
             if !fits && args.get(key).is_some_and(|v| !v.is_null()) {
-                return Err(McpError::invalid_params(format!(
-                    "{key} does not go with format {format}"
-                )));
+                let what = match key {
+                    "inline_image" => "goes with grid".to_string(),
+                    _ => format!("does not go with format {format}"),
+                };
+                return Err(McpError::invalid_params(format!("{key} {what}")));
             }
         }
         let pages = args.optional_str("pages")?;

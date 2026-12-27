@@ -29,6 +29,7 @@ path = "src/main.rs"
 anyhow = "1"
 arboard = { version = "3.6", default-features = false }
 axum = "0.8"
+base64 = "0.22"
 bitefoundry-docx = { git = "https://github.com/BiteFoundry/bitefoundry-ooxml", tag = "v0.21.0", features = ["serde", "tui"] }
 bitefoundry-mcp = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.16.1" }
 bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-kit", tag = "v0.16.1", default-features = false }
@@ -58,6 +59,7 @@ tempfile = "3"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio = { version = "1", features = ["rt"] }
 unicode-normalization = "0.1"
+unicode-script = "0.5"
 unicode-width = "0.2"
 
 [dev-dependencies]

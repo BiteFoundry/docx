@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 use std::ops::Range;
 
+use super::chart_render::ChartFigure;
 use super::chrome_contract::CanvasProjection;
 use bitefoundry_docx::{BorderSpec, CellBorders, CellFootprint, WatermarkSpec};
 use bitefoundry_media::CanvasBandGeom;
@@ -678,12 +679,12 @@ impl Painter<'_> {
         for item in &p.web_objects {
             let (x, y, w, h) = item.rect;
             let rect = (ox + x, oy + y, w, h);
-            if let Some(math) = &item.math {
-                self.equation(math, rect.0, rect.1);
-            } else {
-                let fill =
-                    (item.kind == super::layout::ObjectKind::Chart).then_some(CHART_FILL_RGB);
-                self.boxed_story(rect, fill, None, &item.paras);
+            match &item.math {
+                Some(math) => self.equation(math, rect.0, rect.1),
+                None if item.kind == super::layout::ObjectKind::Chart => {
+                    self.chart(rect, item.figure.as_ref(), &item.paras);
+                }
+                None => self.boxed_story(rect, None, None, &item.paras),
             }
         }
         self.ink = paper_ink;
@@ -741,6 +742,11 @@ impl Painter<'_> {
                 None => self.placeholder(rect, image),
             }
         }
+        for chart in &shaped.charts {
+            let (ix, iy, w, h) = chart.rect;
+            let rect = (x + ix, y + iy, w, h);
+            self.chart(rect, chart.figure.as_ref(), &chart.paras);
+        }
     }
 
     /// A labelled box in place of an image that cannot be shown: of it the part in the clip band.
@@ -765,7 +771,15 @@ impl Painter<'_> {
         self.clip_px = parent;
     }
 
-    /// Shared right/bottom grid lines can extend one output pixel past the content.
+    /// How far shared right/bottom grid lines can extend past the content: one output pixel, or
+    /// as many as a page printed at a higher resolution has to a pixel of the layout.
+    fn line_px(&self) -> i32 {
+        match self.print_mode {
+            true => self.projection.scale.ceil() as i32,
+            false => 1,
+        }
+    }
+
     fn cell_frame(
         &mut self,
         table: &TableBlock,
@@ -783,9 +797,9 @@ impl Painter<'_> {
         if let Some(color) = fill {
             self.fill(rect, color);
         }
-        let parent = self.clip_px;
+        let (parent, line) = (self.clip_px, self.line_px());
         let (x, y, w, h) = self.projection.project_rect(rect);
-        self.clip_px = intersect(border_clip, (x, y, w + 1, h + 1));
+        self.clip_px = intersect(border_clip, (x, y, w + line, h + line));
         let (x, y, w, h) = rect;
         for (line, color) in cell_borders(table, f, (x, y, w + 1, h + 1), self.pal.border, edges) {
             self.rule(line, color);
@@ -887,13 +901,16 @@ impl Painter<'_> {
     /// what the mask holds where the pixel lies in the turned text.
     fn watermark(&mut self, mark: &WatermarkSpec, (left, top, pw, ph): (i32, i32, i32, i32)) {
         let (buffer, tw, th) = watermark_buffer(self.fonts, mark, (pw as f32, ph as f32));
-        let scale = self.projection.scale;
-        let (tw, th) = (tw * scale as f32, th * scale as f32);
-        let (left, top, pw, ph) = self.projection.project_rect((left, top, pw, ph));
-        // Include the mask's two padding pixels in the 4096² byte budget.
-        if !(tw > 0. && th > 0. && tw <= 4094. && th <= 4094.) {
+        if !(tw > 0. && th > 0.) {
             return;
         }
+        // Include the mask's two padding pixels in the 4096² byte budget: a larger mark is
+        // drawn that size and enlarged.
+        let shown = self.projection.scale;
+        let scale = shown.min(4094. / f64::from(tw.max(th)));
+        let enlarged = (shown / scale) as f32;
+        let (tw, th) = (tw * scale as f32, th * scale as f32);
+        let (left, top, pw, ph) = self.projection.project_rect((left, top, pw, ph));
         let (mw, mh) = (tw.ceil() as i32 + 2, th.ceil() as i32 + 2);
         let mut mask = vec![0u8; (mw * mh) as usize];
         for run in visual_runs(&buffer, &[]) {
@@ -925,15 +942,15 @@ impl Painter<'_> {
         let (sin, cos) = turn.to_radians().sin_cos();
         let (cx, cy) = (pw as f32 / 2.0, ph as f32 / 2.0);
         // Half the box that the turned text takes on the sheet.
-        let half_w = (tw * cos.abs() + th * sin.abs()) / 2.0 + 1.0;
-        let half_h = (tw * sin.abs() + th * cos.abs()) / 2.0 + 1.0;
+        let half_w = (tw * cos.abs() + th * sin.abs()) / 2.0 * enlarged + 1.0;
+        let half_h = (tw * sin.abs() + th * cos.abs()) / 2.0 * enlarged + 1.0;
         let (l, t, w, h) = self.clip_px;
         let rows = ((cy - half_h) as i32).max(t - top)..((cy + half_h) as i32 + 1).min(t + h - top);
         let cols =
             ((cx - half_w) as i32).max(l - left)..((cx + half_w) as i32 + 1).min(l + w - left);
         for (sx, sy) in rows.flat_map(|sy| cols.clone().map(move |sx| (sx, sy))) {
-            let coverage = if mark.diagonal {
-                let (dx, dy) = (sx as f32 - cx, sy as f32 - cy);
+            let coverage = if mark.diagonal || enlarged > 1. {
+                let (dx, dy) = ((sx as f32 - cx) / enlarged, (sy as f32 - cy) / enlarged);
                 // The point of the level text that the turn brings to this pixel.
                 let (u, v) = (
                     dx * cos + dy * sin + tw / 2.0,
@@ -988,8 +1005,35 @@ impl Painter<'_> {
         for chart in &page.charts {
             let (x, y, w, h) = chart.rect_px;
             let rect = (left + x, top + y, w, h);
-            self.boxed_story(rect, Some(CHART_FILL_RGB), None, &chart.paras);
+            self.chart(rect, chart.figure.as_ref(), &chart.paras);
         }
+    }
+
+    /// A chart in `rect`: its drawing on white, or else its card.
+    fn chart(&mut self, rect: Rect, figure: Option<&ChartFigure>, card: &[ResolvedStoryPara]) {
+        let Some(figure) = figure else {
+            return self.boxed_story(rect, Some(CHART_FILL_RGB), None, card);
+        };
+        let white = [0xFF; 4];
+        self.fill(rect, white);
+        let parent = self.clip_to(rect);
+        let (x, y, w, h) = self.clip_px;
+        if let Some(mut part) = tiny_skia::Pixmap::new(w.max(0) as u32, h.max(0) as u32) {
+            part.fill(tiny_skia::Color::WHITE);
+            let [left, top] = self.projection.screen([rect.0.into(), rect.1.into()]);
+            let at = ((left - f64::from(x)) as f32, (top - f64::from(y)) as f32);
+            figure.paint(&mut part.as_mut(), at, self.projection.scale as f32);
+            let (row, stride) = (w as usize * 4, self.size.0 as usize * 4);
+            for (i, line) in part.data().chunks_exact(row).enumerate() {
+                let start = (y as usize + i) * stride + x as usize * 4;
+                self.rgba[start..start + row].copy_from_slice(line);
+            }
+        }
+        let ink = std::mem::replace(&mut self.ink, self.pal.ink_on(Some(white)));
+        self.equation(&figure.text, rect.0, rect.1 - EQUATION_PAD_PX);
+        self.ink = ink;
+        self.clip_px = parent;
+        self.stroke(rect, 1, self.pal.border);
     }
 
     /// Paints a box at `rect` with its fill and outline, the paper and the border colour where
@@ -1038,6 +1082,13 @@ impl Painter<'_> {
         let [x, y] = self
             .projection
             .screen([x.into(), (y + EQUATION_PAD_PX).into()]);
+        // The bands of a printed page round as the whole page does.
+        let above = match self.print_mode {
+            true => self.projection.scroll[1],
+            false => 0.,
+        };
+        let y = y + above;
+        let above = above as i32;
         let mut math = math.clone();
         math.width_px *= scale;
         math.ascent_px *= scale;
@@ -1075,7 +1126,8 @@ impl Painter<'_> {
             (x as f32, y as f32),
             self.ink,
             &mut |x, y, rw, rh, color| {
-                blend_rect(self.rgba, w, h, intersect((x, y, rw, rh), clip), color)
+                let rect = intersect((x, y - above, rw, rh), clip);
+                blend_rect(self.rgba, w, h, rect, color)
             },
         );
     }
@@ -1560,8 +1612,8 @@ impl Painter<'_> {
         // Row, the part of its height on this page, and where that part starts in the slice.
         // The header rows repeated from an earlier page come first.
         for (row, from, to, offset) in t.row_bands(repeated_header_rows, rows) {
-            // A row that ends here also shows its bottom border, one pixel below it.
-            let border = i32::from(to == t.row_hs[row]);
+            // A row that ends here also shows its bottom border below it.
+            let border = i32::from(to == t.row_hs[row]) * self.line_px();
             let band_top = y + offset;
             let sheet = &cx.layout.pages[cx.page];
             let body = self.clip_to((cx.origin.0, band_top, sheet.width_px, to - from));
@@ -2012,21 +2064,67 @@ pub fn paint_page_rgba(
         return (0, 0, Vec::new());
     };
     let (w, h) = (page.width_px as u32, page.height_px as u32);
+    let mut rgba = Vec::new();
+    let mark = watermark;
+    paint_sheet(layout, page, doc, swash, mark, (1., 0.), (w, h), &mut rgba);
+    (w, h, rgba)
+}
+
+/// The pixels a page takes at `dpi`.
+pub fn page_px(page: &PageSheet, dpi: u32) -> (u32, u32) {
+    let px = |v: i32| (f64::from(v) * f64::from(dpi) / 96.).round().max(1.) as u32;
+    (px(page.width_px), px(page.height_px))
+}
+
+/// Pixel rows `y..y + rows` of page `page_index` as [`paint_page_rgba`] paints it, at `dpi`:
+/// the bands of a page join without a seam.
+pub fn paint_page_band(
+    layout: &PageLayout,
+    page_index: usize,
+    doc: &mut CanvasDoc,
+    swash: &mut SwashCache,
+    dpi: u32,
+    (y, rows): (u32, u32),
+) -> Vec<u8> {
+    let page = &layout.pages[page_index];
+    let (w, _) = page_px(page, dpi);
+    let mut rgba = Vec::new();
+    let at = (f64::from(dpi) / 96., f64::from(y));
+    paint_sheet(layout, page, doc, swash, None, at, (w, rows), &mut rgba);
+    rgba
+}
+
+/// Paints the `w` x `h` pixels of `page` from row `y` on, at `scale` pixels to a pixel of the
+/// layout.
+#[allow(clippy::too_many_arguments)]
+fn paint_sheet(
+    layout: &PageLayout,
+    page: &PageSheet,
+    doc: &mut CanvasDoc,
+    swash: &mut SwashCache,
+    watermark: Option<&WatermarkSpec>,
+    (scale, y): (f64, f64),
+    (w, h): (u32, u32),
+    rgba: &mut Vec<u8>,
+) {
     // The print view reads only the pixel size of the viewport.
     let mut vt = ViewportTransform::new((0, 0), (0, 0), false, 0);
     (vt.px_w, vt.px_h) = (w, h);
     vt.paint_h = h as i32;
-    let mut print = CanvasProjection::new(vt.viewport_px(), vt.viewport_px(), 1., [0.; 2]);
+    let mut print = CanvasProjection::new(vt.viewport_px(), vt.viewport_px(), scale, [0.; 2]);
+    // Halves round away from zero, which is the other way above the top of a band: a hair more
+    // keeps the edges on the same rows in all of them.
+    let hair = if scale == 1. { 0. } else { 1e-6 };
     print.origin = [
-        -f64::from((layout.max_page_w_px - page.width_px) / 2),
-        -f64::from(page.sheet_y_px),
+        hair - scale * f64::from((layout.max_page_w_px - page.width_px) / 2),
+        hair - scale * f64::from(page.sheet_y_px),
     ];
+    print.scroll = [0., y];
     let view = PageView::project(vt, print);
     let marks = PageMarks {
         watermark,
         control: false,
     };
-    let mut rgba = Vec::new();
     paint_pages(
         layout,
         doc,
@@ -2034,9 +2132,8 @@ pub fn paint_page_rgba(
         &view,
         (Focus::Paragraph(0), false),
         (CanvasLook::default(), marks, true),
-        &mut rgba,
+        rgba,
     );
-    (w, h, rgba)
 }
 
 /// `text` cut or padded with spaces to exactly `cols` terminal columns.

@@ -93,7 +93,7 @@ fn pages(body: &str, header: &str, page: &str) -> PageLayout {
         <w:body>{body}<w:sectPr><w:headerReference w:type="default" r:id="rId1"/>{page}</w:sectPr></w:body></w:document>"#
     );
     let header = format!("<w:hdr {NS}>{header}</w:hdr>");
-    let chart = format!("<c:chartSpace {NS}><c:chart><c:plotArea><c:barChart><c:ser/><c:ser/><c:ser/></c:barChart></c:plotArea></c:chart></c:chartSpace>");
+    let chart = format!("<c:chartSpace {NS}><c:chart><c:plotArea><c:bar3DChart><c:ser/><c:ser/><c:ser/></c:bar3DChart></c:plotArea></c:chart></c:chartSpace>");
     let mut image = std::io::Cursor::new(Vec::new());
     image::RgbImage::new(2, 1)
         .write_to(&mut image, image::ImageFormat::Png)
@@ -171,7 +171,7 @@ fn story_table_keeps_row_height_and_cell_margins() {
 }
 
 #[test]
-fn chart_uses_both_extents_and_consumes_its_hit_height() {
+fn a_chart_card_uses_both_extents_and_consumes_its_hit_height() {
     for (cx, w, h) in [(1828800, 192, 96), (11468100, 602, 48)] {
         let body = format!(
             r#"<w:p><w:r><w:t>Figure</w:t><w:drawing><wp:inline><wp:extent cx="{cx}" cy="914400"/>
