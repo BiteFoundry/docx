@@ -758,8 +758,8 @@ fn standalone_specs() -> Vec<OpSpec> {
         ),
         alone(
             "sanitize",
-            "Save a copy without properties, comments, hidden text and revision save ids and with tracked changes accepted; confirm it, as the copy cannot be turned back",
-            fields("path! output_path! confirm! strip_signatures force_unprotect", json!({ "output_path": copy, "confirm": { "type": "boolean", "const": true } })),
+            "Save a copy without properties, comments, hidden text and revision save ids and with tracked changes accepted. It needs confirm: true, as the copy cannot be turned back, unless params turn off everything it removes and accept_revisions",
+            fields("path! output_path! confirm strip_signatures force_unprotect", json!({ "output_path": copy, "confirm": flag("Must be true if anything is removed or accepted, as by default") })),
             fields(
                 "remove_properties remove_thumbnail remove_rsids remove_hidden_text remove_web_hidden remove_comments \
                  accept_revisions remove_custom_xml remove_printer_settings remove_glossary remove_active_x \

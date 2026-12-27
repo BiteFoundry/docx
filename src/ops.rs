@@ -2135,18 +2135,96 @@ pub struct StepError {
     pub error: anyhow::Error,
 }
 
-/// Consecutive steps the engine takes as one batch, which lets them share a new list.
+/// Calls `f` with the list of every edit that puts a paragraph into one, in the order the engine
+/// applies them.
+fn each_list(edits: &mut [DocEdit], f: &mut dyn FnMut(&mut ListSpec)) {
+    for edit in edits {
+        match edit {
+            DocEdit::EditHeaderFooter { edits, .. } | DocEdit::EditNoteStory { edits, .. } => {
+                each_list(edits, f);
+            }
+            DocEdit::SetParagraphList { list, .. } | DocEdit::InsertParagraphAfter { list, .. } => {
+                list.iter_mut().for_each(&mut *f)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `num_id` the engine gives the next new list of `doc`, read from a copy that has one more.
+fn next_list_id(doc: &DocxDocument) -> Result<i32> {
+    let probe = DocEdit::InsertParagraphAfter {
+        after_path: None,
+        runs: Vec::new(),
+        heading_level: None,
+        align: None,
+        style_id: None,
+        list: Some(ListSpec::default()),
+    };
+    let opts = EditOptions {
+        strip_signatures: true,
+        force_unprotect: true,
+        ..EditOptions::default()
+    };
+    let (copy, done) = doc.apply_edits_in_memory(&[probe], &opts)?;
+    let path = done.created_paths.first().context("no list paragraph")?;
+    match copy.get(&DocTarget::parse(path)?)? {
+        GetContent::Paragraph(p) => Ok(p.list.context("no list on a list paragraph")?.num_id),
+        _ => bail!("{path} is not a paragraph"),
+    }
+}
+
+/// Consecutive steps the engine takes as one batch.
 #[derive(Default)]
 struct StepRun {
     edits: Vec<DocEdit>,
     /// Each step's index with the number of edits up to and including its own.
     ends: Vec<(usize, usize)>,
+    /// The real list behind each negative `num_id` of the request, which the engine itself
+    /// forgets after a batch.
+    lists: HashMap<i32, i32>,
 }
 
 impl StepRun {
     fn push(&mut self, index: usize, edits: Vec<DocEdit>) {
         self.edits.extend(edits);
         self.ends.push((index, self.edits.len()));
+    }
+
+    /// Replaces the negative `num_id`s in `edits` by those of the lists they stand for.
+    fn share_lists(
+        &mut self,
+        doc: &DocxDocument,
+        edits: &mut [DocEdit],
+        ends: &[(usize, usize)],
+    ) -> Result<(), StepError> {
+        let first = ends.iter().find(|&&(_, end)| {
+            let mut found = false;
+            each_list(&mut edits[..end], &mut |list| {
+                found |= list.num_id.is_some_and(|id| id < 0);
+            });
+            found
+        });
+        let Some(&(index, _)) = first else {
+            return Ok(());
+        };
+        let mut next = next_list_id(doc).map_err(|error| StepError {
+            index: Some(index),
+            error,
+        })?;
+        each_list(edits, &mut |list| {
+            let group = list.num_id.filter(|id| *id < 0);
+            if let Some(group) = group {
+                list.num_id = self.lists.get(&group).copied();
+            }
+            // The engine makes a list for these, each numbered after the one before; a restart
+            // continues as the new list.
+            if list.num_id.is_none_or(|id| id == 0) || list.start_override.is_some() {
+                self.lists.extend(group.map(|group| (group, next)));
+                next += 1;
+            }
+        });
+        Ok(())
     }
 
     /// Applies the steps to `doc` in memory and adds what they did to `total`.
@@ -2156,10 +2234,12 @@ impl StepRun {
         opts: &EditOptions,
         total: &mut EditOutcome,
     ) -> Result<(), StepError> {
-        let Self { edits, ends } = std::mem::take(self);
+        let mut edits = std::mem::take(&mut self.edits);
+        let ends = std::mem::take(&mut self.ends);
         if ends.is_empty() {
             return Ok(());
         }
+        self.share_lists(doc, &mut edits, &ends)?;
         let Err(whole) = doc.apply_edits_in_memory(&edits, opts).map(|(next, done)| {
             *doc = next;
             total.applied += done.applied;
@@ -2218,6 +2298,9 @@ fn step_edits(
     }])
 }
 
+/// The steps [`step_rewrite`] takes, none of which can record what it changes.
+const REWRITES: [&str; 4] = ["fill", "fields_update", "toc_update", "toc_insert"];
+
 /// The steps that rewrite the document by other means than edits, with what each reports.
 fn step_rewrite(
     doc: &DocxDocument,
@@ -2272,6 +2355,16 @@ pub fn edit_steps(
     scope: &PathScope,
 ) -> Result<StepsResult, StepError> {
     let whole = |error| StepError { index: None, error };
+    let rewrites = |step: &EditStep| REWRITES.contains(&step.op.as_str());
+    if let (Some(index), true) = (steps.iter().position(rewrites), options.track_changes) {
+        return Err(StepError {
+            index: Some(index),
+            error: anyhow::anyhow!(
+                "{} cannot be recorded as tracked changes; send it in a request without track_changes",
+                steps[index].op
+            ),
+        });
+    }
     if let ([step], true) = (steps, options.track_changes) {
         let action = step.params["action"].as_str().unwrap_or_default();
         if step.op == "table" && !matches!(action, "add_row" | "delete_row") {
@@ -2302,23 +2395,12 @@ pub fn edit_steps(
         // These read the document or replace it whole, so the steps before must be in it.
         let sets_protection = step.op == "protection_set";
         if sets_protection
-            || matches!(
-                step.op.as_str(),
-                "fill"
-                    | "fields_update"
-                    | "toc_update"
-                    | "toc_insert"
-                    | "properties_set"
-                    | "resize_image"
-            )
+            || rewrites(step)
+            || matches!(step.op.as_str(), "properties_set" | "resize_image")
         {
             run.apply(&mut doc, &opts, &mut total)?;
         }
-        let untracked = EditOptions {
-            track_all_changes: false,
-            ..opts.clone()
-        };
-        if let Some((next, mut result)) = step_rewrite(&doc, step, &untracked).map_err(at)? {
+        if let Some((next, mut result)) = step_rewrite(&doc, step, &opts).map_err(at)? {
             doc = next;
             total.applied += 1;
             let created = result["created_path"].as_str().map(str::to_owned);

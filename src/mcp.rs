@@ -9,6 +9,7 @@ use bitefoundry_docx::MarkdownRevisionView;
 use bitefoundry_mcp::{
     invalid_op_params_error, op_failed_error, run_stdio, Args, BoxFuture, McpError, McpHandler,
     McpServerConfig, McpToolDef, OpCatalog, OpMode, OpSpec, ToolAnnotations, ToolCallOutput,
+    DEFAULT_MAX_OUTPUT_CHARS,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -16,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::index::DocIndex;
 use crate::mcp_catalog::{catalog, fields, STORY_OPS};
-use crate::ops::{self, EditStep, PathScope};
+use crate::ops::{self, EditStep, PathScope, SanitizeParams};
 
 pub const SERVER_NAME: &str = "docx";
 
@@ -34,6 +35,7 @@ pub struct DocxMcp {
     scope: PathScope,
     tools: Arc<[McpToolDef]>,
     catalog: Arc<OpCatalog>,
+    max_output_chars: usize,
 }
 
 /// The names of the operations `keep` picks, each once and in catalog order.
@@ -117,12 +119,12 @@ fn tool_defs(catalog: &OpCatalog) -> Vec<McpToolDef> {
                             "params": params
                         }))
                     },
-                    "track_changes": flag("Record text, paragraph, list and row edits as tracked changes"),
+                    "track_changes": flag("Record text, paragraph, list and row edits as tracked changes; not with fill, fields_update, toc_insert or toc_update"),
                     "author": text("Of tracked changes and comments"),
                     "strip_signatures": flag("Allow a signed document; its signatures go"),
                     "force_unprotect": flag("Allow a protected document; its protection goes"),
                     "allow_macro_loss": flag("merge: accept that a .dotm template loses its macros"),
-                    "confirm": flag("sanitize: must be true")
+                    "confirm": flag("sanitize: must be true if it removes anything")
                 }),
             ),
         )
@@ -155,7 +157,29 @@ impl DocxMcp {
             scope,
             tools: tool_defs(&catalog).into(),
             catalog: Arc::new(catalog),
+            max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
         }
+    }
+
+    /// The output limit of the server, which failures are kept within.
+    pub fn with_max_output_chars(mut self, limit: usize) -> Self {
+        self.max_output_chars = limit;
+        self
+    }
+
+    /// `invalid` without its schema when that would take it past the output limit, where the
+    /// server would cut the message along with it.
+    fn fitted(&self, invalid: ToolCallOutput) -> ToolCallOutput {
+        if invalid.text.chars().count() <= self.max_output_chars {
+            return invalid;
+        }
+        let mut content = invalid.structured_content.unwrap_or_default();
+        if let Some(error) = content["error"].as_object_mut() {
+            error.remove("schema");
+        }
+        ToolCallOutput::text(content.to_string())
+            .with_structured_content(content)
+            .with_error(true)
     }
 
     /// The operations of `docx_inspect` and `docx_edit`.
@@ -203,14 +227,14 @@ fn flag(args: &Args, key: &str) -> Result<bool, McpError> {
 }
 
 /// Refuses to lose the macros of a `.dotm` template before anything is written.
-fn keep_macros(template: &Path, keeps: bool, args: &Args) -> Result<(), McpError> {
+fn keep_macros(template: &Path, keeps: bool, args: &Args) -> Result<()> {
     let has_macros = template
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("dotm"));
     if has_macros && !keeps && !flag(args, "allow_macro_loss")? {
-        return Err(McpError::invalid_params(
-            "the macros of a .dotm template would be lost; pass allow_macro_loss: true to accept that",
-        ));
+        anyhow::bail!(
+            "the macros of a .dotm template would be lost; pass allow_macro_loss: true to accept that"
+        );
     }
     Ok(())
 }
@@ -255,7 +279,7 @@ impl DocxMcp {
             "docx_get" => self.get(&args),
             "docx_inspect" => match self.catalog.validate_inspect_request(&raw) {
                 Ok(spec) => self.inspect(spec, &args, &raw["params"]),
-                Err(invalid) => Ok(invalid),
+                Err(invalid) => Ok(self.fitted(invalid)),
             },
             "docx_new" => self.create(&args),
             "docx_edit" => match self.catalog.validate_edit_request(&raw) {
@@ -263,7 +287,7 @@ impl DocxMcp {
                     self.edit_alone(specs[0], &args, &raw["ops"][0]["params"])
                 }
                 Ok(specs) => self.edit(&specs, &args, &raw),
-                Err(invalid) => Ok(invalid),
+                Err(invalid) => Ok(self.fitted(invalid)),
             },
             _ => self.export(&args),
         }
@@ -373,7 +397,7 @@ impl DocxMcp {
                 let docm = output
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("docm"));
-                keep_macros(&template, docm, args)?;
+                keep_macros(&template, docm, args).map_err(op_error)?;
                 let (strip, force) = (
                     flag(args, "strip_signatures")?,
                     flag(args, "force_unprotect")?,
@@ -514,51 +538,17 @@ impl DocxMcp {
         args: &Args,
         p: &Value,
     ) -> Result<ToolCallOutput, McpError> {
-        let output = match args.optional_str("output_path")? {
-            Some(raw) => self.write_path(&raw)?,
-            None => PathBuf::new(),
-        };
-        let path = self.optional_path(args, "path")?.unwrap_or_default();
-        let (strip, force) = (
-            flag(args, "strip_signatures")?,
-            flag(args, "force_unprotect")?,
-        );
-        let mut params = if p.is_null() { json!({}) } else { p.clone() };
-        params["strip_signatures"] = json!(strip);
-        params["force_unprotect"] = json!(force);
-        let named = |key: &str| p[key].as_str().unwrap_or_default();
-        let result = match spec.op.as_str() {
-            "compare" => {
-                let (old, new) = (self.path(named("old_path"))?, self.path(named("new_path"))?);
-                let author = args.optional_str("author")?;
-                ops::compare(&old, &new, &output, author, strip, force).map(|r| json!(r))
-            }
-            "sanitize" => ops::sanitize(&path, &output, parsed(params)?).map(|r| json!(r)),
-            "merge" => {
-                let out_dir = self.write_dir(named("out_dir"))?;
-                let data = p["data_path"]
-                    .as_str()
-                    .map(|raw| self.path(raw))
-                    .transpose()?;
-                keep_macros(&path, false, args)?;
-                ops::merge(
-                    &path,
-                    data.as_deref(),
-                    p.get("records"),
-                    &out_dir,
-                    &parsed(params)?,
-                )
-                .map(|r| json!(r))
-            }
-            _ => {
-                let dir = self.path(&args.required_str("dir")?)?;
-                let depth = p["depth"].as_u64().and_then(|n| usize::try_from(n).ok());
-                DocIndex::open_default()
-                    .and_then(|index| index.scan_root(&dir, depth))
-                    .map(|r| json!(r))
-            }
-        };
-        match result {
+        if spec.op == "sanitize" && sanitize_removes(p)? && !flag(args, "confirm")? {
+            return Ok(invalid_op_params_error(
+                Some(0),
+                &spec.op,
+                None,
+                "this copy loses content for good; pass confirm: true beside ops to accept that",
+                "Set confirm: true, or every remove_* option that is on by default and accept_revisions to false.",
+                None,
+            ));
+        }
+        match self.run_alone(spec, args, p) {
             Ok(result) => ToolCallOutput::json_structured(&result),
             Err(err) => Ok(failed(
                 Some(0),
@@ -568,6 +558,68 @@ impl DocxMcp {
             )),
         }
     }
+
+    fn run_alone(&self, spec: &OpSpec, args: &Args, p: &Value) -> Result<Value> {
+        let resolve = |raw: &str| self.scope.resolve(raw);
+        let output = match args.optional_str("output_path")? {
+            Some(raw) => self.scope.resolve_write(&raw)?,
+            None => PathBuf::new(),
+        };
+        let path = match args.optional_str("path")? {
+            Some(raw) => resolve(&raw)?,
+            None => PathBuf::new(),
+        };
+        let (strip, force) = (
+            flag(args, "strip_signatures")?,
+            flag(args, "force_unprotect")?,
+        );
+        let mut params = if p.is_null() { json!({}) } else { p.clone() };
+        params["strip_signatures"] = json!(strip);
+        params["force_unprotect"] = json!(force);
+        let named = |key: &str| p[key].as_str().unwrap_or_default();
+        Ok(match spec.op.as_str() {
+            "compare" => {
+                let (old, new) = (resolve(named("old_path"))?, resolve(named("new_path"))?);
+                let author = args.optional_str("author")?;
+                json!(ops::compare(&old, &new, &output, author, strip, force)?)
+            }
+            "sanitize" => {
+                let params = serde_json::from_value(params)?;
+                json!(ops::sanitize(&path, &output, params)?)
+            }
+            "merge" => {
+                let out_dir = self.scope.resolve_write_dir(named("out_dir"))?;
+                let data = p["data_path"].as_str().map(resolve).transpose()?;
+                keep_macros(&path, false, args)?;
+                let (records, params) = (p.get("records"), serde_json::from_value(params)?);
+                json!(ops::merge(
+                    &path,
+                    data.as_deref(),
+                    records,
+                    &out_dir,
+                    &params
+                )?)
+            }
+            _ => {
+                let dir = resolve(&args.required_str("dir")?)?;
+                let depth = p["depth"].as_u64().and_then(|n| usize::try_from(n).ok());
+                json!(DocIndex::open_default()?.scan_root(&dir, depth)?)
+            }
+        })
+    }
+}
+
+/// Whether `sanitize` with the params `p` removes or accepts anything, as it does by default.
+fn sanitize_removes(p: &Value) -> Result<bool, McpError> {
+    let options: SanitizeParams = match p {
+        Value::Null => SanitizeParams::default(),
+        p => parsed(p.clone())?,
+    };
+    // Every option is a removal, off when false; the two save options are not among `params`.
+    let options = json!(options);
+    Ok(options
+        .as_object()
+        .is_some_and(|options| options.values().any(|on| on == &json!(true))))
 }
 
 /// The `params` of an op item with its `action` among them.
@@ -603,6 +655,8 @@ pub async fn run(
     root: Option<&Path>,
     max_output_chars: Option<usize>,
 ) -> Result<()> {
-    let handler = DocxMcp::new(PathScope::new(root)?);
-    Ok(run_stdio(config_with(read_only, max_output_chars), handler).await?)
+    let config = config_with(read_only, max_output_chars);
+    let handler =
+        DocxMcp::new(PathScope::new(root)?).with_max_output_chars(config.max_output_chars);
+    Ok(run_stdio(config, handler).await?)
 }
