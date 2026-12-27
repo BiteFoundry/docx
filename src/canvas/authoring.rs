@@ -3,6 +3,14 @@ use super::*;
 use anyhow::Context;
 use bitefoundry_docx::types::{BodyBlock, InlineSegment, ParagraphData};
 use layout::BlockId;
+use std::cell::Ref;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+/// For each block of the file as a save would write it, whether it is a table and its 1-based
+/// number among the blocks of its kind, with the [`CanvasApp::structure`] it was worked out for.
+pub(super) type PathNumbers = (u64, HashMap<BlockId, (bool, usize)>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Story {
     Header(Option<usize>, HeaderFooterKind, HeaderFooterSlot),
@@ -82,15 +90,14 @@ fn physical_index(
 
 impl CanvasApp {
     pub(super) fn live_path(&self, at: Focus) -> String {
-        let (_, order) = layout::diff_and_order(&self.baseline, &self.doc, self.track_all_changes);
-        self.path_in_order(at, &order)
+        self.path_in(at, &self.path_numbers().1)
     }
 
-    fn path_in_order(&self, at: Focus, order: &[(BlockId, bool)]) -> String {
+    fn path_in(&self, at: Focus, numbers: &HashMap<BlockId, (bool, usize)>) -> String {
         let Some(block) = self.doc.blocks.get(at.block()) else {
             return String::new();
         };
-        let position = |id| order.iter().position(|(b, _)| *b == id);
+        let position = |id| numbers.get(&id);
         // A picture brought back by undo after save can have its own new paragraph.
         let own = match at {
             Focus::Image { image_idx, .. } => self
@@ -100,8 +107,8 @@ impl CanvasApp {
                 .and_then(|i| position(i.id)),
             _ => None,
         };
-        let idx = own.or_else(|| position(block.id())).unwrap();
-        let path = layout::live_path(order, idx);
+        let &(table, n) = own.or_else(|| position(block.id())).unwrap();
+        let path = format!("/body/{}[{n}]", if table { "tbl" } else { "p" });
         let (CanvasBlock::Table(table), Focus::Cell { row, col, para, .. }) = (block, at) else {
             return path;
         };
@@ -135,6 +142,62 @@ impl CanvasApp {
             }
         }
         format!("{path}/tr[{r}]/tc[{}]/p[{p}]", col + 1)
+    }
+
+    /// What the order of the blocks in a save depends on: the blocks and pictures there are, in
+    /// the file and in the draft, but not their text or format.
+    fn structure(&self) -> u64 {
+        let mut hash = DefaultHasher::new();
+        (self.track_all_changes, self.baseline.blocks.len()).hash(&mut hash);
+        for block in &self.baseline.blocks {
+            block.id.hash(&mut hash);
+            for image in block.para.iter().flat_map(|p| &p.images) {
+                image.0.hash(&mut hash);
+            }
+        }
+        for block in &self.doc.blocks {
+            block.id().hash(&mut hash);
+            if let CanvasBlock::Paragraph(p) = block {
+                p.images.iter().for_each(|image| image.id.hash(&mut hash));
+            }
+        }
+        hash.finish()
+    }
+
+    /// The numbers in the paths of the blocks. Comparing the whole draft with the file for them
+    /// is slow, so they are kept until a block or a picture comes or goes.
+    fn path_numbers(&self) -> Ref<'_, PathNumbers> {
+        let structure = self.structure();
+        if self.path_numbers.borrow().0 != structure || self.path_numbers.borrow().1.is_empty() {
+            let (_, order) =
+                layout::diff_and_order(&self.baseline, &self.doc, self.track_all_changes);
+            let (mut numbers, mut seen) = (HashMap::with_capacity(order.len()), [0, 0]);
+            for (id, table) in order {
+                seen[usize::from(table)] += 1;
+                numbers
+                    .entry(id)
+                    .or_insert((table, seen[usize::from(table)]));
+            }
+            *self.path_numbers.borrow_mut() = (structure, numbers);
+        }
+        self.path_numbers.borrow()
+    }
+
+    /// Whether the text or format of the paragraph with the caret differs from the file.
+    pub(super) fn para_edited(&self) -> bool {
+        let Some(p) = self.para() else {
+            return false;
+        };
+        let mut saved = self.baseline.blocks.iter();
+        let Some(block) = saved.find(|b| b.id == self.doc.blocks[self.active].id()) else {
+            return false;
+        };
+        let cells = block.table.iter().flat_map(|t| &t.rows);
+        let cells = cells.flat_map(|row| &row.cells).flat_map(|c| &c.paras);
+        let mut cells = cells.filter(|old| old.id == p.id).map(|old| &old.runs);
+        let old = block.para.as_ref().map(|old| &old.runs);
+        old.or_else(|| cells.next())
+            .is_some_and(|old| *old != p.runs)
     }
 
     // Drawing indexes include non-picture drawings. Subtract only drawings the
@@ -185,11 +248,11 @@ impl CanvasApp {
         if slices.is_empty() {
             slices.push((self.focus(), self.caret(), self.caret()));
         }
-        let (_, order) = layout::diff_and_order(&self.baseline, &self.doc, self.track_all_changes);
+        let numbers = &self.path_numbers().1;
         let (mut ranges, mut preview) = (Vec::new(), Vec::new());
         for (at, start, end) in slices {
             ranges.push(serde_json::json!({
-                "target": self.path_in_order(at, &order),
+                "target": self.path_in(at, numbers),
                 "start_char": self.at_char(at, start),
                 "end_char": self.at_char(at, end),
             }));
@@ -238,8 +301,7 @@ impl CanvasApp {
     }
 
     fn reset_character_style(&mut self, slices: &[(Focus, usize, usize)]) -> Result<()> {
-        let (mut edits, order) =
-            layout::diff_and_order(&self.baseline, &self.doc, self.track_all_changes);
+        let mut edits = diff_to_edits_with(&self.baseline, &self.doc, self.track_all_changes);
         let styles = self.docx.char_styles();
         let default = styles
             .iter()
@@ -275,7 +337,7 @@ impl CanvasApp {
             }
             runs.extend(middle);
             runs.extend(p.runs_in(end, p.text().len()));
-            edits.push(set_runs(self.path_in_order(at, &order), runs));
+            edits.push(set_runs(self.live_path(at), runs));
         }
         let opts = self.edit_options();
         let (doc, _) = self.docx.apply_edits_in_memory(&edits, &opts)?;

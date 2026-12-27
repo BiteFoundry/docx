@@ -27,7 +27,7 @@ pub mod render;
 pub mod table;
 pub mod undo;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -674,6 +674,9 @@ pub struct CanvasApp {
     copy_toast: bool,
     /// Said while the status line has nothing else to say: the text no font has a glyph for.
     glyph_banner: Option<String>,
+    /// The notice of a changed file has taken the place of `glyph_banner`.
+    banner_hidden: bool,
+    path_numbers: RefCell<authoring::PathNumbers>,
     last_text_color: Option<String>,
     focus_restore: Option<(bool, bool)>,
     find_rect: Rect,
@@ -923,6 +926,8 @@ impl CanvasApp {
             bookmark_focused: false,
             copy_toast: false,
             glyph_banner: None,
+            banner_hidden: external_change,
+            path_numbers: RefCell::default(),
             last_text_color: None,
             focus_restore: None,
             find_rect: Rect::ZERO,
@@ -1027,13 +1032,25 @@ impl CanvasApp {
             None => crate::fonts::missing_in_blocks(&mut doc.fonts, &doc.blocks),
         };
         self.glyph_banner = missing.map(|m| format!("{m} · start docx with --font-dir <DIR>"));
+        self.banner_hidden = self.external_change;
         self.relayout((self.vt.term_w, self.vt.term_h));
     }
 
     /// The notice of the row under the bars. A file that changed on disk goes first.
     fn banner(&self) -> Option<&str> {
         let glyphs = self.glyph_banner.as_deref();
-        glyphs.filter(|_| !self.external_change)
+        glyphs.filter(|_| !self.banner_hidden)
+    }
+
+    /// Gives the banner row up to the notice of a changed file, or takes it back; `true` when it
+    /// did. The row moves the page and so ends a drag: an action under way goes first.
+    fn follow_banner(&mut self) -> bool {
+        if self.banner_hidden == self.external_change || self.has_active_interaction() {
+            return false;
+        }
+        self.banner_hidden = self.external_change;
+        self.relayout((self.vt.term_w, self.vt.term_h));
+        true
     }
 
     // ---- document protection ------------------------------------------------------------------
@@ -1201,8 +1218,9 @@ impl CanvasApp {
 
     pub fn dirty(&self) -> bool {
         let fresh = || {
-            !diff_to_edits(&self.baseline, &self.doc).is_empty()
-                || self.working_epoch != self.saved_epoch
+            self.working_epoch != self.saved_epoch
+                || self.para_edited()
+                || !diff_to_edits(&self.baseline, &self.doc).is_empty()
         };
         let dirty = self.dirty_cache.get().unwrap_or_else(fresh);
         debug_assert_eq!(dirty, fresh(), "a change left the dirty flag stale");
@@ -1783,6 +1801,31 @@ impl CanvasApp {
         }
         self.sync_multi_selection();
         self.after_move();
+    }
+
+    fn hold_cursor(&self) -> HeldCursor {
+        let selected = self.para().and_then(ParaBlock::selection).is_some();
+        HeldCursor {
+            focus: self.focus(),
+            caret: self.caret(),
+            anchor: selected.then(|| self.anchor_here().1),
+            doc_anchor: self.doc_anchor,
+            cells: self.cells,
+        }
+    }
+
+    /// Puts the cursor and the selection back as `held` has them, `by` blocks further down.
+    fn put_cursor(&mut self, held: &HeldCursor, by: isize) {
+        let Some(focus) = moved_by(held.focus, by) else {
+            return;
+        };
+        self.set_focus(focus);
+        self.doc_anchor = held
+            .doc_anchor
+            .and_then(|(block, at)| Some((block.checked_add_signed(by)?, at)));
+        self.cells = held.cells;
+        self.reselect(held.caret, held.anchor.map(|anchor| (anchor, held.caret)));
+        self.sync_style();
     }
 
     // ---- editing ----------------------------------------------------------------------------
@@ -2951,6 +2994,15 @@ impl CanvasApp {
             self.sync_style();
         }
         self.focus() == to
+    }
+
+    /// Whether the paragraph at `at` is drawn: a cell that continues a vertical merge is not, only
+    /// the first one is.
+    fn drawn(&self, at: Focus) -> bool {
+        let (Some(table), Focus::Cell { row, col, .. }) = (self.doc.table(at.block()), at) else {
+            return true;
+        };
+        table.master(row, col) == (row, col)
     }
 
     // ---- print view ---------------------------------------------------------------------------
@@ -4228,6 +4280,7 @@ impl CanvasApp {
                     let _ = index.record_open(&path);
                 }
                 self.replace_document(docx, path, view, status);
+                self.disk.reopened = true;
             }
             Err(err) => {
                 self.status =
@@ -4442,7 +4495,7 @@ impl CanvasApp {
             (Some(Prompt::ReloadConfirm), KeyCode::Char('k' | 'K')) if self.external_change => {
                 self.disk.keep_my_edits();
                 self.external_change = false;
-                self.relayout((self.vt.term_w, self.vt.term_h));
+                self.follow_banner();
                 self.status = studio_collab::KEPT.into();
             }
             (Some(Prompt::OverwriteExternal), KeyCode::Char('o' | 'O')) => {
@@ -5054,6 +5107,7 @@ impl CanvasApp {
             }
         };
         if let Some(path) = self.path.clone().filter(|p| crate::ops::same_file(p, &dst)) {
+            self.disk.reopened = true;
             return self.save_in_place(path);
         }
         if std::fs::symlink_metadata(&dst).is_ok() {
@@ -5122,7 +5176,7 @@ impl CanvasApp {
                 }
                 self.path = Some(dst);
                 self.disk_stamp = self.path.as_deref().and_then(FileStamp::capture);
-                self.disk = DiskTracker::new(self.path.as_deref(), &bytes);
+                self.disk.track(self.path.as_deref(), &bytes);
                 self.external_change = false;
                 self.clamp_focus();
                 self.place_scalar(scalar);
@@ -5147,7 +5201,7 @@ impl CanvasApp {
     pub fn disk_changed(&mut self) -> bool {
         let news = self.look_at_disk(false);
         if news {
-            self.relayout((self.vt.term_w, self.vt.term_h));
+            self.follow_banner();
         }
         news
     }
@@ -5208,22 +5262,51 @@ impl CanvasApp {
         };
         // Without the notice the view has the size it will have again.
         self.external_change = false;
+        self.banner_hidden = false;
         self.relayout((self.vt.term_w, self.vt.term_h));
         let reading = self.reading;
         let scalar = self.at_char(self.focus(), self.caret());
+        let (held, blocks) = (self.hold_cursor(), self.doc.blocks.len());
+        let text = |app: &Self, at: Option<Focus>| Some(app.doc.para_at(at?)?.text());
+        let selected = self.selected_slices().into_iter();
+        let selected: Vec<_> = selected
+            .map(|(at, ..)| (at, text(self, Some(at))))
+            .collect();
         let view = CanvasViewState {
             disk_stamp: None,
             external_change: false,
-            disk: DiskTracker::default(),
+            disk: self.disk.emptied(),
             cursor_path: None,
             caret: 0,
             selection_anchor: None,
             originally_signed: docx.outline().digitally_signed,
             ..self.view_state()
         };
-        self.replace_document(docx, path, view, "Reloaded from disk".into());
+        let old = self.replace_document(docx, path, view, "Reloaded from disk".into());
+        // The screen still shows the old frame: the next one sends only what differs from it.
+        self.pixels = old.pixels;
+        self.chrome = old.chrome;
+        self.last_overlay_rects = old.last_overlay_rects;
+        self.force_full = old.force_full;
+        self.ui_swash = old.ui_swash;
+        (self.ui_text_cache, self.ui_font_gen) = (old.ui_text_cache, old.ui_font_gen);
         self.reading = reading;
         self.place_scalar(scalar);
+        // A selection stays on its paragraphs, also when others came or went above them.
+        if !selected.is_empty() {
+            let (old, new) = (blocks as isize, self.doc.blocks.len() as isize);
+            let unchanged = |by: &isize| {
+                let same = |(at, was): &(Focus, _)| text(self, moved_by(*at, *by)) == *was;
+                selected.iter().all(same)
+            };
+            let by = [0, new - old].into_iter().find(unchanged).or_else(|| {
+                let mut places = (-old..new).filter(unchanged);
+                places.next().filter(|_| places.next().is_none())
+            });
+            if let Some(by) = by {
+                self.put_cursor(&held, by);
+            }
+        }
         self.sync_style();
         true
     }
@@ -5234,7 +5317,7 @@ impl CanvasApp {
         path: PathBuf,
         view: CanvasViewState,
         status: String,
-    ) {
+    ) -> Self {
         let launch = CanvasLaunch {
             path: Some(path),
             author: self.author.clone(),
@@ -5257,7 +5340,7 @@ impl CanvasApp {
         if app.doc.table_format_error.is_none() {
             app.status = status;
         }
-        *self = app;
+        std::mem::replace(self, app)
     }
 
     /// Copies the selected text with its formatting, one clipboard paragraph per paragraph.
@@ -10353,12 +10436,13 @@ impl Studio for CanvasApp {
         self.path.as_deref()
     }
     fn unsaved(&self) -> bool {
-        self.dirty()
+        // Asked after every key: a known answer is not checked again.
+        self.dirty_cache.get().unwrap_or_else(|| self.dirty())
     }
     fn busy(&self) -> Option<&'static str> {
         if self.editing_story.is_some() {
             Some("editing_story")
-        } else if self.dirty() {
+        } else if self.unsaved() {
             Some("dirty")
         } else {
             self.has_active_interaction()
@@ -10374,25 +10458,49 @@ impl Studio for CanvasApp {
     fn changed_on_disk(&self) -> bool {
         self.external_change
     }
+    fn disk(&mut self) -> &mut DiskTracker {
+        &mut self.disk
+    }
     fn reload_file(&mut self) -> bool {
         self.reload()
     }
     fn go_to(&mut self, target: &str) -> Result<String, &'static str> {
         let path = studio_collab::resolve_target(&self.docx, target)?;
-        let to = self.focus_of_orig_path_or_outer_cell(&path);
-        let to = to.ok_or("not_found")?;
-        let mut moved = false;
-        self.mini_bar.dismiss();
-        self.input(|app| moved = app.jump_to_focus(to));
-        self.ensure_paginated();
-        moved.then(|| self.live_path(to)).ok_or("not_found")
+        // A paragraph of a nested table is drawn but takes no caret.
+        let to = self.focus_of_orig_path(&path).ok_or("not_found")?;
+        let held = (self.hold_cursor(), self.object.clone());
+        let scroll = (self.scroll_x_px, self.vt.scroll_y_px, self.fit_page_anchor);
+        let mut went = Ok(path);
+        self.input(|app| {
+            let there = app.jump_to_focus(to) && went.as_ref() == Ok(&app.live_path(to));
+            if there && app.drawn(to) {
+                app.ensure_paginated();
+                if app.caret_cell().is_none() {
+                    app.scroll_to_caret();
+                }
+                if app.caret_cell().is_some() {
+                    return;
+                }
+            }
+            went = Err(if there { "not_visible" } else { "not_found" });
+            app.put_cursor(&held.0, 0);
+            app.object = held.1;
+            (app.scroll_x_px, app.vt.scroll_y_px, app.fit_page_anchor) = scroll;
+            app.clamp_scroll();
+        });
+        if went.is_ok() {
+            self.mini_bar.dismiss();
+        }
+        went
     }
     fn say(&mut self, status: String) {
         self.status = status;
     }
     fn refresh(&mut self) {
-        self.relayout((self.vt.term_w, self.vt.term_h));
         (self.chrome_dirty, self.overlay_dirty) = (true, true);
+    }
+    fn settle(&mut self) -> bool {
+        self.follow_banner()
     }
 }
 
@@ -10486,7 +10594,12 @@ pub fn run_canvas_with_guard(
             if let Some(due) = app.resize_probe_due {
                 timeout = timeout.min(due.saturating_duration_since(Instant::now()));
             }
-            if pending.is_some() || event::poll(timeout)? {
+            let ready = if quiet {
+                live.wait(timeout, event::poll)?
+            } else {
+                pending.is_some() || event::poll(timeout)?
+            };
+            if ready {
                 break false;
             }
             if !burst.is_empty() {
@@ -11836,6 +11949,24 @@ impl CanvasApp {
             self.point_at(x, y, false);
         }
     }
+}
+
+/// The cursor and the selection, to put them back where they were.
+struct HeldCursor {
+    focus: Focus,
+    caret: usize,
+    /// Where the selection in the focused paragraph started.
+    anchor: Option<usize>,
+    doc_anchor: Option<(usize, usize)>,
+    cells: Option<CellRange>,
+}
+
+/// `at` in the block `by` blocks further down.
+fn moved_by(mut at: Focus, by: isize) -> Option<Focus> {
+    let (Focus::Paragraph(block) | Focus::Cell { block, .. } | Focus::Image { block, .. }) =
+        &mut at;
+    *block = block.checked_add_signed(by)?;
+    Some(at)
 }
 
 type CellPos = (usize, usize);
